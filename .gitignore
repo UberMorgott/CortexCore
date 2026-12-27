@@ -1,5 +1,6 @@
-/target/
+target/
 *.cbin
 *.bin
 *.jsonl
+!benchmarks/experiments.jsonl
 Cargo.lock
