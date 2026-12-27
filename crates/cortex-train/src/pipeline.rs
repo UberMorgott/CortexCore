@@ -1,12 +1,14 @@
 //! Overlapped Rayon CPU self-play + async trainer pipeline, CPU↔GPU load balancer,
 //! and `CpuNet` micro-benchmark harness.
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use cortex_env::{Env, Evaluator, FeatureEncoder, SplitMix64};
 use cortex_nn::{CpuNet, CpuScratch, SimdTier};
 use cortex_search::{BeamConfig, BeamSearch};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::replay::{
     ReplayRing, SiblingPair, SiblingPairReplay, Transition, compute_td_lambda_targets,
@@ -375,7 +377,129 @@ fn ingest_batch(
     (tr_added, sp_added)
 }
 
-/// CPU↔GPU load-balancing scheduler keeping overlapped rollout wall-time matched to trainer wall-time.
+/// Operation class tracked independently by the dynamic CPU↔GPU `LoadBalancer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OpKind {
+    EvalValue,
+    EvalPrior,
+    EvalValueAndPrior,
+    TrainStep,
+}
+
+/// Execution target selected by `LoadBalancer::decide_device`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceTarget {
+    CpuSimd,
+    Gpu,
+}
+
+/// Coarse bucketed key `(op_kind, batch_bucket, entity_bucket, action_bucket)` preventing
+/// EWMA cardinality explosion while separating tiny single-sample calls from large batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DispatchKey {
+    pub op_kind: OpKind,
+    pub batch_bucket: u16,
+    pub entity_bucket: u16,
+    pub action_bucket: u16,
+}
+
+impl DispatchKey {
+    #[inline]
+    pub fn bucket_pow2(v: usize) -> u16 {
+        if v == 0 {
+            0
+        } else {
+            v.next_power_of_two().min(u16::MAX as usize) as u16
+        }
+    }
+
+    #[inline]
+    pub fn new(op_kind: OpKind, batch_size: usize, n_entities: usize, n_actions: usize) -> Self {
+        Self {
+            op_kind,
+            batch_bucket: Self::bucket_pow2(batch_size),
+            entity_bucket: Self::bucket_pow2(n_entities),
+            action_bucket: Self::bucket_pow2(n_actions),
+        }
+    }
+}
+
+/// Full end-to-end GPU dispatch timing breakdown (microseconds).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct GpuTiming {
+    pub queue_us: f32,
+    pub transfer_us: f32,
+    pub exec_us: f32,
+    pub return_us: f32,
+}
+
+impl GpuTiming {
+    #[inline]
+    pub fn total_us(self) -> f32 {
+        (self.queue_us + self.transfer_us + self.exec_us + self.return_us).max(0.0)
+    }
+}
+
+/// Dynamic routing parameters guarding against GPU thrashing, small-batch PCIe overhead,
+/// and inference starvation of active GPU training.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DispatchPolicyConfig {
+    /// EWMA smoothing factor (`0.0 < alpha <= 1.0`).
+    pub ewma_alpha: f32,
+    /// Required relative speedup margin before flipping `CpuSimd <-> Gpu` (e.g. `0.15` = 15%).
+    pub hysteresis: f32,
+    /// Maximum acceptable GPU queue wait in microseconds before falling back to `CpuSimd`.
+    pub max_gpu_wait_us: f32,
+    /// Minimum batch bucket considered for cold-start GPU inference offload.
+    pub min_gpu_batch: u16,
+    /// Fraction of GPU capacity reserved for training (`0.0..=1.0`); while GPU training is active,
+    /// inference waits above `(1 - reserved) * max_gpu_wait_us` stay on CPU SIMD.
+    pub gpu_train_reserved_frac: f32,
+    /// Number of calls forced to `CpuSimd` after a GPU timeout/error before re-probing.
+    pub gpu_cooldown_calls: u32,
+}
+
+impl Default for DispatchPolicyConfig {
+    fn default() -> Self {
+        Self {
+            ewma_alpha: 0.25,
+            hysteresis: 0.15,
+            max_gpu_wait_us: 2000.0,
+            min_gpu_batch: 16,
+            gpu_train_reserved_frac: 0.70,
+            gpu_cooldown_calls: 32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BucketStats {
+    pub cpu_ewma_us: f32,
+    pub gpu_ewma_us: f32,
+    pub cpu_samples: u32,
+    pub gpu_samples: u32,
+    pub target: DeviceTarget,
+    pub cooldown_remaining: u32,
+}
+
+impl Default for BucketStats {
+    fn default() -> Self {
+        Self {
+            cpu_ewma_us: 0.0,
+            gpu_ewma_us: 0.0,
+            cpu_samples: 0,
+            gpu_samples: 0,
+            target: DeviceTarget::CpuSimd,
+            cooldown_remaining: 0,
+        }
+    }
+}
+
+/// CPU↔GPU load-balancing scheduler combining:
+/// 1. Iteration-level wall-time matching (`observe_and_rebalance`) for overlapped self-play & training.
+/// 2. Per-`(op_kind, batch_bucket, entity_bucket, action_bucket)` EWMA dynamic routing comparing
+///    CPU SIMD latency against full GPU `queue + transfer + exec + return` time with hysteresis,
+///    bounded wait, GPU training capacity reservation, and automatic CPU fallback.
 #[derive(Debug, Clone)]
 pub struct LoadBalancer {
     pub episodes_per_iter: usize,
@@ -386,6 +510,8 @@ pub struct LoadBalancer {
     pub max_train_steps: usize,
     cpu_ema_ms: f32,
     gpu_ema_ms: f32,
+    pub policy: DispatchPolicyConfig,
+    buckets: HashMap<DispatchKey, BucketStats>,
 }
 
 impl LoadBalancer {
@@ -406,7 +532,14 @@ impl LoadBalancer {
             max_train_steps: max_train_steps.max(train_steps),
             cpu_ema_ms: 0.0,
             gpu_ema_ms: 0.0,
+            policy: DispatchPolicyConfig::default(),
+            buckets: HashMap::new(),
         }
+    }
+
+    pub fn with_policy(mut self, policy: DispatchPolicyConfig) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Updates rolling timings and gently steers `episodes_per_iter` / `train_steps` toward a 1:1
@@ -424,11 +557,9 @@ impl LoadBalancer {
         let ratio = self.cpu_ema_ms / self.gpu_ema_ms;
         // Deadband [0.80, 1.25] avoids oscillation; adjust conservatively by +/-15%.
         if ratio < 0.80 {
-            // CPU finished early: collect more fresh episodes while GPU is busy.
             let next_ep = ((self.episodes_per_iter as f32) * 1.15).ceil() as usize;
             self.episodes_per_iter = next_ep.clamp(self.min_episodes, self.max_episodes);
         } else if ratio > 1.25 {
-            // GPU finished early: run slightly more gradient steps (or trim episodes if capped).
             let next_st = ((self.train_steps as f32) * 1.15).ceil() as usize;
             if next_st <= self.max_train_steps {
                 self.train_steps = next_st.max(self.min_train_steps);
@@ -438,6 +569,125 @@ impl LoadBalancer {
             }
         }
         ratio
+    }
+
+    /// Records a measured CPU SIMD execution duration (microseconds) for `key`.
+    pub fn record_cpu_us(&mut self, key: DispatchKey, cpu_simd_us: f32) {
+        let us = cpu_simd_us.max(0.01);
+        let alpha = self.policy.ewma_alpha.clamp(0.01, 1.0);
+        let st = self.buckets.entry(key).or_default();
+        if st.cpu_samples == 0 {
+            st.cpu_ewma_us = us;
+        } else {
+            st.cpu_ewma_us = (1.0 - alpha) * st.cpu_ewma_us + alpha * us;
+        }
+        st.cpu_samples = st.cpu_samples.saturating_add(1);
+    }
+
+    /// Records a measured end-to-end GPU dispatch duration (`queue + transfer + exec + return`).
+    pub fn record_gpu_timing(&mut self, key: DispatchKey, timing: GpuTiming) {
+        let us = timing.total_us().max(0.01);
+        let alpha = self.policy.ewma_alpha.clamp(0.01, 1.0);
+        let st = self.buckets.entry(key).or_default();
+        if st.gpu_samples == 0 {
+            st.gpu_ewma_us = us;
+        } else {
+            st.gpu_ewma_us = (1.0 - alpha) * st.gpu_ewma_us + alpha * us;
+        }
+        st.gpu_samples = st.gpu_samples.saturating_add(1);
+    }
+
+    /// Forces immediate `CpuSimd` fallback and sets a cooldown after a GPU timeout/error.
+    pub fn record_gpu_fallback(&mut self, key: DispatchKey) {
+        let cd = self.policy.gpu_cooldown_calls;
+        let st = self.buckets.entry(key).or_default();
+        st.target = DeviceTarget::CpuSimd;
+        st.cooldown_remaining = cd;
+    }
+
+    pub fn bucket_stats(&self, key: DispatchKey) -> Option<&BucketStats> {
+        self.buckets.get(&key)
+    }
+
+    /// Selects `DeviceTarget::CpuSimd` or `DeviceTarget::Gpu` for `key` using EWMA latency,
+    /// hysteresis, bounded wait, tiny-batch guard, and GPU training capacity reservation.
+    pub fn decide_device(
+        &mut self,
+        key: DispatchKey,
+        gpu_queue_wait_us: f32,
+        gpu_train_active: bool,
+    ) -> DeviceTarget {
+        if key.op_kind == OpKind::TrainStep {
+            return DeviceTarget::Gpu;
+        }
+
+        let policy = self.policy;
+        let st = self.buckets.entry(key).or_default();
+
+        if st.cooldown_remaining > 0 {
+            st.cooldown_remaining -= 1;
+            st.target = DeviceTarget::CpuSimd;
+            return DeviceTarget::CpuSimd;
+        }
+
+        // Enforce GPU training capacity reservation + bounded wait ceiling.
+        let allowed_wait = if gpu_train_active {
+            let free_frac = (1.0 - policy.gpu_train_reserved_frac.clamp(0.0, 1.0)).max(0.0);
+            if free_frac <= 0.01 {
+                st.target = DeviceTarget::CpuSimd;
+                return DeviceTarget::CpuSimd;
+            }
+            policy.max_gpu_wait_us * free_frac
+        } else {
+            policy.max_gpu_wait_us
+        };
+
+        if gpu_queue_wait_us > allowed_wait {
+            st.target = DeviceTarget::CpuSimd;
+            return DeviceTarget::CpuSimd;
+        }
+
+        // Guard against blindly dispatching tiny single-sample priors/evals to GPU.
+        if key.batch_bucket < policy.min_gpu_batch {
+            // Only allow GPU on tiny batches if both sides have real EWMA evidence AND GPU wins clearly.
+            if st.cpu_samples == 0 || st.gpu_samples == 0 {
+                st.target = DeviceTarget::CpuSimd;
+                return DeviceTarget::CpuSimd;
+            }
+        }
+
+        // Cold-start probe for large batches once CPU baseline is known (or GPU has no samples yet).
+        if st.gpu_samples == 0 {
+            if key.batch_bucket >= policy.min_gpu_batch && !gpu_train_active {
+                return DeviceTarget::Gpu;
+            }
+            return DeviceTarget::CpuSimd;
+        }
+        if st.cpu_samples == 0 {
+            return DeviceTarget::CpuSimd;
+        }
+
+        let est_gpu = st.gpu_ewma_us.max(gpu_queue_wait_us);
+        let est_cpu = st.cpu_ewma_us;
+        let h = policy.hysteresis.clamp(0.0, 0.9);
+
+        st.target = match st.target {
+            DeviceTarget::CpuSimd => {
+                if est_gpu < est_cpu * (1.0 - h) {
+                    DeviceTarget::Gpu
+                } else {
+                    DeviceTarget::CpuSimd
+                }
+            }
+            DeviceTarget::Gpu => {
+                if est_gpu > est_cpu * (1.0 + h) {
+                    DeviceTarget::CpuSimd
+                } else {
+                    DeviceTarget::Gpu
+                }
+            }
+        };
+        st.target
     }
 }
 

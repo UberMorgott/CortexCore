@@ -6,10 +6,13 @@ pub mod pipeline;
 pub mod replay;
 pub mod weights;
 
-pub use gating::{ChampionGate, IterTelemetry, TelemetryWriter};
+pub use gating::{
+    ChampionGate, ExperimentLedger, ExperimentRecord, IterTelemetry, TelemetryWriter,
+};
 pub use pipeline::{
-    CpuNetBench, LoadBalancer, RolloutBatch, SelfPlayConfig, bench_cpu_net,
-    collect_rollouts_parallel, run_overlapped_iteration,
+    BucketStats, CpuNetBench, DeviceTarget, DispatchKey, DispatchPolicyConfig, GpuTiming,
+    LoadBalancer, OpKind, RolloutBatch, SelfPlayConfig, bench_cpu_net, collect_rollouts_parallel,
+    run_overlapped_iteration,
 };
 pub use replay::{
     ReplayBatch, ReplayRing, SiblingPair, SiblingPairBatch, SiblingPairReplay, Transition,
@@ -122,6 +125,86 @@ mod tests {
             .expect("write jsonl");
         let content = std::fs::read_to_string(&path).expect("read jsonl");
         assert!(content.contains("\"eps_per_s\":300.0"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ewma_load_balancer_guards_tiny_priors_hysteresis_wait_and_fallback() {
+        let mut lb = LoadBalancer::new(32, 64, 8, 128, 16, 256);
+
+        // 1. Tiny single-sample prior MUST stay on CpuSimd (never blindly dispatched to GPU).
+        let tiny_prior = DispatchKey::new(OpKind::EvalPrior, 1, 16, 16);
+        assert_eq!(lb.decide_device(tiny_prior, 0.0, false), DeviceTarget::CpuSimd);
+        lb.record_cpu_us(tiny_prior, 12.0);
+        lb.record_gpu_timing(
+            tiny_prior,
+            GpuTiming {
+                queue_us: 20.0,
+                transfer_us: 35.0,
+                exec_us: 40.0,
+                return_us: 25.0,
+            },
+        );
+        assert_eq!(lb.decide_device(tiny_prior, 20.0, false), DeviceTarget::CpuSimd);
+
+        // 2. Large batch where GPU total time clearly beats CPU switches to Gpu.
+        let big_eval = DispatchKey::new(OpKind::EvalValueAndPrior, 256, 16, 32);
+        lb.record_cpu_us(big_eval, 5000.0);
+        lb.record_gpu_timing(
+            big_eval,
+            GpuTiming {
+                queue_us: 100.0,
+                transfer_us: 150.0,
+                exec_us: 800.0,
+                return_us: 100.0,
+            },
+        );
+        assert_eq!(lb.decide_device(big_eval, 100.0, false), DeviceTarget::Gpu);
+
+        // 3. Hysteresis deadband prevents flapping when GPU drifts slightly above CPU (< +15%).
+        for _ in 0..20 {
+            lb.record_gpu_timing(
+                big_eval,
+                GpuTiming {
+                    queue_us: 100.0,
+                    transfer_us: 100.0,
+                    exec_us: 5000.0,
+                    return_us: 100.0,
+                },
+            );
+        }
+        assert_eq!(lb.decide_device(big_eval, 100.0, false), DeviceTarget::Gpu);
+
+        // 4. Bounded wait & GPU training reservation force CpuSimd fallback.
+        assert_eq!(lb.decide_device(big_eval, 2500.0, false), DeviceTarget::CpuSimd);
+        // While GPU training is active (70% reserved -> 600us allowed wait), 800us wait -> CpuSimd.
+        assert_eq!(lb.decide_device(big_eval, 800.0, true), DeviceTarget::CpuSimd);
+
+        // 5. Explicit GPU failure/timeout triggers cooldown back to CpuSimd.
+        lb.record_gpu_fallback(big_eval);
+        assert_eq!(lb.decide_device(big_eval, 50.0, false), DeviceTarget::CpuSimd);
+        assert!(lb.bucket_stats(big_eval).unwrap().cooldown_remaining > 0);
+    }
+
+    #[test]
+    fn experiment_ledger_appends_and_reads_jsonl() {
+        let path = std::env::temp_dir().join("cortex_core_test_experiments.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let ledger = ExperimentLedger::new(&path);
+
+        let rec1 = ExperimentRecord::now("grid_duel_avx512", "v0.2", "Zen-5", "avx512f", 386_359, "test1")
+            .with_metric("eval_state_us", 18.5)
+            .with_metric("eps_per_s", 420.0);
+        let rec2 = ExperimentRecord::now("cuda_b512", "v0.2", "RTX 5070 Ti", "cuda", 447_746, "test2")
+            .with_metric("samples_per_s", 21_200.0);
+
+        ledger.append(&rec1).expect("append rec1");
+        ledger.append(&rec2).expect("append rec2");
+
+        let rows = ledger.read_all().expect("read_all");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], rec1);
+        assert_eq!(rows[1], rec2);
         let _ = std::fs::remove_file(&path);
     }
 }

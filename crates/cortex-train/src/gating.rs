@@ -1,8 +1,10 @@
-//! Strict Champion Gating and structured JSONL telemetry writer.
+//! Strict Champion Gating, structured JSONL telemetry, and append-only experiment ledger.
 
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -102,5 +104,101 @@ impl TelemetryWriter {
         let line = serde_json::to_string(record)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         writeln!(file, "{line}")
+    }
+}
+
+/// Structured append-only benchmark/experiment record written to `benchmarks/experiments.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExperimentRecord {
+    pub timestamp_unix: u64,
+    pub experiment: String,
+    pub git_rev: String,
+    pub hardware: String,
+    pub backend: String,
+    pub params: usize,
+    pub metrics: BTreeMap<String, f64>,
+    pub notes: String,
+}
+
+impl ExperimentRecord {
+    pub fn now(
+        experiment: impl Into<String>,
+        git_rev: impl Into<String>,
+        hardware: impl Into<String>,
+        backend: impl Into<String>,
+        params: usize,
+        notes: impl Into<String>,
+    ) -> Self {
+        let timestamp_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self {
+            timestamp_unix,
+            experiment: experiment.into(),
+            git_rev: git_rev.into(),
+            hardware: hardware.into(),
+            backend: backend.into(),
+            params,
+            metrics: BTreeMap::new(),
+            notes: notes.into(),
+        }
+    }
+
+    pub fn with_metric(mut self, key: impl Into<String>, value: f64) -> Self {
+        self.metrics.insert(key.into(), value);
+        self
+    }
+}
+
+/// Append-only JSONL ledger for reproducible benchmark & experiment tracking (`benchmarks/experiments.jsonl`).
+#[derive(Debug, Clone)]
+pub struct ExperimentLedger {
+    path: PathBuf,
+}
+
+impl ExperimentLedger {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn default_path() -> Self {
+        Self::new("benchmarks/experiments.jsonl")
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn append(&self, record: &ExperimentRecord) -> io::Result<()> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        let line = serde_json::to_string(record)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        writeln!(file, "{line}")
+    }
+
+    pub fn read_all(&self) -> io::Result<Vec<ExperimentRecord>> {
+        let file = File::open(&self.path)?;
+        let reader = BufReader::new(file);
+        let mut out = Vec::new();
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rec: ExperimentRecord = serde_json::from_str(trimmed)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            out.push(rec);
+        }
+        Ok(out)
     }
 }

@@ -54,10 +54,25 @@ Living engineering record of **real measured speedups** and **RL convergence fix
 
 ---
 
-## 3. CPU↔GPU Pipelining Guidance
+## 3. CPU↔GPU Pipelining & Dynamic Routing (`v0.2.0`)
 
 - **When to overlap**: Keep iter 1 sequential (prime `ReplayRing` before the first gradient step). From iter 2 onward, spawn Rayon CPU self-play concurrently with the Burn GPU trainer via `std::thread::scope` (`run_overlapped_iteration`).
-- **Keep CPU↔GPU wall-time near 1:1 (`LoadBalancer`)**:
+- **Iteration-level 1:1 balancing (`LoadBalancer::observe_and_rebalance`)**:
   - If `cpu_rollout_ms < 0.80 * gpu_train_ms`: CPU finishes early — raise `episodes_per_iter` (+15%) to feed fresher on-policy data for free.
   - If `cpu_rollout_ms > 1.25 * gpu_train_ms`: GPU finishes early — raise `train_steps` (+15%) or lower `playout_beam_prob` (e.g. `0.20 -> 0.12`).
-- **Rule of thumb for `CpuNet` vs `GpuEvalServer`**: With AVX-512 `CpuNet` running in **~15–40 µs/state** across 16–32 Rayon threads, CPU self-play saturates CPU cores independently of the GPU, leaving 100% of RTX VRAM and SMs free for `B=512` CUDA backpropagation with zero contention.
+- **Per-op EWMA dynamic routing (`LoadBalancer::decide_device`)**:
+  - Track EWMA latencies keyed by `(op_kind, batch_bucket, entity_bucket, action_bucket)` comparing CPU SIMD time against full GPU roundtrip (`queue + transfer + exec + return`).
+  - Guard against blindly dispatching tiny single-sample priors (`B < min_gpu_batch`) to GPU; apply `±15%` hysteresis to prevent flapping; enforce bounded queue wait (`max_gpu_wait_us`), GPU training capacity reservation (`gpu_train_reserved_frac`), and immediate `CpuSimd` fallback with cooldown on GPU timeouts.
+- **Burn 0.21 CUDA default features trap**: Never set `default-features = false` on `burn` when using `gpu-cuda` — doing so silently disables `burn-cuda/default` (`fusion`, `autotune`, `burn-cubecl/default`, `cubecl/default`). Keep `burn` optional in `cortex-nn` with full default features enabled so CPU builds remain zero-dep while CUDA builds retain full fusion/autotune performance.
+
+---
+
+## 4. CortexCore `v0.2.0` Verified Measurements (Recorded in `benchmarks/experiments.jsonl`)
+
+| Benchmark / Verification | Hardware & Backend | Measured Result |
+|---|---|---|
+| **`grid_duel` `CpuNet` microbench (`426,698` params, `N=16, A=16`)** | AMD Zen-5 (`AVX-512F+FMA`, `-C target-cpu=native`) | `eval_state = 23.90 µs`, factored `prior_batch (A=16) = 0.50 µs` |
+| **`grid_duel` overlapped self-play (`512` eps, 4 iters)** | AMD Zen-5 Rayon + `HybridEvaluator` | **7,855 ep/s** average (**8,578 ep/s** peak iter 3) |
+| **Stochastic PUCT/MCTS (`StochasticMcts`) vs exact SSP DP oracle** | PoE crafting graph (self-loop + Scour/Annul cycles + zero-loop + budget cap) | Optimal action & expected cost match exact DP oracle (`-14.0`, `-18.0`, `-20.0`) within `< 0.05` at 600 sims |
+| **Legacy `PPNN v3` import (`1,790,996 B`, `447,746` params)** | Synthetic fixture + production `ppnn-v3-final.bin` | Bit-exact load into `CpuNet`, `.cbin` v2 F32/BF16 roundtrip, finite value + prior inference |
+| **Burn 0.21 CUDA 13.4 (`--features gpu-cuda`)** | NVIDIA RTX 5070 Ti | Forward/backward + `CpuNet` parity (`< 1e-3`) + `GpuEma` pass; `B=512 N=16 A=32`: `24.12 ms/step` (`21,227 samples/s`) idle baseline, `595.19 ms/step` under 100% concurrent PoE2+PP game load |

@@ -8,10 +8,90 @@ use cortex_env::{FeatureSchema, MAX_AUX_HEADS};
 use serde::{Deserialize, Serialize};
 
 pub const CBIN_MAGIC: [u8; 4] = *b"CTXC";
-pub const CBIN_VERSION: u32 = 1;
+pub const CBIN_VERSION: u32 = 2;
 pub const LAYER_NORM_EPS: f32 = 1e-5;
 pub const HL_VMIN: f32 = -1.0;
 pub const HL_VMAX: f32 = 1.0;
+
+/// Weight payload storage dtype inside `.cbin` v2 checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum CbinDtype {
+    F32 = 0,
+    Bf16 = 1,
+}
+
+impl CbinDtype {
+    #[inline]
+    pub const fn byte_size(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::Bf16 => 2,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::F32),
+            1 => Ok(Self::Bf16),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported .cbin dtype code {v}"),
+            )),
+        }
+    }
+}
+
+/// Output head layout contract recorded in `.cbin` v2 headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum OutputSchema {
+    /// HL-Gauss distributional value bins (`value_bins`) + sigmoid aux heads (`num_aux_heads`).
+    HlGaussWithAux = 0,
+    /// Direct scalar value + sigmoid aux heads.
+    ScalarWithAux = 1,
+}
+
+impl OutputSchema {
+    pub fn from_u32(v: u32) -> io::Result<Self> {
+        match v {
+            0 => Ok(Self::HlGaussWithAux),
+            1 => Ok(Self::ScalarWithAux),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported .cbin output_schema code {v}"),
+            )),
+        }
+    }
+}
+
+/// Parsed `.cbin` header metadata (readable without loading full weight payloads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CbinHeader {
+    pub version: u32,
+    pub dtype: CbinDtype,
+    pub output_schema: OutputSchema,
+    pub config: ModelConfig,
+    pub param_count: u32,
+    pub payload_len: u64,
+}
+
+/// IEEE-754 round-to-nearest-even `f32 -> bf16` bit conversion (zero external deps).
+#[inline]
+pub const fn f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((bits >> 16) as u16) | 0x0040; // preserve quiet NaN
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7fff + lsb;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+#[inline]
+pub const fn bf16_to_f32(v: u16) -> f32 {
+    f32::from_bits((v as u32) << 16)
+}
 
 /// Domain-agnostic configuration for `EntitySetSoftMoE` and SIMD `CpuNet`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,8 +315,20 @@ impl WeightLayout {
     }
 }
 
-/// Writes a versioned `.cbin` binary checkpoint containing `ModelConfig`, `schema_hash`, and flat LE `f32` weights.
+/// Writes a `.cbin` v2 binary checkpoint with `CbinDtype::F32` and `OutputSchema::HlGaussWithAux`.
 pub fn save_cbin(path: impl AsRef<Path>, cfg: &ModelConfig, weights: &[f32]) -> io::Result<()> {
+    save_cbin_with_options(path, cfg, weights, CbinDtype::F32, OutputSchema::HlGaussWithAux)
+}
+
+/// Writes a `.cbin` v2 binary checkpoint with explicit `dtype` (`f32`/`bf16`), `output_schema`,
+/// `feature_schema_hash`, `param_count`, and exact byte `payload_len`.
+pub fn save_cbin_with_options(
+    path: impl AsRef<Path>,
+    cfg: &ModelConfig,
+    weights: &[f32],
+    dtype: CbinDtype,
+    output_schema: OutputSchema,
+) -> io::Result<()> {
     cfg.validate()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let expected = cfg.param_count();
@@ -251,10 +343,13 @@ pub fn save_cbin(path: impl AsRef<Path>, cfg: &ModelConfig, weights: &[f32]) -> 
     {
         std::fs::create_dir_all(parent)?;
     }
+    let payload_len = (weights.len() as u64) * (dtype.byte_size() as u64);
     let file = File::create(path)?;
     let mut w = BufWriter::new(file);
     w.write_all(&CBIN_MAGIC)?;
     w.write_all(&CBIN_VERSION.to_le_bytes())?;
+    w.write_all(&(dtype as u32).to_le_bytes())?;
+    w.write_all(&(output_schema as u32).to_le_bytes())?;
     for v in [
         cfg.entity_dim,
         cfg.action_dim,
@@ -269,20 +364,23 @@ pub fn save_cbin(path: impl AsRef<Path>, cfg: &ModelConfig, weights: &[f32]) -> 
     }
     w.write_all(&cfg.schema_hash.to_le_bytes())?;
     w.write_all(&(weights.len() as u32).to_le_bytes())?;
-    for &f in weights {
-        w.write_all(&f.to_le_bytes())?;
+    w.write_all(&payload_len.to_le_bytes())?;
+    match dtype {
+        CbinDtype::F32 => {
+            for &f in weights {
+                w.write_all(&f.to_le_bytes())?;
+            }
+        }
+        CbinDtype::Bf16 => {
+            for &f in weights {
+                w.write_all(&f32_to_bf16(f).to_le_bytes())?;
+            }
+        }
     }
     w.flush()
 }
 
-/// Reads and validates a `.cbin` checkpoint; if `expected_schema_hash` is `Some`, enforces exact schema match.
-pub fn load_cbin(
-    path: impl AsRef<Path>,
-    expected_schema_hash: Option<u64>,
-) -> io::Result<(ModelConfig, Vec<f32>)> {
-    let file = File::open(path)?;
-    let mut r = BufReader::new(file);
-
+fn read_header_from<R: Read>(r: &mut R) -> io::Result<CbinHeader> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if magic != CBIN_MAGIC {
@@ -292,43 +390,43 @@ pub fn load_cbin(
         ));
     }
 
-    let read_u32 = |r: &mut BufReader<File>| -> io::Result<u32> {
+    let read_u32 = |r: &mut R| -> io::Result<u32> {
         let mut b = [0u8; 4];
         r.read_exact(&mut b)?;
         Ok(u32::from_le_bytes(b))
     };
+    let read_u64 = |r: &mut R| -> io::Result<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    };
 
-    let version = read_u32(&mut r)?;
-    if version != CBIN_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported .cbin version {version}, expected {CBIN_VERSION}"),
-        ));
-    }
+    let version = read_u32(r)?;
+    let (dtype, output_schema) = match version {
+        1 => (CbinDtype::F32, OutputSchema::HlGaussWithAux),
+        2 => (
+            CbinDtype::from_u32(read_u32(r)?)?,
+            OutputSchema::from_u32(read_u32(r)?)?,
+        ),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported .cbin version {version}, expected 1 or {CBIN_VERSION}"),
+            ));
+        }
+    };
 
-    let entity_dim = read_u32(&mut r)? as usize;
-    let action_dim = read_u32(&mut r)? as usize;
-    let goal_dim = read_u32(&mut r)? as usize;
-    let d_model = read_u32(&mut r)? as usize;
-    let num_heads = read_u32(&mut r)? as usize;
-    let num_experts = read_u32(&mut r)? as usize;
-    let value_bins = read_u32(&mut r)? as usize;
-    let num_aux_heads = read_u32(&mut r)? as usize;
+    let entity_dim = read_u32(r)? as usize;
+    let action_dim = read_u32(r)? as usize;
+    let goal_dim = read_u32(r)? as usize;
+    let d_model = read_u32(r)? as usize;
+    let num_heads = read_u32(r)? as usize;
+    let num_experts = read_u32(r)? as usize;
+    let value_bins = read_u32(r)? as usize;
+    let num_aux_heads = read_u32(r)? as usize;
+    let schema_hash = read_u64(r)?;
 
-    let mut b8 = [0u8; 8];
-    r.read_exact(&mut b8)?;
-    let schema_hash = u64::from_le_bytes(b8);
-
-    if let Some(exp) = expected_schema_hash
-        && schema_hash != exp
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("schema_hash mismatch: checkpoint={schema_hash:#018x}, expected={exp:#018x}"),
-        ));
-    }
-
-    let cfg = ModelConfig {
+    let config = ModelConfig {
         entity_dim,
         action_dim,
         goal_dim,
@@ -339,23 +437,108 @@ pub fn load_cbin(
         num_aux_heads,
         schema_hash,
     };
-    cfg.validate()
+    config
+        .validate()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    let count = read_u32(&mut r)? as usize;
-    let expected = cfg.param_count();
-    if count != expected {
+    let param_count = read_u32(r)?;
+    let expected = config.param_count();
+    if param_count as usize != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("param_count mismatch: checkpoint={count}, expected={expected}"),
+            format!("param_count mismatch: checkpoint={param_count}, expected={expected}"),
         ));
     }
 
-    let mut raw = vec![0u8; count * 4];
-    r.read_exact(&mut raw)?;
-    let mut weights = Vec::with_capacity(count);
-    for chunk in raw.chunks_exact(4) {
-        weights.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    let expected_payload = (expected as u64) * (dtype.byte_size() as u64);
+    let payload_len = if version >= 2 {
+        let len = read_u64(r)?;
+        if len != expected_payload {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("payload_len mismatch: header={len}, expected={expected_payload}"),
+            ));
+        }
+        len
+    } else {
+        expected_payload
+    };
+
+    Ok(CbinHeader {
+        version,
+        dtype,
+        output_schema,
+        config,
+        param_count,
+        payload_len,
+    })
+}
+
+/// Inspects `.cbin` header metadata without loading the weight payload.
+pub fn read_cbin_header(path: impl AsRef<Path>) -> io::Result<CbinHeader> {
+    let file = File::open(path)?;
+    let mut r = BufReader::new(file);
+    read_header_from(&mut r)
+}
+
+/// Reads and validates a `.cbin` checkpoint (v1 or v2); if `expected_schema_hash` is `Some`,
+/// strictly rejects any `feature_schema_hash` mismatch.
+pub fn load_cbin(
+    path: impl AsRef<Path>,
+    expected_schema_hash: Option<u64>,
+) -> io::Result<(ModelConfig, Vec<f32>)> {
+    let (hdr, weights) = load_cbin_with_header(path, expected_schema_hash)?;
+    Ok((hdr.config, weights))
+}
+
+/// Reads `.cbin` header + decoded `f32` weights with strict schema & payload length verification.
+pub fn load_cbin_with_header(
+    path: impl AsRef<Path>,
+    expected_schema_hash: Option<u64>,
+) -> io::Result<(CbinHeader, Vec<f32>)> {
+    let file = File::open(path)?;
+    let mut r = BufReader::new(file);
+    let hdr = read_header_from(&mut r)?;
+
+    if let Some(exp) = expected_schema_hash
+        && hdr.config.schema_hash != exp
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "feature_schema_hash mismatch: checkpoint={:#018x}, expected={exp:#018x}",
+                hdr.config.schema_hash
+            ),
+        ));
     }
-    Ok((cfg, weights))
+
+    let payload_len = usize::try_from(hdr.payload_len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "payload_len overflows usize"))?;
+    let mut raw = vec![0u8; payload_len];
+    r.read_exact(&mut raw)?;
+
+    // Reject trailing unconsumed bytes (detects header/payload framing corruption).
+    let mut extra = [0u8; 1];
+    if r.read(&mut extra)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected trailing bytes after .cbin payload",
+        ));
+    }
+
+    let count = hdr.param_count as usize;
+    let mut weights = Vec::with_capacity(count);
+    match hdr.dtype {
+        CbinDtype::F32 => {
+            for chunk in raw.chunks_exact(4) {
+                weights.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+        CbinDtype::Bf16 => {
+            for chunk in raw.chunks_exact(2) {
+                weights.push(bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
+            }
+        }
+    }
+    Ok((hdr, weights))
 }

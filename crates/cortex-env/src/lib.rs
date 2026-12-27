@@ -188,17 +188,41 @@ pub trait Env: Clone + Send + Sync {
 /// Optional extension trait for stochastic environments (e.g. PoE 2 crafting, dice games)
 /// where applying an action branches into weighted chance outcomes `(next_state, prob)`.
 pub trait ChanceEnv: Env {
-    /// Returns finite outcome distribution `(state, probability)` summing to ~1.0.
-    fn chance_outcomes(&self, action: &Self::Action) -> Vec<(Self, f32)>;
+    /// Returns `Some(outcomes)` when the chance outcome space is finite/tractable for exact
+    /// probability-weighted backup, or `None` when huge so search uses sampled widening.
+    fn enumerate_outcomes(&self, action: &Self::Action) -> Option<Vec<(Self, f32)>> {
+        let out = self.chance_outcomes(action);
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
 
-    /// Samples one outcome using `rng`, falling back to `apply` if `chance_outcomes` is empty.
-    fn sample_outcome(&self, action: &Self::Action, rng: &mut SplitMix64) -> Result<Self, &'static str> {
-        let outcomes = self.chance_outcomes(action);
-        if outcomes.is_empty() {
+    /// Convenience finite outcome distribution `(state, probability)` summing to ~1.0.
+    /// Override either `chance_outcomes` or `enumerate_outcomes`.
+    fn chance_outcomes(&self, _action: &Self::Action) -> Vec<(Self, f32)> {
+        Vec::new()
+    }
+
+    /// Explicit immediate resource cost of taking `action` (e.g. orb/currency cost).
+    /// Positive cost reduces net return (`expected_child_value - action_cost`). Defaults to `0.0`.
+    #[inline]
+    fn action_cost(&self, _action: &Self::Action) -> f32 {
+        0.0
+    }
+
+    /// Samples one outcome using `rng`, falling back to `enumerate_outcomes` or `apply`.
+    fn sample_outcome(
+        &self,
+        action: &Self::Action,
+        rng: &mut SplitMix64,
+    ) -> Result<Self, &'static str> {
+        let Some(outcomes) = self.enumerate_outcomes(action) else {
             let mut next = self.clone();
             next.apply(action)?;
             return Ok(next);
-        }
+        };
         let total: f32 = outcomes.iter().map(|(_, p)| p.max(0.0)).sum();
         if total <= 0.0 {
             return Ok(outcomes.into_iter().next().unwrap().0);

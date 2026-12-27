@@ -1,10 +1,15 @@
-//! Generic deterministic `BeamSearch`, KataGo Playout Cap Randomization, and `HybridEvaluator`.
+//! Generic deterministic `BeamSearch`, Stochastic PUCT/MCTS (`decision -> chance -> decision`),
+//! KataGo Playout Cap Randomization, and `HybridEvaluator`.
 
 pub mod beam;
 pub mod evaluators;
+pub mod mcts;
 
 pub use beam::{BeamConfig, BeamSearch, RootActionStat, SearchResult, SiblingSample};
 pub use evaluators::{CpuNetEvaluator, HybridEvaluator};
+pub use mcts::{
+    StochasticActionStat, StochasticMcts, StochasticMctsConfig, StochasticSearchResult,
+};
 
 #[cfg(test)]
 mod tests {

@@ -5,7 +5,10 @@ use std::path::Path;
 
 use cortex_env::{MAX_AUX_HEADS, SplitMix64};
 
-use crate::config::{LayerNormSlice, LinearSlice, ModelConfig, WeightLayout, load_cbin, save_cbin};
+use crate::config::{
+    CbinDtype, LayerNormSlice, LinearSlice, ModelConfig, OutputSchema, WeightLayout, load_cbin,
+    save_cbin, save_cbin_with_options,
+};
 use crate::math::{hl_gauss_expectation, sigmoid_f32};
 use crate::simd::{self, AlignedBuf, SimdTier};
 
@@ -368,6 +371,15 @@ impl CpuNet {
 
     pub fn save_cbin(&self, path: impl AsRef<Path>) -> io::Result<()> {
         save_cbin(path, &self.config, &self.weights)
+    }
+
+    pub fn save_cbin_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        dtype: CbinDtype,
+        output_schema: OutputSchema,
+    ) -> io::Result<()> {
+        save_cbin_with_options(path, &self.config, &self.weights, dtype, output_schema)
     }
 
     pub fn load_cbin(path: impl AsRef<Path>, expected_schema_hash: Option<u64>) -> io::Result<Self> {
