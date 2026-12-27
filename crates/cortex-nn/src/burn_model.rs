@@ -540,10 +540,26 @@ pub fn compute_multitask_losses<B: Backend>(
     }
 }
 
+/// Builds the constant `[1, value_bins]` scaled HL-Gauss bin centers tensor once per device.
+/// Cache this across training steps and pass to `compute_ranking_loss_with_centers` to avoid
+/// per-step host-to-device uploads.
+pub fn hl_bin_centers_tensor<B: Backend>(
+    value_bins: usize,
+    value_scale: f32,
+    device: &B::Device,
+) -> Tensor<B, 2> {
+    let centers: Vec<f32> = hl_gauss_bin_centers(value_bins)
+        .into_iter()
+        .map(|c| c * value_scale)
+        .collect();
+    Tensor::<B, 2>::from_data(TensorData::new(centers, [1, value_bins]), device)
+}
+
 /// Depth-0 pairwise contrastive ranking loss `L_rank` on stacked `[good; bad]` sibling states
-/// (`2 * P` rows evaluated in a single GPU forward pass).
+/// (`2 * P` rows evaluated in a single GPU forward pass), reusing a cached `centers_t` tensor
+/// built via `hl_bin_centers_tensor`.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_ranking_loss<B: Backend>(
+pub fn compute_ranking_loss_with_centers<B: Backend>(
     model: &EntitySetSoftMoE<B>,
     entities: Tensor<B, 3>,
     entity_mask: Tensor<B, 2>,
@@ -551,21 +567,15 @@ pub fn compute_ranking_loss<B: Backend>(
     target_delta_val: Tensor<B, 1>,
     target_sign: Tensor<B, 1>,
     sign_mask: Tensor<B, 1>,
+    centers_t: &Tensor<B, 2>,
     value_scale: f32,
 ) -> Tensor<B, 1> {
     let [total_rows, _, _] = entities.dims();
     let p = total_rows / 2;
-    let device = entities.device();
-    let centers: Vec<f32> = hl_gauss_bin_centers(model.config.value_bins)
-        .into_iter()
-        .map(|c| c * value_scale)
-        .collect();
-    let centers_t =
-        Tensor::<B, 2>::from_data(TensorData::new(centers, [1, model.config.value_bins]), &device);
 
     let (state_embed, _) = model.forward_trunk(entities, entity_mask, goal);
     let val_out = model.forward_value(state_embed);
-    let pred_val = (softmax(val_out.value_logits, 1) * centers_t)
+    let pred_val = (softmax(val_out.value_logits, 1) * centers_t.clone())
         .sum_dim(1)
         .reshape([total_rows]);
 
@@ -582,6 +592,34 @@ pub fn compute_ranking_loss<B: Backend>(
     let loss_margin = softplus * sign_mask * 0.5;
 
     (loss_smooth_l1 + loss_margin).mean()
+}
+
+/// Depth-0 pairwise contrastive ranking loss `L_rank` on stacked `[good; bad]` sibling states
+/// (`2 * P` rows evaluated in a single GPU forward pass).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_ranking_loss<B: Backend>(
+    model: &EntitySetSoftMoE<B>,
+    entities: Tensor<B, 3>,
+    entity_mask: Tensor<B, 2>,
+    goal: Option<Tensor<B, 2>>,
+    target_delta_val: Tensor<B, 1>,
+    target_sign: Tensor<B, 1>,
+    sign_mask: Tensor<B, 1>,
+    value_scale: f32,
+) -> Tensor<B, 1> {
+    let device = entities.device();
+    let centers_t = hl_bin_centers_tensor::<B>(model.config.value_bins, value_scale, &device);
+    compute_ranking_loss_with_centers(
+        model,
+        entities,
+        entity_mask,
+        goal,
+        target_delta_val,
+        target_sign,
+        sign_mask,
+        &centers_t,
+        value_scale,
+    )
 }
 
 // --- helpers ---

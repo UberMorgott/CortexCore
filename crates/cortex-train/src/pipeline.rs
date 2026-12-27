@@ -6,9 +6,12 @@ use std::time::Instant;
 
 use cortex_env::{Env, Evaluator, FeatureEncoder, SplitMix64};
 use cortex_nn::{CpuNet, CpuScratch, SimdTier};
-use cortex_search::{BeamConfig, BeamSearch};
+use cortex_search::{BeamConfig, BeamScratch, BeamSearch, SearchResult};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+/// Default bounded channel depth for `BatchPrefetcher` (overlaps CPU batch packing with GPU step).
+pub const DEFAULT_PREFETCH_DEPTH: usize = 2;
 
 use crate::replay::{
     ReplayRing, SiblingPair, SiblingPairReplay, Transition, compute_td_lambda_targets,
@@ -171,58 +174,78 @@ where
     let mut good_ent_buf = Vec::new();
     let mut bad_ent_buf = Vec::new();
     let mut tmp_goal_buf = Vec::new();
+    let mut beam_scratch = BeamScratch::<E>::new();
+    let mut search_res = SearchResult::<E>::default();
 
     for step_idx in 0..sp_cfg.max_steps {
         if state.is_terminal() {
             break;
         }
         let force_full = step_idx == 0;
-        let res =
-            BeamSearch::step_with_playout_cap(&state, &goal, evaluator, beam_cfg, force_full, &mut rng);
-        let Some(action) = res.best_action else {
+        BeamSearch::step_with_playout_cap_into(
+            &state,
+            &goal,
+            evaluator,
+            beam_cfg,
+            force_full,
+            &mut rng,
+            &mut beam_scratch,
+            &mut search_res,
+        );
+        let Some(action) = search_res.best_action.clone() else {
             break;
         };
 
         let num_entities = encoder.encode_state(&state, &goal, &mut ent_buf, &mut goal_buf);
-        let v_ema_unit = (res.best_eval.value / sp_cfg.value_scale.max(1e-3)).clamp(-1.0, 1.0);
+        let v_ema_unit =
+            (search_res.best_eval.value / sp_cfg.value_scale.max(1e-3)).clamp(-1.0, 1.0);
 
-        let (actions, num_actions, root_probs, prior_weight) = if res.used_full_beam {
+        let (actions, num_actions, root_probs, prior_weight) = if search_res.used_full_beam {
             full_beam_steps += 1;
-            let k = res.root_policy.len().min(sp_cfg.max_recorded_actions);
-            let act_list: Vec<E::Action> = res.root_policy[..k]
+            let k = search_res.root_policy.len().min(sp_cfg.max_recorded_actions);
+            let act_list: Vec<E::Action> = search_res.root_policy[..k]
                 .iter()
                 .map(|r| r.action.clone())
                 .collect();
-            let probs: Vec<f32> = res.root_policy[..k].iter().map(|r| r.prob).collect();
+            let probs: Vec<f32> = search_res.root_policy[..k].iter().map(|r| r.prob).collect();
             encoder.encode_actions(&state, &act_list, &mut act_buf);
 
             // Extract best vs worst Depth-0 sibling pair for pairwise ranking loss L_rank.
-            if res.siblings.len() >= 2 {
+            if search_res.siblings.len() >= 2 {
                 let mut best_i = 0usize;
                 let mut worst_i = 0usize;
-                for i in 1..res.siblings.len() {
-                    if res.siblings[i].eval.cmp_priority(&res.siblings[best_i].eval).is_gt() {
+                for i in 1..search_res.siblings.len() {
+                    if search_res.siblings[i]
+                        .eval
+                        .cmp_priority(&search_res.siblings[best_i].eval)
+                        .is_gt()
+                    {
                         best_i = i;
                     }
-                    if res.siblings[i].eval.cmp_priority(&res.siblings[worst_i].eval).is_lt() {
+                    if search_res.siblings[i]
+                        .eval
+                        .cmp_priority(&search_res.siblings[worst_i].eval)
+                        .is_lt()
+                    {
                         worst_i = i;
                     }
                 }
                 if best_i != worst_i {
-                    let dv = res.siblings[best_i].eval.value - res.siblings[worst_i].eval.value;
-                    let dp =
-                        res.siblings[best_i].eval.priority - res.siblings[worst_i].eval.priority;
+                    let dv = search_res.siblings[best_i].eval.value
+                        - search_res.siblings[worst_i].eval.value;
+                    let dp = search_res.siblings[best_i].eval.priority
+                        - search_res.siblings[worst_i].eval.priority;
                     if dv.abs() >= sp_cfg.min_sibling_delta_val
                         || dp.abs() >= sp_cfg.min_sibling_delta_pri
                     {
                         let gn = encoder.encode_state(
-                            &res.siblings[best_i].state,
+                            &search_res.siblings[best_i].state,
                             &goal,
                             &mut good_ent_buf,
                             &mut tmp_goal_buf,
                         );
                         let bn = encoder.encode_state(
-                            &res.siblings[worst_i].state,
+                            &search_res.siblings[worst_i].state,
                             &goal,
                             &mut bad_ent_buf,
                             &mut tmp_goal_buf,
@@ -753,5 +776,131 @@ pub fn bench_cpu_net(
         prior_batch_us,
         n_entities,
         n_actions,
+    }
+}
+
+/// Deterministic fast-step subsampling hash controlling replay ratio without mutating rollout RNG.
+#[inline]
+pub fn keep_fast_step_hash(ep_seed: u64, step_idx: usize, rate: f32) -> bool {
+    if rate >= 1.0 {
+        return true;
+    }
+    if rate <= 0.0 {
+        return false;
+    }
+    let h = ep_seed
+        .wrapping_add((step_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let u = ((h ^ (h >> 31)) as f64) / (u64::MAX as f64);
+    u < rate as f64
+}
+
+/// Replay-ratio and evaluation cadence controls for high-throughput self-play / reanalyse loops.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ReplayRatioConfig {
+    /// Fraction in `[0.0, 1.0]` of fast (non-policy-labeled) rollout steps retained in replay.
+    /// Prevents fast prior-only rollouts from drowning out policy-labeled search transitions.
+    pub fast_sample_rate: f32,
+    /// Run held-out evaluation every `eval_every` iterations (plus iter 1 and final iter).
+    pub eval_every: usize,
+}
+
+impl Default for ReplayRatioConfig {
+    fn default() -> Self {
+        Self {
+            fast_sample_rate: 1.0,
+            eval_every: 1,
+        }
+    }
+}
+
+impl ReplayRatioConfig {
+    #[inline]
+    pub fn keep_fast_step(&self, ep_seed: u64, step_idx: usize) -> bool {
+        keep_fast_step_hash(ep_seed, step_idx, self.fast_sample_rate)
+    }
+
+    #[inline]
+    pub fn should_eval(&self, iter: usize, total_iters: usize) -> bool {
+        let cadence = self.eval_every.max(1);
+        iter <= 1 || iter >= total_iters || iter.is_multiple_of(cadence)
+    }
+}
+
+/// Scoped background CPU batch prefetcher overlapping batch packing (step `k + 1`) with
+/// GPU forward/backward execution (step `k`) via a bounded `sync_channel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchPrefetcher {
+    pub queue_depth: usize,
+}
+
+impl Default for BatchPrefetcher {
+    fn default() -> Self {
+        Self {
+            queue_depth: DEFAULT_PREFETCH_DEPTH,
+        }
+    }
+}
+
+impl BatchPrefetcher {
+    pub const fn new(queue_depth: usize) -> Self {
+        Self { queue_depth }
+    }
+
+    /// Runs `steps` training iterations folding `state`, prefetching up to `queue_depth` batches
+    /// on a scoped background thread (bypasses threading automatically when `steps <= 1`).
+    pub fn run_fold<T, S, Prod, Step>(
+        &self,
+        steps: usize,
+        mut state: S,
+        mut producer: Prod,
+        mut step_fn: Step,
+    ) -> S
+    where
+        T: Send,
+        Prod: FnMut(usize) -> T + Send,
+        Step: FnMut(usize, T, S) -> S,
+    {
+        if steps == 0 {
+            return state;
+        }
+        if steps == 1 {
+            let batch = producer(0);
+            return step_fn(0, batch, state);
+        }
+
+        let depth = self.queue_depth.max(1);
+        std::thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<T>(depth);
+            let packer = s.spawn(move || {
+                for step_idx in 0..steps {
+                    let batch = producer(step_idx);
+                    if tx.send(batch).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            for step_idx in 0..steps {
+                let batch = rx
+                    .recv()
+                    .expect("batch prefetcher producer closed channel early");
+                state = step_fn(step_idx, batch, state);
+            }
+
+            packer.join().expect("batch prefetcher thread panicked");
+            state
+        })
+    }
+
+    /// Convenience variant for consumers that do not thread an owned model state value.
+    pub fn run<T, Prod, Cons>(&self, steps: usize, producer: Prod, mut consumer: Cons)
+    where
+        T: Send,
+        Prod: FnMut(usize) -> T + Send,
+        Cons: FnMut(usize, T),
+    {
+        self.run_fold(steps, (), producer, |idx, batch, ()| consumer(idx, batch));
     }
 }

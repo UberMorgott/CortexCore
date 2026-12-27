@@ -79,24 +79,36 @@ impl SplitMix64 {
         }
     }
 
-    /// Samples a `k`-dimensional symmetric `Dirichlet(alpha)` vector summing to 1.0.
-    pub fn sample_dirichlet(&mut self, k: usize, alpha: f32) -> Vec<f32> {
+    /// Samples a `k`-dimensional symmetric `Dirichlet(alpha)` vector into `out` (reusing capacity).
+    pub fn sample_dirichlet_into(&mut self, k: usize, alpha: f32, out: &mut Vec<f32>) {
+        out.clear();
         if k == 0 {
-            return Vec::new();
+            return;
         }
         let a = (alpha as f64).max(1e-3);
-        let mut samples = Vec::with_capacity(k);
+        out.reserve(k);
         let mut sum = 0.0f64;
         for _ in 0..k {
             let g = self.next_gamma(a);
-            samples.push(g);
+            out.push(g as f32);
             sum += g;
         }
         if sum <= 0.0 {
             let inv = 1.0 / k as f32;
-            return vec![inv; k];
+            out.fill(inv);
+            return;
         }
-        samples.into_iter().map(|g| (g / sum) as f32).collect()
+        let inv = (1.0 / sum) as f32;
+        for v in out.iter_mut() {
+            *v *= inv;
+        }
+    }
+
+    /// Samples a `k`-dimensional symmetric `Dirichlet(alpha)` vector summing to 1.0.
+    pub fn sample_dirichlet(&mut self, k: usize, alpha: f32) -> Vec<f32> {
+        let mut out = Vec::with_capacity(k);
+        self.sample_dirichlet_into(k, alpha, &mut out);
+        out
     }
 
     /// In-place Fisher-Yates shuffle.

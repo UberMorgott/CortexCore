@@ -20,3 +20,4 @@ burn = { version = "0.21.0", features = ["autodiff"] }
 
 [profile.release]
 lto = "thin"
+codegen-units = 1

@@ -355,19 +355,48 @@ pub(crate) fn layer_norm_inplace(tier: SimdTier, buf: &mut [f32], g: &[f32], b: 
     }
 }
 
+/// Fused LayerNorm + exact GELU + masked pool accumulation (`pool += buf * mask`) in one pass.
 #[inline]
-pub(crate) fn layer_norm_gelu_inplace(tier: SimdTier, buf: &mut [f32], g: &[f32], b: &[f32]) {
+pub(crate) fn layer_norm_gelu_pool_inplace(
+    tier: SimdTier,
+    buf: &mut [f32],
+    g: &[f32],
+    b: &[f32],
+    mask: f32,
+    pool: &mut [f32],
+) {
     debug_assert_eq!(buf.len() % 16, 0);
+    debug_assert_eq!(buf.len(), pool.len());
     #[cfg(target_arch = "x86_64")]
     match tier {
-        SimdTier::Avx512 => unsafe { avx512::layer_norm_inplace(buf, g, b, true) },
-        SimdTier::Avx2 => unsafe { avx2::layer_norm_inplace(buf, g, b, true) },
-        SimdTier::Scalar => scalar::layer_norm_inplace(buf, g, b, true),
+        SimdTier::Avx512 => unsafe {
+            avx512::layer_norm_gelu_pool_inplace(buf, g, b, mask, pool)
+        },
+        SimdTier::Avx2 => unsafe { avx2::layer_norm_gelu_pool_inplace(buf, g, b, mask, pool) },
+        SimdTier::Scalar => scalar::layer_norm_gelu_pool_inplace(buf, g, b, mask, pool),
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = tier;
-        scalar::layer_norm_inplace(buf, g, b, true);
+        scalar::layer_norm_gelu_pool_inplace(buf, g, b, mask, pool);
+    }
+}
+
+/// Vectorized FiLM modulation: `h[j] = (1.0 + film[j]) * h[j] + film[d + j]`.
+#[inline]
+pub(crate) fn film_apply(tier: SimdTier, h: &mut [f32], film: &[f32]) {
+    debug_assert_eq!(h.len() % 16, 0);
+    debug_assert!(film.len() >= h.len() * 2);
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { avx512::film_apply(h, film) },
+        SimdTier::Avx2 => unsafe { avx2::film_apply(h, film) },
+        SimdTier::Scalar => scalar::film_apply(h, film),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::film_apply(h, film);
     }
 }
 
@@ -545,9 +574,12 @@ pub(crate) mod avx512 {
         }
     }
 
+    /// 2x K-unrolled AVX-512 GEMV breaking FMA latency chains on Zen-5 (exact f32).
     #[target_feature(enable = "avx512f,fma")]
     pub(crate) unsafe fn gemv_pad16(input: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
         let d_out = out.len();
+        let (pairs, rem) = input.as_chunks::<2>();
+        let stride2 = d_out * 2;
         unsafe {
             let mut col = 0usize;
             while col + 64 <= d_out {
@@ -556,31 +588,55 @@ pub(crate) mod avx512 {
                 let mut a1 = _mm512_loadu_ps(bp.add(16));
                 let mut a2 = _mm512_loadu_ps(bp.add(32));
                 let mut a3 = _mm512_loadu_ps(bp.add(48));
+                let mut b0 = _mm512_setzero_ps();
+                let mut b1 = _mm512_setzero_ps();
+                let mut b2 = _mm512_setzero_ps();
+                let mut b3 = _mm512_setzero_ps();
                 let mut wp = w.as_ptr().add(col);
-                for &xi in input {
-                    let xv = _mm512_set1_ps(xi);
+                for &[x0, x1] in pairs {
+                    let xv0 = _mm512_set1_ps(x0);
+                    let xv1 = _mm512_set1_ps(x1);
+                    let wp1 = wp.add(d_out);
+                    a0 = _mm512_fmadd_ps(xv0, _mm512_loadu_ps(wp), a0);
+                    b0 = _mm512_fmadd_ps(xv1, _mm512_loadu_ps(wp1), b0);
+                    a1 = _mm512_fmadd_ps(xv0, _mm512_loadu_ps(wp.add(16)), a1);
+                    b1 = _mm512_fmadd_ps(xv1, _mm512_loadu_ps(wp1.add(16)), b1);
+                    a2 = _mm512_fmadd_ps(xv0, _mm512_loadu_ps(wp.add(32)), a2);
+                    b2 = _mm512_fmadd_ps(xv1, _mm512_loadu_ps(wp1.add(32)), b2);
+                    a3 = _mm512_fmadd_ps(xv0, _mm512_loadu_ps(wp.add(48)), a3);
+                    b3 = _mm512_fmadd_ps(xv1, _mm512_loadu_ps(wp1.add(48)), b3);
+                    wp = wp.add(stride2);
+                }
+                if let Some(&xr) = rem.first() {
+                    let xv = _mm512_set1_ps(xr);
                     a0 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp), a0);
                     a1 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(16)), a1);
                     a2 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(32)), a2);
                     a3 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(48)), a3);
-                    wp = wp.add(d_out);
                 }
                 let op = out.as_mut_ptr().add(col);
-                _mm512_storeu_ps(op, a0);
-                _mm512_storeu_ps(op.add(16), a1);
-                _mm512_storeu_ps(op.add(32), a2);
-                _mm512_storeu_ps(op.add(48), a3);
+                _mm512_storeu_ps(op, _mm512_add_ps(a0, b0));
+                _mm512_storeu_ps(op.add(16), _mm512_add_ps(a1, b1));
+                _mm512_storeu_ps(op.add(32), _mm512_add_ps(a2, b2));
+                _mm512_storeu_ps(op.add(48), _mm512_add_ps(a3, b3));
                 col += 64;
             }
             while col < d_out {
                 let mut a0 = _mm512_loadu_ps(b.as_ptr().add(col));
+                let mut b0 = _mm512_setzero_ps();
                 let mut wp = w.as_ptr().add(col);
-                for &xi in input {
-                    let xv = _mm512_set1_ps(xi);
-                    a0 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp), a0);
-                    wp = wp.add(d_out);
+                for &[x0, x1] in pairs {
+                    let xv0 = _mm512_set1_ps(x0);
+                    let xv1 = _mm512_set1_ps(x1);
+                    a0 = _mm512_fmadd_ps(xv0, _mm512_loadu_ps(wp), a0);
+                    b0 = _mm512_fmadd_ps(xv1, _mm512_loadu_ps(wp.add(d_out)), b0);
+                    wp = wp.add(stride2);
                 }
-                _mm512_storeu_ps(out.as_mut_ptr().add(col), a0);
+                if let Some(&xr) = rem.first() {
+                    let xv = _mm512_set1_ps(xr);
+                    a0 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp), a0);
+                }
+                _mm512_storeu_ps(out.as_mut_ptr().add(col), _mm512_add_ps(a0, b0));
                 col += 16;
             }
         }
@@ -998,6 +1054,71 @@ pub(crate) mod avx512 {
             }
         }
     }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn layer_norm_gelu_pool_inplace(
+        buf: &mut [f32],
+        g: &[f32],
+        b: &[f32],
+        mask: f32,
+        pool: &mut [f32],
+    ) {
+        let d = buf.len();
+        let inv_d = 1.0 / d as f32;
+        unsafe {
+            let p = buf.as_mut_ptr();
+            let mut sum = _mm512_setzero_ps();
+            for off in (0..d).step_by(16) {
+                sum = _mm512_add_ps(sum, _mm512_loadu_ps(p.add(off)));
+            }
+            let mv = _mm512_set1_ps(_mm512_reduce_add_ps(sum) * inv_d);
+            let mut sq = _mm512_setzero_ps();
+            for off in (0..d).step_by(16) {
+                let diff = _mm512_sub_ps(_mm512_loadu_ps(p.add(off)), mv);
+                sq = _mm512_fmadd_ps(diff, diff, sq);
+            }
+            let inv_std =
+                _mm512_set1_ps(1.0 / (_mm512_reduce_add_ps(sq) * inv_d + LAYER_NORM_EPS).sqrt());
+            let gp = g.as_ptr();
+            let bp = b.as_ptr();
+            let pp = pool.as_mut_ptr();
+            let do_pool = mask != 0.0;
+            let mask_v = _mm512_set1_ps(mask);
+            for off in (0..d).step_by(16) {
+                let norm = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(p.add(off)), mv), inv_std);
+                let v = gelu_zmm(_mm512_fmadd_ps(
+                    norm,
+                    _mm512_loadu_ps(gp.add(off)),
+                    _mm512_loadu_ps(bp.add(off)),
+                ));
+                _mm512_storeu_ps(p.add(off), v);
+                if do_pool {
+                    let pv = _mm512_fmadd_ps(v, mask_v, _mm512_loadu_ps(pp.add(off)));
+                    _mm512_storeu_ps(pp.add(off), pv);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn film_apply(h: &mut [f32], film: &[f32]) {
+        let d = h.len();
+        unsafe {
+            let hp = h.as_mut_ptr();
+            let gp = film.as_ptr();
+            let bp = gp.add(d);
+            let one = _mm512_set1_ps(1.0);
+            for off in (0..d).step_by(16) {
+                let scale = _mm512_add_ps(one, _mm512_loadu_ps(gp.add(off)));
+                let v = _mm512_fmadd_ps(
+                    scale,
+                    _mm512_loadu_ps(hp.add(off)),
+                    _mm512_loadu_ps(bp.add(off)),
+                );
+                _mm512_storeu_ps(hp.add(off), v);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1350,6 +1471,70 @@ pub(crate) mod avx2 {
             }
         }
     }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn layer_norm_gelu_pool_inplace(
+        buf: &mut [f32],
+        g: &[f32],
+        b: &[f32],
+        mask: f32,
+        pool: &mut [f32],
+    ) {
+        let d = buf.len();
+        let inv_d = 1.0 / d as f32;
+        unsafe {
+            let p = buf.as_mut_ptr();
+            let mut sum = _mm256_setzero_ps();
+            for off in (0..d).step_by(8) {
+                sum = _mm256_add_ps(sum, _mm256_loadu_ps(p.add(off)));
+            }
+            let mv = _mm256_set1_ps(hsum256(sum) * inv_d);
+            let mut sq = _mm256_setzero_ps();
+            for off in (0..d).step_by(8) {
+                let diff = _mm256_sub_ps(_mm256_loadu_ps(p.add(off)), mv);
+                sq = _mm256_fmadd_ps(diff, diff, sq);
+            }
+            let inv_std = _mm256_set1_ps(1.0 / (hsum256(sq) * inv_d + LAYER_NORM_EPS).sqrt());
+            let gp = g.as_ptr();
+            let bp = b.as_ptr();
+            let pp = pool.as_mut_ptr();
+            let do_pool = mask != 0.0;
+            let mask_v = _mm256_set1_ps(mask);
+            for off in (0..d).step_by(8) {
+                let norm = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(p.add(off)), mv), inv_std);
+                let v = gelu_ymm(_mm256_fmadd_ps(
+                    norm,
+                    _mm256_loadu_ps(gp.add(off)),
+                    _mm256_loadu_ps(bp.add(off)),
+                ));
+                _mm256_storeu_ps(p.add(off), v);
+                if do_pool {
+                    let pv = _mm256_fmadd_ps(v, mask_v, _mm256_loadu_ps(pp.add(off)));
+                    _mm256_storeu_ps(pp.add(off), pv);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn film_apply(h: &mut [f32], film: &[f32]) {
+        let d = h.len();
+        unsafe {
+            let hp = h.as_mut_ptr();
+            let gp = film.as_ptr();
+            let bp = gp.add(d);
+            let one = _mm256_set1_ps(1.0);
+            for off in (0..d).step_by(8) {
+                let scale = _mm256_add_ps(one, _mm256_loadu_ps(gp.add(off)));
+                let v = _mm256_fmadd_ps(
+                    scale,
+                    _mm256_loadu_ps(hp.add(off)),
+                    _mm256_loadu_ps(bp.add(off)),
+                );
+                _mm256_storeu_ps(hp.add(off), v);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1476,6 +1661,28 @@ pub(crate) mod scalar {
                 v = gelu_f32(v);
             }
             buf[i] = v;
+        }
+    }
+
+    pub(crate) fn layer_norm_gelu_pool_inplace(
+        buf: &mut [f32],
+        g: &[f32],
+        b: &[f32],
+        mask: f32,
+        pool: &mut [f32],
+    ) {
+        layer_norm_inplace(buf, g, b, true);
+        if mask != 0.0 {
+            for (po, &ev) in pool.iter_mut().zip(buf.iter()) {
+                *po += ev * mask;
+            }
+        }
+    }
+
+    pub(crate) fn film_apply(h: &mut [f32], film: &[f32]) {
+        let d = h.len();
+        for j in 0..d {
+            h[j] = (1.0 + film[j]) * h[j] + film[d + j];
         }
     }
 }

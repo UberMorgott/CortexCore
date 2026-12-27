@@ -1,10 +1,12 @@
 //! Domain-agnostic environment, feature encoding, evaluation, and PRNG traits for CortexCore.
 
+pub mod memo;
 pub mod rng;
 
 use core::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
+pub use memo::{AtomicBitMemo, BoundedMemoCache, DEFAULT_MAX_MEMO_ENTRIES};
 pub use rng::SplitMix64;
 
 /// Maximum inline auxiliary heads stored per `EvalScore` without heap allocation.
@@ -160,6 +162,14 @@ pub trait Env: Clone + Send + Sync {
     type Goal: Clone + Send + Sync;
 
     fn legal_actions(&self) -> Vec<Self::Action>;
+
+    /// Zero-allocation variant of `legal_actions` writing into a caller-owned buffer.
+    /// Domains with hot search loops should override this to avoid per-node heap allocations.
+    #[inline]
+    fn legal_actions_into(&self, out: &mut Vec<Self::Action>) {
+        out.clear();
+        out.extend(self.legal_actions());
+    }
     fn apply(&mut self, action: &Self::Action) -> Result<(), &'static str>;
     fn is_terminal(&self) -> bool;
     fn terminal_metrics(&self) -> TerminalMetrics;

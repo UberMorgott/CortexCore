@@ -224,6 +224,7 @@ pub struct ReplayRing {
     num_aux_heads: usize,
     max_recorded_actions: usize,
     catastrophe_max_pct: usize,
+    max_n_high_water: usize,
 }
 
 impl ReplayRing {
@@ -249,6 +250,7 @@ impl ReplayRing {
             num_aux_heads,
             max_recorded_actions: max_recorded_actions.max(1),
             catastrophe_max_pct: 5,
+            max_n_high_water: 0,
         }
     }
 
@@ -274,6 +276,28 @@ impl ReplayRing {
     }
 
     pub fn sample_batch(&self, batch_size: usize, rng: &mut SplitMix64) -> ReplayBatch {
+        self.sample_batch_with_min_n(batch_size, 0, rng)
+    }
+
+    /// Samples a batch with monotonic shape bucketing (`max_n` never shrinks below the observed
+    /// high-water multiple of 16), preventing CubeCL/CUDA kernel recompilation churn.
+    pub fn sample_batch_monotonic(
+        &mut self,
+        batch_size: usize,
+        rng: &mut SplitMix64,
+    ) -> ReplayBatch {
+        let batch = self.sample_batch_with_min_n(batch_size, self.max_n_high_water, rng);
+        self.max_n_high_water = self.max_n_high_water.max(batch.max_n);
+        batch
+    }
+
+    /// Samples a batch guaranteeing `max_n >= min_max_n` (rounded up to a multiple of 16).
+    pub fn sample_batch_with_min_n(
+        &self,
+        batch_size: usize,
+        min_max_n: usize,
+        rng: &mut SplitMix64,
+    ) -> ReplayBatch {
         let non_empty: Vec<usize> = (0..self.buckets.len())
             .filter(|&i| !self.buckets[i].is_empty())
             .collect();
@@ -318,6 +342,7 @@ impl ReplayRing {
             .map(|t| t.num_entities)
             .max()
             .unwrap_or(1)
+            .max(min_max_n)
             .max(1);
         let max_n = raw_max_n.div_ceil(16) * 16;
         let max_a = self.max_recorded_actions;
@@ -447,6 +472,7 @@ pub struct SiblingPairReplay {
     goal_dim: usize,
     min_delta_value: f32,
     min_delta_priority: f32,
+    max_n_high_water: usize,
 }
 
 impl SiblingPairReplay {
@@ -465,6 +491,7 @@ impl SiblingPairReplay {
             goal_dim,
             min_delta_value,
             min_delta_priority,
+            max_n_high_water: 0,
         }
     }
 
@@ -494,6 +521,26 @@ impl SiblingPairReplay {
     }
 
     pub fn sample_batch(&self, pair_batch_size: usize, rng: &mut SplitMix64) -> SiblingPairBatch {
+        self.sample_batch_with_min_n(pair_batch_size, 0, rng)
+    }
+
+    /// Samples a sibling-pair batch with monotonic shape bucketing (`max_n` never shrinks).
+    pub fn sample_batch_monotonic(
+        &mut self,
+        pair_batch_size: usize,
+        rng: &mut SplitMix64,
+    ) -> SiblingPairBatch {
+        let batch = self.sample_batch_with_min_n(pair_batch_size, self.max_n_high_water, rng);
+        self.max_n_high_water = self.max_n_high_water.max(batch.max_n);
+        batch
+    }
+
+    pub fn sample_batch_with_min_n(
+        &self,
+        pair_batch_size: usize,
+        min_max_n: usize,
+        rng: &mut SplitMix64,
+    ) -> SiblingPairBatch {
         assert!(!self.items.is_empty(), "empty SiblingPairReplay");
         let p = pair_batch_size.max(1);
         let mut picked: Vec<&SiblingPair> = Vec::with_capacity(p);
@@ -506,6 +553,7 @@ impl SiblingPairReplay {
             .map(|pr| pr.good_num_entities.max(pr.bad_num_entities))
             .max()
             .unwrap_or(1)
+            .max(min_max_n)
             .max(1);
         let max_n = raw_max_n.div_ceil(16) * 16;
         let total_rows = 2 * p;

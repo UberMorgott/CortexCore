@@ -78,3 +78,50 @@ Living engineering record of **real measured speedups** and **RL convergence fix
 | **Burn 0.21 CUDA 13.4 (`--features gpu-cuda`)** | NVIDIA RTX 5070 Ti | Forward/backward + `CpuNet` parity (`< 1e-3`) + `GpuEma` pass; `B=512 N=16 A=32`: `24.12 ms/step` (`21,227 samples/s`) idle baseline, `595.19 ms/step` under 100% concurrent PoE2+PP game load |
 | **Gentle-LR Multi-Scale Fine-Tune (`37b48dd`)** | RTX 5070 Ti + 9800X3D (`n=60`, `16..70` thin-wall maps) | Avoiding iter-1 prior forgetting on empty replay: `lr=1.0e-4` (vs `3.5e-4`), `ema=0.997`, `steps=180`, `train_beam=6x2 (16/8)`, `playout_beam=0.40`, `teacher=0.40`, `eval=60` lifted TFTV `H_val+NN_pri` `42.7 -> 49.3` (`large >=40`: `16.6 -> 31.6`, `win 6.7% -> 30.0%`) and `Hybrid(w=0.25)` `45.7 -> 48.1` (`+4.4` over Heuristic `43.7`; `zl=31.7%`) in 18m06s |
 | **Claude 4-Fix RL + Unbiased `n=120` Gate (`c3f8da0`)** | RTX 5070 Ti + 9800X3D (`n=120`, `offset=10000`, `60 small + 60 large`) | Unified `eval_to_hl`, MC-only fast steps (`boot_w=0`), beam-backed Depth-0 sibling ranking, and per-size-bucket ReST cutoffs (`[38,30,24]`) boosted `corr(H_ps,NN_ps)` **6.8×** (`+0.020 -> +0.136`), `corr(H_val,NN_val)` **4.9×** (`+0.024 -> +0.118`), `p_death` calibration (`0.057 vs 0.062`), and lifted unbiased TFTV `H_val+NN_pri` to **`50.3`** (`win=56.7%`, `Civ=68.1`, `large=33.5` +8.2 pts vs old `25.3`, beating Heuristic `48.4` at **3×** speed vs `w=0.25`) |
+
+---
+
+## 5. Wave-5 Architectural Hyper-Speedup (Measured & Ported to `CortexCore`)
+
+Cumulative Wave-5A + Wave-5B architectural speedups proven on production `cortex-rs` (9800X3D AVX-512 + RTX 5070 Ti CUDA 13.4, multi-scale `16..70` maps) and ported as reusable domain-agnostic primitives into `CortexCore`.
+
+### 5.1 Core Engineering Rules & Ported Primitives
+
+| Rule / Pattern | `CortexCore` Primitive | Verified Evidence & Mechanism |
+|---|---|---|
+| **Zero-Alloc Hot Loop + Counting `GlobalAlloc` Gate** *(Aegis `rust-perf.md` / CodeDungeon)* | `BeamScratch<E>`, `BeamSearch::search_into`, `Env::legal_actions_into`, `zero_alloc_hot_search.rs` | `#[repr(u8)]` hot enums, explicit `Clone::clone_from` (critical trap: `#[derive(Clone)]` does **not** reuse `Vec` capacity!), TLS/caller scratch state recycle pool, `select_nth_unstable_by` partial top-K pruning, and reusable open-addressed `u64` hash dedup (replaces per-depth `HashMap`). Enforced by a counting `GlobalAlloc` test asserting **0 heap allocations** over 200 steady-state hot iterations. |
+| **Shared Bounded Lazy 2-Bit Atomic Memo** | `cortex_env::{AtomicBitMemo, BoundedMemoCache}` | Replaces eager `O(n²)` static precomputation with lazy 2-bit-per-entry `(known, value)` `Box<[AtomicU64]>` (`Relaxed` load / monotonic `fetch_or`, local dirty-corridor bypass on dynamic mutation) shared across threads/clones via `Arc` inside a bounded FIFO cache (`<= 32` maps). Works on arbitrary map sizes with **0 mismatches on >1M checks**. |
+| **Per-Actor/Entity Legal-Action Reuse** | `Env::legal_actions_into` + domain span reuse pattern | Cache unmodified actor/entity legal action spans across beam expansion steps and recompute only mutated actors/affected footprints (`0` mismatches across 104 rollouts, **+38%** extra search throughput). |
+| **`HybridEvaluator(w == 0.0)` Leaf-Eval Skip** | `cortex_search::HybridEvaluator` | When `nn_val_weight <= 0.0`, skip `neural.eval_state` / `neural.eval_states_batch` completely and call heuristic value directly while keeping 100% `NN_pri` (**3.10×** beam rollout speedup). Verified by call-counting unit test (`0` neural eval calls). |
+| **Zen-5 Exact-`f32` SIMD Micro-Kernels** | `cortex_nn::simd` (`gemv_pad16`, `layer_norm_gelu_pool_inplace`, `film_apply`) | 2× K-unrolled AVX-512 `gemv_pad16` (breaks FMA latency chains), fused in-register `layer_norm_gelu_pool_inplace`, and vectorized `film_apply`. **BF16 SIMD caveat**: Zen-5 `avx512bf16` `vdpbf16ps` tested `2.05×` faster in microbench but introduced `0.0125` full-network output drift — reverted; keep exact `f32` on CPU (`< 1e-4` vs scalar). |
+| **Zero-Clone Burn Tensors + Cached Constants + Monotonic Bucketing** | `hl_bin_centers_tensor`, `compute_ranking_loss_with_centers`, `ReplayRing::sample_batch_monotonic`, `cubecl.toml` | Pass owned `Vec<f32>` directly into `TensorData::new` (zero `.clone()`), cache `[1, value_bins]` bin centers once per device, ratchet entity bucket `max_n` monotonically to eliminate CubeCL kernel thrashing, and enable `[compilation] cache = "global"` in `cubecl.toml` + `codegen-units = 1`, `lto = "thin"` + `mimalloc` for production binaries. |
+| **Background CPU Batch Prefetcher** | `cortex_train::BatchPrefetcher` (`DEFAULT_PREFETCH_DEPTH = 2`) | Scoped producer thread (`std::thread::scope` + `sync_channel(2)`) packs batch `k + 1` on CPU while GPU runs forward/backward step `k` (zero-thread fast-path for `steps <= 1`). |
+| **Selective Critical-State Reanalyse + Replay-Ratio Control** | `cortex_search::{ReanalyseConfig, ReanalyseCollector, prior_top2_prob_gap}`, `cortex_train::ReplayRatioConfig` | Run fast prior-only rollouts while tracking top-2 prior ambiguity (`gap <= prior_margin`), domain urgency, and pre-failure/pre-death rolling windows (`mark_failure_event`), then run deep `BeamSearch` only on the top-`budget` (e.g. `3`) critical states per episode. Pair with deterministic `keep_fast_step_hash` (`fast_sample_rate`) and `eval_every` cadence so fast steps never drown policy targets. |
+| **Burn 0.21 BF16 Training Caveat** | Default `f32` training in Burn `0.21.0` | Burn `0.21.0` lacks built-in AMP autocast and `f32` master weights for `bf16` AdamW updates (risking small-LR gradient underflow). Keep `f32` as the default training dtype (`B=2048` achieves `51.8k–53.2k s/s` in `f32`, within ~3% of `bf16` `52.3k–55.7k s/s`). |
+
+### 5.2 Wave-5 Before / After Measured Benchmarks
+
+#### CPU Self-Play Rollout Throughput (AMD Ryzen 7 9800X3D Zen-5 AVX-512, multi-scale `16..70` maps)
+
+| Mode | Before (Pre-Wave-5) | After (Wave-5) | Speedup / Notes |
+|---|---:|---:|---|
+| **Full Beam `4×2`** | `28.30 ep/s` | **`83.25 ep/s`** (warm) / `36.53 ep/s` (cold VisMemo) | **2.94×** warm (`Arc<VisMemo>` + zero-alloc search + actor reuse) |
+| **Hybrid `w = 0.0` (`H_val + NN_pri`)** | `28.30 ep/s` | **`87.84 ep/s`** | **3.10×** (skips neural leaf value eval completely) |
+| **Playout-Cap `p = 0.15`** | `149.75 ep/s` | **`219.94 ep/s`** | **1.47×** on top of Playout Cap |
+| **Selective Reanalyse (`3` critical beams/ep)** | `28.30 ep/s` (full beam) | **`312.57 ep/s`** | **11.0×** vs baseline full beam, **1.42×** vs Playout Cap |
+| **Prior-Only Rollout** | `231.95 ep/s` | **`402.33 ep/s`** | **1.73×** (zero-alloc sim + `Arc<VisMemo>` + SIMD) |
+| **`CortexCore` `grid_duel` (512 eps, 4 iters)** | `7,855 ep/s` avg (`8,578` peak) | **`11,541 ep/s`** avg (**`13,267`** peak) | **1.47×** avg / **1.55×** peak (`BeamScratch` + open-addressed dedup + fused SIMD + `codegen-units=1`, bit-identical `2743` tr / `834` pairs) |
+
+#### CUDA GPU Training Throughput (NVIDIA RTX 5070 Ti, CUDA 13.4, Burn 0.21.0)
+
+| Batch Size / Dtype | Before | After (Wave-5) | Notes |
+|---|---:|---:|---|
+| **`B = 512` (`fp32`)** | `14,810 samples/s` | **`21,962 samples/s`** | **1.48×** (`BatchPrefetcher` + zero-clone tensors + cached centers + `cubecl.toml` global cache) |
+| **`B = 1024` (`fp32`)** | — | **`29,947–37,570 samples/s`** | Monotonic shape bucketing + `sync_channel(2)` prefetch |
+| **`B = 2048` (`fp32`, default)** | — | **`51,817–53,217 samples/s`** | **3.59×** over pre-Wave-5 `B=512` with exact `f32` AdamW |
+| **`B = 2048` (`bf16`, experimental)** | — | `52,305–55,665 samples/s` | Not default — Burn 0.21 lacks AMP autocast / `f32` master weights |
+
+#### End-to-End Multi-Scale Campaign Projection (`100,000` battles, maps `16..70`)
+
+- **Pre-Wave-5 baseline**: `~6.5 hours` wall-clock
+- **Post-Wave-5 (Selective Reanalyse + `B=2048` CUDA + `BatchPrefetcher` + `--eval-every`)**: **`5.3 minutes`** wall-clock (**~73×** architectural speedup)

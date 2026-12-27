@@ -36,7 +36,8 @@ pub use simd::{SimdTier, active_tier};
 #[cfg(feature = "burn-backend")]
 pub use burn_model::{
     EntitySetSoftMoE, GpuEma, MultiTaskLosses, NetOutput, SimBaResBlock, ValueOutput,
-    compute_multitask_losses, compute_ranking_loss,
+    compute_multitask_losses, compute_ranking_loss, compute_ranking_loss_with_centers,
+    hl_bin_centers_tensor,
 };
 
 #[cfg(test)]
@@ -285,6 +286,35 @@ mod tests {
                 p_ref[i]
             );
         }
+
+        // Also test odd goal_dim + d_model=128 (exercises 2x K-unrolled GEMV remainder, fused LN+GELU+pool, and FiLM).
+        let odd_schema = FeatureSchema::new("odd_simd", 25, 17, 9);
+        let odd_cfg = ModelConfig {
+            entity_dim: odd_schema.entity_dim,
+            action_dim: odd_schema.action_dim,
+            goal_dim: odd_schema.goal_dim,
+            d_model: 128,
+            num_heads: 4,
+            num_experts: 4,
+            value_bins: 51,
+            num_aux_heads: 6,
+            schema_hash: odd_schema.schema_hash,
+        };
+        let odd_simd = CpuNet::deterministic_init(odd_cfg, 5678).expect("odd init");
+        let odd_ref = odd_simd.clone().with_tier(SimdTier::Scalar);
+        let o_ent: Vec<f32> = (0..5 * odd_cfg.entity_dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let o_mask = vec![1.0, 1.0, 0.0, 1.0, 1.0];
+        let o_goal: Vec<f32> = (0..odd_cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+        let mut os_simd = CpuScratch::for_config(&odd_cfg, 5);
+        let mut os_ref = CpuScratch::for_config(&odd_cfg, 5);
+        let ov_s = odd_simd.eval_state_raw(&o_ent, &o_mask, &o_goal, &mut os_simd);
+        let ov_r = odd_ref.eval_state_raw(&o_ent, &o_mask, &o_goal, &mut os_ref);
+        assert!(
+            (ov_s.value_unit - ov_r.value_unit).abs() < 1e-4,
+            "odd d=128 value drift: {} vs {}",
+            ov_s.value_unit,
+            ov_r.value_unit
+        );
     }
 
     #[test]

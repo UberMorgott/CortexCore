@@ -1,10 +1,13 @@
 //! Deterministic generic `BeamSearch<E>` with KataGo Playout Cap Randomization,
-//! Dirichlet root noise, per-actor diversity, safety slots, and Depth-0 sibling extraction.
+//! Dirichlet root noise, per-actor diversity, safety slots, Depth-0 sibling extraction,
+//! reusable `BeamScratch<E>` state/buffer pooling (`clone_from`), open-addressed `u64`
+//! deduplication, and `select_nth_unstable_by` partial top-K pruning.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 use cortex_env::{Env, EvalScore, Evaluator, SplitMix64};
+
+const MAX_POOLED_STATES: usize = 128;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BeamConfig {
@@ -101,6 +104,20 @@ pub struct SearchResult<E: Env> {
     pub used_full_beam: bool,
 }
 
+impl<E: Env> Default for SearchResult<E> {
+    fn default() -> Self {
+        Self {
+            best_action: None,
+            best_eval: EvalScore::default(),
+            root_policy: Vec::new(),
+            siblings: Vec::new(),
+            nodes_expanded: 0,
+            deepened: false,
+            used_full_beam: false,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct BeamNode<E> {
     state: E,
@@ -108,6 +125,122 @@ struct BeamNode<E> {
     root_idx: usize,
     is_safety: bool,
     hash: u64,
+}
+
+/// Reusable scratch buffers and `clone_from` state pool for zero-allocation steady-state `BeamSearch`.
+pub struct BeamScratch<E: Env> {
+    state_pool: Vec<E>,
+    root_legal: Vec<E::Action>,
+    child_legal: Vec<E::Action>,
+    root_chosen: Vec<(E::Action, bool)>,
+    child_chosen: Vec<(E::Action, bool)>,
+    priors_buf: Vec<f32>,
+    probs_buf: Vec<f32>,
+    dir_buf: Vec<f32>,
+    scored_root: Vec<(usize, f32, bool, Option<u32>)>,
+    scored_child: Vec<(usize, f32, bool)>,
+    picked_buf: Vec<bool>,
+    seen_groups: Vec<u32>,
+    order_buf: Vec<usize>,
+    layer_states: Vec<E>,
+    layer_goals: Vec<E::Goal>,
+    layer_evals: Vec<EvalScore>,
+    root_meta: Vec<(E::Action, bool)>,
+    child_meta: Vec<(usize, bool)>,
+    beam: Vec<BeamNode<E>>,
+    candidates: Vec<BeamNode<E>>,
+    dedup_table: Vec<Option<BeamNode<E>>>,
+    unique_nodes: Vec<Option<BeamNode<E>>>,
+    unique_order: Vec<(usize, EvalScore, u64, bool)>,
+    alt_root_stats: Vec<RootActionStat<E::Action>>,
+    alt_siblings: Vec<SiblingSample<E>>,
+}
+
+impl<E: Env> Default for BeamScratch<E> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<E: Env> BeamScratch<E> {
+    pub fn new() -> Self {
+        Self {
+            state_pool: Vec::new(),
+            root_legal: Vec::new(),
+            child_legal: Vec::new(),
+            root_chosen: Vec::new(),
+            child_chosen: Vec::new(),
+            priors_buf: Vec::new(),
+            probs_buf: Vec::new(),
+            dir_buf: Vec::new(),
+            scored_root: Vec::new(),
+            scored_child: Vec::new(),
+            picked_buf: Vec::new(),
+            seen_groups: Vec::new(),
+            order_buf: Vec::new(),
+            layer_states: Vec::new(),
+            layer_goals: Vec::new(),
+            layer_evals: Vec::new(),
+            root_meta: Vec::new(),
+            child_meta: Vec::new(),
+            beam: Vec::new(),
+            candidates: Vec::new(),
+            dedup_table: Vec::new(),
+            unique_nodes: Vec::new(),
+            unique_order: Vec::new(),
+            alt_root_stats: Vec::new(),
+            alt_siblings: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn take_cloned(&mut self, src: &E) -> E {
+        if let Some(mut dst) = self.state_pool.pop() {
+            dst.clone_from(src);
+            dst
+        } else {
+            src.clone()
+        }
+    }
+
+    #[inline]
+    fn recycle_state(&mut self, s: E) {
+        if self.state_pool.len() < MAX_POOLED_STATES {
+            self.state_pool.push(s);
+        }
+    }
+
+    fn recycle_siblings(&mut self, sibs: &mut Vec<SiblingSample<E>>) {
+        for s in sibs.drain(..) {
+            self.recycle_state(s.state);
+        }
+    }
+
+    fn recycle_all_active(&mut self) {
+        for s in self.layer_states.drain(..) {
+            if self.state_pool.len() < MAX_POOLED_STATES {
+                self.state_pool.push(s);
+            }
+        }
+        while let Some(n) = self.beam.pop() {
+            self.recycle_state(n.state);
+        }
+        while let Some(n) = self.candidates.pop() {
+            self.recycle_state(n.state);
+        }
+        for slot in &mut self.dedup_table {
+            if let Some(n) = slot.take() {
+                if self.state_pool.len() < MAX_POOLED_STATES {
+                    self.state_pool.push(n.state);
+                }
+            }
+        }
+        while let Some(slot) = self.unique_nodes.pop() {
+            if let Some(n) = slot {
+                self.recycle_state(n.state);
+            }
+        }
+    }
 }
 
 pub struct BeamSearch;
@@ -120,35 +253,55 @@ impl BeamSearch {
         evaluator: &V,
         cfg: &BeamConfig,
     ) -> SearchResult<E> {
+        let mut sc = BeamScratch::new();
+        Self::search_with_scratch(state, goal, evaluator, cfg, &mut sc)
+    }
+
+    /// Same as `search`, reusing caller-owned `BeamScratch<E>` buffers and state pool.
+    pub fn search_with_scratch<E: Env, V: Evaluator<E>>(
+        state: &E,
+        goal: &E::Goal,
+        evaluator: &V,
+        cfg: &BeamConfig,
+        sc: &mut BeamScratch<E>,
+    ) -> SearchResult<E> {
+        let mut out = SearchResult::default();
+        Self::search_into(state, goal, evaluator, cfg, sc, &mut out);
+        out
+    }
+
+    /// Zero-allocation steady-state beam search writing directly into `out` and recycling
+    /// states through `sc`. After warmup, runs with 0 heap allocations for fixed-capacity `Env`s.
+    pub fn search_into<E: Env, V: Evaluator<E>>(
+        state: &E,
+        goal: &E::Goal,
+        evaluator: &V,
+        cfg: &BeamConfig,
+        sc: &mut BeamScratch<E>,
+        out: &mut SearchResult<E>,
+    ) {
+        out.best_action = None;
+        out.root_policy.clear();
+        sc.recycle_siblings(&mut out.siblings);
+        out.nodes_expanded = 0;
+        out.deepened = false;
+        out.used_full_beam = true;
+
         if state.is_terminal() {
-            return SearchResult {
-                best_action: None,
-                best_eval: evaluator.eval_state(state, goal),
-                root_policy: Vec::new(),
-                siblings: Vec::new(),
-                nodes_expanded: 0,
-                deepened: false,
-                used_full_beam: true,
-            };
+            out.best_eval = evaluator.eval_state(state, goal);
+            return;
         }
 
-        let legal = state.legal_actions();
-        if legal.is_empty() {
-            return SearchResult {
-                best_action: None,
-                best_eval: evaluator.eval_state(state, goal),
-                root_policy: Vec::new(),
-                siblings: Vec::new(),
-                nodes_expanded: 0,
-                deepened: false,
-                used_full_beam: true,
-            };
+        state.legal_actions_into(&mut sc.root_legal);
+        if sc.root_legal.is_empty() {
+            out.best_eval = evaluator.eval_state(state, goal);
+            return;
         }
 
         let mut rng = SplitMix64::new(cfg.rng_seed ^ state.state_hash());
-        let root_chosen = prefilter_root_actions(
+        prefilter_root_actions(
             state,
-            legal,
+            sc,
             evaluator,
             goal,
             cfg.max_root_expand.max(1),
@@ -158,85 +311,90 @@ impl BeamSearch {
             &mut rng,
         );
 
-        let (mut root_stats, mut siblings, mut nodes_expanded) =
-            run_beam_pass(state, &root_chosen, evaluator, goal, cfg.width, cfg.depth, cfg);
+        let mut nodes_expanded = run_beam_pass(
+            state,
+            sc,
+            evaluator,
+            goal,
+            cfg.width,
+            cfg.depth,
+            cfg,
+            &mut out.root_policy,
+            &mut out.siblings,
+        );
 
-        if root_stats.is_empty() {
-            return SearchResult {
-                best_action: None,
-                best_eval: evaluator.eval_state(state, goal),
-                root_policy: Vec::new(),
-                siblings: Vec::new(),
-                nodes_expanded,
-                deepened: false,
-                used_full_beam: true,
-            };
+        if out.root_policy.is_empty() {
+            out.best_eval = evaluator.eval_state(state, goal);
+            out.nodes_expanded = nodes_expanded;
+            return;
         }
 
         let mut deepened = false;
         if cfg.adaptive_deepen && (cfg.deep_width > cfg.width || cfg.deep_depth > cfg.depth) {
-            let (top1, top2) = top_two_indices(&root_stats);
+            let (top1, top2) = top_two_indices(&out.root_policy);
             let gap = top2.map_or(f32::INFINITY, |i2| {
-                (root_stats[top1].eval.priority - root_stats[i2].eval.priority).abs()
+                (out.root_policy[top1].eval.priority - out.root_policy[i2].eval.priority).abs()
             });
             if gap < cfg.deepen_gap {
-                let (deep_stats, deep_sibs, deep_nodes) = run_beam_pass(
+                let mut alt_stats = std::mem::take(&mut sc.alt_root_stats);
+                let mut alt_sibs = std::mem::take(&mut sc.alt_siblings);
+                let deep_nodes = run_beam_pass(
                     state,
-                    &root_chosen,
+                    sc,
                     evaluator,
                     goal,
                     cfg.deep_width.max(cfg.width),
                     cfg.deep_depth.max(cfg.depth),
                     cfg,
+                    &mut alt_stats,
+                    &mut alt_sibs,
                 );
                 nodes_expanded = nodes_expanded.saturating_add(deep_nodes);
-                if !deep_stats.is_empty() {
-                    root_stats = deep_stats;
-                    siblings = deep_sibs;
+                if !alt_stats.is_empty() {
+                    std::mem::swap(&mut out.root_policy, &mut alt_stats);
+                    std::mem::swap(&mut out.siblings, &mut alt_sibs);
                     deepened = true;
                 }
+                alt_stats.clear();
+                sc.recycle_siblings(&mut alt_sibs);
+                sc.alt_root_stats = alt_stats;
+                sc.alt_siblings = alt_sibs;
             }
         }
 
         // Clean softmax policy target over backed-up priority (no visit-count bias).
         let tau = cfg.policy_temp.max(1e-4);
-        let max_p = root_stats
+        let max_p = out
+            .root_policy
             .iter()
             .map(|r| r.eval.priority)
             .fold(f32::NEG_INFINITY, f32::max);
         let mut sum_exp = 0.0f32;
-        for r in &mut root_stats {
+        for r in &mut out.root_policy {
             let w = ((r.eval.priority - max_p) / tau).exp();
             r.prob = w;
             sum_exp += w;
         }
         if sum_exp > 0.0 {
             let inv = 1.0 / sum_exp;
-            for r in &mut root_stats {
+            for r in &mut out.root_policy {
                 r.prob *= inv;
             }
         }
 
-        let best_idx = if cfg.sample_temp > 0.0 && root_stats.len() > 1 {
-            sample_top_k(&root_stats, tau * cfg.sample_temp, &mut rng)
+        let best_idx = if cfg.sample_temp > 0.0 && out.root_policy.len() > 1 {
+            sample_top_k(&out.root_policy, tau * cfg.sample_temp, &mut rng, &mut sc.order_buf)
         } else {
-            (0..root_stats.len())
-                .max_by(|&a, &b| cmp_root_stat(&root_stats[a], &root_stats[b]))
+            (0..out.root_policy.len())
+                .max_by(|&a, &b| cmp_root_stat(&out.root_policy[a], &out.root_policy[b]))
                 .unwrap()
         };
 
-        let best_action = Some(root_stats[best_idx].action.clone());
-        let best_eval = root_stats[best_idx].eval;
-
-        SearchResult {
-            best_action,
-            best_eval,
-            root_policy: root_stats,
-            siblings,
-            nodes_expanded,
-            deepened,
-            used_full_beam: true,
-        }
+        out.best_action = Some(out.root_policy[best_idx].action.clone());
+        out.best_eval = out.root_policy[best_idx].eval;
+        out.nodes_expanded = nodes_expanded;
+        out.deepened = deepened;
+        out.used_full_beam = true;
     }
 
     /// KataGo Playout Cap Randomization step:
@@ -252,51 +410,82 @@ impl BeamSearch {
         force_full_beam: bool,
         rng: &mut SplitMix64,
     ) -> SearchResult<E> {
+        let mut sc = BeamScratch::new();
+        let mut out = SearchResult::default();
+        Self::step_with_playout_cap_into(state, goal, evaluator, cfg, force_full_beam, rng, &mut sc, &mut out);
+        out
+    }
+
+    /// Zero-allocation steady-state KataGo Playout Cap step reusing `sc` and `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_playout_cap_into<E: Env, V: Evaluator<E>>(
+        state: &E,
+        goal: &E::Goal,
+        evaluator: &V,
+        cfg: &BeamConfig,
+        force_full_beam: bool,
+        rng: &mut SplitMix64,
+        sc: &mut BeamScratch<E>,
+        out: &mut SearchResult<E>,
+    ) {
         let do_full = force_full_beam
             || cfg.playout_beam_prob >= 1.0
             || rng.next_f32() < cfg.playout_beam_prob.clamp(0.0, 1.0);
         if do_full {
             let mut step_cfg = *cfg;
             step_cfg.rng_seed = rng.next_u64();
-            return Self::search(state, goal, evaluator, &step_cfg);
+            Self::search_into(state, goal, evaluator, &step_cfg, sc, out);
+            return;
         }
+
+        out.best_action = None;
+        out.root_policy.clear();
+        sc.recycle_siblings(&mut out.siblings);
+        out.nodes_expanded = 0;
+        out.deepened = false;
+        out.used_full_beam = false;
 
         let state_eval = evaluator.eval_state(state, goal);
-        let legal = state.legal_actions();
-        if legal.is_empty() || state.is_terminal() {
-            return SearchResult {
-                best_action: None,
-                best_eval: state_eval,
-                root_policy: Vec::new(),
-                siblings: Vec::new(),
-                nodes_expanded: 0,
-                deepened: false,
-                used_full_beam: false,
-            };
+        out.best_eval = state_eval;
+        if state.is_terminal() {
+            return;
+        }
+        state.legal_actions_into(&mut sc.root_legal);
+        if sc.root_legal.is_empty() {
+            return;
         }
 
-        let mut priors = Vec::with_capacity(legal.len());
-        evaluator.prior_actions(state, &legal, goal, &mut priors);
+        evaluator.prior_actions(state, &sc.root_legal, goal, &mut sc.priors_buf);
 
-        let max_p = priors.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let max_p = sc
+            .priors_buf
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
         let temp = cfg.sample_temp.max(0.25);
-        let mut probs: Vec<f32> = priors.iter().map(|&p| ((p - max_p) / temp).exp()).collect();
-        let sum_p: f32 = probs.iter().sum::<f32>().max(1e-8);
-        for p in &mut probs {
-            *p /= sum_p;
+        sc.probs_buf.clear();
+        let mut sum_p = 0.0f32;
+        for &p in &sc.priors_buf {
+            let w = ((p - max_p) / temp).exp();
+            sc.probs_buf.push(w);
+            sum_p += w;
+        }
+        let inv_sum = 1.0 / sum_p.max(1e-8);
+        for p in &mut sc.probs_buf {
+            *p *= inv_sum;
         }
         if cfg.dirichlet_eps > 0.0 && cfg.dirichlet_alpha > 0.0 {
             let eps = cfg.dirichlet_eps.clamp(0.0, 1.0);
-            let dir = rng.sample_dirichlet(probs.len(), cfg.dirichlet_alpha);
-            for i in 0..probs.len() {
-                probs[i] = (1.0 - eps) * probs[i] + eps * dir[i];
+            rng.sample_dirichlet_into(sc.probs_buf.len(), cfg.dirichlet_alpha, &mut sc.dir_buf);
+            for i in 0..sc.probs_buf.len() {
+                sc.probs_buf[i] = (1.0 - eps) * sc.probs_buf[i] + eps * sc.dir_buf[i];
             }
         }
 
         let chosen_idx = if cfg.sample_temp > 0.0 {
             let mut draw = rng.next_f32();
-            let mut picked = probs.len() - 1;
-            for (i, &p) in probs.iter().enumerate() {
+            let mut picked = sc.probs_buf.len() - 1;
+            for (i, &p) in sc.probs_buf.iter().enumerate() {
                 draw -= p;
                 if draw <= 0.0 {
                     picked = i;
@@ -305,68 +494,69 @@ impl BeamSearch {
             }
             picked
         } else {
-            (0..probs.len())
-                .max_by(|&a, &b| probs[a].total_cmp(&probs[b]))
+            (0..sc.probs_buf.len())
+                .max_by(|&a, &b| sc.probs_buf[a].total_cmp(&sc.probs_buf[b]))
                 .unwrap()
         };
 
-        SearchResult {
-            best_action: Some(legal[chosen_idx].clone()),
-            best_eval: state_eval,
-            root_policy: Vec::new(),
-            siblings: Vec::new(),
-            nodes_expanded: 1,
-            deepened: false,
-            used_full_beam: false,
-        }
+        out.best_action = Some(sc.root_legal[chosen_idx].clone());
+        out.nodes_expanded = 1;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_beam_pass<E: Env, V: Evaluator<E>>(
     root: &E,
-    root_chosen: &[(E::Action, bool)],
+    sc: &mut BeamScratch<E>,
     evaluator: &V,
     goal: &E::Goal,
     width: usize,
     depth: usize,
     cfg: &BeamConfig,
-) -> (Vec<RootActionStat<E::Action>>, Vec<SiblingSample<E>>, u32) {
-    let mut root_stats = Vec::with_capacity(root_chosen.len());
-    let mut siblings = Vec::with_capacity(root_chosen.len());
-    let mut beam: Vec<BeamNode<E>> = Vec::with_capacity(root_chosen.len());
+    root_stats: &mut Vec<RootActionStat<E::Action>>,
+    siblings: &mut Vec<SiblingSample<E>>,
+) -> u32 {
+    root_stats.clear();
+    sc.recycle_siblings(siblings);
+    sc.recycle_all_active();
+    sc.layer_goals.clear();
+    sc.layer_evals.clear();
+    sc.root_meta.clear();
     let mut nodes_expanded = 0u32;
 
     let child_limit = cfg.child_branch.max(1);
-    let layer_cap = root_chosen.len().max(width * child_limit);
-    let mut layer_states: Vec<E> = Vec::with_capacity(layer_cap);
-    let mut layer_goals: Vec<E::Goal> = Vec::with_capacity(layer_cap);
-    let mut layer_evals: Vec<EvalScore> = Vec::with_capacity(layer_cap);
-    let mut root_meta: Vec<(E::Action, bool)> = Vec::with_capacity(root_chosen.len());
 
     // Depth 0: expand root actions and evaluate in a single batch.
-    for (action, is_safety) in root_chosen {
-        let mut next = root.clone();
-        if next.apply(action).is_err() {
+    let root_len = sc.root_chosen.len();
+    for i in 0..root_len {
+        let mut next = sc.take_cloned(root);
+        let action = sc.root_chosen[i].0.clone();
+        let is_safety = sc.root_chosen[i].1;
+        if next.apply(&action).is_err() {
+            sc.recycle_state(next);
             continue;
         }
         nodes_expanded += 1;
-        layer_states.push(next);
-        layer_goals.push(goal.clone());
-        root_meta.push((action.clone(), *is_safety));
+        sc.layer_states.push(next);
+        sc.layer_goals.push(goal.clone());
+        sc.root_meta.push((action, is_safety));
     }
 
-    if layer_states.is_empty() {
-        return (root_stats, siblings, nodes_expanded);
+    if sc.layer_states.is_empty() {
+        return nodes_expanded;
     }
 
-    evaluator.eval_states_batch(&layer_states, &layer_goals, &mut layer_evals);
-    debug_assert_eq!(layer_evals.len(), layer_states.len());
+    evaluator.eval_states_batch(&sc.layer_states, &sc.layer_goals, &mut sc.layer_evals);
+    debug_assert_eq!(sc.layer_evals.len(), sc.layer_states.len());
 
-    for ((next, (action, is_safety)), ev) in layer_states
-        .drain(..)
-        .zip(root_meta.drain(..))
-        .zip(layer_evals.iter().copied())
+    let n_layer = sc.layer_states.len();
+    // Drain layer_states/root_meta while borrowing sc.state_pool safely via swap.
+    let mut layer_states = std::mem::take(&mut sc.layer_states);
+    let mut root_meta = std::mem::take(&mut sc.root_meta);
+    for (i, (next, (action, is_safety))) in
+        layer_states.drain(..).zip(root_meta.drain(..)).enumerate()
     {
+        let ev = sc.layer_evals[i];
         let ridx = root_stats.len();
         root_stats.push(RootActionStat {
             action,
@@ -375,78 +565,133 @@ fn run_beam_pass<E: Env, V: Evaluator<E>>(
             eval: ev,
             prob: 0.0,
         });
-        siblings.push(SiblingSample {
-            state: next.clone(),
-            eval: ev,
-        });
         if depth > 1 {
-            beam.push(BeamNode {
+            let sib_state = sc.take_cloned(&next);
+            siblings.push(SiblingSample {
+                state: sib_state,
+                eval: ev,
+            });
+            sc.beam.push(BeamNode {
                 hash: next.state_hash(),
                 state: next,
                 eval: ev,
                 root_idx: ridx,
                 is_safety,
             });
+        } else {
+            siblings.push(SiblingSample {
+                state: next,
+                eval: ev,
+            });
         }
     }
+    debug_assert_eq!(n_layer, root_stats.len());
+    sc.layer_states = layer_states;
+    sc.root_meta = root_meta;
 
     if root_stats.is_empty() || depth <= 1 {
-        return (root_stats, siblings, nodes_expanded);
+        return nodes_expanded;
     }
 
-    beam = select_beam_with_safety(beam, width, cfg.safety_slots);
-    let mut priors_buf = Vec::new();
-    let mut child_meta: Vec<(usize, bool)> = Vec::with_capacity(width * child_limit);
+    select_beam_with_safety_in_place(sc, true, width, cfg.safety_slots);
 
     for _d in 1..depth {
-        let mut candidates: Vec<BeamNode<E>> = Vec::with_capacity(beam.len() * child_limit);
-        layer_states.clear();
-        layer_goals.clear();
-        child_meta.clear();
+        sc.candidates.clear();
+        sc.layer_states.clear();
+        sc.layer_goals.clear();
+        sc.child_meta.clear();
 
-        for node in &beam {
-            if node.state.is_terminal() {
-                candidates.push(node.clone());
+        let beam_len = sc.beam.len();
+        for bi in 0..beam_len {
+            if sc.beam[bi].state.is_terminal() {
+                let cloned_state = if let Some(mut dst) = sc.state_pool.pop() {
+                    dst.clone_from(&sc.beam[bi].state);
+                    dst
+                } else {
+                    sc.beam[bi].state.clone()
+                };
+                let n = &sc.beam[bi];
+                sc.candidates.push(BeamNode {
+                    state: cloned_state,
+                    eval: n.eval,
+                    root_idx: n.root_idx,
+                    is_safety: n.is_safety,
+                    hash: n.hash,
+                });
                 continue;
             }
-            let legal = node.state.legal_actions();
-            if legal.is_empty() {
-                candidates.push(node.clone());
+            sc.beam[bi].state.legal_actions_into(&mut sc.child_legal);
+            if sc.child_legal.is_empty() {
+                let cloned_state = if let Some(mut dst) = sc.state_pool.pop() {
+                    dst.clone_from(&sc.beam[bi].state);
+                    dst
+                } else {
+                    sc.beam[bi].state.clone()
+                };
+                let n = &sc.beam[bi];
+                sc.candidates.push(BeamNode {
+                    state: cloned_state,
+                    eval: n.eval,
+                    root_idx: n.root_idx,
+                    is_safety: n.is_safety,
+                    hash: n.hash,
+                });
                 continue;
             }
-            let chosen = prefilter_child_actions(
-                &node.state,
-                legal,
+
+            prefilter_child_actions(
+                &sc.beam[bi].state,
+                &sc.child_legal,
                 evaluator,
                 goal,
                 child_limit,
                 cfg.safety_slots,
-                &mut priors_buf,
+                &mut sc.priors_buf,
+                &mut sc.scored_child,
+                &mut sc.picked_buf,
+                &mut sc.child_chosen,
             );
-            for (action, saf) in chosen {
-                let mut next = node.state.clone();
-                if next.apply(&action).is_err() {
+
+            let node_ridx = sc.beam[bi].root_idx;
+            let node_safety = sc.beam[bi].is_safety;
+            let chosen_len = sc.child_chosen.len();
+            for ci in 0..chosen_len {
+                let mut next = if let Some(mut dst) = sc.state_pool.pop() {
+                    dst.clone_from(&sc.beam[bi].state);
+                    dst
+                } else {
+                    sc.beam[bi].state.clone()
+                };
+                if next.apply(&sc.child_chosen[ci].0).is_err() {
+                    if sc.state_pool.len() < MAX_POOLED_STATES {
+                        sc.state_pool.push(next);
+                    }
                     continue;
                 }
                 nodes_expanded += 1;
-                layer_states.push(next);
-                layer_goals.push(goal.clone());
-                child_meta.push((node.root_idx, node.is_safety || saf));
+                sc.layer_states.push(next);
+                sc.layer_goals.push(goal.clone());
+                sc.child_meta.push((node_ridx, node_safety || sc.child_chosen[ci].1));
             }
         }
 
-        if !layer_states.is_empty() {
-            evaluator.eval_states_batch(&layer_states, &layer_goals, &mut layer_evals);
-            for ((next, (ridx, is_safety)), ev) in layer_states
+        while let Some(n) = sc.beam.pop() {
+            sc.recycle_state(n.state);
+        }
+
+        if !sc.layer_states.is_empty() {
+            evaluator.eval_states_batch(&sc.layer_states, &sc.layer_goals, &mut sc.layer_evals);
+            for ((next, (ridx, is_safety)), ev) in sc
+                .layer_states
                 .drain(..)
-                .zip(child_meta.drain(..))
-                .zip(layer_evals.iter().copied())
+                .zip(sc.child_meta.drain(..))
+                .zip(sc.layer_evals.iter().copied())
             {
                 root_stats[ridx].visits += 1;
                 if ev.cmp_priority(&root_stats[ridx].eval) == Ordering::Greater {
                     root_stats[ridx].eval = ev;
                 }
-                candidates.push(BeamNode {
+                sc.candidates.push(BeamNode {
                     hash: next.state_hash(),
                     state: next,
                     eval: ev,
@@ -456,13 +701,17 @@ fn run_beam_pass<E: Env, V: Evaluator<E>>(
             }
         }
 
-        if candidates.is_empty() {
+        if sc.candidates.is_empty() {
             break;
         }
-        beam = select_beam_with_safety(candidates, width, cfg.safety_slots);
+        select_beam_with_safety_in_place(sc, false, width, cfg.safety_slots);
     }
 
-    (root_stats, siblings, nodes_expanded)
+    while let Some(n) = sc.beam.pop() {
+        sc.recycle_state(n.state);
+    }
+
+    nodes_expanded
 }
 
 #[inline]
@@ -487,11 +736,20 @@ fn top_two_indices<A>(stats: &[RootActionStat<A>]) -> (usize, Option<usize>) {
     (best, second)
 }
 
-fn sample_top_k<A>(stats: &[RootActionStat<A>], tau: f32, rng: &mut SplitMix64) -> usize {
-    let mut order: Vec<usize> = (0..stats.len()).collect();
-    order.sort_by(|&a, &b| cmp_root_stat(&stats[b], &stats[a]));
-    let k = order.len().min(6);
-    let top = &order[..k];
+fn sample_top_k<A>(
+    stats: &[RootActionStat<A>],
+    tau: f32,
+    rng: &mut SplitMix64,
+    order_buf: &mut Vec<usize>,
+) -> usize {
+    order_buf.clear();
+    order_buf.extend(0..stats.len());
+    let k = order_buf.len().min(6);
+    if order_buf.len() > k {
+        order_buf.select_nth_unstable_by(k - 1, |&a, &b| cmp_root_stat(&stats[b], &stats[a]));
+    }
+    order_buf[..k].sort_unstable_by(|&a, &b| cmp_root_stat(&stats[b], &stats[a]));
+    let top = &order_buf[..k];
     let tau = tau.max(1e-4);
     let max_p = stats[top[0]].eval.priority;
 
@@ -518,7 +776,7 @@ fn sample_top_k<A>(stats: &[RootActionStat<A>], tau: f32, rng: &mut SplitMix64) 
 #[allow(clippy::too_many_arguments)]
 fn prefilter_root_actions<E: Env, V: Evaluator<E>>(
     state: &E,
-    legal: Vec<E::Action>,
+    sc: &mut BeamScratch<E>,
     evaluator: &V,
     goal: &E::Goal,
     limit: usize,
@@ -526,204 +784,322 @@ fn prefilter_root_actions<E: Env, V: Evaluator<E>>(
     dirichlet_alpha: f32,
     dirichlet_eps: f32,
     rng: &mut SplitMix64,
-) -> Vec<(E::Action, bool)> {
-    if legal.len() <= limit {
-        return legal
-            .into_iter()
-            .map(|a| {
-                let saf = state.is_safety_action(&a);
-                (a, saf)
-            })
-            .collect();
+) {
+    sc.root_chosen.clear();
+    if sc.root_legal.len() <= limit {
+        for a in &sc.root_legal {
+            let saf = state.is_safety_action(a);
+            sc.root_chosen.push((a.clone(), saf));
+        }
+        return;
     }
 
-    let mut rank_scores = Vec::with_capacity(legal.len());
-    evaluator.prior_actions(state, &legal, goal, &mut rank_scores);
+    evaluator.prior_actions(state, &sc.root_legal, goal, &mut sc.priors_buf);
 
     if dirichlet_eps > 0.0 && dirichlet_alpha > 0.0 {
         let eps = dirichlet_eps.clamp(0.0, 1.0);
-        let max_p = rank_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut probs: Vec<f32> = rank_scores.iter().map(|&p| ((p - max_p) / 4.0).exp()).collect();
-        let sum_p: f32 = probs.iter().sum::<f32>().max(1e-8);
-        for p in &mut probs {
-            *p /= sum_p;
+        let max_p = sc
+            .priors_buf
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        sc.probs_buf.clear();
+        let mut sum_p = 0.0f32;
+        for &p in &sc.priors_buf {
+            let e = ((p - max_p) / 4.0).exp();
+            sc.probs_buf.push(e);
+            sum_p += e;
         }
-        let dir = rng.sample_dirichlet(probs.len(), dirichlet_alpha);
-        for i in 0..probs.len() {
-            rank_scores[i] = (1.0 - eps) * probs[i] + eps * dir[i];
+        let inv_sum = 1.0 / sum_p.max(1e-8);
+        for p in &mut sc.probs_buf {
+            *p *= inv_sum;
+        }
+        rng.sample_dirichlet_into(sc.probs_buf.len(), dirichlet_alpha, &mut sc.dir_buf);
+        for i in 0..sc.probs_buf.len() {
+            sc.priors_buf[i] = (1.0 - eps) * sc.probs_buf[i] + eps * sc.dir_buf[i];
         }
     }
 
-    let mut scored: Vec<(usize, f32, bool, Option<u32>)> = legal
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            (
-                i,
-                rank_scores.get(i).copied().unwrap_or(0.0),
-                state.is_safety_action(a),
-                state.action_group_key(a),
-            )
-        })
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    sc.scored_root.clear();
+    for (i, a) in sc.root_legal.iter().enumerate() {
+        sc.scored_root.push((
+            i,
+            sc.priors_buf.get(i).copied().unwrap_or(0.0),
+            state.is_safety_action(a),
+            state.action_group_key(a),
+        ));
+    }
+    sc.scored_root
+        .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut picked = vec![false; legal.len()];
-    let mut chosen: Vec<(E::Action, bool)> = Vec::with_capacity(limit);
+    sc.picked_buf.clear();
+    sc.picked_buf.resize(sc.root_legal.len(), false);
+    sc.seen_groups.clear();
 
     // 1. Per-group #1 action diversity quota (e.g. one best action per active unit).
-    let mut seen_groups: Vec<u32> = Vec::new();
-    for &(idx, _, saf, group) in &scored {
-        if chosen.len() >= limit {
+    for &(idx, _, saf, group) in &sc.scored_root {
+        if sc.root_chosen.len() >= limit {
             break;
         }
         if let Some(g) = group
-            && !seen_groups.contains(&g)
+            && !sc.seen_groups.contains(&g)
         {
-            seen_groups.push(g);
-            picked[idx] = true;
-            chosen.push((legal[idx].clone(), saf));
+            sc.seen_groups.push(g);
+            sc.picked_buf[idx] = true;
+            sc.root_chosen.push((sc.root_legal[idx].clone(), saf));
         }
     }
 
     // 2. Reserve safety slots.
-    let mut safety_taken = chosen.iter().filter(|(_, s)| *s).count();
+    let mut safety_taken = sc.root_chosen.iter().filter(|(_, s)| *s).count();
     let safety_cap = safety_keep.min(limit.saturating_sub(1).max(1));
-    for &(idx, _, saf, _) in &scored {
-        if chosen.len() >= limit || safety_taken >= safety_cap {
+    for &(idx, _, saf, _) in &sc.scored_root {
+        if sc.root_chosen.len() >= limit || safety_taken >= safety_cap {
             break;
         }
-        if saf && !picked[idx] {
-            picked[idx] = true;
+        if saf && !sc.picked_buf[idx] {
+            sc.picked_buf[idx] = true;
             safety_taken += 1;
-            chosen.push((legal[idx].clone(), true));
+            sc.root_chosen.push((sc.root_legal[idx].clone(), true));
         }
     }
 
     // 3. Fill remaining slots by highest prior score.
-    for &(idx, _, saf, _) in &scored {
-        if chosen.len() >= limit {
+    for &(idx, _, saf, _) in &sc.scored_root {
+        if sc.root_chosen.len() >= limit {
             break;
         }
-        if !picked[idx] {
-            picked[idx] = true;
-            chosen.push((legal[idx].clone(), saf));
+        if !sc.picked_buf[idx] {
+            sc.picked_buf[idx] = true;
+            sc.root_chosen.push((sc.root_legal[idx].clone(), saf));
         }
     }
-
-    chosen
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prefilter_child_actions<E: Env, V: Evaluator<E>>(
     state: &E,
-    legal: Vec<E::Action>,
+    legal: &[E::Action],
     evaluator: &V,
     goal: &E::Goal,
     limit: usize,
     safety_keep: usize,
     priors_buf: &mut Vec<f32>,
-) -> Vec<(E::Action, bool)> {
+    scored_buf: &mut Vec<(usize, f32, bool)>,
+    picked_buf: &mut Vec<bool>,
+    chosen: &mut Vec<(E::Action, bool)>,
+) {
+    chosen.clear();
     if legal.len() <= limit {
-        return legal
-            .into_iter()
-            .map(|a| {
-                let saf = state.is_safety_action(&a);
-                (a, saf)
-            })
-            .collect();
+        for a in legal {
+            let saf = state.is_safety_action(a);
+            chosen.push((a.clone(), saf));
+        }
+        return;
     }
 
-    evaluator.prior_actions(state, &legal, goal, priors_buf);
-    let mut scored: Vec<(usize, f32, bool)> = legal
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            (
-                i,
-                priors_buf.get(i).copied().unwrap_or(0.0),
-                state.is_safety_action(a),
-            )
-        })
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    evaluator.prior_actions(state, legal, goal, priors_buf);
+    scored_buf.clear();
+    for (i, a) in legal.iter().enumerate() {
+        scored_buf.push((
+            i,
+            priors_buf.get(i).copied().unwrap_or(0.0),
+            state.is_safety_action(a),
+        ));
+    }
 
-    let mut picked = vec![false; legal.len()];
-    let mut chosen: Vec<(E::Action, bool)> = Vec::with_capacity(limit);
+    let cmp_scored = |a: &(usize, f32, bool), b: &(usize, f32, bool)| {
+        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    };
+
+    picked_buf.clear();
+    picked_buf.resize(legal.len(), false);
     let safety_cap = safety_keep.min(limit.saturating_sub(1).max(1));
-    let mut safety_taken = 0usize;
+    let top_k = (limit * 2).min(scored_buf.len());
 
-    for &(idx, _, saf) in &scored {
+    if scored_buf.len() > top_k + 8 {
+        // O(N) safety selection + partial top-K pruning via `select_nth_unstable_by` without full sort.
+        if safety_cap > 0 {
+            let mut saf_len = 0usize;
+            let mut saf_top = [(0usize, f32::NEG_INFINITY); 16];
+            let cap = safety_cap.min(saf_top.len());
+            for &(idx, p, saf) in scored_buf.iter() {
+                if !saf {
+                    continue;
+                }
+                let mut pos = saf_len;
+                while pos > 0 {
+                    let (si, sp) = saf_top[pos - 1];
+                    let better =
+                        p.total_cmp(&sp).then_with(|| si.cmp(&idx)) == Ordering::Greater;
+                    if better {
+                        if pos < cap {
+                            saf_top[pos] = saf_top[pos - 1];
+                        }
+                        pos -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if pos < cap {
+                    saf_top[pos] = (idx, p);
+                    if saf_len < cap {
+                        saf_len += 1;
+                    }
+                }
+            }
+            for &(idx, _) in &saf_top[..saf_len] {
+                if chosen.len() >= safety_cap {
+                    break;
+                }
+                picked_buf[idx] = true;
+                chosen.push((legal[idx].clone(), true));
+            }
+        }
+
+        scored_buf.select_nth_unstable_by(top_k - 1, cmp_scored);
+        scored_buf[..top_k].sort_unstable_by(cmp_scored);
+        for &(idx, _, saf) in &scored_buf[..top_k] {
+            if chosen.len() >= limit {
+                break;
+            }
+            if !picked_buf[idx] {
+                picked_buf[idx] = true;
+                chosen.push((legal[idx].clone(), saf));
+            }
+        }
+        return;
+    }
+
+    scored_buf.sort_unstable_by(cmp_scored);
+    let mut safety_taken = 0usize;
+    for &(idx, _, saf) in scored_buf.iter() {
         if safety_taken >= safety_cap || chosen.len() >= limit {
             break;
         }
         if saf {
-            picked[idx] = true;
+            picked_buf[idx] = true;
             safety_taken += 1;
             chosen.push((legal[idx].clone(), true));
         }
     }
-    for &(idx, _, saf) in &scored {
+    for &(idx, _, saf) in scored_buf.iter() {
         if chosen.len() >= limit {
             break;
         }
-        if !picked[idx] {
-            picked[idx] = true;
+        if !picked_buf[idx] {
+            picked_buf[idx] = true;
             chosen.push((legal[idx].clone(), saf));
         }
     }
-    chosen
 }
 
-fn select_beam_with_safety<E: Clone>(
-    candidates: Vec<BeamNode<E>>,
+/// Deduplicates beam candidates via a reusable open-addressed `u64` table (zero HashMap allocs),
+/// ranks deterministically by `(priority desc, value desc, state_hash asc)` with `select_nth_unstable_by`
+/// partial top-K pruning, and recycles evicted states into `sc.state_pool`.
+fn select_beam_with_safety_in_place<E: Env>(
+    sc: &mut BeamScratch<E>,
+    from_beam: bool,
     width: usize,
     safety_slots: usize,
-) -> Vec<BeamNode<E>> {
-    let mut best_by_hash: HashMap<u64, BeamNode<E>> = HashMap::with_capacity(candidates.len());
-    for node in candidates {
-        match best_by_hash.get_mut(&node.hash) {
-            Some(existing) => {
-                if node.eval.cmp_priority(&existing.eval) == Ordering::Greater {
-                    *existing = node;
+) {
+    let src_len = if from_beam {
+        sc.beam.len()
+    } else {
+        sc.candidates.len()
+    };
+    let table_cap = (src_len * 2).max(16).next_power_of_two();
+    if sc.dedup_table.len() < table_cap {
+        sc.dedup_table.resize_with(table_cap, || None);
+    } else {
+        for slot in sc.dedup_table[..table_cap].iter_mut() {
+            if let Some(n) = slot.take() {
+                if sc.state_pool.len() < MAX_POOLED_STATES {
+                    sc.state_pool.push(n.state);
                 }
             }
-            None => {
-                best_by_hash.insert(node.hash, node);
+        }
+    }
+    let mask = table_cap - 1;
+
+    let src_vec = if from_beam {
+        &mut sc.beam
+    } else {
+        &mut sc.candidates
+    };
+    for node in src_vec.drain(..) {
+        let mut idx = ((node.hash ^ (node.hash >> 32)) as usize) & mask;
+        loop {
+            match &mut sc.dedup_table[idx] {
+                None => {
+                    sc.dedup_table[idx] = Some(node);
+                    break;
+                }
+                Some(existing) if existing.hash == node.hash => {
+                    if node.eval.cmp_priority(&existing.eval) == Ordering::Greater {
+                        let old = std::mem::replace(existing, node);
+                        if sc.state_pool.len() < MAX_POOLED_STATES {
+                            sc.state_pool.push(old.state);
+                        }
+                    } else if sc.state_pool.len() < MAX_POOLED_STATES {
+                        sc.state_pool.push(node.state);
+                    }
+                    break;
+                }
+                Some(_) => {
+                    idx = (idx + 1) & mask;
+                }
             }
         }
     }
 
-    let mut unique: Vec<BeamNode<E>> = best_by_hash.into_values().collect();
-    // Deterministic tie-break by state hash after priority/value.
-    unique.sort_by(|a, b| {
-        b.eval
-            .cmp_priority(&a.eval)
-            .then_with(|| a.hash.cmp(&b.hash))
-    });
+    sc.unique_nodes.clear();
+    sc.unique_order.clear();
+    for slot in sc.dedup_table[..table_cap].iter_mut() {
+        if let Some(node) = slot.take() {
+            let uidx = sc.unique_nodes.len();
+            sc.unique_order
+                .push((uidx, node.eval, node.hash, node.is_safety));
+            sc.unique_nodes.push(Some(node));
+        }
+    }
 
+    let cmp_ord = |a: &(usize, EvalScore, u64, bool), b: &(usize, EvalScore, u64, bool)| {
+        b.1.cmp_priority(&a.1).then_with(|| a.2.cmp(&b.2))
+    };
     let width = width.max(1);
     let reserved = safety_slots.min(width);
-    let mut selected: Vec<BeamNode<E>> = Vec::with_capacity(width);
-    let mut picked_hashes: Vec<u64> = Vec::with_capacity(width);
-
-    for node in &unique {
-        if selected.len() >= reserved {
-            break;
-        }
-        if node.is_safety {
-            picked_hashes.push(node.hash);
-            selected.push(node.clone());
-        }
+    if reserved == 0 && sc.unique_order.len() > width {
+        sc.unique_order.select_nth_unstable_by(width - 1, cmp_ord);
+        sc.unique_order[..width].sort_unstable_by(cmp_ord);
+    } else {
+        sc.unique_order.sort_unstable_by(cmp_ord);
     }
 
-    for node in unique {
-        if selected.len() >= width {
+    sc.beam.clear();
+    for &(uidx, _, _, is_safety) in &sc.unique_order {
+        if sc.beam.len() >= reserved {
             break;
         }
-        if !picked_hashes.contains(&node.hash) {
-            picked_hashes.push(node.hash);
-            selected.push(node);
+        if is_safety
+            && let Some(node) = sc.unique_nodes[uidx].take()
+        {
+            sc.beam.push(node);
         }
     }
-    selected
+    for &(uidx, _, _, _) in &sc.unique_order {
+        if sc.beam.len() >= width {
+            break;
+        }
+        if let Some(node) = sc.unique_nodes[uidx].take() {
+            sc.beam.push(node);
+        }
+    }
+    for slot in sc.unique_nodes.drain(..) {
+        if let Some(node) = slot {
+            if sc.state_pool.len() < MAX_POOLED_STATES {
+                sc.state_pool.push(node.state);
+            }
+        }
+    }
 }

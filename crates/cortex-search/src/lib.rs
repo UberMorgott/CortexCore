@@ -4,11 +4,15 @@
 pub mod beam;
 pub mod evaluators;
 pub mod mcts;
+pub mod reanalyse;
 
-pub use beam::{BeamConfig, BeamSearch, RootActionStat, SearchResult, SiblingSample};
+pub use beam::{BeamConfig, BeamScratch, BeamSearch, RootActionStat, SearchResult, SiblingSample};
 pub use evaluators::{CpuNetEvaluator, HybridEvaluator};
 pub use mcts::{
     StochasticActionStat, StochasticMcts, StochasticMctsConfig, StochasticSearchResult,
+};
+pub use reanalyse::{
+    CriticalCandidate, ReanalyseCollector, ReanalyseConfig, prior_top2_prob_gap,
 };
 
 #[cfg(test)]
@@ -165,5 +169,33 @@ mod tests {
         hyb.prior_actions(&env, &acts, &(), &mut p_hyb);
         hyb.neural.prior_actions(&env, &acts, &(), &mut p_nn);
         assert_eq!(p_hyb, p_nn);
+
+        // Verify HybridEvaluator(w == 0.0) skips neural leaf evaluation completely.
+        struct CountingNeural(std::sync::atomic::AtomicUsize);
+        impl Evaluator<CounterEnv> for CountingNeural {
+            fn eval_state(&self, _s: &CounterEnv, _g: &()) -> EvalScore {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                EvalScore::scalar(999.0)
+            }
+            fn prior_actions(&self, _s: &CounterEnv, actions: &[i32], _g: &(), out: &mut Vec<f32>) {
+                out.clear();
+                out.resize(actions.len(), 0.5);
+            }
+        }
+        let zero_w = HybridEvaluator::new(
+            CounterHeur,
+            CountingNeural(std::sync::atomic::AtomicUsize::new(0)),
+            0.0,
+        );
+        let s0 = zero_w.eval_state(&env, &());
+        assert_eq!(s0.value, h_ev.value);
+        let mut batch_out = Vec::new();
+        zero_w.eval_states_batch(&[env.clone(), env.clone()], &[(), ()], &mut batch_out);
+        assert_eq!(batch_out.len(), 2);
+        assert_eq!(
+            zero_w.neural.0.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "HybridEvaluator(w==0.0) must never invoke neural.eval_state"
+        );
     }
 }

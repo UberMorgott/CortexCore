@@ -10,8 +10,9 @@ pub use gating::{
     ChampionGate, ExperimentLedger, ExperimentRecord, IterTelemetry, TelemetryWriter,
 };
 pub use pipeline::{
-    BucketStats, CpuNetBench, DeviceTarget, DispatchKey, DispatchPolicyConfig, GpuTiming,
-    LoadBalancer, OpKind, RolloutBatch, SelfPlayConfig, bench_cpu_net, collect_rollouts_parallel,
+    BatchPrefetcher, BucketStats, CpuNetBench, DEFAULT_PREFETCH_DEPTH, DeviceTarget, DispatchKey,
+    DispatchPolicyConfig, GpuTiming, LoadBalancer, OpKind, ReplayRatioConfig, RolloutBatch,
+    SelfPlayConfig, bench_cpu_net, collect_rollouts_parallel, keep_fast_step_hash,
     run_overlapped_iteration,
 };
 pub use replay::{
@@ -206,5 +207,90 @@ mod tests {
         assert_eq!(rows[0], rec1);
         assert_eq!(rows[1], rec2);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_prefetcher_replay_ratio_and_monotonic_bucketing() {
+        // 1. BatchPrefetcher preserves exact step order across single-step and multi-step runs.
+        let pf = BatchPrefetcher::default();
+        let single = pf.run_fold(1, 0usize, |i| i + 10, |idx, b, acc| acc + idx + b);
+        assert_eq!(single, 10);
+
+        let sum = pf.run_fold(
+            16,
+            0usize,
+            |i| vec![i; 4],
+            |idx, batch, acc| {
+                assert_eq!(batch[0], idx);
+                acc + batch.iter().sum::<usize>()
+            },
+        );
+        assert_eq!(sum, (0..16usize).sum::<usize>() * 4);
+
+        // 2. ReplayRatioConfig deterministic hash & eval cadence.
+        let rr = ReplayRatioConfig {
+            fast_sample_rate: 0.25,
+            eval_every: 4,
+        };
+        let kept = (0..2000)
+            .filter(|&step| rr.keep_fast_step(12345, step))
+            .count();
+        assert!(
+            (400..=600).contains(&kept),
+            "expected ~25% of 2000 steps kept, got {kept}"
+        );
+        assert_eq!(
+            rr.keep_fast_step(12345, 77),
+            keep_fast_step_hash(12345, 77, 0.25)
+        );
+        assert!(rr.should_eval(1, 10));
+        assert!(!rr.should_eval(2, 10));
+        assert!(rr.should_eval(4, 10));
+        assert!(rr.should_eval(8, 10));
+        assert!(rr.should_eval(10, 10));
+
+        // 3. Monotonic shape bucketing never shrinks max_n once a larger entity count is seen.
+        let mut ring = ReplayRing::new(1, 32, 8, 4, 2, 21, 0, 8);
+        ring.push(Transition::new(
+            0,
+            false,
+            vec![0.1; 20 * 8],
+            20,
+            vec![0.0; 2],
+            Vec::new(),
+            0,
+            Vec::new(),
+            0.0,
+            false,
+            0.1,
+            21,
+            Vec::new(),
+            Vec::new(),
+        ));
+        let mut rng = SplitMix64::new(9);
+        let b1 = ring.sample_batch_monotonic(4, &mut rng);
+        assert_eq!(b1.max_n, 32);
+
+        // Overwrite with small 4-entity transitions; monotonic high-water mark holds at 32.
+        for _ in 0..40 {
+            ring.push(Transition::new(
+                0,
+                false,
+                vec![0.1; 4 * 8],
+                4,
+                vec![0.0; 2],
+                Vec::new(),
+                0,
+                Vec::new(),
+                0.0,
+                false,
+                0.1,
+                21,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        let b2 = ring.sample_batch_monotonic(4, &mut rng);
+        assert_eq!(b2.max_n, 32);
     }
 }

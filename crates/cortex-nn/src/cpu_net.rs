@@ -430,14 +430,9 @@ impl CpuNet {
         let enc_b = p.enc_norm.b.as_slice();
         for i in 0..n {
             let enc_i = &mut scratch.enc[i * d..(i + 1) * d];
-            simd::layer_norm_gelu_inplace(tier, enc_i, enc_g, enc_b);
             let m = entity_mask[i];
             mask_sum += m;
-            if m != 0.0 {
-                for (po, &ev) in scratch.pool.iter_mut().zip(enc_i.iter()) {
-                    *po += ev * m;
-                }
-            }
+            simd::layer_norm_gelu_pool_inplace(tier, enc_i, enc_g, enc_b, m, &mut scratch.pool);
         }
         let inv_mask = 1.0 / mask_sum.max(1.0);
         for po in &mut scratch.pool {
@@ -549,11 +544,7 @@ impl CpuNet {
                 film.b.as_slice(),
                 &mut scratch.film,
             );
-            for j in 0..d {
-                let gamma = scratch.film[j];
-                let beta = scratch.film[d + j];
-                scratch.h2[j] = (1.0 + gamma) * scratch.h2[j] + beta;
-            }
+            simd::film_apply(tier, &mut scratch.h2, &scratch.film);
         }
 
         // 6. Soft-MoE: router(h2, goal) + weighted SimBaResBlock experts.
