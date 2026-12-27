@@ -1,0 +1,19 @@
+[package]
+name = "cortex-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+burn-ndarray = ["cortex-nn/burn-ndarray"]
+gpu-wgpu = ["cortex-nn/gpu-wgpu"]
+gpu-cuda = ["cortex-nn/gpu-cuda"]
+
+[dependencies]
+cortex-env = { path = "../cortex-env" }
+cortex-nn = { path = "../cortex-nn" }
+cortex-search = { path = "../cortex-search" }
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true

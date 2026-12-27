@@ -1,0 +1,507 @@
+//! Overlapped Rayon CPU self-play + async trainer pipeline, CPU↔GPU load balancer,
+//! and `CpuNet` micro-benchmark harness.
+
+use std::time::Instant;
+
+use cortex_env::{Env, Evaluator, FeatureEncoder, SplitMix64};
+use cortex_nn::{CpuNet, CpuScratch, SimdTier};
+use cortex_search::{BeamConfig, BeamSearch};
+use rayon::prelude::*;
+
+use crate::replay::{
+    ReplayRing, SiblingPair, SiblingPairReplay, Transition, compute_td_lambda_targets,
+    rest_filter_prior_weight,
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct SelfPlayConfig {
+    pub max_steps: usize,
+    pub td_lambda: f32,
+    pub gamma: f32,
+    pub value_scale: f32,
+    pub value_bins: usize,
+    pub rest_min_score: f32,
+    pub is_teacher: bool,
+    pub min_sibling_delta_val: f32,
+    pub min_sibling_delta_pri: f32,
+    pub max_recorded_actions: usize,
+}
+
+impl Default for SelfPlayConfig {
+    fn default() -> Self {
+        Self {
+            max_steps: 64,
+            td_lambda: 0.85,
+            gamma: 0.99,
+            value_scale: 100.0,
+            value_bins: 51,
+            rest_min_score: 38.0,
+            is_teacher: false,
+            min_sibling_delta_val: 0.5,
+            min_sibling_delta_pri: 0.005,
+            max_recorded_actions: 32,
+        }
+    }
+}
+
+/// Output of one parallel self-play rollout batch.
+pub struct RolloutBatch {
+    pub transitions: Vec<Transition>,
+    pub sibling_pairs: Vec<SiblingPair>,
+    pub episodes: usize,
+    pub wins: usize,
+    pub mean_score: f32,
+    pub full_beam_steps: usize,
+    pub fast_steps: usize,
+    pub elapsed_ms: f32,
+}
+
+impl RolloutBatch {
+    pub fn win_rate(&self) -> f32 {
+        if self.episodes == 0 {
+            0.0
+        } else {
+            self.wins as f32 / self.episodes as f32
+        }
+    }
+
+    pub fn eps_per_s(&self) -> f32 {
+        let secs = (self.elapsed_ms / 1000.0).max(1e-5);
+        self.episodes as f32 / secs
+    }
+}
+
+struct PendingStep {
+    entities: Vec<f32>,
+    num_entities: usize,
+    goal: Vec<f32>,
+    actions: Vec<f32>,
+    num_actions: usize,
+    root_probs: Vec<f32>,
+    prior_weight: f32,
+    v_ema_unit: f32,
+}
+
+/// Runs `seeds.len()` episodes in parallel across Rayon workers using KataGo Playout Cap
+/// Randomization, ReST outcome filtering, backward TD(λ), and Depth-0 sibling pair extraction.
+pub fn collect_rollouts_parallel<E, F, V, Mk>(
+    seeds: &[u64],
+    make_env: &Mk,
+    encoder: &F,
+    evaluator: &V,
+    beam_cfg: &BeamConfig,
+    sp_cfg: &SelfPlayConfig,
+) -> RolloutBatch
+where
+    E: Env,
+    F: FeatureEncoder<E>,
+    V: Evaluator<E>,
+    Mk: Fn(u64) -> E + Send + Sync,
+{
+    let t0 = Instant::now();
+    let per_ep: Vec<(Vec<Transition>, Vec<SiblingPair>, bool, f32, usize, usize)> = seeds
+        .par_iter()
+        .map(|&seed| run_single_episode(seed, make_env, encoder, evaluator, beam_cfg, sp_cfg))
+        .collect();
+
+    let mut transitions = Vec::new();
+    let mut sibling_pairs = Vec::new();
+    let mut wins = 0usize;
+    let mut score_sum = 0.0f32;
+    let mut full_beam_steps = 0usize;
+    let mut fast_steps = 0usize;
+
+    for (trs, sibs, won, score, full_s, fast_s) in per_ep {
+        transitions.extend(trs);
+        sibling_pairs.extend(sibs);
+        if won {
+            wins += 1;
+        }
+        score_sum += score;
+        full_beam_steps += full_s;
+        fast_steps += fast_s;
+    }
+
+    let episodes = seeds.len();
+    RolloutBatch {
+        transitions,
+        sibling_pairs,
+        episodes,
+        wins,
+        mean_score: if episodes > 0 {
+            score_sum / episodes as f32
+        } else {
+            0.0
+        },
+        full_beam_steps,
+        fast_steps,
+        elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
+    }
+}
+
+fn run_single_episode<E, F, V, Mk>(
+    seed: u64,
+    make_env: &Mk,
+    encoder: &F,
+    evaluator: &V,
+    beam_cfg: &BeamConfig,
+    sp_cfg: &SelfPlayConfig,
+) -> (Vec<Transition>, Vec<SiblingPair>, bool, f32, usize, usize)
+where
+    E: Env,
+    F: FeatureEncoder<E>,
+    V: Evaluator<E>,
+    Mk: Fn(u64) -> E + Send + Sync,
+{
+    let mut state = make_env(seed);
+    let goal = state.default_goal();
+    let mut rng = SplitMix64::new(seed ^ 0xA5A5_5A5A_1234_5678);
+
+    let mut pending: Vec<PendingStep> = Vec::with_capacity(sp_cfg.max_steps);
+    let mut v_ema_seq: Vec<f32> = Vec::with_capacity(sp_cfg.max_steps);
+    let mut sibling_pairs: Vec<SiblingPair> = Vec::new();
+    let mut full_beam_steps = 0usize;
+    let mut fast_steps = 0usize;
+
+    let mut ent_buf = Vec::new();
+    let mut goal_buf = Vec::new();
+    let mut act_buf = Vec::new();
+    let mut good_ent_buf = Vec::new();
+    let mut bad_ent_buf = Vec::new();
+    let mut tmp_goal_buf = Vec::new();
+
+    for step_idx in 0..sp_cfg.max_steps {
+        if state.is_terminal() {
+            break;
+        }
+        let force_full = step_idx == 0;
+        let res =
+            BeamSearch::step_with_playout_cap(&state, &goal, evaluator, beam_cfg, force_full, &mut rng);
+        let Some(action) = res.best_action else {
+            break;
+        };
+
+        let num_entities = encoder.encode_state(&state, &goal, &mut ent_buf, &mut goal_buf);
+        let v_ema_unit = (res.best_eval.value / sp_cfg.value_scale.max(1e-3)).clamp(-1.0, 1.0);
+
+        let (actions, num_actions, root_probs, prior_weight) = if res.used_full_beam {
+            full_beam_steps += 1;
+            let k = res.root_policy.len().min(sp_cfg.max_recorded_actions);
+            let act_list: Vec<E::Action> = res.root_policy[..k]
+                .iter()
+                .map(|r| r.action.clone())
+                .collect();
+            let probs: Vec<f32> = res.root_policy[..k].iter().map(|r| r.prob).collect();
+            encoder.encode_actions(&state, &act_list, &mut act_buf);
+
+            // Extract best vs worst Depth-0 sibling pair for pairwise ranking loss L_rank.
+            if res.siblings.len() >= 2 {
+                let mut best_i = 0usize;
+                let mut worst_i = 0usize;
+                for i in 1..res.siblings.len() {
+                    if res.siblings[i].eval.cmp_priority(&res.siblings[best_i].eval).is_gt() {
+                        best_i = i;
+                    }
+                    if res.siblings[i].eval.cmp_priority(&res.siblings[worst_i].eval).is_lt() {
+                        worst_i = i;
+                    }
+                }
+                if best_i != worst_i {
+                    let dv = res.siblings[best_i].eval.value - res.siblings[worst_i].eval.value;
+                    let dp =
+                        res.siblings[best_i].eval.priority - res.siblings[worst_i].eval.priority;
+                    if dv.abs() >= sp_cfg.min_sibling_delta_val
+                        || dp.abs() >= sp_cfg.min_sibling_delta_pri
+                    {
+                        let gn = encoder.encode_state(
+                            &res.siblings[best_i].state,
+                            &goal,
+                            &mut good_ent_buf,
+                            &mut tmp_goal_buf,
+                        );
+                        let bn = encoder.encode_state(
+                            &res.siblings[worst_i].state,
+                            &goal,
+                            &mut bad_ent_buf,
+                            &mut tmp_goal_buf,
+                        );
+                        sibling_pairs.push(SiblingPair {
+                            good_entities: good_ent_buf.clone(),
+                            good_num_entities: gn,
+                            bad_entities: bad_ent_buf.clone(),
+                            bad_num_entities: bn,
+                            goal: goal_buf.clone(),
+                            delta_value: dv,
+                            delta_priority: dp,
+                        });
+                    }
+                }
+            }
+            (act_buf.clone(), k, probs, 1.0)
+        } else {
+            fast_steps += 1;
+            (Vec::new(), 0, Vec::new(), 0.0)
+        };
+
+        pending.push(PendingStep {
+            entities: ent_buf.clone(),
+            num_entities,
+            goal: goal_buf.clone(),
+            actions,
+            num_actions,
+            root_probs,
+            prior_weight,
+            v_ema_unit,
+        });
+        v_ema_seq.push(v_ema_unit);
+
+        if state.apply(&action).is_err() {
+            break;
+        }
+    }
+
+    let tm = state.terminal_metrics();
+    let bootstrap = if state.is_terminal() {
+        tm.value.clamp(-1.0, 1.0)
+    } else {
+        (evaluator.eval_state(&state, &goal).value / sp_cfg.value_scale.max(1e-3)).clamp(-1.0, 1.0)
+    };
+    let td_targets = compute_td_lambda_targets(&v_ema_seq, bootstrap, sp_cfg.td_lambda, sp_cfg.gamma);
+
+    let mut transitions = Vec::with_capacity(pending.len());
+    for (step, td_val) in pending.into_iter().zip(td_targets) {
+        let eff_pw = rest_filter_prior_weight(
+            step.prior_weight,
+            sp_cfg.is_teacher,
+            tm.is_win,
+            tm.score,
+            sp_cfg.rest_min_score,
+        );
+        let _ = step.v_ema_unit;
+        transitions.push(Transition::new(
+            tm.bucket,
+            tm.is_catastrophe,
+            step.entities,
+            step.num_entities,
+            step.goal,
+            step.actions,
+            step.num_actions,
+            step.root_probs,
+            eff_pw,
+            false,
+            td_val,
+            sp_cfg.value_bins,
+            tm.aux_targets.clone(),
+            tm.aux_masks.clone(),
+        ));
+    }
+
+    (
+        transitions,
+        sibling_pairs,
+        tm.is_win,
+        tm.score,
+        full_beam_steps,
+        fast_steps,
+    )
+}
+
+/// Runs one iteration of overlapped Rayon CPU self-play + async/GPU trainer via `std::thread::scope`.
+///
+/// When `overlap == true` (typically iter >= 2 once replay is primed), `collect_rollouts_parallel`
+/// runs concurrently with `train_fn` so CPU self-play hides GPU training time (or vice versa),
+/// then ingests the new transitions and sibling pairs into replay after both finish.
+#[allow(clippy::too_many_arguments)]
+pub fn run_overlapped_iteration<E, F, V, Mk, Tr, Out>(
+    overlap: bool,
+    seeds: &[u64],
+    make_env: &Mk,
+    encoder: &F,
+    evaluator: &V,
+    beam_cfg: &BeamConfig,
+    sp_cfg: &SelfPlayConfig,
+    replay: &mut ReplayRing,
+    pair_replay: &mut SiblingPairReplay,
+    train_fn: Tr,
+) -> (RolloutBatch, Out, f32, usize, usize)
+where
+    E: Env,
+    F: FeatureEncoder<E>,
+    V: Evaluator<E>,
+    Mk: Fn(u64) -> E + Send + Sync,
+    Tr: FnOnce(&ReplayRing, &SiblingPairReplay) -> Out + Send,
+{
+    let (batch, train_out, train_ms) = if overlap && !replay.is_empty() {
+        std::thread::scope(|s| {
+            let cpu_handle = s.spawn(|| {
+                collect_rollouts_parallel(seeds, make_env, encoder, evaluator, beam_cfg, sp_cfg)
+            });
+            let t_tr = Instant::now();
+            let out = train_fn(replay, pair_replay);
+            let tr_ms = t_tr.elapsed().as_secs_f32() * 1000.0;
+            let batch = cpu_handle.join().expect("CPU self-play thread panicked");
+            (batch, out, tr_ms)
+        })
+    } else {
+        let batch =
+            collect_rollouts_parallel(seeds, make_env, encoder, evaluator, beam_cfg, sp_cfg);
+        let (tr_added, sp_added) = ingest_batch(&batch, replay, pair_replay);
+        let t_tr = Instant::now();
+        let out = train_fn(replay, pair_replay);
+        let tr_ms = t_tr.elapsed().as_secs_f32() * 1000.0;
+        return (batch, out, tr_ms, tr_added, sp_added);
+    };
+
+    let (tr_added, sp_added) = ingest_batch(&batch, replay, pair_replay);
+    (batch, train_out, train_ms, tr_added, sp_added)
+}
+
+fn ingest_batch(
+    batch: &RolloutBatch,
+    replay: &mut ReplayRing,
+    pair_replay: &mut SiblingPairReplay,
+) -> (usize, usize) {
+    let mut tr_added = 0usize;
+    for t in &batch.transitions {
+        replay.push(t.clone());
+        tr_added += 1;
+    }
+    let mut sp_added = 0usize;
+    for p in &batch.sibling_pairs {
+        if pair_replay.push(p.clone()) {
+            sp_added += 1;
+        }
+    }
+    (tr_added, sp_added)
+}
+
+/// CPU↔GPU load-balancing scheduler keeping overlapped rollout wall-time matched to trainer wall-time.
+#[derive(Debug, Clone)]
+pub struct LoadBalancer {
+    pub episodes_per_iter: usize,
+    pub train_steps: usize,
+    pub min_episodes: usize,
+    pub max_episodes: usize,
+    pub min_train_steps: usize,
+    pub max_train_steps: usize,
+    cpu_ema_ms: f32,
+    gpu_ema_ms: f32,
+}
+
+impl LoadBalancer {
+    pub fn new(
+        episodes_per_iter: usize,
+        train_steps: usize,
+        min_episodes: usize,
+        max_episodes: usize,
+        min_train_steps: usize,
+        max_train_steps: usize,
+    ) -> Self {
+        Self {
+            episodes_per_iter,
+            train_steps,
+            min_episodes: min_episodes.max(1),
+            max_episodes: max_episodes.max(episodes_per_iter),
+            min_train_steps: min_train_steps.max(1),
+            max_train_steps: max_train_steps.max(train_steps),
+            cpu_ema_ms: 0.0,
+            gpu_ema_ms: 0.0,
+        }
+    }
+
+    /// Updates rolling timings and gently steers `episodes_per_iter` / `train_steps` toward a 1:1
+    /// CPU↔GPU wall-time ratio (returns the current `cpu_ema / gpu_ema` utilization ratio).
+    pub fn observe_and_rebalance(&mut self, cpu_ms: f32, gpu_ms: f32) -> f32 {
+        let cpu = cpu_ms.max(0.05);
+        let gpu = gpu_ms.max(0.05);
+        if self.cpu_ema_ms <= 0.0 {
+            self.cpu_ema_ms = cpu;
+            self.gpu_ema_ms = gpu;
+        } else {
+            self.cpu_ema_ms = 0.7 * self.cpu_ema_ms + 0.3 * cpu;
+            self.gpu_ema_ms = 0.7 * self.gpu_ema_ms + 0.3 * gpu;
+        }
+        let ratio = self.cpu_ema_ms / self.gpu_ema_ms;
+        // Deadband [0.80, 1.25] avoids oscillation; adjust conservatively by +/-15%.
+        if ratio < 0.80 {
+            // CPU finished early: collect more fresh episodes while GPU is busy.
+            let next_ep = ((self.episodes_per_iter as f32) * 1.15).ceil() as usize;
+            self.episodes_per_iter = next_ep.clamp(self.min_episodes, self.max_episodes);
+        } else if ratio > 1.25 {
+            // GPU finished early: run slightly more gradient steps (or trim episodes if capped).
+            let next_st = ((self.train_steps as f32) * 1.15).ceil() as usize;
+            if next_st <= self.max_train_steps {
+                self.train_steps = next_st.max(self.min_train_steps);
+            } else {
+                let next_ep = ((self.episodes_per_iter as f32) * 0.88).floor() as usize;
+                self.episodes_per_iter = next_ep.clamp(self.min_episodes, self.max_episodes);
+            }
+        }
+        ratio
+    }
+}
+
+/// Measured SIMD `CpuNet` inference micro-benchmark result.
+#[derive(Debug, Clone, Copy)]
+pub struct CpuNetBench {
+    pub tier: SimdTier,
+    pub param_count: usize,
+    pub eval_state_us: f64,
+    pub prior_batch_us: f64,
+    pub n_entities: usize,
+    pub n_actions: usize,
+}
+
+/// Micro-benchmarks `CpuNet::eval_state_raw` and `CpuNet::forward_priors_scratch` in microseconds.
+pub fn bench_cpu_net(
+    net: &CpuNet,
+    n_entities: usize,
+    n_actions: usize,
+    iters: usize,
+) -> CpuNetBench {
+    let cfg = net.config();
+    let mut rng = SplitMix64::new(0xC0DE_CAFE);
+    let entities: Vec<f32> = (0..n_entities * cfg.entity_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let mask = vec![1.0f32; n_entities];
+    let goal: Vec<f32> = (0..cfg.goal_dim).map(|_| rng.next_f32()).collect();
+    let actions: Vec<f32> = (0..n_actions * cfg.action_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+
+    let mut scratch = CpuScratch::for_config(cfg, n_entities);
+    let mut priors = Vec::with_capacity(n_actions);
+
+    // Warmup caches & branch predictors.
+    for _ in 0..32 {
+        let _ = net.eval_state_raw(&entities, &mask, &goal, &mut scratch);
+        net.forward_priors_scratch(n_actions, &actions, &goal, &mut scratch, &mut priors);
+    }
+
+    let n = iters.max(1);
+    let t_eval = Instant::now();
+    let mut sink = 0.0f32;
+    for _ in 0..n {
+        let out = net.eval_state_raw(&entities, &mask, &goal, &mut scratch);
+        sink += out.value_unit;
+    }
+    let eval_state_us = t_eval.elapsed().as_secs_f64() * 1e6 / n as f64;
+
+    let t_pri = Instant::now();
+    for _ in 0..n {
+        net.forward_priors_scratch(n_actions, &actions, &goal, &mut scratch, &mut priors);
+        sink += priors[0];
+    }
+    let prior_batch_us = t_pri.elapsed().as_secs_f64() * 1e6 / n as f64;
+    std::hint::black_box(sink);
+
+    CpuNetBench {
+        tier: net.tier(),
+        param_count: net.param_count(),
+        eval_state_us,
+        prior_batch_us,
+        n_entities,
+        n_actions,
+    }
+}

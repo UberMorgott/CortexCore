@@ -1,0 +1,17 @@
+[package]
+name = "cortex-nn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+burn-backend = ["dep:burn"]
+burn-ndarray = ["burn-backend", "burn/ndarray"]
+gpu-wgpu = ["burn-backend", "burn/wgpu"]
+gpu-cuda = ["burn-backend", "burn/cuda"]
+
+[dependencies]
+cortex-env = { path = "../cortex-env" }
+serde.workspace = true
+burn = { workspace = true, optional = true }
