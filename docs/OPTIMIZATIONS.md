@@ -161,4 +161,21 @@ Architecture, compression, zero-alloc, and DP-proof milestones (verified commits
 | **Wave-9** | `913848f` | Zero-alloc `ChanceEnv`, `ReversibleEnv`, `BatchTerminalScorer`, flat SoA `MctsArena` + aggregate tail bucket fix (`mcts.rs`), stochastic `GumbelSearch::search_chance`; PoE 4-stage crafting MDP exact DP match (`\|err\| < 1e-5`), `0` steady-state heap allocs across 50 stochastic searches (`search_zero_alloc.rs`). |
 | **Wave-10A/B** | `9a01512`, `PhoenixPoint` `ff55ad3` | Hardware-aligned student presets (`160x2` `W4=457 KB`, `128x2` `W4=320 KB`, `96x2` `W4=194 KB`), domain-agnostic `V4Config::for_domain` (PoE craft `291 KB`, `.kkrieger` AST `174 KB`), `distill.rs` (`masked_t2_kl_loss` + CI-gated `ParetoFrontier`), `pp-ffi` native compressed `.cbin` v5 loader (`944 KB` `W4Group32` loaded & decided cleanly), `--qat` & `--export-compressed`. |
 
-- **Pending benchmarks**: Wave-6/8 release SIMD `µs/state` and 524k `v4-192x3` final unseen-seed benchmarks are *pending completion of live 524k run (`task-2322`)*.
+### 6.1 Measured Release SIMD & Compressed `.cbin` v5 Benchmarks (Waves 6/8)
+
+Measured with `cargo test --release -p cortex-nn v4_wave6_simd_bench -- --ignored --nocapture` on AMD Zen-5 (`192×3`, `1,572,287` params, `A=16`):
+
+| Entities `N` | Scalar (`µs`) | AVX2 `4×16` (`µs`, vs Scalar) | AVX-512 packed FP32 (`µs`, vs Scalar) | AVX-512 VNNI `W8/u7` (`µs`, vs Scalar / vs AVX-512 FP32) |
+|---:|---:|---:|---:|---:|
+| **`16`** | `2179.4` | `391.9` (`5.56×`) | `229.0` (`9.52×`) | **`108.1`** (`20.16×` / `2.12×`) |
+| **`32`** | `3659.1` | `806.2` (`4.54×`) | `497.6` (`7.35×`) | **`275.3`** (`13.29×` / `1.81×`) |
+| **`48`** | `5535.0` | `1286.4` (`4.30×`) | `891.3` (`6.21×`) | **`537.3`** (`10.30×` / `1.66×`) |
+| **`64`** | `8107.4` | `2039.3` (`3.98×`) | `1309.7` (`6.19×`) | **`968.8`** (`8.37×` / `1.35×`) |
+
+Trained `192×3` compressed `.cbin` v5 export (generic release compression & calibration):
+
+| Format | Artifact Size (vs FP32) | Resident | Calibration / Throughput Notes |
+|---|---:|---:|---|
+| **FP32 baseline** | `6,455,112 B` (`1.00×`) | — | Reference checkpoint |
+| **`W8/u7` (`.cbin` v5)** | **`1,661,004 B`** (`3.89×`) | `1,867,272 B` | 256-state calibration: `val_MAE=0.00933`, `pol_cos=0.997254`, `q_spearman=0.96775`; `1T=192.5 µs/state (2.06×)`, `16T=23.6 µs/state (2.19×)`, 20-seed paired search `1.68×` wall-clock speedup |
+| **`W4Group32` (`.cbin` v5)** | **`944,844 B`** (`6.83×`) | — | PTQ `pol_cos=0.987` (QAT recommended before shipping `W4`) |
