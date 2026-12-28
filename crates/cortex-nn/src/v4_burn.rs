@@ -291,9 +291,18 @@ impl<B: Backend> V4Model<B> {
             c.reshape([bnn, 1]).equal(r_pb).float()
         };
 
-        // [B*N*N, pb] @ [pb, L*H] -> [B*N*N, L*H] -> [B, N, N, L, H] -> [L, B, H, N, N]
-        indicator
-            .matmul(pt.swap_dims(0, 1))
+        // [B*N*N, pb] @ [pb, pad_lh] -> [B*N*N, lh] -> [B, N, N, L, H] -> [L, B, H, N, N]
+        // Right-pad L*H to a multiple of 16 (e.g. 18 -> 32) so Blackwell MMA/TMA tiles stay 16-aligned.
+        let pt_t = pt.swap_dims(0, 1);
+        let pad_lh = lh.div_ceil(16) * 16;
+        let out_flat = if pad_lh > lh {
+            let zeros = Tensor::<B, 2>::zeros([pb, pad_lh - lh], &device);
+            let pt_padded = Tensor::cat(vec![pt_t, zeros], 1);
+            indicator.matmul(pt_padded).slice([0..bnn, 0..lh])
+        } else {
+            indicator.matmul(pt_t)
+        };
+        out_flat
             .reshape([b, n, n, l, h])
             .permute([3, 0, 4, 1, 2])
     }
@@ -474,6 +483,7 @@ impl<B: Backend> V4Model<B> {
                 .pair_table
                 .val()
                 .into_data()
+                .convert::<f32>()
                 .to_vec::<f32>()
                 .expect("f32"),
         );
@@ -589,7 +599,14 @@ impl<B: Backend> V4Model<B> {
 // --- helpers ---
 
 fn push_linear_weight<B: Backend>(lin: &Linear<B>, out: &mut Vec<f32>) {
-    out.extend_from_slice(&lin.weight.val().into_data().to_vec::<f32>().expect("f32"));
+    out.extend_from_slice(
+        &lin.weight
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("f32"),
+    );
 }
 
 fn push_linear<B: Backend>(lin: &Linear<B>, out: &mut Vec<f32>) {
@@ -600,13 +617,21 @@ fn push_linear<B: Backend>(lin: &Linear<B>, out: &mut Vec<f32>) {
             .expect("bias")
             .val()
             .into_data()
+            .convert::<f32>()
             .to_vec::<f32>()
             .expect("f32"),
     );
 }
 
 fn push_rmsnorm<B: Backend>(rn: &V4RmsNorm<B>, out: &mut Vec<f32>) {
-    out.extend_from_slice(&rn.gamma.val().into_data().to_vec::<f32>().expect("f32"));
+    out.extend_from_slice(
+        &rn.gamma
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("f32"),
+    );
 }
 
 fn load_param<B: Backend, const D: usize>(
