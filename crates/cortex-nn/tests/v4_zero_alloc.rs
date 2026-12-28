@@ -2,8 +2,7 @@
 //! on repeated `CpuV4Net` trunk + value + policy/Q evaluations with reused `CpuV4Scratch`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use cortex_env::SplitMix64;
 use cortex_nn::{
@@ -13,18 +12,26 @@ use cortex_nn::{
 
 struct CountingAlloc;
 
-static TRACKING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+// These hot paths are synchronous. Exclude allocations on the unrelated
+// libtest harness and other concurrent test threads.
+thread_local! {
+    static ALLOC_COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn record_alloc() {
+    let _ = ALLOC_COUNT.try_with(|count| {
+        if let Some(n) = count.get() {
+            count.set(Some(n + 1));
+        }
+    });
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc();
         unsafe { System.alloc(layout) }
     }
 
@@ -33,16 +40,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
 #[test]
 fn cpu_v4_zero_heap_allocations_on_repeated_forward() {
-    let _guard = TEST_LOCK.lock().unwrap();
     let cfg = V4Config::tactical_192x3();
     let net = CpuV4Net::deterministic_init(cfg, 4242).expect("init v4");
 
@@ -88,8 +92,7 @@ fn cpu_v4_zero_heap_allocations_on_repeated_forward() {
     net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut scratch, &mut out_pol, &mut out_q);
 
     // Track allocations across repeated uncached + cached trunk, value, and policy/Q passes.
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
 
     let mut sink = 0.0f32;
     for iter in 0..8u64 {
@@ -120,8 +123,7 @@ fn cpu_v4_zero_heap_allocations_on_repeated_forward() {
         sink += v2.value_unit + out_pol[a - 1] + out_q[a - 1];
     }
 
-    TRACKING.store(false, Ordering::SeqCst);
-    let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
 
     assert!(sink.is_finite());
     assert_eq!(
@@ -132,7 +134,6 @@ fn cpu_v4_zero_heap_allocations_on_repeated_forward() {
 
 #[test]
 fn cpu_v4_vnni_zero_heap_allocations_on_repeated_forward() {
-    let _guard = TEST_LOCK.lock().unwrap();
     let cfg = V4Config::tactical_192x3();
     let base = CpuV4Net::deterministic_init(cfg, 4242).expect("init v4");
     let net = CpuV4VnniNet::from_cpu_v4(base);
@@ -185,8 +186,7 @@ fn cpu_v4_vnni_zero_heap_allocations_on_repeated_forward() {
         &mut out_q,
     );
 
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
 
     let mut sink = 0.0f32;
     for iter in 0..8u64 {
@@ -216,8 +216,7 @@ fn cpu_v4_vnni_zero_heap_allocations_on_repeated_forward() {
         sink += v2.value_unit + out_pol[a - 1] + out_q[a - 1];
     }
 
-    TRACKING.store(false, Ordering::SeqCst);
-    let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
 
     assert!(sink.is_finite());
     assert_eq!(
@@ -228,7 +227,6 @@ fn cpu_v4_vnni_zero_heap_allocations_on_repeated_forward() {
 
 #[test]
 fn cpu_v4_and_vnni_smolgen_zero_heap_allocations_on_repeated_forward() {
-    let _guard = TEST_LOCK.lock().unwrap();
     let cfg = V4Config::tactical_192x3().with_smolgen(true);
     let base = CpuV4Net::deterministic_init(cfg, 4243).expect("init v4 smolgen");
     let mut w = base.weights().to_vec();
@@ -296,8 +294,7 @@ fn cpu_v4_and_vnni_smolgen_zero_heap_allocations_on_repeated_forward() {
     let _ = net_vnni.forward_value(&mut sc_vn);
     net_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
 
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
 
     let mut sink = 0.0f32;
     for iter in 0..8u64 {
@@ -322,8 +319,7 @@ fn cpu_v4_and_vnni_smolgen_zero_heap_allocations_on_repeated_forward() {
         sink += v4.value_unit + out_pol[a - 1] + out_q[a - 1];
     }
 
-    TRACKING.store(false, Ordering::SeqCst);
-    let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
 
     assert!(sink.is_finite());
     assert_eq!(
@@ -334,7 +330,6 @@ fn cpu_v4_and_vnni_smolgen_zero_heap_allocations_on_repeated_forward() {
 
 #[test]
 fn cpu_v4_vnni_loaded_from_w4g32_zero_heap_allocations() {
-    let _guard = TEST_LOCK.lock().unwrap();
     let cfg = V4Config::tactical_192x3().with_smolgen(true);
     let fp32 = CpuV4Net::deterministic_init(cfg, 4244).expect("init v4 smolgen");
     let path = std::env::temp_dir().join("cortex_zero_alloc_w4g32.cbin");
@@ -366,8 +361,7 @@ fn cpu_v4_vnni_loaded_from_w4g32_zero_heap_allocations() {
     let _ = net.forward_value(&mut scratch);
     net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut scratch, &mut out_pol, &mut out_q);
 
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
 
     let mut sink = 0.0f32;
     for iter in 0..8u64 {
@@ -382,8 +376,7 @@ fn cpu_v4_vnni_loaded_from_w4g32_zero_heap_allocations() {
         sink += v2.value_unit + out_pol[a - 1] + out_q[a - 1];
     }
 
-    TRACKING.store(false, Ordering::SeqCst);
-    let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
 
     assert!(sink.is_finite());
     assert_eq!(
@@ -394,7 +387,6 @@ fn cpu_v4_vnni_loaded_from_w4g32_zero_heap_allocations() {
 
 #[test]
 fn cpu_v4_students_zero_heap_allocations() {
-    let _guard = TEST_LOCK.lock().unwrap();
     let presets = [
         ("160x2", V4Config::student_160x2()),
         ("128x2", V4Config::student_128x2()),
@@ -439,8 +431,7 @@ fn cpu_v4_students_zero_heap_allocations() {
         let _ = vnni.forward_value(&mut sc_vn);
         vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
 
-        ALLOC_COUNT.store(0, Ordering::SeqCst);
-        TRACKING.store(true, Ordering::SeqCst);
+        ALLOC_COUNT.with(|count| count.set(Some(0)));
 
         let mut sink = 0.0f32;
         for iter in 0..4u64 {
@@ -455,8 +446,7 @@ fn cpu_v4_students_zero_heap_allocations() {
             sink += v2.value_unit + out_pol[a - 1] + out_q[a - 1];
         }
 
-        TRACKING.store(false, Ordering::SeqCst);
-        let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+        let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
 
         assert!(sink.is_finite());
         assert_eq!(

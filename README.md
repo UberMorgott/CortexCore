@@ -22,8 +22,8 @@ cargo test --workspace
 cargo test -p cortex-nn --features burn-ndarray
 
 # 3. Real CUDA 13.4 RTX verification (forward/backward + CpuNet parity + GpuEma + B=512 check)
-$env:CUDA_PATH = "E:\Tools\cuda-13.4"
-$env:PATH = "E:\Tools\cuda-13.4\bin\x64;E:\Tools\cuda-13.4\bin;$env:PATH"
+$env:CUDA_PATH = "<your CUDA toolkit directory>"
+$env:PATH = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:PATH"
 cargo test -p cortex-nn --features gpu-cuda
 
 # 4. End-to-end Grid Duel benchmark with native AVX-512/AVX2 SIMD
@@ -56,3 +56,23 @@ Implement 3 traits in your domain crate (`your-env`):
 
 - Performance & RL lessons: [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md)
 - Append-only experiment ledger: [benchmarks/experiments.jsonl](benchmarks/experiments.jsonl)
+
+## Using CortexCore from another repository
+
+Use the required workspace crates as Cargo git dependencies. For example:
+
+```toml
+[dependencies]
+cortex-env = { git = "https://github.com/UberMorgott/CortexCore", branch = "main" }
+cortex-nn = { git = "https://github.com/UberMorgott/CortexCore", branch = "main" }
+```
+
+For reproducible builds, replace `branch` with `rev` set to a reviewed commit SHA. Enable optional GPU features only in training binaries. Keep domain-specific
+simulators, recipe grammars, geometry/renderers, datasets, and model weights
+in the consuming project. See [the roadmap](docs/ROADMAP.md) for current
+architecture, and [optimization notes](docs/OPTIMIZATIONS.md) for measured
+results and pending benchmarks. To additionally smoke-test a local legacy
+Phoenix Point checkpoint, set CORTEX_LEGACY_PPNN_V3 to its file path before
+running tests; no private models are required for the default test suite.
+
+Licensed under [MIT](LICENSE).

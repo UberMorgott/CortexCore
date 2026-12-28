@@ -174,11 +174,11 @@ mod tests {
         let _ = std::fs::remove_file(&cbin_path);
 
         // 2. Smoke-verify real Phoenix Point PPNN-v3 checkpoint if present on this machine.
-        let real_path = std::path::Path::new(r"E:\DEV\PhoenixPoint\AI\cortex-rs\models\ppnn-v3-final.bin");
-        if real_path.exists() {
-            let real_meta = std::fs::metadata(real_path).expect("real metadata");
+        let real_path = std::env::var_os("CORTEX_LEGACY_PPNN_V3").map(std::path::PathBuf::from);
+        if let Some(real_path) = real_path {
+            let real_meta = std::fs::metadata(&real_path).expect("real metadata");
             assert_eq!(real_meta.len() as usize, PPNN_V3_FILE_BYTES);
-            let real_net = import_legacy_ppnn_v3(real_path).expect("import real ppnn-v3-final.bin");
+            let real_net = import_legacy_ppnn_v3(&real_path).expect("import real ppnn-v3-final.bin");
             assert_eq!(real_net.param_count(), PPNN_V3_PARAMS);
             let v = real_net.eval_state_raw(&ent, &mask, &goal, &mut scratch);
             let mut pri = Vec::new();

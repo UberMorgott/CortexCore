@@ -3,26 +3,33 @@
 //! crafting `ChanceEnv` (both `OutcomeMode::Exact` and `OutcomeMode::Sampled` with tail bucket).
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use cortex_env::{ChanceEnv, Env, EvalScore, Evaluator, OutcomeMode, SplitMix64, TerminalMetrics};
 use cortex_search::{MctsArena, StochasticMcts, StochasticMctsConfig, StochasticSearchResult};
 
 struct CountingAlloc;
 
-static TRACKING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+// These hot paths are synchronous. Exclude allocations on the unrelated
+// libtest harness and other concurrent test threads.
+thread_local! {
+    static ALLOC_COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn record_alloc() {
+    let _ = ALLOC_COUNT.try_with(|count| {
+        if let Some(n) = count.get() {
+            count.set(Some(n + 1));
+        }
+    });
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc();
         unsafe { System.alloc(layout) }
     }
 
@@ -31,9 +38,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc();
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -322,7 +327,6 @@ impl Evaluator<ZeroAllocPoeCraftEnv> for CraftEval {
 
 #[test]
 fn mcts_arena_zero_heap_allocations_across_50_exact_searches() {
-    let _guard = TEST_LOCK.lock().unwrap();
 
     let root = ZeroAllocPoeCraftEnv {
         stage: Stage::Base,
@@ -346,8 +350,7 @@ fn mcts_arena_zero_heap_allocations_across_50_exact_searches() {
     assert!(res.decision_nodes > 1);
 
     // Measure allocations across 50 consecutive stochastic MCTS searches.
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
 
     let mut value_acc = 0.0f64;
     for _ in 0..50 {
@@ -355,8 +358,7 @@ fn mcts_arena_zero_heap_allocations_across_50_exact_searches() {
         value_acc += res.best_value as f64;
     }
 
-    TRACKING.store(false, Ordering::SeqCst);
-    let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
 
     assert!(value_acc.is_finite());
     assert_eq!(
@@ -367,7 +369,6 @@ fn mcts_arena_zero_heap_allocations_across_50_exact_searches() {
 
 #[test]
 fn mcts_arena_zero_heap_allocations_across_50_sampled_tail_searches() {
-    let _guard = TEST_LOCK.lock().unwrap();
 
     let root = ZeroAllocPoeCraftEnv {
         stage: Stage::Magic,
@@ -390,8 +391,7 @@ fn mcts_arena_zero_heap_allocations_across_50_sampled_tail_searches() {
     StochasticMcts::search_into(&root, &(), &CraftEval, &base_cfg, &mut arena, &mut res);
     assert!(res.best_action.is_some());
 
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
 
     let mut total_tail_hits = 0u32;
     for i in 0..50u64 {
@@ -401,8 +401,7 @@ fn mcts_arena_zero_heap_allocations_across_50_sampled_tail_searches() {
         total_tail_hits = total_tail_hits.saturating_add(res.tail_hits);
     }
 
-    TRACKING.store(false, Ordering::SeqCst);
-    let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+    let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
 
     assert!(
         total_tail_hits > 0,
