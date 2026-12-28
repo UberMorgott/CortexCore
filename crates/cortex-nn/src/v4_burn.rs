@@ -14,9 +14,72 @@ use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 
 use crate::v4_config::{
-    PAIR_BUCKETS_TACTICAL, PairBiasSpec, RMS_NORM_EPS, V4Config, load_cbin_v4, save_cbin_v4,
+    CbinFormat, PAIR_BUCKETS_TACTICAL, PairBiasSpec, RMS_NORM_EPS, V4Config, load_cbin_v4,
+    save_cbin_v4,
 };
 use crate::v4_cpu::CpuV4Net;
+use crate::v4_vnni::{CpuV4VnniNet, save_cbin_v5_compressed};
+
+/// Per-token dynamic `u7` (`0..=127`) fake quantization with Straight-Through Estimator (STE):
+/// forward returns exact `u7`-dequantized activations, backward passes gradients straight through.
+fn fake_quant_act_u7<B: Backend, const D: usize>(x: Tensor<B, D>) -> Tensor<B, D> {
+    let last = D - 1;
+    let x_det = x.clone().detach();
+    let x_min = x_det.clone().min_dim(last);
+    let x_max = x_det.clone().max_dim(last);
+    let range = x_max - x_min.clone();
+    let active = range.clone().greater_elem(1e-12f32).float();
+    let safe_range = range.clone().clamp_min(1e-12f32);
+    let scale = (range / 127.0f32) * active.clone();
+    let inv_scale = (safe_range.ones_like() * 127.0f32 / safe_range) * active;
+    let q = ((x_det - x_min.clone()) * inv_scale)
+        .round()
+        .clamp(0.0f32, 127.0f32);
+    let x_fq = q * scale + x_min;
+    x.clone() + (x_fq - x.detach()).detach()
+}
+
+/// Symmetric per-output-channel `i8` (`-127..=127`) weight fake quantization with STE.
+/// Burn `Linear::weight` has shape `[d_in, d_out]`, so max-abs reduces along dim `0`.
+fn fake_quant_weight_i8<B: Backend>(w: Tensor<B, 2>) -> Tensor<B, 2> {
+    let w_det = w.clone().detach();
+    let max_abs = w_det.clone().abs().max_dim(0);
+    let active = max_abs.clone().greater_elem(1e-12f32).float();
+    let safe_max = max_abs.clone().clamp_min(1e-12f32);
+    let scale = (max_abs / 127.0f32) * active.clone();
+    let inv_scale = (safe_max.ones_like() * 127.0f32 / safe_max) * active;
+    let q = (w_det * inv_scale).round().clamp(-127.0f32, 127.0f32);
+    let w_fq = q * scale;
+    w.clone() + (w_fq - w.detach()).detach()
+}
+
+#[inline]
+fn linear_forward_3d<B: Backend>(lin: &Linear<B>, x: Tensor<B, 3>, qat: bool) -> Tensor<B, 3> {
+    if !qat {
+        return lin.forward(x);
+    }
+    let x_q = fake_quant_act_u7(x);
+    let w_q = fake_quant_weight_i8(lin.weight.val());
+    let out = x_q.matmul(w_q.unsqueeze());
+    match &lin.bias {
+        Some(b) => out + b.val().unsqueeze::<2>().unsqueeze::<3>(),
+        None => out,
+    }
+}
+
+#[inline]
+fn linear_forward_2d<B: Backend>(lin: &Linear<B>, x: Tensor<B, 2>, qat: bool) -> Tensor<B, 2> {
+    if !qat {
+        return lin.forward(x);
+    }
+    let x_q = fake_quant_act_u7(x);
+    let w_q = fake_quant_weight_i8(lin.weight.val());
+    let out = x_q.matmul(w_q);
+    match &lin.bias {
+        Some(b) => out + b.val().unsqueeze(),
+        None => out,
+    }
+}
 
 /// Explicit FP32 Pre-RMSNorm (`x * rsqrt(mean(x^2) + eps) * gamma`) matching `CpuV4Net`.
 #[derive(Module, Debug)]
@@ -99,11 +162,35 @@ impl<B: Backend> V4TransformerBlock<B> {
         pad_penalty: Tensor<B, 4>,
         film_layer: Option<Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
+        self.forward_with_qat(
+            x,
+            n_heads,
+            d_ff,
+            pair_bias,
+            pair_bias_dyn,
+            pad_penalty,
+            film_layer,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_qat(
+        &self,
+        x: Tensor<B, 3>,
+        n_heads: usize,
+        d_ff: usize,
+        pair_bias: Tensor<B, 4>,
+        pair_bias_dyn: Option<Tensor<B, 4>>,
+        pad_penalty: Tensor<B, 4>,
+        film_layer: Option<Tensor<B, 2>>,
+        qat: bool,
+    ) -> Tensor<B, 3> {
         let [b, n, d] = x.dims();
         let head_dim = d / n_heads;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
 
-        // Optional Variable-N Smolgen modulation from pre-layer global summary token h_0:
+        // Optional Variable-N Smolgen modulation from pre-layer global summary token h_0 (FP32):
         // bias = (1 + 0.5 * tanh(alpha_h)) * LUT1 + (0.5 * tanh(beta_h)) * LUT2
         let eff_pair_bias = match (&self.smolgen_proj, pair_bias_dyn) {
             (Some(sg), Some(pb_dyn)) => {
@@ -131,7 +218,7 @@ impl<B: Backend> V4TransformerBlock<B> {
             h = (fg + 1.0) * h + fb;
         }
 
-        let qkv = self.qkv.forward(h);
+        let qkv = linear_forward_3d(&self.qkv, h, qat);
         let q = qkv
             .clone()
             .slice([0..b, 0..n, 0..d])
@@ -152,7 +239,7 @@ impl<B: Backend> V4TransformerBlock<B> {
         let scores = q.matmul(k_t) * scale + eff_pair_bias + pad_penalty;
         let attn = softmax(scores, 3);
         let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b, n, d]);
-        let x = x + self.o_proj.forward(ctx);
+        let x = x + linear_forward_3d(&self.o_proj, ctx, qat);
 
         // 2. Pre-RMSNorm + optional Goal-FiLM -> SwiGLU FFN
         let mut h2 = self.norm2.forward(x.clone());
@@ -161,10 +248,10 @@ impl<B: Backend> V4TransformerBlock<B> {
             let fb = fl.slice([0..b, 3 * d..4 * d]).reshape([b, 1, d]);
             h2 = (fg + 1.0) * h2 + fb;
         }
-        let gu = self.gate_up.forward(h2);
+        let gu = linear_forward_3d(&self.gate_up, h2, qat);
         let gate = gu.clone().slice([0..b, 0..n, 0..d_ff]);
         let up = gu.slice([0..b, 0..n, d_ff..2 * d_ff]);
-        let ffn = self.down.forward(silu(gate) * up);
+        let ffn = linear_forward_3d(&self.down, silu(gate) * up, qat);
         x + ffn
     }
 }
@@ -203,6 +290,10 @@ pub struct V4Output<B: Backend> {
 pub struct V4Model<B: Backend> {
     #[module(skip)]
     pub config: V4Config,
+    /// When `true`, enables `W8/u7` Quantization-Aware Training (STE) on all linear layers
+    /// quantized by `CpuV4VnniNet`. Defaults to `false`.
+    #[module(skip)]
+    pub qat: bool,
 
     pub enc_linear: Linear<B>,
     pub film_proj: Option<Linear<B>>,
@@ -265,6 +356,7 @@ impl<B: Backend> V4Model<B> {
 
         Self {
             config,
+            qat: false,
             enc_linear: LinearConfig::new(config.entity_dim, d)
                 .with_bias(false)
                 .init(device),
@@ -285,6 +377,25 @@ impl<B: Backend> V4Model<B> {
             pol_fc2: LinearConfig::new(d_pol, 2).init(device),
             survival_head: LinearConfig::new(d, 3).init(device),
         }
+    }
+
+    /// Enables or disables `W8/u7` Quantization-Aware Training (STE) in builder style.
+    #[inline]
+    pub fn with_qat(mut self, qat: bool) -> Self {
+        self.qat = qat;
+        self
+    }
+
+    /// Enables or disables `W8/u7` Quantization-Aware Training (STE) in-place.
+    #[inline]
+    pub fn set_qat(&mut self, qat: bool) {
+        self.qat = qat;
+    }
+
+    /// Returns whether `W8/u7` QAT STE fake-quantization is currently active.
+    #[inline]
+    pub const fn is_qat(&self) -> bool {
+        self.qat
     }
 
     /// Computes `[n_layers, B, n_heads, N, N]` additive 2D pair-bias tensor(s) purely on-device
@@ -389,12 +500,12 @@ impl<B: Backend> V4Model<B> {
         let n_heads = self.config.n_heads;
         let d_ff = self.config.d_ff;
 
-        let mut x = self.enc_linear.forward(entities);
+        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat);
         let pad_penalty = ((entity_mask.neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
         let (all_pair_bias, all_pair_bias_dyn) = self.gather_pair_biases(pair_codes);
 
         let all_film = match (&self.film_proj, goal) {
-            (Some(fp), Some(g)) => Some(fp.forward(g)),
+            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat)),
             _ => None,
         };
 
@@ -412,7 +523,7 @@ impl<B: Backend> V4Model<B> {
                 let start = l_idx * 4 * d;
                 f.clone().slice([0..b, start..(start + 4 * d)])
             });
-            x = layer.forward(
+            x = layer.forward_with_qat(
                 x,
                 n_heads,
                 d_ff,
@@ -420,6 +531,7 @@ impl<B: Backend> V4Model<B> {
                 pb_dyn_l,
                 pad_penalty.clone(),
                 film_l,
+                self.qat,
             );
         }
 
@@ -437,7 +549,7 @@ impl<B: Backend> V4Model<B> {
     pub fn forward_value(&self, tokens: &Tensor<B, 3>) -> V4ValueOutput<B> {
         let [b, _, d] = tokens.dims();
         let h0 = tokens.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
-        let h = silu(self.val_fc1.forward(h0));
+        let h = silu(linear_forward_2d(&self.val_fc1, h0, self.qat));
         let raw = self.val_fc2.forward(h);
 
         let hl_bins = self.config.hl_bins;
@@ -486,21 +598,18 @@ impl<B: Backend> V4Model<B> {
         let actor_oh = actor_idx.reshape([b, a, 1]).equal(n_range.clone()).float();
         let target_oh = target_idx.reshape([b, a, 1]).equal(n_range).float();
 
-        let g_actor = actor_oh.matmul(self.actor_proj.forward(tokens.clone()));
-        let g_target = target_oh.matmul(self.target_proj.forward(tokens.clone()));
+        let g_actor = actor_oh.matmul(linear_forward_3d(&self.actor_proj, tokens.clone(), self.qat));
+        let g_target =
+            target_oh.matmul(linear_forward_3d(&self.target_proj, tokens.clone(), self.qat));
 
-        let q_a = self.act_proj.forward(actions) + g_actor + g_target;
+        let q_a = linear_forward_3d(&self.act_proj, actions, self.qat) + g_actor + g_target;
 
         // Entity K, V for cross-attention
-        let k_t = self
-            .pol_k
-            .forward(tokens.clone())
+        let k_t = linear_forward_3d(&self.pol_k, tokens.clone(), self.qat)
             .reshape([b, n, n_pol_heads, pol_head_dim])
             .swap_dims(1, 2)
             .swap_dims(2, 3);
-        let v = self
-            .pol_v
-            .forward(tokens.clone())
+        let v = linear_forward_3d(&self.pol_v, tokens.clone(), self.qat)
             .reshape([b, n, n_pol_heads, pol_head_dim])
             .swap_dims(1, 2);
 
@@ -515,8 +624,8 @@ impl<B: Backend> V4Model<B> {
         let attn = softmax(scores, 3);
         let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b, a, d_pol]);
 
-        let res = q_a + self.pol_o.forward(ctx);
-        let h = silu(self.pol_fc1.forward(res));
+        let res = q_a + linear_forward_3d(&self.pol_o, ctx, self.qat);
+        let h = silu(linear_forward_3d(&self.pol_fc1, res, self.qat));
         let out = self.pol_fc2.forward(h);
 
         let policy_logits = out.clone().slice([0..b, 0..a, 0..1]).reshape([b, a]);
@@ -692,6 +801,7 @@ impl<B: Backend> V4Model<B> {
 
         Ok(Self {
             config: self.config,
+            qat: self.qat,
             enc_linear,
             film_proj,
             pair_table,
@@ -715,6 +825,21 @@ impl<B: Backend> V4Model<B> {
     /// Exports this Burn `V4Model` directly into a ready-to-run SIMD `CpuV4Net` (baking the 2D pair-bias LUT).
     pub fn to_cpu_v4(&self) -> CpuV4Net {
         CpuV4Net::from_weights(self.config, self.flatten_weights()).expect("valid v4 weights")
+    }
+
+    /// Exports this Burn `V4Model` directly into a single-copy `W8/u7` `CpuV4VnniNet`.
+    pub fn to_cpu_v4_vnni(&self) -> CpuV4VnniNet {
+        CpuV4VnniNet::from_weights(self.config, self.flatten_weights()).expect("valid v4 weights")
+    }
+
+    /// Exports a compressed `.cbin` v5 (`W8` or `W4Group32`) deployment checkpoint directly from
+    /// this model's FP32 weights.
+    pub fn save_cbin_v5_compressed(
+        &self,
+        path: impl AsRef<Path>,
+        format: CbinFormat,
+    ) -> io::Result<()> {
+        save_cbin_v5_compressed(path, &self.config, &self.flatten_weights(), format)
     }
 
     /// Transfers weights into an existing `CpuV4Net` reusing `scratch_flat` and `dst`'s aligned buffers.

@@ -39,14 +39,17 @@ pub use math::{
 };
 pub use simd::{SimdTier, active_tier};
 pub use v4_config::{
-    CBIN_V4_MAGIC, CBIN_V4_VERSION, CBIN_V5_FLAG_SMOLGEN, CBIN_V5_VERSION, CbinV4Header,
-    MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS, PAIR_BUCKETS_TACTICAL, PAIR_JOINT_COUNT_TACTICAL,
-    PairBiasSpec, RMS_NORM_EPS, V4Config, V4LayerLayout, V4WeightLayout, load_cbin_v4,
-    read_cbin_v4_header, save_cbin_v4,
+    CBIN_V4_MAGIC, CBIN_V4_VERSION, CBIN_V5_FLAG_FMT_MASK, CBIN_V5_FLAG_FMT_W4G32,
+    CBIN_V5_FLAG_FMT_W8, CBIN_V5_FLAG_SMOLGEN, CBIN_V5_VERSION, CbinFormat,
+    CbinV5CompressedHeader, CbinV4Header, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS,
+    PAIR_BUCKETS_TACTICAL, PAIR_JOINT_COUNT_TACTICAL, PairBiasSpec, RMS_NORM_EPS, V4Config,
+    V4LayerLayout, V4WeightLayout, f16_to_f32, f32_to_f16, load_cbin_v4, read_cbin_v4_header,
+    read_cbin_v5_compressed_header, save_cbin_v4,
 };
 pub use v4_cpu::{CpuV4Net, CpuV4Scratch, CpuV4Value};
 pub use v4_vnni::{
-    CpuV4VnniNet, CpuV4VnniScratch, VnniBackend, active_vnni_backend, has_avx512_vnni,
+    CpuV4VnniNet, CpuV4VnniScratch, VnniBackend, active_vnni_backend, has_avx2_u7, has_avx512_vnni,
+    has_avx_vnni, load_cbin_v5_vnni, save_cbin_v5_compressed,
 };
 
 #[cfg(feature = "burn-backend")]
@@ -1652,7 +1655,7 @@ mod tests {
                             vec![0.0f32; n],
                             vec![0.0f32; n * o],
                         );
-                        v4_vnni::quantize_activations_u8(
+                        v4_vnni::quantize_activations_u7(
                             VnniBackend::Avx512Vnni,
                             n,
                             k,
@@ -1661,7 +1664,7 @@ mod tests {
                             &mut sc_a,
                             &mut mn_a,
                         );
-                        v4_vnni::quantize_activations_u8(
+                        v4_vnni::quantize_activations_u7(
                             VnniBackend::Scalar,
                             n,
                             k,
@@ -1670,23 +1673,25 @@ mod tests {
                             &mut sc_s,
                             &mut mn_s,
                         );
-                        assert_eq!(u8_a, u8_s, "u8 quant mismatch N={n} K={k}");
-                        v4_vnni::gemm_w8a8(
+                        assert_eq!(u8_a, u8_s, "u7 quant mismatch N={n} K={k}");
+                        v4_vnni::gemm_w8u7(
                             VnniBackend::Avx512Vnni,
                             n,
                             &w_q,
                             &u8_a,
                             &sc_a,
                             &mn_a,
+                            None,
                             &mut out_a,
                         );
-                        v4_vnni::gemm_w8a8(
+                        v4_vnni::gemm_w8u7(
                             VnniBackend::Scalar,
                             n,
                             &w_q,
                             &u8_s,
                             &sc_s,
                             &mn_s,
+                            None,
                             &mut out_s,
                         );
                         for (a, b) in out_a.iter().zip(out_s.iter()) {
@@ -2228,5 +2233,554 @@ mod tests {
         eprintln!(
             "[Wave7A Smolgen & Survival] burn_vs_cpu_max_diff={max_burn_cpu_diff:.2e} | burn_vs_vnni_pol_cos={vnni_pol_cos:.5} | survival_dims=[1,{n_ent},3]"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-8 Native Compressed Deployment tests:
+    //   1. IEEE-754 f16 round-trip exhaustive check
+    //   2. Universal W8/u7 bit-exact i32 accumulators & full CpuV4VnniNet across
+    //      Avx512Vnni, (AvxVnni), Avx2, and Scalar (exact 0 diff & max_diff == 0.0)
+    //   3. Zero-duplicate-RAM CpuV4VnniNet + .cbin v5 compressed W8 & W4Group32
+    //      (exact byte sizes <= 1.65 MiB / <= 1.05 MiB, schema checks, parity)
+    //   4. Burn W8/u7 QAT STE forward parity vs CpuV4VnniNet & finite non-zero grads
+    // -----------------------------------------------------------------------
+
+    fn wave8_supported_vnni_backends() -> Vec<VnniBackend> {
+        let mut backends = vec![VnniBackend::Scalar];
+        if has_avx2_u7() {
+            backends.push(VnniBackend::Avx2);
+        }
+        if has_avx_vnni() {
+            backends.push(VnniBackend::AvxVnni);
+        }
+        if has_avx512_vnni() {
+            backends.push(VnniBackend::Avx512Vnni);
+        }
+        backends
+    }
+
+    #[test]
+    fn wave8_f16_roundtrip_exhaustive() {
+        for bits in 0..=u16::MAX {
+            let exp = (bits >> 10) & 0x1F;
+            let mant = bits & 0x03FF;
+            let f = f16_to_f32(bits);
+            if exp == 0x1F && mant != 0 {
+                assert!(f.is_nan(), "expected NaN for half {bits:#06x}");
+                let back = f32_to_f16(f);
+                assert_eq!((back >> 10) & 0x1F, 0x1F);
+                assert_ne!(back & 0x03FF, 0);
+            } else {
+                let back = f32_to_f16(f);
+                assert_eq!(back, bits, "f16 roundtrip failed for {bits:#06x} -> {f} -> {back:#06x}");
+            }
+        }
+        assert_eq!(f16_to_f32(f32_to_f16(0.0)), 0.0);
+        assert_eq!(f16_to_f32(f32_to_f16(1.0)), 1.0);
+        assert_eq!(f16_to_f32(f32_to_f16(65504.0)), 65504.0);
+        assert!((f16_to_f32(f32_to_f16(1e-4)) - 1e-4).abs() < 1e-7);
+    }
+
+    #[test]
+    fn wave8_w8_u7_backends_bit_exact_i32_and_full_net() {
+        let backends = wave8_supported_vnni_backends();
+        let mut rng = SplitMix64::new(0x0808_0001);
+
+        // 1. Raw i32 accumulators + dequantized f32 (with & without bias) across all shapes
+        //    including worst-case saturation stress (u7 = 127, i8 = +/-127 -> 127*127*2 = 32,258).
+        for &k in &[1usize, 4, 15, 16, 64, 192] {
+            for &o in &[7usize, 16, 17, 64, 65] {
+                let mut w: Vec<f32> = (0..k * o)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                    .collect();
+                // Force first column to extreme +/-1.0 so every weight quantizes to +/-127!
+                for kk in 0..k {
+                    w[kk * o] = if (kk % 4) < 2 { 1.0 } else { -1.0 };
+                }
+                let w_q = v4_vnni::PackedI8Matrix::from_f32(&w, k, o);
+                let bias: Vec<f32> = (0..o).map(|_| rng.next_f32() * 0.2 - 0.1).collect();
+                let k_pad4 = k.div_ceil(4) * 4;
+
+                for &n in &[1usize, 3, 4, 7, 16] {
+                    let mut x: Vec<f32> = (0..n * k)
+                        .map(|_| rng.next_f32() * 4.0 - 2.0)
+                        .collect();
+                    // Row 0: force max-range values (quantize to 0 and 127) to stress AVX2 vpmaddubsw.
+                    if k >= 2 {
+                        x[0] = -10.0;
+                        for kk in 1..k {
+                            x[kk] = 10.0;
+                        }
+                    }
+                    if n >= 3 {
+                        for v in &mut x[k..2 * k] {
+                            *v = 0.75; // constant row (range = 0)
+                        }
+                    }
+
+                    let mut u7_ref = vec![0u8; n * k_pad4];
+                    let mut sc_ref = vec![0.0f32; n];
+                    let mut mn_ref = vec![0.0f32; n];
+                    v4_vnni::quantize_activations_u7(
+                        VnniBackend::Scalar,
+                        n,
+                        k,
+                        &x,
+                        &mut u7_ref,
+                        &mut sc_ref,
+                        &mut mn_ref,
+                    );
+                    assert!(u7_ref.iter().all(|&v| v <= 127), "u7 activation exceeded 127");
+
+                    let mut i32_ref = vec![0i32; n * o];
+                    let mut f32_ref = vec![0.0f32; n * o];
+                    let mut f32_b_ref = vec![0.0f32; n * o];
+                    v4_vnni::gemm_w8u7_i32(VnniBackend::Scalar, n, &w_q, &u7_ref, &mut i32_ref);
+                    v4_vnni::gemm_w8u7(
+                        VnniBackend::Scalar,
+                        n,
+                        &w_q,
+                        &u7_ref,
+                        &sc_ref,
+                        &mn_ref,
+                        None,
+                        &mut f32_ref,
+                    );
+                    v4_vnni::gemm_w8u7(
+                        VnniBackend::Scalar,
+                        n,
+                        &w_q,
+                        &u7_ref,
+                        &sc_ref,
+                        &mn_ref,
+                        Some(&bias),
+                        &mut f32_b_ref,
+                    );
+
+                    for &b in &backends {
+                        if b == VnniBackend::Scalar {
+                            continue;
+                        }
+                        let mut u7_b = vec![0u8; n * k_pad4];
+                        let mut sc_b = vec![0.0f32; n];
+                        let mut mn_b = vec![0.0f32; n];
+                        v4_vnni::quantize_activations_u7(
+                            b, n, k, &x, &mut u7_b, &mut sc_b, &mut mn_b,
+                        );
+                        assert_eq!(u7_b, u7_ref, "{b:?} u7 quant mismatch N={n} K={k}");
+                        assert_eq!(sc_b, sc_ref, "{b:?} x_scale mismatch N={n} K={k}");
+                        assert_eq!(mn_b, mn_ref, "{b:?} x_min mismatch N={n} K={k}");
+
+                        let mut i32_b = vec![0i32; n * o];
+                        v4_vnni::gemm_w8u7_i32(b, n, &w_q, &u7_b, &mut i32_b);
+                        assert_eq!(
+                            i32_b, i32_ref,
+                            "{b:?} raw i32 accumulator mismatch vs Scalar (N={n} K={k} O={o})"
+                        );
+
+                        let mut f32_b = vec![0.0f32; n * o];
+                        v4_vnni::gemm_w8u7(b, n, &w_q, &u7_b, &sc_b, &mn_b, None, &mut f32_b);
+                        assert_eq!(
+                            f32_b, f32_ref,
+                            "{b:?} f32 GEMM mismatch vs Scalar (N={n} K={k} O={o})"
+                        );
+
+                        let mut f32_bb = vec![0.0f32; n * o];
+                        v4_vnni::gemm_w8u7(
+                            b,
+                            n,
+                            &w_q,
+                            &u7_b,
+                            &sc_b,
+                            &mn_b,
+                            Some(&bias),
+                            &mut f32_bb,
+                        );
+                        assert_eq!(
+                            f32_bb, f32_b_ref,
+                            "{b:?} f32+bias GEMM mismatch vs Scalar (N={n} K={k} O={o})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Full CpuV4VnniNet bit-exact equality (max_diff == 0.0) across all backends
+        //    (both static PairBias and Variable-N Smolgen).
+        for has_smolgen in [false, true] {
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+            let fp32 = if has_smolgen {
+                make_v4_net_with_active_smolgen(cfg, 8801)
+            } else {
+                make_v4_net_with_active_film(cfg, 8800)
+            };
+            let vnni_base = CpuV4VnniNet::from_cpu_v4(fp32);
+            let vnni_scalar = vnni_base.clone().with_backend(VnniBackend::Scalar);
+
+            let (ent, mask, pairs, goal, acts, ai, ti) = make_v4_inputs(&cfg, 32, 16, 8802);
+            let mut sc_ref = CpuV4VnniScratch::for_config(&cfg, 32, 16, 2);
+            vnni_scalar.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_ref);
+            let v_ref = vnni_scalar.forward_value(&mut sc_ref);
+            let hl_ref = sc_ref.hl_logits().to_vec();
+            let tok_ref = sc_ref.active_tokens().to_vec();
+            let (p_ref, q_ref) = vnni_scalar.forward_policy_q(&acts, &ai, &ti, &mut sc_ref);
+            let (p_ref, q_ref) = (p_ref.to_vec(), q_ref.to_vec());
+
+            for &b in &backends {
+                if b == VnniBackend::Scalar {
+                    continue;
+                }
+                let vnni_b = vnni_base.clone().with_backend(b);
+                let mut sc_b = CpuV4VnniScratch::for_config(&cfg, 32, 16, 2);
+                vnni_b.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_b);
+                let v_b = vnni_b.forward_value(&mut sc_b);
+                let hl_b = sc_b.hl_logits().to_vec();
+                let tok_b = sc_b.active_tokens().to_vec();
+                let (p_b, q_b) = vnni_b.forward_policy_q(&acts, &ai, &ti, &mut sc_b);
+
+                let mut max_diff = (v_b.value_unit - v_ref.value_unit).abs();
+                for (x, y) in hl_b.iter().zip(hl_ref.iter()) {
+                    max_diff = max_diff.max((x - y).abs());
+                }
+                for (x, y) in tok_b.iter().zip(tok_ref.iter()) {
+                    max_diff = max_diff.max((x - y).abs());
+                }
+                for (x, y) in p_b.iter().zip(p_ref.iter()) {
+                    max_diff = max_diff.max((x - y).abs());
+                }
+                for (x, y) in q_b.iter().zip(q_ref.iter()) {
+                    max_diff = max_diff.max((x - y).abs());
+                }
+                assert_eq!(
+                    max_diff, 0.0,
+                    "full CpuV4VnniNet {b:?} vs Scalar max_diff={max_diff:.3e} != 0.0 (smolgen={has_smolgen})"
+                );
+                assert_eq!(p_b, p_ref.as_slice());
+                assert_eq!(q_b, q_ref.as_slice());
+            }
+        }
+        eprintln!(
+            "[Wave8 bit-exact W8/u7] verified EXACT 0 diff (i32 & full CpuV4VnniNet) across {:?}",
+            backends
+        );
+    }
+
+    #[test]
+    fn wave8_cbin_v5_compressed_w8_and_w4g32_sizes_and_parity() {
+        const LIMIT_W8_BYTES: u64 = (1.65 * 1024.0 * 1024.0) as u64; // 1.65 MiB = 1,730,150 B
+        const LIMIT_W4_BYTES: u64 = 1_050_000; // <= 1.05 MB (and <= 1.05 MiB)
+
+        for has_smolgen in [false, true] {
+            let mut cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+            cfg.schema_hash = if has_smolgen {
+                0x8800_0001_5A01_0001
+            } else {
+                0x8800_0001_0000_0000
+            };
+
+            let fp32 = if has_smolgen {
+                make_v4_net_with_active_smolgen(cfg, 8811)
+            } else {
+                make_realistic_v4_net(cfg, 8810)
+            };
+            let vnni_mem = CpuV4VnniNet::from_cpu_v4(fp32.clone());
+
+            // Confirm single-copy resident RAM is far smaller than raw FP32 + packed FP32 (~12.6 MB).
+            let res_bytes = vnni_mem.resident_bytes();
+            assert!(
+                res_bytes < 2_600_000,
+                "CpuV4VnniNet resident RAM unexpectedly large: {res_bytes} B (duplicate FP32 copy?)"
+            );
+
+            let tag = if has_smolgen { "smolgen" } else { "static" };
+            let path_w8 = std::env::temp_dir().join(format!("cortex_wave8_192x3_{tag}_w8.cbin"));
+            let path_w8_resave =
+                std::env::temp_dir().join(format!("cortex_wave8_192x3_{tag}_w8_resave.cbin"));
+            let path_w4 =
+                std::env::temp_dir().join(format!("cortex_wave8_192x3_{tag}_w4g32.cbin"));
+
+            fp32.save_cbin_v5_compressed(&path_w8, CbinFormat::W8)
+                .expect("save W8");
+            fp32.save_cbin_v5_compressed(&path_w4, CbinFormat::W4Group32)
+                .expect("save W4Group32");
+
+            let bytes_w8 = std::fs::metadata(&path_w8).expect("meta W8").len();
+            let bytes_w4 = std::fs::metadata(&path_w4).expect("meta W4").len();
+            assert!(
+                bytes_w8 <= LIMIT_W8_BYTES,
+                "192x3 ({tag}) W8 size {bytes_w8} B exceeds 1.65 MiB ({LIMIT_W8_BYTES} B)"
+            );
+            assert!(
+                bytes_w4 <= LIMIT_W4_BYTES,
+                "192x3 ({tag}) W4Group32 size {bytes_w4} B exceeds 1.05 MB ({LIMIT_W4_BYTES} B)"
+            );
+
+            // Header inspection + strict schema check + rejection by FP32 load_cbin_v4.
+            let hdr_w8 = read_cbin_v5_compressed_header(&path_w8).expect("hdr W8");
+            assert_eq!(hdr_w8.version, CBIN_V5_VERSION);
+            assert_eq!(hdr_w8.config, cfg);
+            assert_eq!(hdr_w8.format, CbinFormat::W8);
+            let hdr_w4 = read_cbin_v5_compressed_header(&path_w4).expect("hdr W4");
+            assert_eq!(hdr_w4.version, CBIN_V5_VERSION);
+            assert_eq!(hdr_w4.config, cfg);
+            assert_eq!(hdr_w4.format, CbinFormat::W4Group32);
+            assert!(load_cbin_v5_vnni(&path_w8, Some(cfg.schema_hash ^ 1)).is_err());
+            assert!(load_cbin_v4(&path_w8, Some(cfg.schema_hash)).is_err());
+            assert!(load_cbin_v4(&path_w4, Some(cfg.schema_hash)).is_err());
+
+            // Load both directly into CpuV4VnniNet.
+            let loaded_w8 =
+                load_cbin_v5_vnni(&path_w8, Some(cfg.schema_hash)).expect("load W8 vnni");
+            let loaded_w4 =
+                load_cbin_v5_vnni(&path_w4, Some(cfg.schema_hash)).expect("load W4G32 vnni");
+
+            // Re-saving W8 directly from CpuV4VnniNet must be byte-for-byte identical.
+            loaded_w8
+                .save_cbin_v5_compressed(&path_w8_resave, CbinFormat::W8)
+                .expect("resave W8");
+            assert_eq!(
+                std::fs::read(&path_w8).unwrap(),
+                std::fs::read(&path_w8_resave).unwrap(),
+                "W8 save/load/resave roundtrip not byte-identical ({tag})"
+            );
+
+            // Evaluate parity: W8 loaded == in-memory CpuV4VnniNet bit-exact; W4G32 close to FP32.
+            let (ent, mask, pairs, goal, acts, ai, ti) = make_v4_inputs(&cfg, 32, 16, 8820);
+            let mut sc_fp = CpuV4Scratch::for_config(&cfg, 32, 16, 2);
+            let mut sc_mem = CpuV4VnniScratch::for_config(&cfg, 32, 16, 2);
+            let mut sc_w8 = CpuV4VnniScratch::for_config(&cfg, 32, 16, 2);
+            let mut sc_w4 = CpuV4VnniScratch::for_config(&cfg, 32, 16, 2);
+
+            fp32.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_fp);
+            let v_fp = fp32.forward_value(&mut sc_fp);
+            let (p_fp, _q_fp) = fp32.forward_policy_q(&acts, &ai, &ti, &mut sc_fp);
+
+            vnni_mem.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_mem);
+            let v_mem = vnni_mem.forward_value(&mut sc_mem);
+            let (p_mem, q_mem) = vnni_mem.forward_policy_q(&acts, &ai, &ti, &mut sc_mem);
+
+            loaded_w8.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_w8);
+            let v_w8 = loaded_w8.forward_value(&mut sc_w8);
+            let (p_w8, q_w8) = loaded_w8.forward_policy_q(&acts, &ai, &ti, &mut sc_w8);
+
+            assert_eq!(v_w8.value_unit, v_mem.value_unit);
+            assert_eq!(p_w8, p_mem);
+            assert_eq!(q_w8, q_mem);
+
+            loaded_w4.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_w4);
+            let v_w4 = loaded_w4.forward_value(&mut sc_w4);
+            let (p_w4, q_w4) = loaded_w4.forward_policy_q(&acts, &ai, &ti, &mut sc_w4);
+            let w4_pol_cos = cosine_similarity(p_fp, p_w4);
+            let w4_val_err = (v_fp.value_unit - v_w4.value_unit).abs();
+            assert!(v_w4.value_unit.is_finite());
+            assert!(p_w4.iter().all(|x| x.is_finite()) && q_w4.iter().all(|x| x.is_finite()));
+            assert!(
+                w4_pol_cos > 0.90,
+                "192x3 ({tag}) W4Group32 policy cosine too low: {w4_pol_cos:.5}"
+            );
+
+            eprintln!(
+                "[Wave8 .cbin v5 192x3 {tag}] W8={bytes_w8} B ({:.3} MiB) | W4Group32={bytes_w4} B ({:.3} MiB) | resident={res_bytes} B | W4_pol_cos={w4_pol_cos:.4} W4_val_err={w4_val_err:.4}",
+                bytes_w8 as f64 / (1024.0 * 1024.0),
+                bytes_w4 as f64 / (1024.0 * 1024.0),
+            );
+
+            let _ = std::fs::remove_file(&path_w8);
+            let _ = std::fs::remove_file(&path_w8_resave);
+            let _ = std::fs::remove_file(&path_w4);
+        }
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn wave8_burn_qat_u7_ste_parity_and_grads() {
+        use burn::backend::{Autodiff, NdArray};
+        use burn::tensor::{Int, Tensor, TensorData};
+
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+
+        for has_smolgen in [false, true] {
+            let cfg = V4Config {
+                entity_dim: 16,
+                action_dim: 12,
+                goal_dim: 8,
+                d_model: 48,
+                n_heads: 3,
+                n_layers: 2,
+                d_ff: 64,
+                d_pol: 32,
+                n_pol_heads: 2,
+                pair_buckets: PAIR_BUCKETS_TACTICAL,
+                hl_bins: 11,
+                aux_probs: 3,
+                aux_scalars: 2,
+                schema_hash: 0x0800_0001,
+                has_smolgen,
+            };
+
+            let fp32 = if has_smolgen {
+                make_v4_net_with_active_smolgen(cfg, 8851)
+            } else {
+                make_v4_net_with_active_film(cfg, 8850)
+            };
+            let vnni = CpuV4VnniNet::from_cpu_v4(fp32.clone());
+
+            let model_fp = V4Model::<B>::new(cfg, &device)
+                .load_weights_from_flat(fp32.weights(), &device)
+                .expect("load weights");
+            assert!(!model_fp.is_qat(), "qat must default to false");
+            let model_qat = model_fp.clone().with_qat(true);
+            assert!(model_qat.is_qat());
+
+            let n_ent = 10usize;
+            let n_act = 8usize;
+            let (ent, mask, pairs, goal, acts, ai, ti) = make_v4_inputs(&cfg, n_ent, n_act, 8855);
+
+            let ent_t = Tensor::<B, 3>::from_data(
+                TensorData::new(ent.clone(), [1, n_ent, cfg.entity_dim]),
+                &device,
+            );
+            let mask_t =
+                Tensor::<B, 2>::from_data(TensorData::new(mask.clone(), [1, n_ent]), &device);
+            let pairs_t = Tensor::<B, 3, Int>::from_data(
+                TensorData::new(
+                    pairs.iter().map(|&c| c as i32).collect::<Vec<_>>(),
+                    [1, n_ent, n_ent],
+                ),
+                &device,
+            );
+            let goal_t = Tensor::<B, 2>::from_data(
+                TensorData::new(goal.clone(), [1, cfg.goal_dim]),
+                &device,
+            );
+            let act_t = Tensor::<B, 3>::from_data(
+                TensorData::new(acts.clone(), [1, n_act, cfg.action_dim]),
+                &device,
+            );
+            let ai_t = Tensor::<B, 2, Int>::from_data(
+                TensorData::new(ai.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+                &device,
+            );
+            let ti_t = Tensor::<B, 2, Int>::from_data(
+                TensorData::new(ti.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+                &device,
+            );
+
+            // (a) QAT=true forward closely matches CpuV4VnniNet.
+            let out_qat = model_qat.forward(ent_t, mask_t, pairs_t, Some(goal_t), act_t, ai_t, ti_t);
+            let qat_hl = out_qat.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap();
+            let qat_pol = out_qat
+                .policy_q
+                .policy_logits
+                .clone()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            let qat_q = out_qat
+                .policy_q
+                .sibling_q
+                .clone()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+
+            let mut sc_v = CpuV4VnniScratch::for_config(&cfg, n_ent, n_act, 2);
+            vnni.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_v);
+            let _ = vnni.forward_value(&mut sc_v);
+            let v_hl = sc_v.hl_logits().to_vec();
+            let (v_pol, v_q) = vnni.forward_policy_q(&acts, &ai, &ti, &mut sc_v);
+
+            let mut max_diff = 0.0f32;
+            for (x, y) in qat_hl.iter().zip(v_hl.iter()) {
+                max_diff = max_diff.max((x - y).abs());
+            }
+            for (x, y) in qat_pol.iter().zip(v_pol.iter()) {
+                max_diff = max_diff.max((x - y).abs());
+            }
+            for (x, y) in qat_q.iter().zip(v_q.iter()) {
+                max_diff = max_diff.max((x - y).abs());
+            }
+            let pol_cos = cosine_similarity(&qat_pol, v_pol);
+            assert!(
+                max_diff < 1.5e-2,
+                "Burn QAT(u7) vs CpuV4VnniNet max_diff={max_diff:.3e} >= 1.5e-2 (smolgen={has_smolgen})"
+            );
+            assert!(
+                pol_cos > 0.999,
+                "Burn QAT(u7) vs CpuV4VnniNet pol_cos={pol_cos:.6} <= 0.999 (smolgen={has_smolgen})"
+            );
+
+            // (b) Backward through STE produces finite non-zero gradients into all quantized weights & trunk.
+            let loss = (out_qat.value.hl_logits.clone() * out_qat.value.hl_logits).mean()
+                + (out_qat.policy_q.policy_logits.clone() * out_qat.policy_q.policy_logits).mean()
+                + (out_qat.policy_q.sibling_q.clone() * out_qat.policy_q.sibling_q).mean();
+            let grads = loss.backward();
+            let check_grad = |name: &str, g: Vec<f32>| {
+                assert!(g.iter().all(|v| v.is_finite()), "{name} QAT STE grad non-finite");
+                let max_g = g.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                assert!(max_g > 1e-7, "{name} QAT STE grad unexpectedly zero ({max_g})");
+            };
+            check_grad(
+                "enc_linear",
+                model_qat.enc_linear.weight.grad(&grads).expect("enc_linear grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "film_proj",
+                model_qat.film_proj.as_ref().unwrap().weight.grad(&grads).expect("film_proj grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "layer0.qkv",
+                model_qat.layers[0].qkv.weight.grad(&grads).expect("qkv grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "layer0.o_proj",
+                model_qat.layers[0].o_proj.weight.grad(&grads).expect("o_proj grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "layer0.gate_up",
+                model_qat.layers[0].gate_up.weight.grad(&grads).expect("gate_up grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "layer0.down",
+                model_qat.layers[0].down.weight.grad(&grads).expect("down grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "val_fc1",
+                model_qat.val_fc1.weight.grad(&grads).expect("val_fc1 grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "act_proj",
+                model_qat.act_proj.weight.grad(&grads).expect("act_proj grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "actor_proj",
+                model_qat.actor_proj.weight.grad(&grads).expect("actor_proj grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "target_proj",
+                model_qat.target_proj.weight.grad(&grads).expect("target_proj grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "pol_k",
+                model_qat.pol_k.weight.grad(&grads).expect("pol_k grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "pol_v",
+                model_qat.pol_v.weight.grad(&grads).expect("pol_v grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "pol_o",
+                model_qat.pol_o.weight.grad(&grads).expect("pol_o grad").into_data().to_vec::<f32>().unwrap(),
+            );
+            check_grad(
+                "pol_fc1",
+                model_qat.pol_fc1.weight.grad(&grads).expect("pol_fc1 grad").into_data().to_vec::<f32>().unwrap(),
+            );
+
+            eprintln!(
+                "[Wave8 QAT STE smolgen={has_smolgen}] burn_qat_vs_vnni max_diff={max_diff:.2e} pol_cos={pol_cos:.6} | all 14 quantized linear grads finite & non-zero"
+            );
+        }
     }
 }

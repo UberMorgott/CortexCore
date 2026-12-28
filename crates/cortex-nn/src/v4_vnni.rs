@@ -1,25 +1,36 @@
-//! Optional AVX-512 VNNI W8A8 (`_mm512_dpbusd_epi32`) accelerator for `CpuV4Net`
-//! with portable scalar fallback and zero-allocation hot forward path.
+//! Universal `W8 / u7` SIMD accelerator (`AVX-512 VNNI` -> `AVX-VNNI` -> `AVX2` -> `Scalar`),
+//! zero-duplicate-RAM `CpuV4VnniNet`, and compressed `.cbin` v5 (`W8` & `W4Group32`) I/O.
 //!
-//! Quantizes ONLY the four heavy transformer linear GEMMs (`qkv`, `o_proj`, `gate_up`, `down`):
-//! - Weights: symmetric per-output-channel `i8` packed as `[O/16, K/4, 16, 4]` with
-//!   precomputed zero-point correction `w_sum_scaled[o] = w_scale[o] * sum_k(W_q[k, o])`.
-//! - Activations: dynamic per-token `u8` (`x_u8 = round((x - x_min) / x_scale)`).
+//! Per-token activations are dynamically quantized to `u7` (`0..=127`), guaranteeing
+//! `127 * 127 * 2 = 32,258 <= 32,767` so AVX2 `_mm256_maddubs_epi16` (`vpmaddubsw`) NEVER
+//! saturates. Every backend produces **bit-exact identical `i32` accumulators** and `f32` outputs.
 //!
-//! Encoder, Goal-FiLM, RMSNorm, Multi-Head Self-Attention (`Q@K^T`, PairBias, `@V`),
-//! SwiGLU SiLU, and all Value / Policy / Sibling-Q heads remain in exact FP32.
+//! `CpuV4VnniNet` stores ONE single resident weight representation:
+//! - Quantized `W8/u7` packed `[O/16, K/4, 16, 4]` panels: `enc_proj`, optional `film_proj`,
+//!   all transformer `qkv`/`o_proj`/`gate_up`/`down`, `val_fc1`, `act_proj`, `actor_proj`,
+//!   `target_proj`, `pol_k`, `pol_v`, `pol_o`, and `pol_fc1`.
+//! - Compact FP32 remainder: norms, final small output heads (`val_fc2`, `pol_fc2`), biases,
+//!   optional `smolgen_proj`, and compact 32-bucket `pair_table` (+ `pair_table_dyn`), with the
+//!   2,304-entry `PairBias` LUT baked at load time instead of stored on disk.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+use crate::math::{hl_gauss_expectation, sigmoid_f32};
 use crate::simd::{self, AlignedBuf, SimdTier};
-use crate::v4_config::{RMS_NORM_EPS, V4Config, V4WeightLayout};
-use crate::v4_cpu::{CpuV4Net, CpuV4Scratch, CpuV4Value};
+use crate::v4_config::{
+    CbinFormat, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS, PairBiasSpec, RMS_NORM_EPS, V4Config,
+    V4WeightLayout, f16_to_f32, f32_to_f16, load_cbin_v4, read_cbin_v5_compressed_header_from,
+    v5_compressed_fp32_remainder_len, v5_compressed_quant_matrix_count,
+    write_cbin_v5_compressed_header,
+};
+use crate::v4_cpu::{CpuV4Net, CpuV4Scratch, CpuV4Value, PackedSmolgen, PackedV4Weights};
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-/// 64-byte aligned `i8` storage for `[O/16, K/4, 16, 4]` VNNI weight panels (zero unsafe alloc).
+/// 64-byte aligned `i8` storage for `[O/16, K/4, 16, 4]` weight panels (zero unsafe alloc).
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 struct Align64I8([i8; 64]);
@@ -40,7 +51,9 @@ impl AlignedI8Buf {
     #[inline]
     fn as_slice(&self) -> &[i8] {
         // SAFETY: Align64I8 is #[repr(C, align(64))] wrapping [i8; 64] with no padding.
-        unsafe { core::slice::from_raw_parts(self.blocks.as_ptr().cast::<i8>(), self.blocks.len() * 64) }
+        unsafe {
+            core::slice::from_raw_parts(self.blocks.as_ptr().cast::<i8>(), self.blocks.len() * 64)
+        }
     }
 
     #[inline]
@@ -55,18 +68,22 @@ impl AlignedI8Buf {
     }
 }
 
-/// Active W8A8 execution backend detected at runtime (or forced for parity tests).
+/// Active `W8 / u7` execution backend detected at runtime (or forced for parity tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VnniBackend {
     Avx512Vnni,
+    AvxVnni,
+    Avx2,
     Scalar,
 }
 
 impl VnniBackend {
     pub const fn name(self) -> &'static str {
         match self {
-            VnniBackend::Avx512Vnni => "AVX-512 VNNI W8A8",
-            VnniBackend::Scalar => "Scalar W8A8",
+            VnniBackend::Avx512Vnni => "AVX-512 VNNI W8/u7",
+            VnniBackend::AvxVnni => "AVX-VNNI W8/u7",
+            VnniBackend::Avx2 => "AVX2 W8/u7",
+            VnniBackend::Scalar => "Scalar W8/u7",
         }
     }
 }
@@ -105,17 +122,76 @@ pub fn has_avx512_vnni() -> bool {
     }
 }
 
-/// Detects the fastest safe W8A8 backend for the current CPU without `SIGILL`.
+/// Returns `true` if the current CPU supports 256-bit VEX `avx2 + fma + avxvnni`.
+#[inline]
+pub fn has_avx_vnni() -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma",
+        target_feature = "avxvnni"
+    ))]
+    {
+        true
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(
+            target_feature = "avx2",
+            target_feature = "fma",
+            target_feature = "avxvnni"
+        ))
+    ))]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("avxvnni")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` if the current CPU supports `avx2 + fma` for the zero-saturation `u7` kernel.
+#[inline]
+pub fn has_avx2_u7() -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    {
+        true
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Detects the fastest safe `W8 / u7` backend for the current CPU without `SIGILL`.
 #[inline]
 pub fn active_vnni_backend() -> VnniBackend {
     if has_avx512_vnni() {
         VnniBackend::Avx512Vnni
+    } else if has_avx_vnni() {
+        VnniBackend::AvxVnni
+    } else if has_avx2_u7() {
+        VnniBackend::Avx2
     } else {
         VnniBackend::Scalar
     }
 }
 
-/// Symmetric per-output-channel `i8` weight matrix packed as `[O/16, K/4, 16, 4]`.
+/// Symmetric per-output-channel `i8` (`-127..=127`) weight matrix packed as `[O/16, K/4, 16, 4]`.
 #[derive(Debug, Clone)]
 pub(crate) struct PackedI8Matrix {
     pub(crate) d_in: usize,
@@ -130,10 +206,10 @@ pub(crate) struct PackedI8Matrix {
 }
 
 impl PackedI8Matrix {
-    pub(crate) fn from_f32(src: &[f32], d_in: usize, d_out: usize) -> Self {
+    fn alloc(d_in: usize, d_out: usize) -> Self {
         let k_pad4 = d_in.div_ceil(4) * 4;
         let o_pad16 = d_out.div_ceil(16) * 16;
-        let mut mat = Self {
+        Self {
             d_in,
             d_out,
             k_pad4,
@@ -141,7 +217,11 @@ impl PackedI8Matrix {
             weights: AlignedI8Buf::zeros(o_pad16 * k_pad4),
             w_scale: AlignedBuf::zeros(o_pad16),
             w_sum_scaled: AlignedBuf::zeros(o_pad16),
-        };
+        }
+    }
+
+    pub(crate) fn from_f32(src: &[f32], d_in: usize, d_out: usize) -> Self {
+        let mut mat = Self::alloc(d_in, d_out);
         mat.update_from_f32(src);
         mat
     }
@@ -152,7 +232,6 @@ impl PackedI8Matrix {
         let d_in = self.d_in;
         let d_out = self.d_out;
         let k_groups = self.k_pad4 / 4;
-        let o_blocks = self.o_pad16 / 16;
 
         let dst_w = self.weights.as_mut_slice();
         dst_w.fill(0);
@@ -192,64 +271,483 @@ impl PackedI8Matrix {
             }
             sums_scaled[o] = (col_sum as f32) * scale;
         }
-        debug_assert_eq!(o_blocks * k_groups * 64, self.o_pad16 * self.k_pad4);
+    }
+
+    /// Resident heap bytes held by this packed matrix (weights + scales + zp-correction).
+    #[inline]
+    fn resident_bytes(&self) -> usize {
+        self.weights.as_slice().len()
+            + (self.w_scale.as_slice().len() + self.w_sum_scaled.as_slice().len()) * 4
+    }
+
+    /// Writes `d_out` `f32` scales followed by `[d_out, d_in]` column-major `i8` weights.
+    fn write_w8<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        let scales = self.w_scale.as_slice();
+        for &s in &scales[..self.d_out] {
+            w.write_all(&s.to_le_bytes())?;
+        }
+        let k_groups = self.k_pad4 / 4;
+        let w_bytes = self.weights.as_slice();
+        let mut col = vec![0u8; self.d_in];
+        for o in 0..self.d_out {
+            let block_base = (o / 16) * k_groups * 64;
+            let lane = o % 16;
+            for (k, dst) in col.iter_mut().enumerate() {
+                let kg = k / 4;
+                let kb = k % 4;
+                *dst = w_bytes[block_base + (kg * 16 + lane) * 4 + kb] as u8;
+            }
+            w.write_all(&col)?;
+        }
+        Ok(())
+    }
+
+    /// Reads `W8` (`d_out` `f32` scales + `[d_out, d_in]` `i8`) straight into packed panels.
+    fn read_w8<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> io::Result<Self> {
+        let mut mat = Self::alloc(d_in, d_out);
+        let mut raw_scales = vec![0u8; d_out * 4];
+        r.read_exact(&mut raw_scales)?;
+        let scales = mat.w_scale.as_mut_slice();
+        for (o, chunk) in raw_scales.chunks_exact(4).enumerate() {
+            scales[o] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+
+        let k_groups = mat.k_pad4 / 4;
+        let dst_w = mat.weights.as_mut_slice();
+        let sums_scaled = mat.w_sum_scaled.as_mut_slice();
+        let mut col = vec![0u8; d_in];
+        for o in 0..d_out {
+            r.read_exact(&mut col)?;
+            let block_base = (o / 16) * k_groups * 64;
+            let lane = o % 16;
+            let mut col_sum = 0i32;
+            for (k, &b) in col.iter().enumerate() {
+                let q = (b as i8).clamp(-127, 127);
+                col_sum += q as i32;
+                let kg = k / 4;
+                let kb = k % 4;
+                dst_w[block_base + (kg * 16 + lane) * 4 + kb] = q;
+            }
+            sums_scaled[o] = (col_sum as f32) * scales[o];
+        }
+        Ok(mat)
+    }
+
+    /// Writes `W4Group32` directly from a row-major `[d_in, d_out]` FP32 slice:
+    /// `d_out * ceil(d_in / 32)` IEEE-754 `f16` (`u16`) scales + `d_out * ceil(d_in / 2)` packed nibbles.
+    fn write_w4_group32_from_f32<W: Write>(
+        src: &[f32],
+        d_in: usize,
+        d_out: usize,
+        w: &mut W,
+    ) -> io::Result<()> {
+        debug_assert_eq!(src.len(), d_in * d_out);
+        let n_groups = d_in.div_ceil(32);
+        let packed_col_bytes = d_in.div_ceil(2);
+        let mut scales_h = vec![0u16; d_out * n_groups];
+        let mut packed = vec![0u8; d_out * packed_col_bytes];
+
+        for o in 0..d_out {
+            let s_row = &mut scales_h[o * n_groups..(o + 1) * n_groups];
+            let p_row = &mut packed[o * packed_col_bytes..(o + 1) * packed_col_bytes];
+            for g in 0..n_groups {
+                let k0 = g * 32;
+                let k1 = (k0 + 32).min(d_in);
+                let mut max_abs = 0.0f32;
+                for k in k0..k1 {
+                    let a = src[k * d_out + o].abs();
+                    if a > max_abs {
+                        max_abs = a;
+                    }
+                }
+                let raw_scale = if max_abs > 1e-12 { max_abs / 7.0 } else { 0.0 };
+                let sh = f32_to_f16(raw_scale);
+                s_row[g] = sh;
+                let eff_scale = f16_to_f32(sh);
+                let inv_scale = if eff_scale > 0.0 { 1.0 / eff_scale } else { 0.0 };
+
+                let mut k = k0;
+                while k < k1 {
+                    let q0 = (src[k * d_out + o] * inv_scale)
+                        .round_ties_even()
+                        .clamp(-7.0, 7.0) as i8;
+                    let q1 = if k + 1 < k1 {
+                        (src[(k + 1) * d_out + o] * inv_scale)
+                            .round_ties_even()
+                            .clamp(-7.0, 7.0) as i8
+                    } else {
+                        0i8
+                    };
+                    let n0 = (q0 + 7) as u8;
+                    let n1 = (q1 + 7) as u8;
+                    p_row[k / 2] = (n0 & 0x0F) | ((n1 & 0x0F) << 4);
+                    k += 2;
+                }
+            }
+        }
+
+        for &sh in &scales_h {
+            w.write_all(&sh.to_le_bytes())?;
+        }
+        w.write_all(&packed)?;
+        Ok(())
+    }
+
+    /// Writes `W4Group32` from an already-packed `W8` matrix by dequantizing one channel at a time.
+    fn write_w4_group32_from_packed<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        let d_in = self.d_in;
+        let d_out = self.d_out;
+        let k_groups = self.k_pad4 / 4;
+        let n_groups = d_in.div_ceil(32);
+        let packed_col_bytes = d_in.div_ceil(2);
+        let w_bytes = self.weights.as_slice();
+        let w_scales = self.w_scale.as_slice();
+
+        let mut scales_h = vec![0u16; d_out * n_groups];
+        let mut packed = vec![0u8; d_out * packed_col_bytes];
+        let mut col_f32 = vec![0.0f32; d_in];
+
+        for o in 0..d_out {
+            let ws = w_scales[o];
+            let block_base = (o / 16) * k_groups * 64;
+            let lane = o % 16;
+            for (k, dst) in col_f32.iter_mut().enumerate() {
+                *dst = (w_bytes[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] as f32) * ws;
+            }
+
+            let s_row = &mut scales_h[o * n_groups..(o + 1) * n_groups];
+            let p_row = &mut packed[o * packed_col_bytes..(o + 1) * packed_col_bytes];
+            for g in 0..n_groups {
+                let k0 = g * 32;
+                let k1 = (k0 + 32).min(d_in);
+                let mut max_abs = 0.0f32;
+                for &v in &col_f32[k0..k1] {
+                    let a = v.abs();
+                    if a > max_abs {
+                        max_abs = a;
+                    }
+                }
+                let raw_scale = if max_abs > 1e-12 { max_abs / 7.0 } else { 0.0 };
+                let sh = f32_to_f16(raw_scale);
+                s_row[g] = sh;
+                let eff_scale = f16_to_f32(sh);
+                let inv_scale = if eff_scale > 0.0 { 1.0 / eff_scale } else { 0.0 };
+
+                let mut k = k0;
+                while k < k1 {
+                    let q0 = (col_f32[k] * inv_scale)
+                        .round_ties_even()
+                        .clamp(-7.0, 7.0) as i8;
+                    let q1 = if k + 1 < k1 {
+                        (col_f32[k + 1] * inv_scale)
+                            .round_ties_even()
+                            .clamp(-7.0, 7.0) as i8
+                    } else {
+                        0i8
+                    };
+                    p_row[k / 2] = (((q0 + 7) as u8) & 0x0F) | ((((q1 + 7) as u8) & 0x0F) << 4);
+                    k += 2;
+                }
+            }
+        }
+
+        for &sh in &scales_h {
+            w.write_all(&sh.to_le_bytes())?;
+        }
+        w.write_all(&packed)?;
+        Ok(())
+    }
+
+    /// Reads `W4Group32` from disk and unpacks straight into `W8/u7` packed `[O/16, K/4, 16, 4]`
+    /// runtime panels (no slow W4 runtime kernels; zero intermediate full matrix).
+    fn read_w4_group32<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> io::Result<Self> {
+        let mut mat = Self::alloc(d_in, d_out);
+        let n_groups = d_in.div_ceil(32);
+        let packed_col_bytes = d_in.div_ceil(2);
+
+        let mut raw_scales = vec![0u8; d_out * n_groups * 2];
+        r.read_exact(&mut raw_scales)?;
+        let mut raw_packed = vec![0u8; d_out * packed_col_bytes];
+        r.read_exact(&mut raw_packed)?;
+
+        let k_groups = mat.k_pad4 / 4;
+        let dst_w = mat.weights.as_mut_slice();
+        let scales = mat.w_scale.as_mut_slice();
+        let sums_scaled = mat.w_sum_scaled.as_mut_slice();
+
+        let mut col_f32 = vec![0.0f32; d_in];
+        let mut g_scales = vec![0.0f32; n_groups];
+
+        for o in 0..d_out {
+            let s_off = o * n_groups * 2;
+            for g in 0..n_groups {
+                let lo = raw_scales[s_off + g * 2];
+                let hi = raw_scales[s_off + g * 2 + 1];
+                g_scales[g] = f16_to_f32(u16::from_le_bytes([lo, hi]));
+            }
+
+            let p_row = &raw_packed[o * packed_col_bytes..(o + 1) * packed_col_bytes];
+            let mut max_abs = 0.0f32;
+            for (k, dst) in col_f32.iter_mut().enumerate() {
+                let byte = p_row[k / 2];
+                let nib = if (k & 1) == 0 { byte & 0x0F } else { byte >> 4 };
+                if nib > 14 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid W4Group32 nibble value {nib} > 14"),
+                    ));
+                }
+                let q4 = (nib as i8) - 7;
+                let v = (q4 as f32) * g_scales[k / 32];
+                *dst = v;
+                let a = v.abs();
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+
+            let (w8_scale, inv_w8_scale) = if max_abs > 1e-12 {
+                (max_abs / 127.0, 127.0 / max_abs)
+            } else {
+                (0.0, 0.0)
+            };
+            scales[o] = w8_scale;
+
+            let block_base = (o / 16) * k_groups * 64;
+            let lane = o % 16;
+            let mut col_sum = 0i32;
+            for (k, &v) in col_f32.iter().enumerate() {
+                let q8 = (v * inv_w8_scale)
+                    .round_ties_even()
+                    .clamp(-127.0, 127.0) as i8;
+                col_sum += q8 as i32;
+                dst_w[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] = q8;
+            }
+            sums_scaled[o] = (col_sum as f32) * w8_scale;
+        }
+        Ok(mat)
     }
 }
 
-/// Quantizes `x_f32: [n, d_in]` per token into `x_u8: [n, k_pad4]` + `(x_scales[n], x_mins[n])`.
-pub(crate) fn quantize_activations_u8(
+/// Quantized `W8/u7` linear layer with exact FP32 bias vector.
+#[derive(Debug, Clone)]
+struct PackedI8Linear {
+    w: PackedI8Matrix,
+    b: AlignedBuf,
+}
+
+impl PackedI8Linear {
+    fn from_f32(w_src: &[f32], b_src: &[f32], d_in: usize, d_out: usize) -> Self {
+        Self {
+            w: PackedI8Matrix::from_f32(w_src, d_in, d_out),
+            b: AlignedBuf::from_slice_padded(b_src),
+        }
+    }
+
+    fn update_from_f32(&mut self, w_src: &[f32], b_src: &[f32]) {
+        self.w.update_from_f32(w_src);
+        self.b.copy_from_slice_padded(b_src);
+    }
+
+    #[inline]
+    fn resident_bytes(&self) -> usize {
+        self.w.resident_bytes() + self.b.as_slice().len() * 4
+    }
+}
+
+/// Quantizes `x_f32: [n, d_in]` per token into `x_u7: [n, k_pad4]` (`0..=127`) +
+/// `(x_scales[n], x_mins[n])`. Bit-exact across `Avx512Vnni`, `AvxVnni`, `Avx2`, and `Scalar`.
+pub(crate) fn quantize_activations_u7(
     backend: VnniBackend,
     n: usize,
     d_in: usize,
     x_f32: &[f32],
-    x_u8: &mut [u8],
+    x_u7: &mut [u8],
     x_scales: &mut [f32],
     x_mins: &mut [f32],
 ) {
     let k_pad4 = d_in.div_ceil(4) * 4;
     debug_assert!(x_f32.len() >= n * d_in);
-    debug_assert!(x_u8.len() >= n * k_pad4);
+    debug_assert!(x_u7.len() >= n * k_pad4);
     debug_assert!(x_scales.len() >= n && x_mins.len() >= n);
     #[cfg(target_arch = "x86_64")]
     match backend {
         VnniBackend::Avx512Vnni => unsafe {
-            avx512_vnni::quantize_activations_u8(n, d_in, k_pad4, x_f32, x_u8, x_scales, x_mins)
+            avx512_vnni::quantize_activations_u7(n, d_in, k_pad4, x_f32, x_u7, x_scales, x_mins)
+        },
+        VnniBackend::AvxVnni | VnniBackend::Avx2 => unsafe {
+            avx2_u7::quantize_activations_u7(n, d_in, k_pad4, x_f32, x_u7, x_scales, x_mins)
         },
         VnniBackend::Scalar => {
-            scalar_vnni::quantize_activations_u8(n, d_in, k_pad4, x_f32, x_u8, x_scales, x_mins)
+            scalar_u7::quantize_activations_u7(n, d_in, k_pad4, x_f32, x_u7, x_scales, x_mins)
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = backend;
-        scalar_vnni::quantize_activations_u8(n, d_in, k_pad4, x_f32, x_u8, x_scales, x_mins);
+        scalar_u7::quantize_activations_u7(n, d_in, k_pad4, x_f32, x_u7, x_scales, x_mins);
     }
 }
 
-/// Executes W8A8 GEMM `out[n, d_out] = dequant(x_u8[n, k_pad4] @ w_q[O/16, K/4, 16, 4])`.
-pub(crate) fn gemm_w8a8(
+/// Executes `W8 / u7` GEMM `out[n, d_out] = dequant(x_u7[n, k_pad4] @ w_q) (+ bias)`.
+/// Bit-exact across `Avx512Vnni`, `AvxVnni`, `Avx2`, and `Scalar`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_w8u7(
     backend: VnniBackend,
     n: usize,
     w_q: &PackedI8Matrix,
-    x_u8: &[u8],
+    x_u7: &[u8],
     x_scales: &[f32],
     x_mins: &[f32],
+    bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
-    debug_assert!(x_u8.len() >= n * w_q.k_pad4);
+    debug_assert!(x_u7.len() >= n * w_q.k_pad4);
     debug_assert!(x_scales.len() >= n && x_mins.len() >= n);
     debug_assert!(out.len() >= n * w_q.d_out);
+    if let Some(b) = bias {
+        debug_assert!(b.len() >= w_q.d_out);
+    }
     #[cfg(target_arch = "x86_64")]
     match backend {
         VnniBackend::Avx512Vnni => unsafe {
-            avx512_vnni::gemm_w8a8(n, w_q, x_u8, x_scales, x_mins, out)
+            avx512_vnni::gemm_w8u7_impl::<false>(
+                n,
+                w_q,
+                x_u7,
+                x_scales,
+                x_mins,
+                bias,
+                out.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
         },
-        VnniBackend::Scalar => scalar_vnni::gemm_w8a8(n, w_q, x_u8, x_scales, x_mins, out),
+        VnniBackend::AvxVnni => unsafe {
+            avx_vnni::gemm_w8u7_impl::<false>(
+                n,
+                w_q,
+                x_u7,
+                x_scales,
+                x_mins,
+                bias,
+                out.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
+        },
+        VnniBackend::Avx2 => unsafe {
+            avx2_u7::gemm_w8u7_impl::<false>(
+                n,
+                w_q,
+                x_u7,
+                x_scales,
+                x_mins,
+                bias,
+                out.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
+        },
+        VnniBackend::Scalar => scalar_u7::gemm_w8u7_impl::<false>(
+            n,
+            w_q,
+            x_u7,
+            x_scales,
+            x_mins,
+            bias,
+            out.as_mut_ptr(),
+            core::ptr::null_mut(),
+        ),
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = backend;
-        scalar_vnni::gemm_w8a8(n, w_q, x_u8, x_scales, x_mins, out);
+        scalar_u7::gemm_w8u7_impl::<false>(
+            n,
+            w_q,
+            x_u7,
+            x_scales,
+            x_mins,
+            bias,
+            out.as_mut_ptr(),
+            core::ptr::null_mut(),
+        );
+    }
+}
+
+/// Executes raw integer `W8 / u7` GEMM writing exact `i32` accumulators (`out_i32[n, d_out]`).
+/// Uses the exact same inner accumulation loop as `gemm_w8u7` (compile-time monomorphized).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn gemm_w8u7_i32(
+    backend: VnniBackend,
+    n: usize,
+    w_q: &PackedI8Matrix,
+    x_u7: &[u8],
+    out_i32: &mut [i32],
+) {
+    debug_assert!(x_u7.len() >= n * w_q.k_pad4);
+    debug_assert!(out_i32.len() >= n * w_q.d_out);
+    let dummy = [0.0f32; 1];
+    #[cfg(target_arch = "x86_64")]
+    match backend {
+        VnniBackend::Avx512Vnni => unsafe {
+            avx512_vnni::gemm_w8u7_impl::<true>(
+                n,
+                w_q,
+                x_u7,
+                &dummy,
+                &dummy,
+                None,
+                core::ptr::null_mut(),
+                out_i32.as_mut_ptr(),
+            )
+        },
+        VnniBackend::AvxVnni => unsafe {
+            avx_vnni::gemm_w8u7_impl::<true>(
+                n,
+                w_q,
+                x_u7,
+                &dummy,
+                &dummy,
+                None,
+                core::ptr::null_mut(),
+                out_i32.as_mut_ptr(),
+            )
+        },
+        VnniBackend::Avx2 => unsafe {
+            avx2_u7::gemm_w8u7_impl::<true>(
+                n,
+                w_q,
+                x_u7,
+                &dummy,
+                &dummy,
+                None,
+                core::ptr::null_mut(),
+                out_i32.as_mut_ptr(),
+            )
+        },
+        VnniBackend::Scalar => scalar_u7::gemm_w8u7_impl::<true>(
+            n,
+            w_q,
+            x_u7,
+            &dummy,
+            &dummy,
+            None,
+            core::ptr::null_mut(),
+            out_i32.as_mut_ptr(),
+        ),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = backend;
+        scalar_u7::gemm_w8u7_impl::<true>(
+            n,
+            w_q,
+            x_u7,
+            &dummy,
+            &dummy,
+            None,
+            core::ptr::null_mut(),
+            out_i32.as_mut_ptr(),
+        );
     }
 }
 
@@ -258,21 +756,21 @@ mod avx512_vnni {
     use super::*;
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-    pub(crate) unsafe fn quantize_activations_u8(
+    pub(crate) unsafe fn quantize_activations_u7(
         n: usize,
         d_in: usize,
         k_pad4: usize,
         x_f32: &[f32],
-        x_u8: &mut [u8],
+        x_u7: &mut [u8],
         x_scales: &mut [f32],
         x_mins: &mut [f32],
     ) {
         let zero = _mm512_setzero_ps();
-        let v255 = _mm512_set1_ps(255.0);
+        let v127 = _mm512_set1_ps(127.0);
         unsafe {
             for r in 0..n {
                 let xp = x_f32.as_ptr().add(r * d_in);
-                let dp = x_u8.as_mut_ptr().add(r * k_pad4);
+                let dp = x_u7.as_mut_ptr().add(r * k_pad4);
 
                 let (mut x_min, mut x_max) = if d_in >= 16 {
                     let mut vmin = _mm512_loadu_ps(xp);
@@ -320,7 +818,7 @@ mod avx512_vnni {
                 }
                 let range = x_max - x_min;
                 let (scale, inv_scale) = if range > 1e-12 {
-                    (range / 255.0, 255.0 / range)
+                    (range / 127.0, 127.0 / range)
                 } else {
                     (0.0, 0.0)
                 };
@@ -334,7 +832,7 @@ mod avx512_vnni {
                     let v = _mm512_loadu_ps(xp.add(i));
                     let qf = _mm512_min_ps(
                         _mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps(v, vmin), vinv), zero),
-                        v255,
+                        v127,
                     );
                     let qi = _mm512_cvtps_epi32(qf);
                     let qb = _mm512_cvtusepi32_epi8(qi);
@@ -344,7 +842,7 @@ mod avx512_vnni {
                 while i < d_in {
                     let q = ((*xp.add(i) - x_min) * inv_scale)
                         .round_ties_even()
-                        .clamp(0.0, 255.0) as u8;
+                        .clamp(0.0, 127.0) as u8;
                     *dp.add(i) = q;
                     i += 1;
                 }
@@ -358,37 +856,63 @@ mod avx512_vnni {
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    unsafe fn store_i32_16(acc: __m512i, dst: *mut i32, valid: usize) {
+        unsafe {
+            if valid >= 16 {
+                _mm512_storeu_si512(dst.cast::<__m512i>(), acc);
+            } else {
+                let mut tmp = [0i32; 16];
+                _mm512_storeu_si512(tmp.as_mut_ptr().cast::<__m512i>(), acc);
+                core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
     unsafe fn store_dequant_16(
         acc: __m512i,
         xs: __m512,
         xm: __m512,
         ws: __m512,
         wc: __m512,
+        bias_ptr: *const f32,
         dst: *mut f32,
         valid: usize,
     ) {
         let f = _mm512_cvtepi32_ps(acc);
-        let y = _mm512_fmadd_ps(f, _mm512_mul_ps(xs, ws), _mm512_mul_ps(xm, wc));
+        let mut y = _mm512_fmadd_ps(f, _mm512_mul_ps(xs, ws), _mm512_mul_ps(xm, wc));
         unsafe {
             if valid >= 16 {
+                if !bias_ptr.is_null() {
+                    y = _mm512_add_ps(y, _mm512_loadu_ps(bias_ptr));
+                }
                 _mm512_storeu_ps(dst, y);
             } else {
                 let mut tmp = [0.0f32; 16];
                 _mm512_storeu_ps(tmp.as_mut_ptr(), y);
+                if !bias_ptr.is_null() {
+                    for i in 0..valid {
+                        tmp[i] += *bias_ptr.add(i);
+                    }
+                }
                 core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
             }
         }
     }
 
-    /// 4x64 register-blocked AVX-512 VNNI W8A8 GEMM (`16 ZMM accumulators`, `_mm512_dpbusd_epi32`).
+    /// 4x64 register-blocked AVX-512 VNNI W8/u7 GEMM (`16 ZMM accumulators`, `_mm512_dpbusd_epi32`).
+    #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-    pub(crate) unsafe fn gemm_w8a8(
+    pub(crate) unsafe fn gemm_w8u7_impl<const RAW_I32: bool>(
         n: usize,
         w_q: &PackedI8Matrix,
-        x_u8: &[u8],
+        x_u7: &[u8],
         x_scales: &[f32],
         x_mins: &[f32],
-        out: &mut [f32],
+        bias: Option<&[f32]>,
+        out_f32: *mut f32,
+        out_i32: *mut i32,
     ) {
         let d_out = w_q.d_out;
         let k_pad4 = w_q.k_pad4;
@@ -398,7 +922,8 @@ mod avx512_vnni {
         let w_base = w_q.weights.as_slice().as_ptr();
         let ws_base = w_q.w_scale.as_slice().as_ptr();
         let wc_base = w_q.w_sum_scaled.as_slice().as_ptr();
-        let x_base = x_u8.as_ptr();
+        let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+        let x_base = x_u7.as_ptr();
 
         unsafe {
             let mut ob = 0usize;
@@ -417,6 +942,11 @@ mod avx512_vnni {
                 let wb1 = wb0.add(block_bytes);
                 let wb2 = wb1.add(block_bytes);
                 let wb3 = wb2.add(block_bytes);
+
+                let bp0 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                let bp1 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 16) };
+                let bp2 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 32) };
+                let bp3 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 48) };
 
                 let mut row = 0usize;
                 while row + 4 <= n {
@@ -475,13 +1005,21 @@ mod avx512_vnni {
                         (row + 3, a30, a31, a32, a33),
                     ];
                     for (r, r0, r1, r2, r3) in rows_acc {
-                        let xs = _mm512_set1_ps(x_scales[r]);
-                        let xm = _mm512_set1_ps(x_mins[r]);
-                        let op = out.as_mut_ptr().add(r * d_out + col);
-                        store_dequant_16(r0, xs, xm, ws0, wc0, op, 16);
-                        store_dequant_16(r1, xs, xm, ws1, wc1, op.add(16), 16);
-                        store_dequant_16(r2, xs, xm, ws2, wc2, op.add(32), 16);
-                        store_dequant_16(r3, xs, xm, ws3, wc3, op.add(48), 16);
+                        if RAW_I32 {
+                            let op = out_i32.add(r * d_out + col);
+                            store_i32_16(r0, op, 16);
+                            store_i32_16(r1, op.add(16), 16);
+                            store_i32_16(r2, op.add(32), 16);
+                            store_i32_16(r3, op.add(48), 16);
+                        } else {
+                            let xs = _mm512_set1_ps(x_scales[r]);
+                            let xm = _mm512_set1_ps(x_mins[r]);
+                            let op = out_f32.add(r * d_out + col);
+                            store_dequant_16(r0, xs, xm, ws0, wc0, bp0, op, 16);
+                            store_dequant_16(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                            store_dequant_16(r2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
+                            store_dequant_16(r3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
+                        }
                     }
                     row += 4;
                 }
@@ -502,13 +1040,21 @@ mod avx512_vnni {
                         wp2 = wp2.add(64);
                         wp3 = wp3.add(64);
                     }
-                    let xs = _mm512_set1_ps(x_scales[row]);
-                    let xm = _mm512_set1_ps(x_mins[row]);
-                    let op = out.as_mut_ptr().add(row * d_out + col);
-                    store_dequant_16(a0, xs, xm, ws0, wc0, op, 16);
-                    store_dequant_16(a1, xs, xm, ws1, wc1, op.add(16), 16);
-                    store_dequant_16(a2, xs, xm, ws2, wc2, op.add(32), 16);
-                    store_dequant_16(a3, xs, xm, ws3, wc3, op.add(48), 16);
+                    if RAW_I32 {
+                        let op = out_i32.add(row * d_out + col);
+                        store_i32_16(a0, op, 16);
+                        store_i32_16(a1, op.add(16), 16);
+                        store_i32_16(a2, op.add(32), 16);
+                        store_i32_16(a3, op.add(48), 16);
+                    } else {
+                        let xs = _mm512_set1_ps(x_scales[row]);
+                        let xm = _mm512_set1_ps(x_mins[row]);
+                        let op = out_f32.add(row * d_out + col);
+                        store_dequant_16(a0, xs, xm, ws0, wc0, bp0, op, 16);
+                        store_dequant_16(a1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                        store_dequant_16(a2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
+                        store_dequant_16(a3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
+                    }
                     row += 1;
                 }
                 ob += 4;
@@ -520,6 +1066,7 @@ mod avx512_vnni {
                 let ws0 = _mm512_loadu_ps(ws_base.add(col));
                 let wc0 = _mm512_loadu_ps(wc_base.add(col));
                 let wb0 = w_base.add(ob * block_bytes);
+                let bp0 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
 
                 let mut row = 0usize;
                 while row + 4 <= n {
@@ -555,10 +1102,22 @@ mod avx512_vnni {
                         wp = wp.add(64);
                     }
                     for (r, acc) in [(row, a0), (row + 1, a1), (row + 2, a2), (row + 3, a3)] {
-                        let xs = _mm512_set1_ps(x_scales[r]);
-                        let xm = _mm512_set1_ps(x_mins[r]);
-                        let op = out.as_mut_ptr().add(r * d_out + col);
-                        store_dequant_16(acc, xs, xm, ws0, wc0, op, valid);
+                        if RAW_I32 {
+                            store_i32_16(acc, out_i32.add(r * d_out + col), valid);
+                        } else {
+                            let xs = _mm512_set1_ps(x_scales[r]);
+                            let xm = _mm512_set1_ps(x_mins[r]);
+                            store_dequant_16(
+                                acc,
+                                xs,
+                                xm,
+                                ws0,
+                                wc0,
+                                bp0,
+                                out_f32.add(r * d_out + col),
+                                valid,
+                            );
+                        }
                     }
                     row += 4;
                 }
@@ -571,10 +1130,22 @@ mod avx512_vnni {
                         a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_load_si512(wp.cast::<__m512i>()));
                         wp = wp.add(64);
                     }
-                    let xs = _mm512_set1_ps(x_scales[row]);
-                    let xm = _mm512_set1_ps(x_mins[row]);
-                    let op = out.as_mut_ptr().add(row * d_out + col);
-                    store_dequant_16(a0, xs, xm, ws0, wc0, op, valid);
+                    if RAW_I32 {
+                        store_i32_16(a0, out_i32.add(row * d_out + col), valid);
+                    } else {
+                        let xs = _mm512_set1_ps(x_scales[row]);
+                        let xm = _mm512_set1_ps(x_mins[row]);
+                        store_dequant_16(
+                            a0,
+                            xs,
+                            xm,
+                            ws0,
+                            wc0,
+                            bp0,
+                            out_f32.add(row * d_out + col),
+                            valid,
+                        );
+                    }
                     row += 1;
                 }
                 ob += 1;
@@ -583,21 +1154,467 @@ mod avx512_vnni {
     }
 }
 
-mod scalar_vnni {
+#[cfg(target_arch = "x86_64")]
+mod avx2_u7 {
     use super::*;
 
-    pub(crate) fn quantize_activations_u8(
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn quantize_activations_u7(
         n: usize,
         d_in: usize,
         k_pad4: usize,
         x_f32: &[f32],
-        x_u8: &mut [u8],
+        x_u7: &mut [u8],
+        x_scales: &mut [f32],
+        x_mins: &mut [f32],
+    ) {
+        let zero = _mm256_setzero_ps();
+        let v127 = _mm256_set1_ps(127.0);
+        unsafe {
+            for r in 0..n {
+                let xp = x_f32.as_ptr().add(r * d_in);
+                let dp = x_u7.as_mut_ptr().add(r * k_pad4);
+
+                let (mut x_min, mut x_max) = if d_in >= 8 {
+                    let mut vmin = _mm256_loadu_ps(xp);
+                    let mut vmax = vmin;
+                    let mut i = 8usize;
+                    while i + 8 <= d_in {
+                        let v = _mm256_loadu_ps(xp.add(i));
+                        vmin = _mm256_min_ps(vmin, v);
+                        vmax = _mm256_max_ps(vmax, v);
+                        i += 8;
+                    }
+                    let lo_min = _mm256_castps256_ps128(vmin);
+                    let hi_min = _mm256_extractf128_ps(vmin, 1);
+                    let m4 = _mm_min_ps(lo_min, hi_min);
+                    let m2 = _mm_min_ps(m4, _mm_movehl_ps(m4, m4));
+                    let m1 = _mm_min_ss(m2, _mm_shuffle_ps(m2, m2, 1));
+                    let mut mn = _mm_cvtss_f32(m1);
+
+                    let lo_max = _mm256_castps256_ps128(vmax);
+                    let hi_max = _mm256_extractf128_ps(vmax, 1);
+                    let x4 = _mm_max_ps(lo_max, hi_max);
+                    let x2 = _mm_max_ps(x4, _mm_movehl_ps(x4, x4));
+                    let x1 = _mm_max_ss(x2, _mm_shuffle_ps(x2, x2, 1));
+                    let mut mx = _mm_cvtss_f32(x1);
+
+                    while i < d_in {
+                        let v = *xp.add(i);
+                        if v < mn {
+                            mn = v;
+                        }
+                        if v > mx {
+                            mx = v;
+                        }
+                        i += 1;
+                    }
+                    (mn, mx)
+                } else if d_in > 0 {
+                    let mut mn = *xp;
+                    let mut mx = mn;
+                    for i in 1..d_in {
+                        let v = *xp.add(i);
+                        if v < mn {
+                            mn = v;
+                        }
+                        if v > mx {
+                            mx = v;
+                        }
+                    }
+                    (mn, mx)
+                } else {
+                    (0.0, 0.0)
+                };
+
+                if !x_min.is_finite() || !x_max.is_finite() {
+                    x_min = 0.0;
+                    x_max = 0.0;
+                }
+                let range = x_max - x_min;
+                let (scale, inv_scale) = if range > 1e-12 {
+                    (range / 127.0, 127.0 / range)
+                } else {
+                    (0.0, 0.0)
+                };
+                x_scales[r] = scale;
+                x_mins[r] = x_min;
+
+                let vmin = _mm256_set1_ps(x_min);
+                let vinv = _mm256_set1_ps(inv_scale);
+                let mut i = 0usize;
+                while i + 16 <= d_in {
+                    let v0 = _mm256_loadu_ps(xp.add(i));
+                    let v1 = _mm256_loadu_ps(xp.add(i + 8));
+                    let qf0 = _mm256_min_ps(
+                        _mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(v0, vmin), vinv), zero),
+                        v127,
+                    );
+                    let qf1 = _mm256_min_ps(
+                        _mm256_max_ps(_mm256_mul_ps(_mm256_sub_ps(v1, vmin), vinv), zero),
+                        v127,
+                    );
+                    let qi0 = _mm256_cvtps_epi32(qf0);
+                    let qi1 = _mm256_cvtps_epi32(qf1);
+                    let p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(qi0, qi1), 0b11_01_10_00);
+                    let qb = _mm_packus_epi16(
+                        _mm256_castsi256_si128(p16),
+                        _mm256_extracti128_si256(p16, 1),
+                    );
+                    _mm_storeu_si128(dp.add(i).cast::<__m128i>(), qb);
+                    i += 16;
+                }
+                while i < d_in {
+                    let q = ((*xp.add(i) - x_min) * inv_scale)
+                        .round_ties_even()
+                        .clamp(0.0, 127.0) as u8;
+                    *dp.add(i) = q;
+                    i += 1;
+                }
+                while i < k_pad4 {
+                    *dp.add(i) = 0;
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn store_i32_8(acc: __m256i, dst: *mut i32, valid: usize) {
+        unsafe {
+            if valid >= 8 {
+                _mm256_storeu_si256(dst.cast::<__m256i>(), acc);
+            } else if valid > 0 {
+                let mut tmp = [0i32; 8];
+                _mm256_storeu_si256(tmp.as_mut_ptr().cast::<__m256i>(), acc);
+                core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn store_dequant_8(
+        acc: __m256i,
+        xs: __m256,
+        xm: __m256,
+        ws: __m256,
+        wc: __m256,
+        bias_ptr: *const f32,
+        dst: *mut f32,
+        valid: usize,
+    ) {
+        if valid == 0 {
+            return;
+        }
+        let f = _mm256_cvtepi32_ps(acc);
+        let mut y = _mm256_fmadd_ps(f, _mm256_mul_ps(xs, ws), _mm256_mul_ps(xm, wc));
+        unsafe {
+            if valid >= 8 {
+                if !bias_ptr.is_null() {
+                    y = _mm256_add_ps(y, _mm256_loadu_ps(bias_ptr));
+                }
+                _mm256_storeu_ps(dst, y);
+            } else {
+                let mut tmp = [0.0f32; 8];
+                _mm256_storeu_ps(tmp.as_mut_ptr(), y);
+                if !bias_ptr.is_null() {
+                    for i in 0..valid {
+                        tmp[i] += *bias_ptr.add(i);
+                    }
+                }
+                core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+            }
+        }
+    }
+
+    /// 4x16 register-blocked AVX2 W8/u7 GEMM (`vpmaddubsw` + `vpmaddwd(..., ones)` + `vpaddd`).
+    /// Never saturates because `u7 <= 127` implies `|x0*w0 + x1*w1| <= 127 * 127 * 2 = 32,258 <= 32,767`.
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn gemm_w8u7_impl<const RAW_I32: bool>(
+        n: usize,
+        w_q: &PackedI8Matrix,
+        x_u7: &[u8],
+        x_scales: &[f32],
+        x_mins: &[f32],
+        bias: Option<&[f32]>,
+        out_f32: *mut f32,
+        out_i32: *mut i32,
+    ) {
+        let d_out = w_q.d_out;
+        let k_pad4 = w_q.k_pad4;
+        let k_groups = k_pad4 / 4;
+        let o_blocks = w_q.o_pad16 / 16;
+        let block_bytes = k_groups * 64;
+        let w_base = w_q.weights.as_slice().as_ptr();
+        let ws_base = w_q.w_scale.as_slice().as_ptr();
+        let wc_base = w_q.w_sum_scaled.as_slice().as_ptr();
+        let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+        let x_base = x_u7.as_ptr();
+        let ones = _mm256_set1_epi16(1);
+
+        unsafe {
+            for ob in 0..o_blocks {
+                let col = ob * 16;
+                let valid = (d_out - col).min(16);
+                let v_lo = valid.min(8);
+                let v_hi = valid.saturating_sub(8);
+
+                let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                let bp_hi = if b_base.is_null() || v_hi == 0 {
+                    core::ptr::null()
+                } else {
+                    b_base.add(col + 8)
+                };
+                let wb = w_base.add(ob * block_bytes);
+
+                let mut row = 0usize;
+                while row + 4 <= n {
+                    let z = _mm256_setzero_si256();
+                    let (mut a0l, mut a0h) = (z, z);
+                    let (mut a1l, mut a1h) = (z, z);
+                    let (mut a2l, mut a2h) = (z, z);
+                    let (mut a3l, mut a3h) = (z, z);
+
+                    let xp0 = x_base.add(row * k_pad4).cast::<i32>();
+                    let xp1 = x_base.add((row + 1) * k_pad4).cast::<i32>();
+                    let xp2 = x_base.add((row + 2) * k_pad4).cast::<i32>();
+                    let xp3 = x_base.add((row + 3) * k_pad4).cast::<i32>();
+                    let mut wp = wb;
+
+                    for kg in 0..k_groups {
+                        let w_lo = _mm256_load_si256(wp.cast::<__m256i>());
+                        let w_hi = _mm256_load_si256(wp.add(32).cast::<__m256i>());
+
+                        let x0 = _mm256_set1_epi32(core::ptr::read_unaligned(xp0.add(kg)));
+                        a0l = _mm256_add_epi32(a0l, _mm256_madd_epi16(_mm256_maddubs_epi16(x0, w_lo), ones));
+                        a0h = _mm256_add_epi32(a0h, _mm256_madd_epi16(_mm256_maddubs_epi16(x0, w_hi), ones));
+
+                        let x1 = _mm256_set1_epi32(core::ptr::read_unaligned(xp1.add(kg)));
+                        a1l = _mm256_add_epi32(a1l, _mm256_madd_epi16(_mm256_maddubs_epi16(x1, w_lo), ones));
+                        a1h = _mm256_add_epi32(a1h, _mm256_madd_epi16(_mm256_maddubs_epi16(x1, w_hi), ones));
+
+                        let x2 = _mm256_set1_epi32(core::ptr::read_unaligned(xp2.add(kg)));
+                        a2l = _mm256_add_epi32(a2l, _mm256_madd_epi16(_mm256_maddubs_epi16(x2, w_lo), ones));
+                        a2h = _mm256_add_epi32(a2h, _mm256_madd_epi16(_mm256_maddubs_epi16(x2, w_hi), ones));
+
+                        let x3 = _mm256_set1_epi32(core::ptr::read_unaligned(xp3.add(kg)));
+                        a3l = _mm256_add_epi32(a3l, _mm256_madd_epi16(_mm256_maddubs_epi16(x3, w_lo), ones));
+                        a3h = _mm256_add_epi32(a3h, _mm256_madd_epi16(_mm256_maddubs_epi16(x3, w_hi), ones));
+
+                        wp = wp.add(64);
+                    }
+
+                    for (r, al, ah) in [
+                        (row, a0l, a0h),
+                        (row + 1, a1l, a1h),
+                        (row + 2, a2l, a2h),
+                        (row + 3, a3l, a3h),
+                    ] {
+                        if RAW_I32 {
+                            let op = out_i32.add(r * d_out + col);
+                            store_i32_8(al, op, v_lo);
+                            store_i32_8(ah, op.add(8), v_hi);
+                        } else {
+                            let xs = _mm256_set1_ps(x_scales[r]);
+                            let xm = _mm256_set1_ps(x_mins[r]);
+                            let op = out_f32.add(r * d_out + col);
+                            store_dequant_8(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                            store_dequant_8(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
+                        }
+                    }
+                    row += 4;
+                }
+
+                while row < n {
+                    let mut al = _mm256_setzero_si256();
+                    let mut ah = _mm256_setzero_si256();
+                    let xp = x_base.add(row * k_pad4).cast::<i32>();
+                    let mut wp = wb;
+                    for kg in 0..k_groups {
+                        let xv = _mm256_set1_epi32(core::ptr::read_unaligned(xp.add(kg)));
+                        let w_lo = _mm256_load_si256(wp.cast::<__m256i>());
+                        let w_hi = _mm256_load_si256(wp.add(32).cast::<__m256i>());
+                        al = _mm256_add_epi32(al, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w_lo), ones));
+                        ah = _mm256_add_epi32(ah, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, w_hi), ones));
+                        wp = wp.add(64);
+                    }
+                    if RAW_I32 {
+                        let op = out_i32.add(row * d_out + col);
+                        store_i32_8(al, op, v_lo);
+                        store_i32_8(ah, op.add(8), v_hi);
+                    } else {
+                        let xs = _mm256_set1_ps(x_scales[row]);
+                        let xm = _mm256_set1_ps(x_mins[row]);
+                        let op = out_f32.add(row * d_out + col);
+                        store_dequant_8(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        store_dequant_8(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
+                    }
+                    row += 1;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx_vnni {
+    use super::avx2_u7::{store_dequant_8, store_i32_8};
+    use super::*;
+
+    /// 4x16 register-blocked 256-bit VEX AVX-VNNI W8/u7 GEMM (`_mm256_dpbusd_avx_epi32`).
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    pub(crate) unsafe fn gemm_w8u7_impl<const RAW_I32: bool>(
+        n: usize,
+        w_q: &PackedI8Matrix,
+        x_u7: &[u8],
+        x_scales: &[f32],
+        x_mins: &[f32],
+        bias: Option<&[f32]>,
+        out_f32: *mut f32,
+        out_i32: *mut i32,
+    ) {
+        let d_out = w_q.d_out;
+        let k_pad4 = w_q.k_pad4;
+        let k_groups = k_pad4 / 4;
+        let o_blocks = w_q.o_pad16 / 16;
+        let block_bytes = k_groups * 64;
+        let w_base = w_q.weights.as_slice().as_ptr();
+        let ws_base = w_q.w_scale.as_slice().as_ptr();
+        let wc_base = w_q.w_sum_scaled.as_slice().as_ptr();
+        let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+        let x_base = x_u7.as_ptr();
+
+        unsafe {
+            for ob in 0..o_blocks {
+                let col = ob * 16;
+                let valid = (d_out - col).min(16);
+                let v_lo = valid.min(8);
+                let v_hi = valid.saturating_sub(8);
+
+                let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                let bp_hi = if b_base.is_null() || v_hi == 0 {
+                    core::ptr::null()
+                } else {
+                    b_base.add(col + 8)
+                };
+                let wb = w_base.add(ob * block_bytes);
+
+                let mut row = 0usize;
+                while row + 4 <= n {
+                    let z = _mm256_setzero_si256();
+                    let (mut a0l, mut a0h) = (z, z);
+                    let (mut a1l, mut a1h) = (z, z);
+                    let (mut a2l, mut a2h) = (z, z);
+                    let (mut a3l, mut a3h) = (z, z);
+
+                    let xp0 = x_base.add(row * k_pad4).cast::<i32>();
+                    let xp1 = x_base.add((row + 1) * k_pad4).cast::<i32>();
+                    let xp2 = x_base.add((row + 2) * k_pad4).cast::<i32>();
+                    let xp3 = x_base.add((row + 3) * k_pad4).cast::<i32>();
+                    let mut wp = wb;
+
+                    for kg in 0..k_groups {
+                        let w_lo = _mm256_load_si256(wp.cast::<__m256i>());
+                        let w_hi = _mm256_load_si256(wp.add(32).cast::<__m256i>());
+
+                        let x0 = _mm256_set1_epi32(core::ptr::read_unaligned(xp0.add(kg)));
+                        a0l = _mm256_dpbusd_avx_epi32(a0l, x0, w_lo);
+                        a0h = _mm256_dpbusd_avx_epi32(a0h, x0, w_hi);
+
+                        let x1 = _mm256_set1_epi32(core::ptr::read_unaligned(xp1.add(kg)));
+                        a1l = _mm256_dpbusd_avx_epi32(a1l, x1, w_lo);
+                        a1h = _mm256_dpbusd_avx_epi32(a1h, x1, w_hi);
+
+                        let x2 = _mm256_set1_epi32(core::ptr::read_unaligned(xp2.add(kg)));
+                        a2l = _mm256_dpbusd_avx_epi32(a2l, x2, w_lo);
+                        a2h = _mm256_dpbusd_avx_epi32(a2h, x2, w_hi);
+
+                        let x3 = _mm256_set1_epi32(core::ptr::read_unaligned(xp3.add(kg)));
+                        a3l = _mm256_dpbusd_avx_epi32(a3l, x3, w_lo);
+                        a3h = _mm256_dpbusd_avx_epi32(a3h, x3, w_hi);
+
+                        wp = wp.add(64);
+                    }
+
+                    for (r, al, ah) in [
+                        (row, a0l, a0h),
+                        (row + 1, a1l, a1h),
+                        (row + 2, a2l, a2h),
+                        (row + 3, a3l, a3h),
+                    ] {
+                        if RAW_I32 {
+                            let op = out_i32.add(r * d_out + col);
+                            store_i32_8(al, op, v_lo);
+                            store_i32_8(ah, op.add(8), v_hi);
+                        } else {
+                            let xs = _mm256_set1_ps(x_scales[r]);
+                            let xm = _mm256_set1_ps(x_mins[r]);
+                            let op = out_f32.add(r * d_out + col);
+                            store_dequant_8(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                            store_dequant_8(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
+                        }
+                    }
+                    row += 4;
+                }
+
+                while row < n {
+                    let mut al = _mm256_setzero_si256();
+                    let mut ah = _mm256_setzero_si256();
+                    let xp = x_base.add(row * k_pad4).cast::<i32>();
+                    let mut wp = wb;
+                    for kg in 0..k_groups {
+                        let xv = _mm256_set1_epi32(core::ptr::read_unaligned(xp.add(kg)));
+                        let w_lo = _mm256_load_si256(wp.cast::<__m256i>());
+                        let w_hi = _mm256_load_si256(wp.add(32).cast::<__m256i>());
+                        al = _mm256_dpbusd_avx_epi32(al, xv, w_lo);
+                        ah = _mm256_dpbusd_avx_epi32(ah, xv, w_hi);
+                        wp = wp.add(64);
+                    }
+                    if RAW_I32 {
+                        let op = out_i32.add(row * d_out + col);
+                        store_i32_8(al, op, v_lo);
+                        store_i32_8(ah, op.add(8), v_hi);
+                    } else {
+                        let xs = _mm256_set1_ps(x_scales[row]);
+                        let xm = _mm256_set1_ps(x_mins[row]);
+                        let op = out_f32.add(row * d_out + col);
+                        store_dequant_8(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        store_dequant_8(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
+                    }
+                    row += 1;
+                }
+            }
+        }
+    }
+}
+
+mod scalar_u7 {
+    use super::*;
+
+    pub(crate) fn quantize_activations_u7(
+        n: usize,
+        d_in: usize,
+        k_pad4: usize,
+        x_f32: &[f32],
+        x_u7: &mut [u8],
         x_scales: &mut [f32],
         x_mins: &mut [f32],
     ) {
         for r in 0..n {
             let row = &x_f32[r * d_in..(r + 1) * d_in];
-            let dst = &mut x_u8[r * k_pad4..(r + 1) * k_pad4];
+            let dst = &mut x_u7[r * k_pad4..(r + 1) * k_pad4];
             let (mut x_min, mut x_max) = if let Some(&first) = row.first() {
                 (first, first)
             } else {
@@ -617,7 +1634,7 @@ mod scalar_vnni {
             }
             let range = x_max - x_min;
             let (scale, inv_scale) = if range > 1e-12 {
-                (range / 255.0, 255.0 / range)
+                (range / 127.0, 127.0 / range)
             } else {
                 (0.0, 0.0)
             };
@@ -626,19 +1643,22 @@ mod scalar_vnni {
             for (d, &v) in dst[..d_in].iter_mut().zip(row.iter()) {
                 *d = ((v - x_min) * inv_scale)
                     .round_ties_even()
-                    .clamp(0.0, 255.0) as u8;
+                    .clamp(0.0, 127.0) as u8;
             }
             dst[d_in..k_pad4].fill(0);
         }
     }
 
-    pub(crate) fn gemm_w8a8(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_w8u7_impl<const RAW_I32: bool>(
         n: usize,
         w_q: &PackedI8Matrix,
-        x_u8: &[u8],
+        x_u7: &[u8],
         x_scales: &[f32],
         x_mins: &[f32],
-        out: &mut [f32],
+        bias: Option<&[f32]>,
+        out_f32: *mut f32,
+        out_i32: *mut i32,
     ) {
         let d_out = w_q.d_out;
         let k_pad4 = w_q.k_pad4;
@@ -653,7 +1673,7 @@ mod scalar_vnni {
             let valid = (d_out - col).min(16);
             let block_base = ob * k_groups * 64;
             for r in 0..n {
-                let xr = &x_u8[r * k_pad4..(r + 1) * k_pad4];
+                let xr = &x_u7[r * k_pad4..(r + 1) * k_pad4];
                 let mut acc = [0i32; 16];
                 for kg in 0..k_groups {
                     let x0 = xr[kg * 4] as i32;
@@ -669,12 +1689,27 @@ mod scalar_vnni {
                             + x3 * (w_bytes[wb + 3] as i32);
                     }
                 }
-                let xs = x_scales[r];
-                let xm = x_mins[r];
-                let orow = &mut out[r * d_out + col..r * d_out + col + valid];
-                for lane in 0..valid {
-                    let o = col + lane;
-                    orow[lane] = (acc[lane] as f32).mul_add(xs * ws[o], xm * wc[o]);
+                if RAW_I32 {
+                    unsafe {
+                        let op = out_i32.add(r * d_out + col);
+                        for (lane, &a) in acc.iter().enumerate().take(valid) {
+                            *op.add(lane) = a;
+                        }
+                    }
+                } else {
+                    let xs = x_scales[r];
+                    let xm = x_mins[r];
+                    unsafe {
+                        let op = out_f32.add(r * d_out + col);
+                        for (lane, &a) in acc.iter().enumerate().take(valid) {
+                            let o = col + lane;
+                            let mut y = (a as f32).mul_add(xs * ws[o], xm * wc[o]);
+                            if let Some(b) = bias {
+                                y += b[o];
+                            }
+                            *op.add(lane) = y;
+                        }
+                    }
                 }
             }
         }
@@ -682,25 +1717,28 @@ mod scalar_vnni {
 }
 
 #[derive(Debug, Clone)]
-struct QuantizedLayerV4 {
+struct VnniLayerV4 {
+    norm1: AlignedBuf,
     qkv: PackedI8Matrix,
     o_proj: PackedI8Matrix,
+    norm2: AlignedBuf,
     gate_up: PackedI8Matrix,
     down: PackedI8Matrix,
+    smolgen: Option<PackedSmolgen>,
 }
 
-/// Zero-allocation scratch buffers for `CpuV4VnniNet` (embeds `CpuV4Scratch` + `u8` activation buf).
+/// Zero-allocation scratch buffers for `CpuV4VnniNet` (embeds `CpuV4Scratch` + `u7` activation buf).
 #[derive(Debug, Clone)]
 pub struct CpuV4VnniScratch {
     pub v4: CpuV4Scratch,
     max_k_pad4: usize,
-    act_u8: Vec<u8>,
+    act_u7: Vec<u8>,
     act_scales: Vec<f32>,
     act_mins: Vec<f32>,
 }
 
 impl CpuV4VnniScratch {
-    /// Pre-allocates all FP32 + quantized `u8` scratch buffers so repeated forward passes
+    /// Pre-allocates all FP32 + quantized `u7` scratch buffers so repeated forward passes
     /// with `n_entities <= max_entities` and `n_actions <= max_actions` perform **0 heap allocs**.
     pub fn for_config(
         cfg: &V4Config,
@@ -709,13 +1747,22 @@ impl CpuV4VnniScratch {
         trunk_cache_slots: usize,
     ) -> Self {
         let max_e = max_entities.max(1);
-        let max_k_pad4 = cfg.d_model.max(cfg.d_ff).div_ceil(4) * 4;
+        let max_a = max_actions.max(1);
+        let max_rows = max_e.max(max_a);
+        let max_k = cfg
+            .d_model
+            .max(cfg.d_ff)
+            .max(cfg.entity_dim)
+            .max(cfg.action_dim)
+            .max(cfg.goal_dim)
+            .max(cfg.d_pol);
+        let max_k_pad4 = max_k.div_ceil(4) * 4;
         Self {
-            v4: CpuV4Scratch::for_config(cfg, max_e, max_actions, trunk_cache_slots),
+            v4: CpuV4Scratch::for_config(cfg, max_e, max_a, trunk_cache_slots),
             max_k_pad4,
-            act_u8: vec![0u8; max_e * max_k_pad4],
-            act_scales: vec![0.0f32; max_e],
-            act_mins: vec![0.0f32; max_e],
+            act_u7: vec![0u8; max_rows * max_k_pad4],
+            act_scales: vec![0.0f32; max_rows],
+            act_mins: vec![0.0f32; max_rows],
         }
     }
 
@@ -735,106 +1782,409 @@ impl CpuV4VnniScratch {
     }
 
     #[inline]
-    fn ensure_vnni_capacity(&mut self, n_entities: usize, k_pad4: usize) {
-        let needed_u8 = n_entities * k_pad4.max(self.max_k_pad4);
-        if self.act_u8.len() < needed_u8 {
-            self.act_u8.resize(needed_u8, 0);
+    fn ensure_vnni_capacity(&mut self, n_rows: usize, k_pad4: usize) {
+        let needed = n_rows * k_pad4.max(self.max_k_pad4);
+        if self.act_u7.len() < needed {
+            self.act_u7.resize(needed, 0);
         }
-        if self.act_scales.len() < n_entities {
-            self.act_scales.resize(n_entities, 0.0);
-            self.act_mins.resize(n_entities, 0.0);
+        if self.act_scales.len() < n_rows {
+            self.act_scales.resize(n_rows, 0.0);
+            self.act_mins.resize(n_rows, 0.0);
         }
     }
 }
 
-/// Optional W8A8 AVX-512 VNNI accelerator wrapping `CpuV4Net`.
+/// Zero-duplicate-RAM universal `W8 / u7` SIMD inference engine for PPNN v4/v5.
 ///
-/// Heavy transformer linear GEMMs (`qkv`, `o_proj`, `gate_up`, `down`) run in symmetric-weight /
-/// dynamic-per-token-activation W8A8 (`_mm512_dpbusd_epi32` or scalar fallback), while the
-/// encoder, Goal-FiLM, RMSNorm, Attention (`Q@K^T`, PairBias, `@V`), SwiGLU SiLU, Value head,
-/// and Policy/Q head execute in exact FP32.
+/// Holds ONE single resident weight representation (no duplicate FP32 `CpuV4Net` copy):
+/// all heavy linear projections live as 64-byte-aligned `PackedI8Matrix` panels while norms,
+/// biases, final small output projections (`val_fc2`, `pol_fc2`), optional `smolgen_proj`,
+/// and compact `pair_table` stay in FP32 (with the 2,304-entry `PairBias` LUT baked at load time).
 #[derive(Debug, Clone)]
 pub struct CpuV4VnniNet {
-    base: CpuV4Net,
-    q_layers: Vec<QuantizedLayerV4>,
+    config: V4Config,
+    pair_table: Vec<f32>,
+    pair_table_dyn: Option<Vec<f32>>,
+    baked_pair_lut: Vec<f32>,
+
+    enc_proj: PackedI8Matrix,
+    film_proj: Option<PackedI8Linear>,
+    layers: Vec<VnniLayerV4>,
+    final_norm: AlignedBuf,
+
+    val_fc1: PackedI8Linear,
+    val_fc2_w_pad: AlignedBuf,
+    val_fc2_b_pad: AlignedBuf,
+    val_out_pad: usize,
+
+    act_proj: PackedI8Linear,
+    actor_proj: PackedI8Matrix,
+    target_proj: PackedI8Matrix,
+    pol_k: PackedI8Matrix,
+    pol_v: PackedI8Matrix,
+    pol_o: PackedI8Linear,
+    pol_fc1: PackedI8Linear,
+    pol_fc2_w0: AlignedBuf,
+    pol_fc2_w1: AlignedBuf,
+    pol_fc2_b: [f32; 2],
+
     backend: VnniBackend,
+    fp32_tier: SimdTier,
 }
 
 impl CpuV4VnniNet {
-    /// Quantizes the heavy transformer GEMMs of an existing FP32 `CpuV4Net`.
+    /// Quantizes an existing FP32 `CpuV4Net` into a single-representation `CpuV4VnniNet`,
+    /// dropping the duplicate FP32 base weights.
     pub fn from_cpu_v4(base: CpuV4Net) -> Self {
         let cfg = *base.config();
-        let layout = V4WeightLayout::compute(cfg);
-        let flat = base.weights();
-        let q_layers = layout
+        let tier = base.tier();
+        Self::from_weights(cfg, base.weights())
+            .expect("valid CpuV4Net weights")
+            .with_fp32_tier(tier)
+    }
+
+    /// Builds `CpuV4VnniNet` directly from canonical flat FP32 weights (zero duplicate storage).
+    pub fn from_weights(config: V4Config, weights: impl AsRef<[f32]>) -> Result<Self, String> {
+        let flat = weights.as_ref();
+        config.validate()?;
+        let layout = V4WeightLayout::compute(config);
+        if flat.len() != layout.total_params {
+            return Err(format!(
+                "v4 weight length {} != expected {}",
+                flat.len(),
+                layout.total_params
+            ));
+        }
+
+        let pair_table = flat[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len].to_vec();
+        let pair_table_dyn = layout
+            .pair_table_dyn
+            .map(|sl| flat[sl.off..sl.off + sl.len].to_vec());
+        let baked_pair_lut = bake_pair_luts(&config, &pair_table, pair_table_dyn.as_deref());
+
+        let q_mat = |sl: crate::v4_config::MatrixSlice| {
+            PackedI8Matrix::from_f32(
+                &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
+                sl.d_in,
+                sl.d_out,
+            )
+        };
+        let q_lin = |sl: crate::config::LinearSlice| {
+            PackedI8Linear::from_f32(
+                &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
+                &flat[sl.b_off..sl.b_off + sl.d_out],
+                sl.d_in,
+                sl.d_out,
+            )
+        };
+        let pack_vec = |sl: crate::v4_config::VecSlice| {
+            AlignedBuf::from_slice_padded(&flat[sl.off..sl.off + sl.len])
+        };
+
+        let layers = layout
             .layers
             .iter()
-            .map(|l| QuantizedLayerV4 {
-                qkv: PackedI8Matrix::from_f32(
-                    &flat[l.qkv.w_off..l.qkv.w_off + l.qkv.d_in * l.qkv.d_out],
-                    l.qkv.d_in,
-                    l.qkv.d_out,
-                ),
-                o_proj: PackedI8Matrix::from_f32(
-                    &flat[l.o_proj.w_off..l.o_proj.w_off + l.o_proj.d_in * l.o_proj.d_out],
-                    l.o_proj.d_in,
-                    l.o_proj.d_out,
-                ),
-                gate_up: PackedI8Matrix::from_f32(
-                    &flat[l.gate_up.w_off..l.gate_up.w_off + l.gate_up.d_in * l.gate_up.d_out],
-                    l.gate_up.d_in,
-                    l.gate_up.d_out,
-                ),
-                down: PackedI8Matrix::from_f32(
-                    &flat[l.down.w_off..l.down.w_off + l.down.d_in * l.down.d_out],
-                    l.down.d_in,
-                    l.down.d_out,
-                ),
+            .enumerate()
+            .map(|(i, l)| VnniLayerV4 {
+                norm1: pack_vec(l.norm1),
+                qkv: q_mat(l.qkv),
+                o_proj: q_mat(l.o_proj),
+                norm2: pack_vec(l.norm2),
+                gate_up: q_mat(l.gate_up),
+                down: q_mat(l.down),
+                smolgen: layout
+                    .smolgen_projs
+                    .get(i)
+                    .map(|&sl| PackedSmolgen::from_flat(sl, flat)),
             })
             .collect();
-        Self {
-            base,
-            q_layers,
+
+        let val_out = config.val_out_dim();
+        let val_out_pad = val_out.div_ceil(16) * 16;
+        let mut val_fc2_w_pad = AlignedBuf::zeros(simd::pack_o64_len(config.d_model, val_out_pad));
+        let mut val_fc2_b_pad = AlignedBuf::zeros(val_out_pad);
+        PackedV4Weights::pack_val_fc2(
+            &config,
+            layout.val_fc2,
+            flat,
+            val_out_pad,
+            &mut val_fc2_w_pad,
+            &mut val_fc2_b_pad,
+        );
+
+        let mut pol_fc2_w0 = AlignedBuf::zeros(config.d_pol);
+        let mut pol_fc2_w1 = AlignedBuf::zeros(config.d_pol);
+        let pol_fc2_b = PackedV4Weights::pack_pol_fc2(
+            &config,
+            layout.pol_fc2,
+            flat,
+            &mut pol_fc2_w0,
+            &mut pol_fc2_w1,
+        );
+
+        Ok(Self {
+            config,
+            pair_table,
+            pair_table_dyn,
+            baked_pair_lut,
+            enc_proj: q_mat(layout.enc_proj),
+            film_proj: layout.film_proj.map(q_lin),
+            layers,
+            final_norm: pack_vec(layout.final_norm),
+            val_fc1: q_lin(layout.val_fc1),
+            val_fc2_w_pad,
+            val_fc2_b_pad,
+            val_out_pad,
+            act_proj: q_lin(layout.act_proj),
+            actor_proj: q_mat(layout.actor_proj),
+            target_proj: q_mat(layout.target_proj),
+            pol_k: q_mat(layout.pol_k),
+            pol_v: q_mat(layout.pol_v),
+            pol_o: q_lin(layout.pol_o),
+            pol_fc1: q_lin(layout.pol_fc1),
+            pol_fc2_w0,
+            pol_fc2_w1,
+            pol_fc2_b,
             backend: active_vnni_backend(),
-        }
+            fp32_tier: simd::active_tier(),
+        })
     }
 
-    pub fn from_weights(config: V4Config, weights: Vec<f32>) -> Result<Self, String> {
-        Ok(Self::from_cpu_v4(CpuV4Net::from_weights(config, weights)?))
-    }
-
+    /// Loads an uncompressed `.cbin` v4/v5 FP32 checkpoint and quantizes it directly into
+    /// `CpuV4VnniNet` (discarding the temporary FP32 buffer immediately).
     pub fn load_cbin_v4(
         path: impl AsRef<Path>,
         expected_schema_hash: Option<u64>,
     ) -> io::Result<Self> {
-        Ok(Self::from_cpu_v4(CpuV4Net::load_cbin_v4(
-            path,
-            expected_schema_hash,
-        )?))
+        let (cfg, weights, _lut) = load_cbin_v4(path, expected_schema_hash)?;
+        Self::from_weights(cfg, &weights)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
-    /// Updates both FP32 weights and quantized W8 panels in-place with **0 heap allocations**.
-    pub fn update_weights_inplace(&mut self, weights: &[f32]) -> Result<(), String> {
-        self.base.update_weights_inplace(weights)?;
-        let layout = self.base.config().layout();
-        for (dst, l) in self.q_layers.iter_mut().zip(layout.layers.iter()) {
-            dst.qkv
-                .update_from_f32(&weights[l.qkv.w_off..l.qkv.w_off + l.qkv.d_in * l.qkv.d_out]);
-            dst.o_proj.update_from_f32(
-                &weights[l.o_proj.w_off..l.o_proj.w_off + l.o_proj.d_in * l.o_proj.d_out],
-            );
-            dst.gate_up.update_from_f32(
-                &weights[l.gate_up.w_off..l.gate_up.w_off + l.gate_up.d_in * l.gate_up.d_out],
-            );
-            dst.down
-                .update_from_f32(&weights[l.down.w_off..l.down.w_off + l.down.d_in * l.down.d_out]);
+    /// Loads a compressed `.cbin` v5 (`W8` or `W4Group32`) checkpoint straight into `CpuV4VnniNet`,
+    /// unpacking `W4Group32` directly into `W8/u7` packed panels and baking the 2,304-entry PairBias LUT.
+    pub fn load_cbin_v5_vnni(
+        path: impl AsRef<Path>,
+        expected_schema_hash: Option<u64>,
+    ) -> io::Result<Self> {
+        load_cbin_v5_vnni(path, expected_schema_hash)
+    }
+
+    /// Saves this `CpuV4VnniNet` as a compressed `.cbin` v5 (`W8` or `W4Group32`) checkpoint.
+    /// Saving `W8` is lossless w.r.t. this `CpuV4VnniNet`.
+    pub fn save_cbin_v5_compressed(
+        &self,
+        path: impl AsRef<Path>,
+        format: CbinFormat,
+    ) -> io::Result<()> {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
+        let file = File::create(path)?;
+        let mut w = BufWriter::new(file);
+        write_cbin_v5_compressed_header(&mut w, &self.config, format)?;
+
+        // 1. Write compact FP32 remainder in canonical order.
+        let mut written_f32 = 0usize;
+        let write_f32s = |w: &mut BufWriter<File>, xs: &[f32], cnt: &mut usize| -> io::Result<()> {
+            for &f in xs {
+                w.write_all(&f.to_le_bytes())?;
+            }
+            *cnt += xs.len();
+            Ok(())
+        };
+
+        let cfg = &self.config;
+        let d = cfg.d_model;
+        let d_pol = cfg.d_pol;
+        write_f32s(&mut w, &self.pair_table, &mut written_f32)?;
+        if let Some(ref ptd) = self.pair_table_dyn {
+            write_f32s(&mut w, ptd, &mut written_f32)?;
+        }
+        if let Some(ref fp) = self.film_proj {
+            write_f32s(&mut w, &fp.b.as_slice()[..cfg.film_out_dim()], &mut written_f32)?;
+        }
+        for layer in &self.layers {
+            write_f32s(&mut w, &layer.norm1.as_slice()[..d], &mut written_f32)?;
+            write_f32s(&mut w, &layer.norm2.as_slice()[..d], &mut written_f32)?;
+            if let Some(ref sg) = layer.smolgen {
+                let sg_out = 2 * cfg.n_heads;
+                let wt = sg.w_t.as_slice();
+                for k in 0..d {
+                    for o in 0..sg_out {
+                        w.write_all(&wt[o * d + k].to_le_bytes())?;
+                    }
+                }
+                written_f32 += d * sg_out;
+                write_f32s(&mut w, &sg.b.as_slice()[..sg_out], &mut written_f32)?;
+            }
+        }
+        write_f32s(&mut w, &self.final_norm.as_slice()[..d], &mut written_f32)?;
+        write_f32s(&mut w, &self.val_fc1.b.as_slice()[..d], &mut written_f32)?;
+
+        // Unpack val_fc2_w_pad [val_out_pad/64, d, 64] -> row-major [d, val_out]
+        let val_out = cfg.val_out_dim();
+        let vw_pad = self.val_fc2_w_pad.as_slice();
+        let panel_elems = d * 64;
+        for k in 0..d {
+            for o in 0..val_out {
+                let p = o / 64;
+                let col = o % 64;
+                w.write_all(&vw_pad[p * panel_elems + k * 64 + col].to_le_bytes())?;
+            }
+        }
+        written_f32 += d * val_out;
+        write_f32s(&mut w, &self.val_fc2_b_pad.as_slice()[..val_out], &mut written_f32)?;
+
+        write_f32s(&mut w, &self.act_proj.b.as_slice()[..d_pol], &mut written_f32)?;
+        write_f32s(&mut w, &self.pol_o.b.as_slice()[..d_pol], &mut written_f32)?;
+        write_f32s(&mut w, &self.pol_fc1.b.as_slice()[..d_pol], &mut written_f32)?;
+
+        // Unpack pol_fc2_w0 / w1 -> row-major [d_pol, 2]
+        let pw0 = self.pol_fc2_w0.as_slice();
+        let pw1 = self.pol_fc2_w1.as_slice();
+        for i in 0..d_pol {
+            w.write_all(&pw0[i].to_le_bytes())?;
+            w.write_all(&pw1[i].to_le_bytes())?;
+        }
+        written_f32 += d_pol * 2;
+        write_f32s(&mut w, &self.pol_fc2_b, &mut written_f32)?;
+        debug_assert_eq!(written_f32, v5_compressed_fp32_remainder_len(cfg));
+
+        // 2. Write quantized matrices in canonical order.
+        let write_q = |w: &mut BufWriter<File>, mat: &PackedI8Matrix| -> io::Result<()> {
+            match format {
+                CbinFormat::W8 => mat.write_w8(w),
+                CbinFormat::W4Group32 => mat.write_w4_group32_from_packed(w),
+            }
+        };
+
+        let mut q_count = 0usize;
+        write_q(&mut w, &self.enc_proj)?;
+        q_count += 1;
+        if let Some(ref fp) = self.film_proj {
+            write_q(&mut w, &fp.w)?;
+            q_count += 1;
+        }
+        for layer in &self.layers {
+            write_q(&mut w, &layer.qkv)?;
+            write_q(&mut w, &layer.o_proj)?;
+            write_q(&mut w, &layer.gate_up)?;
+            write_q(&mut w, &layer.down)?;
+            q_count += 4;
+        }
+        write_q(&mut w, &self.val_fc1.w)?;
+        write_q(&mut w, &self.act_proj.w)?;
+        write_q(&mut w, &self.actor_proj)?;
+        write_q(&mut w, &self.target_proj)?;
+        write_q(&mut w, &self.pol_k)?;
+        write_q(&mut w, &self.pol_v)?;
+        write_q(&mut w, &self.pol_o.w)?;
+        write_q(&mut w, &self.pol_fc1.w)?;
+        q_count += 8;
+        debug_assert_eq!(q_count, v5_compressed_quant_matrix_count(cfg));
+
+        w.flush()
+    }
+
+    /// Updates all quantized panels, compact FP32 remainder, and baked pair-bias LUT in-place
+    /// with **0 heap allocations**.
+    pub fn update_weights_inplace(&mut self, weights: &[f32]) -> Result<(), String> {
+        let layout = self.config.layout();
+        if weights.len() != layout.total_params {
+            return Err(format!(
+                "v4 weight length {} != expected {}",
+                weights.len(),
+                layout.total_params
+            ));
+        }
+
+        self.pair_table.copy_from_slice(
+            &weights[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len],
+        );
+        let single_len = self.config.baked_pair_lut_single_len();
+        PairBiasSpec::bake_lut_into(
+            &self.pair_table,
+            self.config.n_layers,
+            self.config.n_heads,
+            self.config.pair_buckets,
+            &mut self.baked_pair_lut[..single_len],
+        );
+        if let (Some(ptd_dst), Some(ptd_sl)) =
+            (self.pair_table_dyn.as_mut(), layout.pair_table_dyn)
+        {
+            ptd_dst.copy_from_slice(&weights[ptd_sl.off..ptd_sl.off + ptd_sl.len]);
+            PairBiasSpec::bake_lut_into(
+                ptd_dst,
+                self.config.n_layers,
+                self.config.n_heads,
+                self.config.pair_buckets,
+                &mut self.baked_pair_lut[single_len..2 * single_len],
+            );
+        }
+
+        let upd_mat = |dst: &mut PackedI8Matrix, sl: crate::v4_config::MatrixSlice| {
+            dst.update_from_f32(&weights[sl.w_off..sl.w_off + sl.d_in * sl.d_out]);
+        };
+        let upd_lin = |dst: &mut PackedI8Linear, sl: crate::config::LinearSlice| {
+            dst.update_from_f32(
+                &weights[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
+                &weights[sl.b_off..sl.b_off + sl.d_out],
+            );
+        };
+        let upd_vec = |dst: &mut AlignedBuf, sl: crate::v4_config::VecSlice| {
+            dst.copy_from_slice_padded(&weights[sl.off..sl.off + sl.len]);
+        };
+
+        upd_mat(&mut self.enc_proj, layout.enc_proj);
+        if let (Some(dst), Some(sl)) = (self.film_proj.as_mut(), layout.film_proj) {
+            upd_lin(dst, sl);
+        }
+        for (i, (dst, l)) in self.layers.iter_mut().zip(layout.layers.iter()).enumerate() {
+            upd_vec(&mut dst.norm1, l.norm1);
+            upd_mat(&mut dst.qkv, l.qkv);
+            upd_mat(&mut dst.o_proj, l.o_proj);
+            upd_vec(&mut dst.norm2, l.norm2);
+            upd_mat(&mut dst.gate_up, l.gate_up);
+            upd_mat(&mut dst.down, l.down);
+            if let (Some(sg_dst), Some(&sg_sl)) =
+                (dst.smolgen.as_mut(), layout.smolgen_projs.get(i))
+            {
+                sg_dst.update_from_flat(sg_sl, weights);
+            }
+        }
+        upd_vec(&mut self.final_norm, layout.final_norm);
+        upd_lin(&mut self.val_fc1, layout.val_fc1);
+        PackedV4Weights::pack_val_fc2(
+            &self.config,
+            layout.val_fc2,
+            weights,
+            self.val_out_pad,
+            &mut self.val_fc2_w_pad,
+            &mut self.val_fc2_b_pad,
+        );
+        upd_lin(&mut self.act_proj, layout.act_proj);
+        upd_mat(&mut self.actor_proj, layout.actor_proj);
+        upd_mat(&mut self.target_proj, layout.target_proj);
+        upd_mat(&mut self.pol_k, layout.pol_k);
+        upd_mat(&mut self.pol_v, layout.pol_v);
+        upd_lin(&mut self.pol_o, layout.pol_o);
+        upd_lin(&mut self.pol_fc1, layout.pol_fc1);
+        self.pol_fc2_b = PackedV4Weights::pack_pol_fc2(
+            &self.config,
+            layout.pol_fc2,
+            weights,
+            &mut self.pol_fc2_w0,
+            &mut self.pol_fc2_w1,
+        );
         Ok(())
     }
 
     #[inline]
     pub const fn config(&self) -> &V4Config {
-        self.base.config()
+        &self.config
     }
 
     #[inline]
@@ -849,14 +2199,48 @@ impl CpuV4VnniNet {
     }
 
     #[inline]
-    pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
-        self.base = self.base.with_tier(tier);
-        self
+    pub const fn fp32_tier(&self) -> SimdTier {
+        self.fp32_tier
     }
 
     #[inline]
-    pub fn fp32_net(&self) -> &CpuV4Net {
-        &self.base
+    pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        self.fp32_tier = tier;
+        self
+    }
+
+    /// Total resident weight + LUT buffer bytes held in RAM (single representation, no FP32 copy).
+    pub fn resident_bytes(&self) -> usize {
+        let mut total = (self.pair_table.len()
+            + self.pair_table_dyn.as_ref().map_or(0, Vec::len)
+            + self.baked_pair_lut.len())
+            * 4;
+        total += self.enc_proj.resident_bytes();
+        if let Some(ref fp) = self.film_proj {
+            total += fp.resident_bytes();
+        }
+        for l in &self.layers {
+            total += (l.norm1.as_slice().len() + l.norm2.as_slice().len()) * 4;
+            total += l.qkv.resident_bytes()
+                + l.o_proj.resident_bytes()
+                + l.gate_up.resident_bytes()
+                + l.down.resident_bytes();
+            if let Some(ref sg) = l.smolgen {
+                total += (sg.w_t.as_slice().len() + sg.b.as_slice().len()) * 4;
+            }
+        }
+        total += self.final_norm.as_slice().len() * 4;
+        total += self.val_fc1.resident_bytes()
+            + (self.val_fc2_w_pad.as_slice().len() + self.val_fc2_b_pad.as_slice().len()) * 4;
+        total += self.act_proj.resident_bytes()
+            + self.actor_proj.resident_bytes()
+            + self.target_proj.resident_bytes()
+            + self.pol_k.resident_bytes()
+            + self.pol_v.resident_bytes()
+            + self.pol_o.resident_bytes()
+            + self.pol_fc1.resident_bytes()
+            + (self.pol_fc2_w0.as_slice().len() + self.pol_fc2_w1.as_slice().len() + 2) * 4;
+        total
     }
 
     #[inline]
@@ -864,7 +2248,7 @@ impl CpuV4VnniNet {
         self as *const Self as usize
     }
 
-    /// Evaluates the hybrid W8A8/FP32 trunk into the ring-buffered `TrunkCache`.
+    /// Evaluates the `W8 / u7` Transformer trunk into the ring-buffered `TrunkCache`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_trunk_cached(
         &self,
@@ -904,7 +2288,7 @@ impl CpuV4VnniNet {
         false
     }
 
-    /// Evaluates the hybrid W8A8/FP32 trunk directly into slot 0 without hash caching.
+    /// Evaluates the `W8 / u7` Transformer trunk directly into slot 0 without hash caching.
     pub fn forward_trunk(
         &self,
         entities_flat: &[f32],
@@ -939,45 +2323,54 @@ impl CpuV4VnniNet {
         goal: &[f32],
         scratch: &mut CpuV4VnniScratch,
     ) {
-        let cfg = self.base.config();
+        let cfg = &self.config;
         let n = entity_mask.len();
         let d = cfg.d_model;
         let d_ff = cfg.d_ff;
         let n_heads = cfg.n_heads;
         let head_dim = cfg.head_dim();
         let lut_entries = cfg.pair_lut_entries();
-        let tier = self.base.tier();
+        let tier = self.fp32_tier;
         let backend = self.backend;
-        let packed = &self.base.packed;
-        let baked_lut = self.base.baked_pair_lut();
+        let baked_lut = self.baked_pair_lut.as_slice();
 
         debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
         debug_assert_eq!(entities_flat.len(), n * cfg.entity_dim);
         debug_assert_eq!(pair_codes.len(), n * n);
 
-        scratch.ensure_vnni_capacity(n, d.max(d_ff).div_ceil(4) * 4);
+        let max_k = d.max(d_ff).max(cfg.entity_dim).max(cfg.goal_dim);
+        scratch.ensure_vnni_capacity(n, max_k.div_ceil(4) * 4);
         let v4 = &mut scratch.v4;
         v4.ensure_trunk_capacity(n);
         v4.slots[slot_idx].ensure_entities(n, d, cfg.d_pol);
-        let act_u8 = &mut scratch.act_u8;
+        let act_u7 = &mut scratch.act_u7;
         let act_scales = &mut scratch.act_scales;
         let act_mins = &mut scratch.act_mins;
 
-        // Exact FP32 Goal-FiLM
-        let has_film = if let Some(ref film_lin) = packed.film_proj {
+        // Quantized W8/u7 Goal-FiLM (with exact FP32 bias)
+        let has_film = if let Some(ref film_lin) = self.film_proj {
             debug_assert_eq!(goal.len(), cfg.goal_dim);
             let film_dim = cfg.film_out_dim();
             if v4.film.len() < film_dim {
                 v4.film.resize(film_dim, 0.0);
             }
-            simd::gemm_packed64(
-                tier,
+            quantize_activations_u7(
+                backend,
                 1,
                 cfg.goal_dim,
-                film_dim,
                 goal,
-                film_lin.w.as_slice(),
-                film_lin.b.as_slice(),
+                act_u7,
+                act_scales,
+                act_mins,
+            );
+            gemm_w8u7(
+                backend,
+                1,
+                &film_lin.w,
+                act_u7,
+                act_scales,
+                act_mins,
+                Some(film_lin.b.as_slice()),
                 &mut v4.film[..film_dim],
             );
             true
@@ -985,18 +2378,26 @@ impl CpuV4VnniNet {
             false
         };
 
-        let zero_b = packed.zero_bias.as_slice();
         let h_buf = &mut v4.slots[slot_idx].h[..n * d];
 
-        // 1. Exact FP32 input encoder: H = entities @ enc_w
-        simd::gemm_packed64(
-            tier,
+        // 1. Quantized W8/u7 input encoder: H = entities @ enc_proj
+        quantize_activations_u7(
+            backend,
             n,
             cfg.entity_dim,
-            d,
             entities_flat,
-            packed.enc_w.as_slice(),
-            zero_b,
+            act_u7,
+            act_scales,
+            act_mins,
+        );
+        gemm_w8u7(
+            backend,
+            n,
+            &self.enc_proj,
+            act_u7,
+            act_scales,
+            act_mins,
+            None,
             h_buf,
         );
 
@@ -1004,8 +2405,8 @@ impl CpuV4VnniNet {
         let qkv_stride = 3 * d;
         let lut1_total = cfg.baked_pair_lut_single_len();
 
-        // 2. Transformer layers: W8A8 for QKV/O/GateUp/Down; exact FP32 for RMSNorm/Smolgen/Attn/SwiGLU
-        for (l_idx, (layer, qlayer)) in packed.layers.iter().zip(self.q_layers.iter()).enumerate() {
+        // 2. Transformer layers: W8/u7 GEMMs; exact FP32 for RMSNorm/Smolgen/Attn/SwiGLU
+        for (l_idx, layer) in self.layers.iter().enumerate() {
             let film_base = l_idx * 4 * d;
 
             // Optional Variable-N Smolgen in exact FP32 from pre-layer global token h_0.
@@ -1057,23 +2458,24 @@ impl CpuV4VnniNet {
                 }
             }
 
-            // W8A8 QKV projection: [N, d] -> [N, 3*d]
-            quantize_activations_u8(
+            // W8/u7 QKV projection: [N, d] -> [N, 3*d]
+            quantize_activations_u7(
                 backend,
                 n,
                 d,
                 &v4.normed[..n * d],
-                act_u8,
+                act_u7,
                 act_scales,
                 act_mins,
             );
-            gemm_w8a8(
+            gemm_w8u7(
                 backend,
                 n,
-                &qlayer.qkv,
-                act_u8,
+                &layer.qkv,
+                act_u7,
                 act_scales,
                 act_mins,
+                None,
                 &mut v4.qkv[..n * qkv_stride],
             );
 
@@ -1149,15 +2551,16 @@ impl CpuV4VnniNet {
                 }
             }
 
-            // W8A8 Output projection + FP32 residual
-            quantize_activations_u8(backend, n, d, attn_ctx, act_u8, act_scales, act_mins);
-            gemm_w8a8(
+            // W8/u7 Output projection + FP32 residual
+            quantize_activations_u7(backend, n, d, attn_ctx, act_u7, act_scales, act_mins);
+            gemm_w8u7(
                 backend,
                 n,
-                &qlayer.o_proj,
-                act_u8,
+                &layer.o_proj,
+                act_u7,
                 act_scales,
                 act_mins,
+                None,
                 &mut v4.attn_out[..n * d],
             );
             simd::add_inplace(tier, h_buf, &v4.attn_out[..n * d]);
@@ -1190,23 +2593,24 @@ impl CpuV4VnniNet {
                 }
             }
 
-            // W8A8 Gate+Up -> exact FP32 SwiGLU SiLU -> W8A8 Down + FP32 residual
-            quantize_activations_u8(
+            // W8/u7 Gate+Up -> exact FP32 SwiGLU SiLU -> W8/u7 Down + FP32 residual
+            quantize_activations_u7(
                 backend,
                 n,
                 d,
                 &v4.normed[..n * d],
-                act_u8,
+                act_u7,
                 act_scales,
                 act_mins,
             );
-            gemm_w8a8(
+            gemm_w8u7(
                 backend,
                 n,
-                &qlayer.gate_up,
-                act_u8,
+                &layer.gate_up,
+                act_u7,
                 act_scales,
                 act_mins,
+                None,
                 &mut v4.gate_up[..n * 2 * d_ff],
             );
             for i in 0..n {
@@ -1216,29 +2620,30 @@ impl CpuV4VnniNet {
                     &mut v4.swiglu[i * d_ff..(i + 1) * d_ff],
                 );
             }
-            quantize_activations_u8(
+            quantize_activations_u7(
                 backend,
                 n,
                 d_ff,
                 &v4.swiglu[..n * d_ff],
-                act_u8,
+                act_u7,
                 act_scales,
                 act_mins,
             );
-            gemm_w8a8(
+            gemm_w8u7(
                 backend,
                 n,
-                &qlayer.down,
-                act_u8,
+                &layer.down,
+                act_u7,
                 act_scales,
                 act_mins,
+                None,
                 &mut v4.ffn_out[..n * d],
             );
             simd::add_inplace(tier, h_buf, &v4.ffn_out[..n * d]);
         }
 
         // 3. Exact FP32 Final RMSNorm -> H
-        let fn_g = packed.final_norm.as_slice();
+        let fn_g = self.final_norm.as_slice();
         for i in 0..n {
             simd::rms_norm_into(
                 tier,
@@ -1262,14 +2667,282 @@ impl CpuV4VnniNet {
         v4.active_slot = slot_idx;
     }
 
-    /// Exact FP32 Value + Multi-Task head from GlobalSummary token `H[0]`.
-    #[inline]
+    /// Value + Multi-Task head from GlobalSummary token `H[0]` (`val_fc1` in `W8/u7`, `val_fc2` in FP32).
     pub fn forward_value(&self, scratch: &mut CpuV4VnniScratch) -> CpuV4Value {
-        self.base.forward_value(&mut scratch.v4)
+        let d = self.config.d_model;
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        scratch.ensure_vnni_capacity(1, d.div_ceil(4) * 4);
+        let v4 = &mut scratch.v4;
+        let slot = &v4.slots[v4.active_slot];
+        debug_assert!(slot.valid, "forward_trunk must run before forward_value");
+
+        let h0 = &slot.h[..d];
+        quantize_activations_u7(
+            backend,
+            1,
+            d,
+            h0,
+            &mut scratch.act_u7,
+            &mut scratch.act_scales,
+            &mut scratch.act_mins,
+        );
+        let val_h = &mut v4.val_h[..d];
+        gemm_w8u7(
+            backend,
+            1,
+            &self.val_fc1.w,
+            &scratch.act_u7,
+            &scratch.act_scales,
+            &scratch.act_mins,
+            Some(self.val_fc1.b.as_slice()),
+            val_h,
+        );
+        simd::silu_inplace(tier, val_h);
+
+        let val_out_pad = self.val_out_pad;
+        let out_raw = &mut v4.val_out_pad[..val_out_pad];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            val_out_pad,
+            val_h,
+            self.val_fc2_w_pad.as_slice(),
+            self.val_fc2_b_pad.as_slice(),
+            out_raw,
+        );
+
+        let hl_bins = self.config.hl_bins;
+        let value_unit = hl_gauss_expectation(&out_raw[..hl_bins]);
+
+        let mut aux_probs = [0.0f32; MAX_V4_AUX_PROBS];
+        for (i, dst) in aux_probs.iter_mut().take(self.config.aux_probs).enumerate() {
+            *dst = sigmoid_f32(out_raw[hl_bins + i]);
+        }
+        let mut aux_scalars = [0.0f32; MAX_V4_AUX_SCALARS];
+        let sc_off = hl_bins + self.config.aux_probs;
+        for (i, dst) in aux_scalars
+            .iter_mut()
+            .take(self.config.aux_scalars)
+            .enumerate()
+        {
+            *dst = out_raw[sc_off + i];
+        }
+
+        CpuV4Value {
+            value_unit,
+            aux_probs,
+            aux_probs_len: self.config.aux_probs as u8,
+            aux_scalars,
+            aux_scalars_len: self.config.aux_scalars as u8,
+        }
     }
 
-    /// Exact FP32 Action Cross-Attention + Sibling Q-Head into caller-provided slices.
-    #[inline]
+    /// Lazily populates entity `K, V, Actor, Target` projections in `W8/u7` (quantizing `H` ONCE).
+    fn ensure_policy_kv(&self, scratch: &mut CpuV4VnniScratch) {
+        let d = self.config.d_model;
+        let d_pol = self.config.d_pol;
+        let active = scratch.v4.active_slot;
+        debug_assert!(
+            scratch.v4.slots[active].valid,
+            "forward_trunk must run before forward_policy_q"
+        );
+        if scratch.v4.slots[active].kv_valid {
+            return;
+        }
+        let n = scratch.v4.slots[active].n_entities;
+        scratch.ensure_vnni_capacity(n, d.div_ceil(4) * 4);
+
+        let backend = self.backend;
+        let slot = &mut scratch.v4.slots[active];
+        let h = &slot.h[..n * d];
+
+        quantize_activations_u7(
+            backend,
+            n,
+            d,
+            h,
+            &mut scratch.act_u7,
+            &mut scratch.act_scales,
+            &mut scratch.act_mins,
+        );
+        gemm_w8u7(
+            backend,
+            n,
+            &self.pol_k,
+            &scratch.act_u7,
+            &scratch.act_scales,
+            &scratch.act_mins,
+            None,
+            &mut slot.pol_k[..n * d_pol],
+        );
+        gemm_w8u7(
+            backend,
+            n,
+            &self.pol_v,
+            &scratch.act_u7,
+            &scratch.act_scales,
+            &scratch.act_mins,
+            None,
+            &mut slot.pol_v[..n * d_pol],
+        );
+        gemm_w8u7(
+            backend,
+            n,
+            &self.actor_proj,
+            &scratch.act_u7,
+            &scratch.act_scales,
+            &scratch.act_mins,
+            None,
+            &mut slot.pol_actor[..n * d_pol],
+        );
+        gemm_w8u7(
+            backend,
+            n,
+            &self.target_proj,
+            &scratch.act_u7,
+            &scratch.act_scales,
+            &scratch.act_mins,
+            None,
+            &mut slot.pol_target[..n * d_pol],
+        );
+        slot.kv_valid = true;
+    }
+
+    fn run_policy_q_hidden(
+        &self,
+        actions_flat: &[f32],
+        actor_indices: &[i16],
+        target_indices: &[i16],
+        scratch: &mut CpuV4VnniScratch,
+    ) {
+        let n_act = actor_indices.len();
+        debug_assert_eq!(target_indices.len(), n_act);
+        debug_assert_eq!(actions_flat.len(), n_act * self.config.action_dim);
+
+        self.ensure_policy_kv(scratch);
+        let d_pol = self.config.d_pol;
+        let k_max = self.config.action_dim.max(d_pol);
+        scratch.ensure_vnni_capacity(n_act, k_max.div_ceil(4) * 4);
+        scratch.v4.ensure_action_capacity(n_act);
+
+        let n_pol_heads = self.config.n_pol_heads;
+        let pol_head_dim = self.config.pol_head_dim();
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+
+        let v4 = &mut scratch.v4;
+        let act_u7 = &mut scratch.act_u7;
+        let act_scales = &mut scratch.act_scales;
+        let act_mins = &mut scratch.act_mins;
+
+        // 1. Q_a = W_act(action_feat) + b_act (W8/u7)
+        quantize_activations_u7(
+            backend,
+            n_act,
+            self.config.action_dim,
+            actions_flat,
+            act_u7,
+            act_scales,
+            act_mins,
+        );
+        gemm_w8u7(
+            backend,
+            n_act,
+            &self.act_proj.w,
+            act_u7,
+            act_scales,
+            act_mins,
+            Some(self.act_proj.b.as_slice()),
+            &mut v4.q_act[..n_act * d_pol],
+        );
+
+        let slot = &v4.slots[v4.active_slot];
+        let n_ent = slot.n_entities;
+        let mask = &slot.entity_mask[..n_ent];
+        let pol_k = &slot.pol_k[..n_ent * d_pol];
+        let pol_v = &slot.pol_v[..n_ent * d_pol];
+        let pol_actor = &slot.pol_actor[..n_ent * d_pol];
+        let pol_target = &slot.pol_target[..n_ent * d_pol];
+        let scores = &mut v4.scores[..n_ent];
+
+        // 2. Add actor/target embeddings + FP32 4-head Cross-Attn
+        for a in 0..n_act {
+            let qa = &mut v4.q_act[a * d_pol..(a + 1) * d_pol];
+            let a_idx = actor_indices[a];
+            if a_idx >= 0 && (a_idx as usize) < n_ent {
+                let off = (a_idx as usize) * d_pol;
+                simd::add_inplace(tier, qa, &pol_actor[off..off + d_pol]);
+            }
+            let t_idx = target_indices[a];
+            if t_idx >= 0 && (t_idx as usize) < n_ent {
+                let off = (t_idx as usize) * d_pol;
+                simd::add_inplace(tier, qa, &pol_target[off..off + d_pol]);
+            }
+            simd::attend_shared_kv(
+                tier,
+                n_pol_heads,
+                pol_head_dim,
+                qa,
+                pol_k,
+                pol_v,
+                mask,
+                scores,
+                &mut v4.pol_ctx[a * d_pol..(a + 1) * d_pol],
+            );
+        }
+
+        // 3. Residual O: res_a = Q_a + pol_o(ctx_a) (W8/u7)
+        quantize_activations_u7(
+            backend,
+            n_act,
+            d_pol,
+            &v4.pol_ctx[..n_act * d_pol],
+            act_u7,
+            act_scales,
+            act_mins,
+        );
+        gemm_w8u7(
+            backend,
+            n_act,
+            &self.pol_o.w,
+            act_u7,
+            act_scales,
+            act_mins,
+            Some(self.pol_o.b.as_slice()),
+            &mut v4.pol_o_out[..n_act * d_pol],
+        );
+        simd::add_inplace(
+            tier,
+            &mut v4.pol_o_out[..n_act * d_pol],
+            &v4.q_act[..n_act * d_pol],
+        );
+
+        // 4. Linear(d_pol -> d_pol) (W8/u7) + FP32 SiLU
+        quantize_activations_u7(
+            backend,
+            n_act,
+            d_pol,
+            &v4.pol_o_out[..n_act * d_pol],
+            act_u7,
+            act_scales,
+            act_mins,
+        );
+        gemm_w8u7(
+            backend,
+            n_act,
+            &self.pol_fc1.w,
+            act_u7,
+            act_scales,
+            act_mins,
+            Some(self.pol_fc1.b.as_slice()),
+            &mut v4.pol_h[..n_act * d_pol],
+        );
+        simd::silu_inplace(tier, &mut v4.pol_h[..n_act * d_pol]);
+    }
+
+    /// Action Cross-Attention + Sibling Q-Head into caller-provided slices (`0` heap allocs).
     pub fn forward_policy_q_into(
         &self,
         actions_flat: &[f32],
@@ -1279,18 +2952,25 @@ impl CpuV4VnniNet {
         out_policy: &mut [f32],
         out_q: &mut [f32],
     ) {
-        self.base.forward_policy_q_into(
-            actions_flat,
-            actor_indices,
-            target_indices,
-            &mut scratch.v4,
-            out_policy,
-            out_q,
-        );
+        let n_act = actor_indices.len();
+        debug_assert!(out_policy.len() >= n_act && out_q.len() >= n_act);
+        if n_act == 0 {
+            return;
+        }
+        self.run_policy_q_hidden(actions_flat, actor_indices, target_indices, scratch);
+        let d_pol = self.config.d_pol;
+        let tier = self.fp32_tier;
+        let w0 = &self.pol_fc2_w0.as_slice()[..d_pol];
+        let w1 = &self.pol_fc2_w1.as_slice()[..d_pol];
+        let [b0, b1] = self.pol_fc2_b;
+        for a in 0..n_act {
+            let ha = &scratch.v4.pol_h[a * d_pol..(a + 1) * d_pol];
+            out_policy[a] = simd::dot_f32(tier, ha, w0) + b0;
+            out_q[a] = simd::dot_f32(tier, ha, w1) + b1;
+        }
     }
 
-    /// Exact FP32 Action Cross-Attention + Sibling Q-Head storing outputs inside `scratch`.
-    #[inline]
+    /// Action Cross-Attention + Sibling Q-Head storing outputs inside `scratch` (`0` heap allocs).
     pub fn forward_policy_q<'a>(
         &self,
         actions_flat: &[f32],
@@ -1298,7 +2978,381 @@ impl CpuV4VnniNet {
         target_indices: &[i16],
         scratch: &'a mut CpuV4VnniScratch,
     ) -> (&'a [f32], &'a [f32]) {
-        self.base
-            .forward_policy_q(actions_flat, actor_indices, target_indices, &mut scratch.v4)
+        let n_act = actor_indices.len();
+        if n_act == 0 {
+            return (&[], &[]);
+        }
+        self.run_policy_q_hidden(actions_flat, actor_indices, target_indices, scratch);
+        let d_pol = self.config.d_pol;
+        let tier = self.fp32_tier;
+        let w0 = &self.pol_fc2_w0.as_slice()[..d_pol];
+        let w1 = &self.pol_fc2_w1.as_slice()[..d_pol];
+        let [b0, b1] = self.pol_fc2_b;
+        for a in 0..n_act {
+            let ha = &scratch.v4.pol_h[a * d_pol..(a + 1) * d_pol];
+            scratch.v4.policy_logits[a] = simd::dot_f32(tier, ha, w0) + b0;
+            scratch.v4.sibling_q[a] = simd::dot_f32(tier, ha, w1) + b1;
+        }
+        (
+            &scratch.v4.policy_logits[..n_act],
+            &scratch.v4.sibling_q[..n_act],
+        )
     }
+}
+
+fn bake_pair_luts(cfg: &V4Config, pair_table: &[f32], pair_table_dyn: Option<&[f32]>) -> Vec<f32> {
+    let mut lut = PairBiasSpec::bake_lut(pair_table, cfg.n_layers, cfg.n_heads, cfg.pair_buckets);
+    if let Some(ptd) = pair_table_dyn {
+        let lut2 = PairBiasSpec::bake_lut(ptd, cfg.n_layers, cfg.n_heads, cfg.pair_buckets);
+        lut.extend_from_slice(&lut2);
+    }
+    lut
+}
+
+/// Saves canonical FP32 PPNN v4/v5 weights as a compressed `.cbin` v5 (`W8` or `W4Group32`)
+/// deployment checkpoint. Does NOT store the 2,304-entry baked PairBias LUT on disk (baked at load).
+pub fn save_cbin_v5_compressed(
+    path: impl AsRef<Path>,
+    cfg: &V4Config,
+    weights: &[f32],
+    format: CbinFormat,
+) -> io::Result<()> {
+    cfg.validate()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let layout = cfg.layout();
+    if weights.len() != layout.total_params {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "v5 compressed weight len {} != expected {}",
+                weights.len(),
+                layout.total_params
+            ),
+        ));
+    }
+    if let Some(parent) = path.as_ref().parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let file = File::create(path)?;
+    let mut w = BufWriter::new(file);
+    write_cbin_v5_compressed_header(&mut w, cfg, format)?;
+
+    // 1. Compact FP32 remainder in canonical order.
+    let mut written_f32 = 0usize;
+    let write_f32s = |w: &mut BufWriter<File>, xs: &[f32], cnt: &mut usize| -> io::Result<()> {
+        for &f in xs {
+            w.write_all(&f.to_le_bytes())?;
+        }
+        *cnt += xs.len();
+        Ok(())
+    };
+
+    write_f32s(
+        &mut w,
+        &weights[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len],
+        &mut written_f32,
+    )?;
+    if let Some(ptd) = layout.pair_table_dyn {
+        write_f32s(&mut w, &weights[ptd.off..ptd.off + ptd.len], &mut written_f32)?;
+    }
+    if let Some(fp) = layout.film_proj {
+        write_f32s(&mut w, &weights[fp.b_off..fp.b_off + fp.d_out], &mut written_f32)?;
+    }
+    for (i, l) in layout.layers.iter().enumerate() {
+        write_f32s(&mut w, &weights[l.norm1.off..l.norm1.off + l.norm1.len], &mut written_f32)?;
+        write_f32s(&mut w, &weights[l.norm2.off..l.norm2.off + l.norm2.len], &mut written_f32)?;
+        if let Some(&sg) = layout.smolgen_projs.get(i) {
+            write_f32s(
+                &mut w,
+                &weights[sg.w_off..sg.w_off + sg.d_in * sg.d_out],
+                &mut written_f32,
+            )?;
+            write_f32s(&mut w, &weights[sg.b_off..sg.b_off + sg.d_out], &mut written_f32)?;
+        }
+    }
+    write_f32s(
+        &mut w,
+        &weights[layout.final_norm.off..layout.final_norm.off + layout.final_norm.len],
+        &mut written_f32,
+    )?;
+    write_f32s(
+        &mut w,
+        &weights[layout.val_fc1.b_off..layout.val_fc1.b_off + layout.val_fc1.d_out],
+        &mut written_f32,
+    )?;
+    write_f32s(
+        &mut w,
+        &weights[layout.val_fc2.w_off..layout.val_fc2.w_off + layout.val_fc2.d_in * layout.val_fc2.d_out],
+        &mut written_f32,
+    )?;
+    write_f32s(
+        &mut w,
+        &weights[layout.val_fc2.b_off..layout.val_fc2.b_off + layout.val_fc2.d_out],
+        &mut written_f32,
+    )?;
+    write_f32s(
+        &mut w,
+        &weights[layout.act_proj.b_off..layout.act_proj.b_off + layout.act_proj.d_out],
+        &mut written_f32,
+    )?;
+    write_f32s(
+        &mut w,
+        &weights[layout.pol_o.b_off..layout.pol_o.b_off + layout.pol_o.d_out],
+        &mut written_f32,
+    )?;
+    write_f32s(
+        &mut w,
+        &weights[layout.pol_fc1.b_off..layout.pol_fc1.b_off + layout.pol_fc1.d_out],
+        &mut written_f32,
+    )?;
+    write_f32s(
+        &mut w,
+        &weights[layout.pol_fc2.w_off..layout.pol_fc2.w_off + layout.pol_fc2.d_in * layout.pol_fc2.d_out],
+        &mut written_f32,
+    )?;
+    write_f32s(
+        &mut w,
+        &weights[layout.pol_fc2.b_off..layout.pol_fc2.b_off + layout.pol_fc2.d_out],
+        &mut written_f32,
+    )?;
+    debug_assert_eq!(written_f32, v5_compressed_fp32_remainder_len(cfg));
+
+    // 2. Quantized matrices in canonical order (quantized directly from FP32 without double-quant).
+    let write_mat = |w: &mut BufWriter<File>, off: usize, d_in: usize, d_out: usize| -> io::Result<()> {
+        let src = &weights[off..off + d_in * d_out];
+        match format {
+            CbinFormat::W8 => PackedI8Matrix::from_f32(src, d_in, d_out).write_w8(w),
+            CbinFormat::W4Group32 => PackedI8Matrix::write_w4_group32_from_f32(src, d_in, d_out, w),
+        }
+    };
+
+    let mut q_count = 0usize;
+    write_mat(&mut w, layout.enc_proj.w_off, layout.enc_proj.d_in, layout.enc_proj.d_out)?;
+    q_count += 1;
+    if let Some(fp) = layout.film_proj {
+        write_mat(&mut w, fp.w_off, fp.d_in, fp.d_out)?;
+        q_count += 1;
+    }
+    for l in &layout.layers {
+        write_mat(&mut w, l.qkv.w_off, l.qkv.d_in, l.qkv.d_out)?;
+        write_mat(&mut w, l.o_proj.w_off, l.o_proj.d_in, l.o_proj.d_out)?;
+        write_mat(&mut w, l.gate_up.w_off, l.gate_up.d_in, l.gate_up.d_out)?;
+        write_mat(&mut w, l.down.w_off, l.down.d_in, l.down.d_out)?;
+        q_count += 4;
+    }
+    write_mat(&mut w, layout.val_fc1.w_off, layout.val_fc1.d_in, layout.val_fc1.d_out)?;
+    write_mat(&mut w, layout.act_proj.w_off, layout.act_proj.d_in, layout.act_proj.d_out)?;
+    write_mat(&mut w, layout.actor_proj.w_off, layout.actor_proj.d_in, layout.actor_proj.d_out)?;
+    write_mat(&mut w, layout.target_proj.w_off, layout.target_proj.d_in, layout.target_proj.d_out)?;
+    write_mat(&mut w, layout.pol_k.w_off, layout.pol_k.d_in, layout.pol_k.d_out)?;
+    write_mat(&mut w, layout.pol_v.w_off, layout.pol_v.d_in, layout.pol_v.d_out)?;
+    write_mat(&mut w, layout.pol_o.w_off, layout.pol_o.d_in, layout.pol_o.d_out)?;
+    write_mat(&mut w, layout.pol_fc1.w_off, layout.pol_fc1.d_in, layout.pol_fc1.d_out)?;
+    q_count += 8;
+    debug_assert_eq!(q_count, v5_compressed_quant_matrix_count(cfg));
+
+    w.flush()
+}
+
+/// Loads a compressed `.cbin` v5 (`W8` or `W4Group32`) checkpoint straight into a single-copy
+/// `CpuV4VnniNet` (unpacking `W4Group32` directly into `W8/u7` packed panels and baking the
+/// 2,304-entry `PairBias` LUT at load time).
+pub fn load_cbin_v5_vnni(
+    path: impl AsRef<Path>,
+    expected_schema_hash: Option<u64>,
+) -> io::Result<CpuV4VnniNet> {
+    let file = File::open(path)?;
+    let mut r = BufReader::new(file);
+    let hdr = read_cbin_v5_compressed_header_from(&mut r)?;
+
+    if let Some(exp) = expected_schema_hash
+        && hdr.config.schema_hash != exp
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "v5 compressed schema_hash mismatch: checkpoint={:#018x}, expected={exp:#018x}",
+                hdr.config.schema_hash
+            ),
+        ));
+    }
+
+    let cfg = hdr.config;
+    let d = cfg.d_model;
+    let d_ff = cfg.d_ff;
+    let d_pol = cfg.d_pol;
+    let val_out = cfg.val_out_dim();
+    let lh_pb = cfg.n_layers * cfg.n_heads * cfg.pair_buckets;
+
+    // 1. Read compact FP32 remainder.
+    let fp32_len = hdr.fp32_remainder_len as usize;
+    let mut raw_fp32 = vec![0u8; fp32_len * 4];
+    r.read_exact(&mut raw_fp32)?;
+    let mut fp32 = Vec::with_capacity(fp32_len);
+    for chunk in raw_fp32.chunks_exact(4) {
+        fp32.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+
+    let mut cur = 0usize;
+    let take = |cur: &mut usize, len: usize| -> &[f32] {
+        let sl = &fp32[*cur..*cur + len];
+        *cur += len;
+        sl
+    };
+
+    let pair_table = take(&mut cur, lh_pb).to_vec();
+    let pair_table_dyn = if cfg.has_smolgen {
+        Some(take(&mut cur, lh_pb).to_vec())
+    } else {
+        None
+    };
+    let baked_pair_lut = bake_pair_luts(&cfg, &pair_table, pair_table_dyn.as_deref());
+
+    let film_b = if cfg.goal_dim > 0 {
+        Some(AlignedBuf::from_slice_padded(take(&mut cur, cfg.film_out_dim())))
+    } else {
+        None
+    };
+
+    let mut layer_fp32 = Vec::with_capacity(cfg.n_layers);
+    for _ in 0..cfg.n_layers {
+        let norm1 = AlignedBuf::from_slice_padded(take(&mut cur, d));
+        let norm2 = AlignedBuf::from_slice_padded(take(&mut cur, d));
+        let smolgen = if cfg.has_smolgen {
+            let sg_out = 2 * cfg.n_heads;
+            let sg_w = take(&mut cur, d * sg_out);
+            let sg_b = take(&mut cur, sg_out);
+            Some(PackedSmolgen::from_slices(sg_w, sg_b, d, sg_out))
+        } else {
+            None
+        };
+        layer_fp32.push((norm1, norm2, smolgen));
+    }
+
+    let final_norm = AlignedBuf::from_slice_padded(take(&mut cur, d));
+    let val_fc1_b = AlignedBuf::from_slice_padded(take(&mut cur, d));
+
+    let val_fc2_w = take(&mut cur, d * val_out);
+    let val_fc2_b = take(&mut cur, val_out);
+    let val_out_pad = val_out.div_ceil(16) * 16;
+    let mut val_fc2_w_pad = AlignedBuf::zeros(simd::pack_o64_len(d, val_out_pad));
+    let mut val_fc2_b_pad = AlignedBuf::zeros(val_out_pad);
+    PackedV4Weights::pack_val_fc2_slices(
+        &cfg,
+        val_fc2_w,
+        val_fc2_b,
+        val_out_pad,
+        &mut val_fc2_w_pad,
+        &mut val_fc2_b_pad,
+    );
+
+    let act_b = AlignedBuf::from_slice_padded(take(&mut cur, d_pol));
+    let pol_o_b = AlignedBuf::from_slice_padded(take(&mut cur, d_pol));
+    let pol_fc1_b = AlignedBuf::from_slice_padded(take(&mut cur, d_pol));
+
+    let pol_fc2_w = take(&mut cur, d_pol * 2);
+    let pol_fc2_b_sl = take(&mut cur, 2);
+    let mut pol_fc2_w0 = AlignedBuf::zeros(d_pol);
+    let mut pol_fc2_w1 = AlignedBuf::zeros(d_pol);
+    let pol_fc2_b = PackedV4Weights::pack_pol_fc2_slices(
+        &cfg,
+        pol_fc2_w,
+        [pol_fc2_b_sl[0], pol_fc2_b_sl[1]],
+        &mut pol_fc2_w0,
+        &mut pol_fc2_w1,
+    );
+    debug_assert_eq!(cur, fp32_len);
+
+    // 2. Read quantized matrices straight into W8/u7 packed panels.
+    let read_mat = |r: &mut BufReader<File>, d_in: usize, d_out: usize| -> io::Result<PackedI8Matrix> {
+        match hdr.format {
+            CbinFormat::W8 => PackedI8Matrix::read_w8(r, d_in, d_out),
+            CbinFormat::W4Group32 => PackedI8Matrix::read_w4_group32(r, d_in, d_out),
+        }
+    };
+
+    let enc_proj = read_mat(&mut r, cfg.entity_dim, d)?;
+    let film_proj = match film_b {
+        Some(b) => Some(PackedI8Linear {
+            w: read_mat(&mut r, cfg.goal_dim, cfg.film_out_dim())?,
+            b,
+        }),
+        None => None,
+    };
+
+    let mut layers = Vec::with_capacity(cfg.n_layers);
+    for (norm1, norm2, smolgen) in layer_fp32 {
+        let qkv = read_mat(&mut r, d, 3 * d)?;
+        let o_proj = read_mat(&mut r, d, d)?;
+        let gate_up = read_mat(&mut r, d, 2 * d_ff)?;
+        let down = read_mat(&mut r, d_ff, d)?;
+        layers.push(VnniLayerV4 {
+            norm1,
+            qkv,
+            o_proj,
+            norm2,
+            gate_up,
+            down,
+            smolgen,
+        });
+    }
+
+    let val_fc1 = PackedI8Linear {
+        w: read_mat(&mut r, d, d)?,
+        b: val_fc1_b,
+    };
+    let act_proj = PackedI8Linear {
+        w: read_mat(&mut r, cfg.action_dim, d_pol)?,
+        b: act_b,
+    };
+    let actor_proj = read_mat(&mut r, d, d_pol)?;
+    let target_proj = read_mat(&mut r, d, d_pol)?;
+    let pol_k = read_mat(&mut r, d, d_pol)?;
+    let pol_v = read_mat(&mut r, d, d_pol)?;
+    let pol_o = PackedI8Linear {
+        w: read_mat(&mut r, d_pol, d_pol)?,
+        b: pol_o_b,
+    };
+    let pol_fc1 = PackedI8Linear {
+        w: read_mat(&mut r, d_pol, d_pol)?,
+        b: pol_fc1_b,
+    };
+
+    let mut extra = [0u8; 1];
+    if r.read(&mut extra)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected trailing bytes after .cbin v5 compressed payload",
+        ));
+    }
+
+    Ok(CpuV4VnniNet {
+        config: cfg,
+        pair_table,
+        pair_table_dyn,
+        baked_pair_lut,
+        enc_proj,
+        film_proj,
+        layers,
+        final_norm,
+        val_fc1,
+        val_fc2_w_pad,
+        val_fc2_b_pad,
+        val_out_pad,
+        act_proj,
+        actor_proj,
+        target_proj,
+        pol_k,
+        pol_v,
+        pol_o,
+        pol_fc1,
+        pol_fc2_w0,
+        pol_fc2_w1,
+        pol_fc2_b,
+        backend: active_vnni_backend(),
+        fp32_tier: simd::active_tier(),
+    })
 }

@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cortex_env::SplitMix64;
 use cortex_nn::{
-    CpuV4Net, CpuV4Scratch, CpuV4VnniNet, CpuV4VnniScratch, PairBiasSpec, V4Config,
+    CbinFormat, CpuV4Net, CpuV4Scratch, CpuV4VnniNet, CpuV4VnniScratch, PairBiasSpec, V4Config,
+    load_cbin_v5_vnni,
 };
 
 struct CountingAlloc;
@@ -328,5 +329,65 @@ fn cpu_v4_and_vnni_smolgen_zero_heap_allocations_on_repeated_forward() {
     assert_eq!(
         allocs, 0,
         "expected 0 heap allocations in Smolgen CpuV4Net + CpuV4VnniNet hot path, observed {allocs}"
+    );
+}
+
+#[test]
+fn cpu_v4_vnni_loaded_from_w4g32_zero_heap_allocations() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let cfg = V4Config::tactical_192x3().with_smolgen(true);
+    let fp32 = CpuV4Net::deterministic_init(cfg, 4244).expect("init v4 smolgen");
+    let path = std::env::temp_dir().join("cortex_zero_alloc_w4g32.cbin");
+    fp32.save_cbin_v5_compressed(&path, CbinFormat::W4Group32)
+        .expect("save w4g32");
+    let net = load_cbin_v5_vnni(&path, Some(cfg.schema_hash)).expect("load w4g32");
+    let _ = std::fs::remove_file(&path);
+
+    let n = 32usize;
+    let a = 16usize;
+    let mut rng = SplitMix64::new(9004);
+    let entities: Vec<f32> = (0..n * cfg.entity_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let mask = vec![1.0f32; n];
+    let pair_codes: Vec<u32> = (0..n * n).map(|k| (k % 2304) as u32).collect();
+    let goal: Vec<f32> = (0..cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+    let actions: Vec<f32> = (0..a * cfg.action_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let actor_idx: Vec<i16> = (0..a).map(|i| (i % n) as i16).collect();
+    let target_idx: Vec<i16> = (0..a).map(|i| ((i + 1) % n) as i16).collect();
+
+    let mut scratch = CpuV4VnniScratch::for_config(&cfg, n, a, 8);
+    let mut out_pol = vec![0.0f32; a];
+    let mut out_q = vec![0.0f32; a];
+
+    net.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut scratch);
+    let _ = net.forward_value(&mut scratch);
+    net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut scratch, &mut out_pol, &mut out_q);
+
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    TRACKING.store(true, Ordering::SeqCst);
+
+    let mut sink = 0.0f32;
+    for iter in 0..8u64 {
+        net.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut scratch);
+        let v = net.forward_value(&mut scratch);
+        let (p, q) = net.forward_policy_q(&actions, &actor_idx, &target_idx, &mut scratch);
+        sink += v.value_unit + p[0] + q[0];
+
+        let _ = net.forward_trunk_cached(iter % 4, 99, &entities, &mask, &pair_codes, &goal, &mut scratch);
+        let v2 = net.forward_value(&mut scratch);
+        net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut scratch, &mut out_pol, &mut out_q);
+        sink += v2.value_unit + out_pol[a - 1] + out_q[a - 1];
+    }
+
+    TRACKING.store(false, Ordering::SeqCst);
+    let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+
+    assert!(sink.is_finite());
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations in W4Group32-loaded CpuV4VnniNet hot path, observed {allocs}"
     );
 }
