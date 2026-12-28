@@ -11,8 +11,8 @@ use crate::config::LinearSlice;
 use crate::math::{hl_gauss_expectation, sigmoid_f32};
 use crate::simd::{self, AlignedBuf, SimdTier};
 use crate::v4_config::{
-    MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS, MatrixSlice, PairBiasSpec, RMS_NORM_EPS, V4Config,
-    V4WeightLayout, VecSlice, load_cbin_v4, save_cbin_v4,
+    CbinFormat, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS, MatrixSlice, PairBiasSpec, RMS_NORM_EPS,
+    V4Config, V4WeightLayout, VecSlice, load_cbin_v4, save_cbin_v4,
 };
 
 #[derive(Debug, Clone)]
@@ -29,7 +29,7 @@ pub(crate) struct PackedSmolgen {
 }
 
 impl PackedSmolgen {
-    fn from_flat(sl: LinearSlice, flat: &[f32]) -> Self {
+    pub(crate) fn from_flat(sl: LinearSlice, flat: &[f32]) -> Self {
         let mut out = Self {
             w_t: AlignedBuf::zeros(sl.d_out * sl.d_in),
             b: AlignedBuf::zeros(sl.d_out),
@@ -38,17 +38,33 @@ impl PackedSmolgen {
         out
     }
 
-    fn update_from_flat(&mut self, sl: LinearSlice, flat: &[f32]) {
-        let w = &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out];
+    pub(crate) fn from_slices(w: &[f32], b: &[f32], d_in: usize, d_out: usize) -> Self {
+        let mut out = Self {
+            w_t: AlignedBuf::zeros(d_out * d_in),
+            b: AlignedBuf::zeros(d_out),
+        };
+        out.update_from_slices(w, b, d_in, d_out);
+        out
+    }
+
+    pub(crate) fn update_from_flat(&mut self, sl: LinearSlice, flat: &[f32]) {
+        self.update_from_slices(
+            &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
+            &flat[sl.b_off..sl.b_off + sl.d_out],
+            sl.d_in,
+            sl.d_out,
+        );
+    }
+
+    pub(crate) fn update_from_slices(&mut self, w: &[f32], b: &[f32], d_in: usize, d_out: usize) {
         let dst = self.w_t.as_mut_slice();
-        for o in 0..sl.d_out {
-            let row = &mut dst[o * sl.d_in..(o + 1) * sl.d_in];
-            for k in 0..sl.d_in {
-                row[k] = w[k * sl.d_out + o];
+        for o in 0..d_out {
+            let row = &mut dst[o * d_in..(o + 1) * d_in];
+            for k in 0..d_in {
+                row[k] = w[k * d_out + o];
             }
         }
-        self.b
-            .copy_from_slice_padded(&flat[sl.b_off..sl.b_off + sl.d_out]);
+        self.b.copy_from_slice_padded(b);
     }
 }
 
@@ -243,16 +259,15 @@ impl PackedV4Weights {
         );
     }
 
-    fn pack_val_fc2(
+    pub(crate) fn pack_val_fc2_slices(
         cfg: &V4Config,
-        vsl: LinearSlice,
-        flat: &[f32],
+        vw: &[f32],
+        vb: &[f32],
         val_out_pad: usize,
         w_pad: &mut AlignedBuf,
         b_pad: &mut AlignedBuf,
     ) {
         let val_out = cfg.val_out_dim();
-        let vw = &flat[vsl.w_off..vsl.w_off + cfg.d_model * val_out];
         let vdst = w_pad.as_mut_slice();
         let n_panels = val_out_pad.div_ceil(64);
         let panel_elems = cfg.d_model * 64;
@@ -273,24 +288,58 @@ impl PackedV4Weights {
         }
         let bdst = b_pad.as_mut_slice();
         bdst.fill(0.0);
-        bdst[..val_out].copy_from_slice(&flat[vsl.b_off..vsl.b_off + val_out]);
+        bdst[..val_out].copy_from_slice(vb);
     }
 
-    fn pack_pol_fc2(
+    pub(crate) fn pack_val_fc2(
         cfg: &V4Config,
-        psl: LinearSlice,
+        vsl: LinearSlice,
         flat: &[f32],
+        val_out_pad: usize,
+        w_pad: &mut AlignedBuf,
+        b_pad: &mut AlignedBuf,
+    ) {
+        let val_out = cfg.val_out_dim();
+        Self::pack_val_fc2_slices(
+            cfg,
+            &flat[vsl.w_off..vsl.w_off + cfg.d_model * val_out],
+            &flat[vsl.b_off..vsl.b_off + val_out],
+            val_out_pad,
+            w_pad,
+            b_pad,
+        );
+    }
+
+    pub(crate) fn pack_pol_fc2_slices(
+        cfg: &V4Config,
+        pw: &[f32],
+        pb: [f32; 2],
         w0: &mut AlignedBuf,
         w1: &mut AlignedBuf,
     ) -> [f32; 2] {
-        let pw = &flat[psl.w_off..psl.w_off + cfg.d_pol * 2];
         let d0 = w0.as_mut_slice();
         let d1 = w1.as_mut_slice();
         for i in 0..cfg.d_pol {
             d0[i] = pw[i * 2];
             d1[i] = pw[i * 2 + 1];
         }
-        [flat[psl.b_off], flat[psl.b_off + 1]]
+        pb
+    }
+
+    pub(crate) fn pack_pol_fc2(
+        cfg: &V4Config,
+        psl: LinearSlice,
+        flat: &[f32],
+        w0: &mut AlignedBuf,
+        w1: &mut AlignedBuf,
+    ) -> [f32; 2] {
+        Self::pack_pol_fc2_slices(
+            cfg,
+            &flat[psl.w_off..psl.w_off + cfg.d_pol * 2],
+            [flat[psl.b_off], flat[psl.b_off + 1]],
+            w0,
+            w1,
+        )
     }
 }
 
@@ -391,16 +440,16 @@ pub struct CpuV4Scratch {
     pub(crate) smolgen_g2: Vec<f32>,
 
     // Value head scratch
-    val_h: Vec<f32>,
-    val_out_pad: Vec<f32>,
+    pub(crate) val_h: Vec<f32>,
+    pub(crate) val_out_pad: Vec<f32>,
 
     // Policy/Q head scratch
-    q_act: Vec<f32>,
-    pol_ctx: Vec<f32>,
-    pol_o_out: Vec<f32>,
-    pol_h: Vec<f32>,
-    policy_logits: Vec<f32>,
-    sibling_q: Vec<f32>,
+    pub(crate) q_act: Vec<f32>,
+    pub(crate) pol_ctx: Vec<f32>,
+    pub(crate) pol_o_out: Vec<f32>,
+    pub(crate) pol_h: Vec<f32>,
+    pub(crate) policy_logits: Vec<f32>,
+    pub(crate) sibling_q: Vec<f32>,
 }
 
 impl CpuV4Scratch {
@@ -527,7 +576,7 @@ impl CpuV4Scratch {
     }
 
     #[inline]
-    fn ensure_action_capacity(&mut self, n_actions: usize) {
+    pub(crate) fn ensure_action_capacity(&mut self, n_actions: usize) {
         let d_pol = self.d_pol;
         if self.q_act.len() < n_actions * d_pol {
             self.q_act.resize(n_actions * d_pol, 0.0);
@@ -709,6 +758,16 @@ impl CpuV4Net {
 
     pub fn save_cbin_v4(&self, path: impl AsRef<Path>) -> io::Result<()> {
         save_cbin_v4(path, &self.config, &self.weights, &self.baked_pair_lut)
+    }
+
+    /// Exports a compressed `.cbin` v5 (`W8` or `W4Group32`) deployment checkpoint directly from
+    /// FP32 weights (no baked 2,304-entry PairBias LUT stored on disk).
+    pub fn save_cbin_v5_compressed(
+        &self,
+        path: impl AsRef<Path>,
+        format: CbinFormat,
+    ) -> io::Result<()> {
+        crate::v4_vnni::save_cbin_v5_compressed(path, &self.config, &self.weights, format)
     }
 
     pub fn load_cbin_v4(

@@ -166,15 +166,22 @@ pub trait Env: Clone + Send + Sync {
     type Action: Clone + PartialEq + Send + Sync;
     type Goal: Clone + Send + Sync;
 
-    fn legal_actions(&self) -> Vec<Self::Action>;
-
-    /// Zero-allocation variant of `legal_actions` writing into a caller-owned buffer.
-    /// Domains with hot search loops should override this to avoid per-node heap allocations.
+    /// Primary zero-allocation legal action generator writing into caller-owned `out`.
+    /// Domains should override this to avoid per-node heap allocations in hot search loops.
     #[inline]
     fn legal_actions_into(&self, out: &mut Vec<Self::Action>) {
         out.clear();
         out.extend(self.legal_actions());
     }
+
+    /// Convenience allocating wrapper delegating to `legal_actions_into` (or overridden by legacy envs).
+    #[inline]
+    fn legal_actions(&self) -> Vec<Self::Action> {
+        let mut out = Vec::new();
+        self.legal_actions_into(&mut out);
+        out
+    }
+
     fn apply(&mut self, action: &Self::Action) -> Result<(), &'static str>;
     fn is_terminal(&self) -> bool;
     fn terminal_metrics(&self) -> TerminalMetrics;
@@ -200,57 +207,54 @@ pub trait Env: Clone + Send + Sync {
     }
 }
 
-/// Optional extension trait for stochastic environments (e.g. PoE 2 crafting, dice games)
-/// where applying an action branches into weighted chance outcomes `(next_state, prob)`.
-pub trait ChanceEnv: Env {
-    /// Returns `Some(outcomes)` when the chance outcome space is finite/tractable for exact
-    /// probability-weighted backup, or `None` when huge so search uses sampled widening.
-    fn enumerate_outcomes(&self, action: &Self::Action) -> Option<Vec<(Self, f32)>> {
-        let out = self.chance_outcomes(action);
-        if out.is_empty() {
-            None
-        } else {
-            Some(out)
-        }
-    }
+/// Optional extension trait for environments supporting in-place reversible moves
+/// for allocation-free tree search (`apply_reversible` / `undo`).
+pub trait ReversibleEnv: Env {
+    type Undo;
 
-    /// Convenience finite outcome distribution `(state, probability)` summing to ~1.0.
-    /// Override either `chance_outcomes` or `enumerate_outcomes`.
-    fn chance_outcomes(&self, _action: &Self::Action) -> Vec<(Self, f32)> {
-        Vec::new()
-    }
+    fn apply_reversible(&mut self, action: &Self::Action) -> Self::Undo;
+    fn undo(&mut self, undo: Self::Undo);
+}
+
+/// Batch terminal state scorer for external/GPU evaluators (e.g., `.kkrieger`-style render scoring).
+pub trait BatchTerminalScorer<E: Env> {
+    fn score_batch(&self, states: &[E], out: &mut [f32]);
+}
+
+/// Outcome enumeration mode reported by [`ChanceEnv::outcomes_into`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeMode {
+    /// Complete finite outcome distribution written into `out`; search performs exact weighted backup.
+    Exact,
+    /// Large/intractable outcome space; search samples via [`ChanceEnv::sample_outcome`].
+    Sampled,
+}
+
+/// Zero-allocation extension trait for stochastic environments (e.g. PoE crafting, dice games)
+/// where applying an action branches into weighted chance outcomes applied in-place.
+pub trait ChanceEnv: Env {
+    /// Lightweight copyable outcome token identifying a chance branch.
+    type Outcome: Copy + Eq + std::hash::Hash;
+
+    /// Streams finite `(outcome, prob)` pairs into caller-owned `out` and returns `OutcomeMode::Exact`,
+    /// or clears `out` and returns `OutcomeMode::Sampled` when the outcome space is too large to enumerate.
+    fn outcomes_into(
+        &self,
+        action: &Self::Action,
+        out: &mut Vec<(Self::Outcome, f32)>,
+    ) -> OutcomeMode;
+
+    /// Draws one chance outcome for `action` advancing caller-owned PRNG state `rng`.
+    fn sample_outcome(&self, action: &Self::Action, rng: &mut u64) -> Self::Outcome;
+
+    /// Applies `(action, outcome)` in place without allocating a new state.
+    fn apply_outcome(&mut self, action: &Self::Action, outcome: Self::Outcome);
 
     /// Explicit immediate resource cost of taking `action` (e.g. orb/currency cost).
     /// Positive cost reduces net return (`expected_child_value - action_cost`). Defaults to `0.0`.
     #[inline]
     fn action_cost(&self, _action: &Self::Action) -> f32 {
         0.0
-    }
-
-    /// Samples one outcome using `rng`, falling back to `enumerate_outcomes` or `apply`.
-    fn sample_outcome(
-        &self,
-        action: &Self::Action,
-        rng: &mut SplitMix64,
-    ) -> Result<Self, &'static str> {
-        let Some(outcomes) = self.enumerate_outcomes(action) else {
-            let mut next = self.clone();
-            next.apply(action)?;
-            return Ok(next);
-        };
-        let total: f32 = outcomes.iter().map(|(_, p)| p.max(0.0)).sum();
-        if total <= 0.0 {
-            return Ok(outcomes.into_iter().next().unwrap().0);
-        }
-        let mut draw = rng.next_f32() * total;
-        let last_idx = outcomes.len() - 1;
-        for (idx, (state, prob)) in outcomes.into_iter().enumerate() {
-            draw -= prob.max(0.0);
-            if draw <= 0.0 || idx == last_idx {
-                return Ok(state);
-            }
-        }
-        Err("chance outcome sampling failed")
     }
 }
 
@@ -337,5 +341,79 @@ mod tests {
         assert!((mid.aux[0] - 0.3).abs() < 1e-6);
         assert!((mid.aux[1] - 0.7).abs() < 1e-6);
         assert_eq!(nn.cmp_priority(&h), Ordering::Greater);
+    }
+
+    #[derive(Clone)]
+    struct TinyRevEnv(i32);
+
+    impl Env for TinyRevEnv {
+        type Action = i32;
+        type Goal = ();
+
+        fn legal_actions_into(&self, out: &mut Vec<i32>) {
+            out.clear();
+            out.push(1);
+            out.push(-1);
+        }
+
+        fn apply(&mut self, action: &i32) -> Result<(), &'static str> {
+            self.0 += *action;
+            Ok(())
+        }
+
+        fn is_terminal(&self) -> bool {
+            self.0.abs() >= 3
+        }
+
+        fn terminal_metrics(&self) -> TerminalMetrics {
+            TerminalMetrics {
+                value: self.0 as f32,
+                ..Default::default()
+            }
+        }
+
+        fn state_hash(&self) -> u64 {
+            self.0 as u64
+        }
+
+        fn default_goal(&self) {}
+    }
+
+    impl ReversibleEnv for TinyRevEnv {
+        type Undo = i32;
+
+        fn apply_reversible(&mut self, action: &i32) -> i32 {
+            let prev = self.0;
+            self.0 += *action;
+            prev
+        }
+
+        fn undo(&mut self, undo: i32) {
+            self.0 = undo;
+        }
+    }
+
+    struct LinearScorer;
+    impl BatchTerminalScorer<TinyRevEnv> for LinearScorer {
+        fn score_batch(&self, states: &[TinyRevEnv], out: &mut [f32]) {
+            for (s, o) in states.iter().zip(out.iter_mut()) {
+                *o = s.0 as f32 * 2.5;
+            }
+        }
+    }
+
+    #[test]
+    fn reversible_env_and_batch_terminal_scorer_work() {
+        let mut e = TinyRevEnv(1);
+        assert_eq!(e.legal_actions(), vec![1, -1]);
+        let u = e.apply_reversible(&1);
+        assert_eq!(e.0, 2);
+        e.undo(u);
+        assert_eq!(e.0, 1);
+
+        let batch = [TinyRevEnv(2), TinyRevEnv(-4)];
+        let mut scores = [0.0f32; 2];
+        LinearScorer.score_batch(&batch, &mut scores);
+        assert_eq!(scores, [5.0, -10.0]);
     }
 }

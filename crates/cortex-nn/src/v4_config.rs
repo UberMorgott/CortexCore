@@ -13,7 +13,112 @@ pub const CBIN_V4_MAGIC: [u8; 4] = *b"CBIN";
 pub const CBIN_V4_VERSION: u32 = 4;
 pub const CBIN_V5_VERSION: u32 = 5;
 pub const CBIN_V5_FLAG_SMOLGEN: u32 = 1 << 0;
+pub const CBIN_V5_FLAG_FMT_MASK: u32 = 0b11 << 1;
+pub const CBIN_V5_FLAG_FMT_W8: u32 = 1 << 1;
+pub const CBIN_V5_FLAG_FMT_W4G32: u32 = 2 << 1;
 pub const RMS_NORM_EPS: f32 = 1e-6;
+
+/// On-disk weight compression format for `.cbin` v5 deployment checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CbinFormat {
+    /// Symmetric per-output-channel INT8 (`-127..=127`) + `f32` scales + compact FP32 remainder.
+    W8,
+    /// Symmetric signed INT4 (`-7..=7`, packed 2/byte, group size 32 with IEEE-754 `f16` scales)
+    /// on disk only; unpacked directly into `W8/u7` packed runtime panels at load time.
+    W4Group32,
+}
+
+impl CbinFormat {
+    #[inline]
+    pub const fn to_v5_flag(self) -> u32 {
+        match self {
+            CbinFormat::W8 => CBIN_V5_FLAG_FMT_W8,
+            CbinFormat::W4Group32 => CBIN_V5_FLAG_FMT_W4G32,
+        }
+    }
+
+    #[inline]
+    pub const fn from_v5_flags(flags: u32) -> Option<Self> {
+        match flags & CBIN_V5_FLAG_FMT_MASK {
+            CBIN_V5_FLAG_FMT_W8 => Some(CbinFormat::W8),
+            CBIN_V5_FLAG_FMT_W4G32 => Some(CbinFormat::W4Group32),
+            _ => None,
+        }
+    }
+}
+
+/// Converts an IEEE-754 `f32` to IEEE-754 binary16 (`u16`) using round-to-nearest-even.
+#[inline]
+pub fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        if mant == 0 {
+            return sign | 0x7C00;
+        }
+        return sign | 0x7C00 | ((mant >> 13) as u16) | 1;
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased >= -14 {
+        let h_exp = ((unbiased + 15) as u32) << 10;
+        let round_bit = 1u32 << 12;
+        let rem = mant & 0x1FFF;
+        let mut h_mant = mant >> 13;
+        if rem > round_bit || (rem == round_bit && (h_mant & 1) != 0) {
+            h_mant += 1;
+        }
+        return sign | ((h_exp + h_mant) as u16);
+    }
+    if unbiased >= -25 {
+        let full_mant = mant | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let half = 1u32 << (shift - 1);
+        let mask = (1u32 << shift) - 1;
+        let rem = full_mant & mask;
+        let mut h_mant = full_mant >> shift;
+        if rem > half || (rem == half && (h_mant & 1) != 0) {
+            h_mant += 1;
+        }
+        return sign | (h_mant as u16);
+    }
+    sign
+}
+
+/// Converts an IEEE-754 binary16 (`u16`) back to `f32`.
+#[inline]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x03FF) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = -14i32;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        let f_exp = ((e + 127) as u32) << 23;
+        return f32::from_bits(sign | f_exp | (m << 13));
+    }
+    if exp == 0x1F {
+        let f_mant = if mant == 0 { 0 } else { (mant << 13) | 0x0040_0000 };
+        return f32::from_bits(sign | 0x7F80_0000 | f_mant);
+    }
+    let f_exp = (exp + (127 - 15)) << 23;
+    f32::from_bits(sign | f_exp | (mant << 13))
+}
 
 /// Factorized tactical pair-bias bucket layout:
 /// `dist[0..16] + los[16..18] + lof[18..20] + faction[20..22] + elev[22..31] + special[31]`.
@@ -619,6 +724,12 @@ fn read_v4_header_from<R: Read>(r: &mut R) -> io::Result<CbinV4Header> {
 
     let has_smolgen = if version == CBIN_V5_VERSION {
         let flags = read_u32(r)?;
+        if (flags & CBIN_V5_FLAG_FMT_MASK) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compressed .cbin v5 checkpoint requires load_cbin_v5_vnni",
+            ));
+        }
         if (flags & !CBIN_V5_FLAG_SMOLGEN) != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -725,4 +836,201 @@ pub fn load_cbin_v4(
         ));
     }
     Ok((hdr.config, weights, baked_lut))
+}
+
+/// Parsed `.cbin` v5 compressed (`W8` or `W4Group32`) checkpoint header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CbinV5CompressedHeader {
+    pub version: u32,
+    pub config: V4Config,
+    pub format: CbinFormat,
+    pub n_quant_matrices: u32,
+    pub fp32_remainder_len: u32,
+}
+
+/// Canonical count of quantized matrices in a compressed `.cbin` v5 checkpoint:
+/// `enc_proj`, optional `film_proj`, `4 * n_layers` trunk GEMMs, `val_fc1`,
+/// `act_proj`, `actor_proj`, `target_proj`, `pol_k`, `pol_v`, `pol_o`, `pol_fc1`.
+#[inline]
+pub const fn v5_compressed_quant_matrix_count(cfg: &V4Config) -> usize {
+    1 + (if cfg.goal_dim > 0 { 1 } else { 0 }) + 4 * cfg.n_layers + 1 + 7
+}
+
+/// Canonical count of `f32` remainder elements stored uncompressed in `.cbin` v5:
+/// compact `pair_table` (+ optional `pair_table_dyn`), norms, final small output heads
+/// (`val_fc2`, `pol_fc2`), all biases, and optional `smolgen_projs`.
+#[inline]
+pub const fn v5_compressed_fp32_remainder_len(cfg: &V4Config) -> usize {
+    let d = cfg.d_model;
+    let d_pol = cfg.d_pol;
+    let lh_pb = cfg.n_layers * cfg.n_heads * cfg.pair_buckets;
+    let pair_len = if cfg.has_smolgen { lh_pb * 2 } else { lh_pb };
+    let film_b = if cfg.goal_dim > 0 {
+        cfg.film_out_dim()
+    } else {
+        0
+    };
+    let norms = (2 * cfg.n_layers + 1) * d;
+    let smolgen = if cfg.has_smolgen {
+        cfg.n_layers * (d * 2 * cfg.n_heads + 2 * cfg.n_heads)
+    } else {
+        0
+    };
+    let val_out = cfg.val_out_dim();
+    let val_head = d + d * val_out + val_out;
+    let pol_head = 3 * d_pol + d_pol * 2 + 2;
+    pair_len + film_b + norms + smolgen + val_head + pol_head
+}
+
+pub(crate) fn write_cbin_v5_compressed_header<W: Write>(
+    w: &mut W,
+    cfg: &V4Config,
+    format: CbinFormat,
+) -> io::Result<()> {
+    cfg.validate()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    w.write_all(&CBIN_V4_MAGIC)?;
+    w.write_all(&CBIN_V5_VERSION.to_le_bytes())?;
+    for v in [
+        cfg.entity_dim,
+        cfg.action_dim,
+        cfg.goal_dim,
+        cfg.d_model,
+        cfg.n_heads,
+        cfg.n_layers,
+        cfg.d_ff,
+        cfg.d_pol,
+        cfg.n_pol_heads,
+        cfg.pair_buckets,
+        cfg.hl_bins,
+        cfg.aux_probs,
+        cfg.aux_scalars,
+    ] {
+        w.write_all(&(v as u32).to_le_bytes())?;
+    }
+    w.write_all(&cfg.schema_hash.to_le_bytes())?;
+    let flags = (if cfg.has_smolgen {
+        CBIN_V5_FLAG_SMOLGEN
+    } else {
+        0
+    }) | format.to_v5_flag();
+    w.write_all(&flags.to_le_bytes())?;
+    w.write_all(&(v5_compressed_quant_matrix_count(cfg) as u32).to_le_bytes())?;
+    w.write_all(&(v5_compressed_fp32_remainder_len(cfg) as u32).to_le_bytes())?;
+    Ok(())
+}
+
+pub(crate) fn read_cbin_v5_compressed_header_from<R: Read>(
+    r: &mut R,
+) -> io::Result<CbinV5CompressedHeader> {
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if magic != CBIN_V4_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid .cbin v5 compressed magic header (expected CBIN)",
+        ));
+    }
+    let read_u32 = |r: &mut R| -> io::Result<u32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let read_u64 = |r: &mut R| -> io::Result<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    };
+
+    let version = read_u32(r)?;
+    if version != CBIN_V5_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected .cbin v5 compressed version {CBIN_V5_VERSION}, got {version}"),
+        ));
+    }
+
+    let entity_dim = read_u32(r)? as usize;
+    let action_dim = read_u32(r)? as usize;
+    let goal_dim = read_u32(r)? as usize;
+    let d_model = read_u32(r)? as usize;
+    let n_heads = read_u32(r)? as usize;
+    let n_layers = read_u32(r)? as usize;
+    let d_ff = read_u32(r)? as usize;
+    let d_pol = read_u32(r)? as usize;
+    let n_pol_heads = read_u32(r)? as usize;
+    let pair_buckets = read_u32(r)? as usize;
+    let hl_bins = read_u32(r)? as usize;
+    let aux_probs = read_u32(r)? as usize;
+    let aux_scalars = read_u32(r)? as usize;
+    let schema_hash = read_u64(r)?;
+    let flags = read_u32(r)?;
+
+    let known_mask = CBIN_V5_FLAG_SMOLGEN | CBIN_V5_FLAG_FMT_MASK;
+    if (flags & !known_mask) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported .cbin v5 compressed feature flags: {flags:#x}"),
+        ));
+    }
+    let format = CbinFormat::from_v5_flags(flags).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("not a compressed .cbin v5 checkpoint (flags={flags:#x})"),
+        )
+    })?;
+    let has_smolgen = (flags & CBIN_V5_FLAG_SMOLGEN) != 0;
+
+    let config = V4Config {
+        entity_dim,
+        action_dim,
+        goal_dim,
+        d_model,
+        n_heads,
+        n_layers,
+        d_ff,
+        d_pol,
+        n_pol_heads,
+        pair_buckets,
+        hl_bins,
+        aux_probs,
+        aux_scalars,
+        schema_hash,
+        has_smolgen,
+    };
+    config
+        .validate()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let n_quant_matrices = read_u32(r)?;
+    let expected_q = v5_compressed_quant_matrix_count(&config);
+    if n_quant_matrices as usize != expected_q {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("v5 compressed n_quant_matrices mismatch: {n_quant_matrices} != {expected_q}"),
+        ));
+    }
+    let fp32_remainder_len = read_u32(r)?;
+    let expected_fp32 = v5_compressed_fp32_remainder_len(&config);
+    if fp32_remainder_len as usize != expected_fp32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("v5 compressed fp32_remainder_len mismatch: {fp32_remainder_len} != {expected_fp32}"),
+        ));
+    }
+
+    Ok(CbinV5CompressedHeader {
+        version,
+        config,
+        format,
+        n_quant_matrices,
+        fp32_remainder_len,
+    })
+}
+
+/// Inspects a compressed `.cbin` v5 (`W8` or `W4Group32`) header without loading payloads.
+pub fn read_cbin_v5_compressed_header(path: impl AsRef<Path>) -> io::Result<CbinV5CompressedHeader> {
+    let file = File::open(path)?;
+    let mut r = BufReader::new(file);
+    read_cbin_v5_compressed_header_from(&mut r)
 }

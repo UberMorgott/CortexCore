@@ -9,7 +9,9 @@
 //! 4. Returns the winning action and a noise-free improved policy target
 //!    `softmax(log_pi + sigma(Q_completed))`.
 
-use cortex_env::SplitMix64;
+use cortex_env::{ChanceEnv, Evaluator, SplitMix64};
+
+use crate::mcts::{MctsArena, StochasticMctsConfig};
 
 /// Configuration for Gumbel Sequential Halving root search.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -181,8 +183,207 @@ pub fn mctx_sigma(
         .collect()
 }
 
+/// Output of `GumbelSearch::search_chance` over a stochastic `ChanceEnv` root.
+#[derive(Debug, Clone)]
+pub struct GumbelChanceResult<E: ChanceEnv> {
+    pub actions: Vec<E::Action>,
+    pub best_action: Option<E::Action>,
+    pub best_value: f32,
+    pub gumbel: GumbelResult,
+    pub tail_hits: u32,
+}
+
 /// Generic Gumbel Sequential Halving + Mctx Completed-Q root search planner.
 pub struct GumbelSearch;
+
+fn run_gumbel_halving<FS, FQ>(
+    raw_logits: &[f32],
+    v_root: f32,
+    seed: u64,
+    cfg: &GumbelConfig,
+    skip_singleton: bool,
+    is_safety: FS,
+    mut step_and_q: FQ,
+) -> GumbelResult
+where
+    FS: Fn(usize) -> bool,
+    FQ: FnMut(usize, usize) -> f32,
+{
+    let k = raw_logits.len();
+    if k == 0 {
+        return GumbelResult {
+            best_action: None,
+            improved_policy: Vec::new(),
+            visit_counts: Vec::new(),
+            completed_q: Vec::new(),
+            v_mix: v_root,
+            total_simulations: 0,
+        };
+    }
+
+    let log_pi = log_softmax(raw_logits);
+
+    if k == 1 && skip_singleton {
+        return GumbelResult {
+            best_action: Some(0),
+            improved_policy: vec![1.0],
+            visit_counts: vec![0],
+            completed_q: vec![v_root],
+            v_mix: v_root,
+            total_simulations: 0,
+        };
+    }
+
+    // Seeded Gumbel(0, 1) noise: g_a = -ln(-ln(u)), u clamped safely inside (0, 1).
+    let mut rng = SplitMix64::new(seed);
+    let mut gumbel = Vec::with_capacity(k);
+    for _ in 0..k {
+        let u = rng.next_f64_open01().clamp(1e-7, 1.0 - 1e-7);
+        gumbel.push((-(-u.ln()).ln()) as f32);
+    }
+
+    let safety_flags: Vec<bool> = (0..k).map(&is_safety).collect();
+
+    if cfg.num_simulations == 0 {
+        let best = (0..k)
+            .max_by(|&a, &b| {
+                (gumbel[a] + log_pi[a])
+                    .total_cmp(&(gumbel[b] + log_pi[b]))
+                    .then_with(|| b.cmp(&a))
+            })
+            .unwrap();
+        return GumbelResult {
+            best_action: Some(best),
+            improved_policy: softmax(&log_pi),
+            visit_counts: vec![0; k],
+            completed_q: vec![v_root; k],
+            v_mix: v_root,
+            total_simulations: 0,
+        };
+    }
+
+    let m_eff = k
+        .min(cfg.max_considered_actions.max(1))
+        .min(cfg.num_simulations);
+
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_by(|&a, &b| {
+        (gumbel[b] + log_pi[b])
+            .total_cmp(&(gumbel[a] + log_pi[a]))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut survivors: Vec<usize> = order[..m_eff].to_vec();
+    let total_safety = safety_flags.iter().filter(|&&f| f).count();
+    let target_safety = total_safety.min(cfg.max_safety_slots).min(m_eff);
+    let mut cur_safety = survivors.iter().filter(|&&a| safety_flags[a]).count();
+
+    if cur_safety < target_safety {
+        let mut extra_safety = order[m_eff..]
+            .iter()
+            .copied()
+            .filter(|&a| safety_flags[a]);
+        for slot in survivors.iter_mut().rev() {
+            if cur_safety >= target_safety {
+                break;
+            }
+            if !safety_flags[*slot] {
+                if let Some(sa) = extra_safety.next() {
+                    *slot = sa;
+                    cur_safety += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut visit_counts = vec![0u32; k];
+    let mut q_means = vec![0.0f32; k];
+    let mut total_simulations = 0usize;
+    let mut remaining_budget = cfg.num_simulations;
+
+    if survivors.len() == 1 {
+        let a = survivors[0];
+        for s in 0..remaining_budget {
+            let q_mean = step_and_q(a, s);
+            visit_counts[a] += 1;
+            q_means[a] = q_mean;
+            total_simulations += 1;
+        }
+    } else {
+        let total_rounds = survivors.len().next_power_of_two().trailing_zeros() as usize;
+        for r in 0..total_rounds {
+            let rem_rounds = total_rounds - r;
+            let cur_k = survivors.len();
+            if remaining_budget < cur_k {
+                break;
+            }
+            let sims_per_survivor = (remaining_budget / (rem_rounds * cur_k))
+                .max(1)
+                .min(remaining_budget / cur_k);
+
+            for _ in 0..sims_per_survivor {
+                for &a in &survivors {
+                    let sim_idx = visit_counts[a] as usize;
+                    let q_mean = step_and_q(a, sim_idx);
+                    visit_counts[a] += 1;
+                    q_means[a] = q_mean;
+                    total_simulations += 1;
+                    remaining_budget -= 1;
+                }
+            }
+
+            let max_n = visit_counts.iter().copied().max().unwrap_or(0);
+            let (_vmix, completed) =
+                mctx_completed_q(v_root, raw_logits, &visit_counts, &q_means);
+            let sigma =
+                mctx_sigma(&completed, max_n, cfg.c_visit, cfg.c_scale, cfg.min_q_range);
+
+            survivors.sort_by(|&a, &b| {
+                (gumbel[b] + log_pi[b] + sigma[b])
+                    .total_cmp(&(gumbel[a] + log_pi[a] + sigma[a]))
+                    .then_with(|| a.cmp(&b))
+            });
+
+            if r + 1 < total_rounds {
+                survivors.truncate(cur_k.div_ceil(2));
+            }
+        }
+    }
+
+    let max_n = visit_counts.iter().copied().max().unwrap_or(0);
+    let (v_mix, completed_q) = mctx_completed_q(v_root, raw_logits, &visit_counts, &q_means);
+    let sigma = mctx_sigma(
+        &completed_q,
+        max_n,
+        cfg.c_visit,
+        cfg.c_scale,
+        cfg.min_q_range,
+    );
+
+    let winner = survivors
+        .iter()
+        .copied()
+        .max_by(|&a, &b| {
+            (gumbel[a] + log_pi[a] + sigma[a])
+                .total_cmp(&(gumbel[b] + log_pi[b] + sigma[b]))
+                .then_with(|| b.cmp(&a))
+        })
+        .unwrap();
+
+    let improved_logits: Vec<f32> = (0..k).map(|a| log_pi[a] + sigma[a]).collect();
+    let improved_policy = softmax(&improved_logits);
+
+    GumbelResult {
+        best_action: Some(winner),
+        improved_policy,
+        visit_counts,
+        completed_q,
+        v_mix,
+        total_simulations,
+    }
+}
 
 impl GumbelSearch {
     /// Runs Gumbel Sequential Halving over `raw_logits.len()` legal actions.
@@ -205,190 +406,124 @@ impl GumbelSearch {
         FS: Fn(usize) -> bool,
         FE: FnMut(usize, usize) -> f32,
     {
-        let k = raw_logits.len();
-        if k == 0 {
-            return GumbelResult {
-                best_action: None,
-                improved_policy: Vec::new(),
-                visit_counts: Vec::new(),
-                completed_q: Vec::new(),
-                v_mix: v_root,
-                total_simulations: 0,
-            };
-        }
-
-        let log_pi = log_softmax(raw_logits);
-
-        // Singleton forced move: no simulations needed, exact policy [1.0].
-        if k == 1 {
-            return GumbelResult {
-                best_action: Some(0),
-                improved_policy: vec![1.0],
-                visit_counts: vec![0],
-                completed_q: vec![v_root],
-                v_mix: v_root,
-                total_simulations: 0,
-            };
-        }
-
-        // Seeded Gumbel(0, 1) noise: g_a = -ln(-ln(u)), u clamped safely inside (0, 1).
-        let mut rng = SplitMix64::new(seed);
-        let mut gumbel = Vec::with_capacity(k);
-        for _ in 0..k {
-            let u = rng.next_f64_open01().clamp(1e-7, 1.0 - 1e-7);
-            gumbel.push((-(-u.ln()).ln()) as f32);
-        }
-
-        let safety_flags: Vec<bool> = (0..k).map(&is_safety).collect();
-
-        // Zero-simulation edge case: choose argmax(g + log_pi), return prior softmax.
-        if cfg.num_simulations == 0 {
-            let best = (0..k)
-                .max_by(|&a, &b| {
-                    (gumbel[a] + log_pi[a])
-                        .total_cmp(&(gumbel[b] + log_pi[b]))
-                        .then_with(|| b.cmp(&a))
-                })
-                .unwrap();
-            return GumbelResult {
-                best_action: Some(best),
-                improved_policy: softmax(&log_pi),
-                visit_counts: vec![0; k],
-                completed_q: vec![v_root; k],
-                v_mix: v_root,
-                total_simulations: 0,
-            };
-        }
-
-        // Select initial top m_eff = min(K, m, budget) actions by g_a + log_pi_a,
-        // reserving up to max_safety_slots distinct safety actions.
-        let m_eff = k
-            .min(cfg.max_considered_actions.max(1))
-            .min(cfg.num_simulations);
-
-        let mut order: Vec<usize> = (0..k).collect();
-        order.sort_by(|&a, &b| {
-            (gumbel[b] + log_pi[b])
-                .total_cmp(&(gumbel[a] + log_pi[a]))
-                .then_with(|| a.cmp(&b))
-        });
-
-        let mut survivors: Vec<usize> = order[..m_eff].to_vec();
-        let total_safety = safety_flags.iter().filter(|&&f| f).count();
-        let target_safety = total_safety.min(cfg.max_safety_slots).min(m_eff);
-        let mut cur_safety = survivors.iter().filter(|&&a| safety_flags[a]).count();
-
-        if cur_safety < target_safety {
-            let mut extra_safety = order[m_eff..]
-                .iter()
-                .copied()
-                .filter(|&a| safety_flags[a]);
-            // Replace lowest-scoring non-safety survivors from the back.
-            for slot in survivors.iter_mut().rev() {
-                if cur_safety >= target_safety {
-                    break;
-                }
-                if !safety_flags[*slot] {
-                    if let Some(sa) = extra_safety.next() {
-                        *slot = sa;
-                        cur_safety += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-
-        let mut visit_counts = vec![0u32; k];
-        let mut q_sums = vec![0.0f64; k];
-        let mut q_means = vec![0.0f32; k];
-        let mut total_simulations = 0usize;
-        let mut remaining_budget = cfg.num_simulations;
-
-        // Sequential Halving: for m_eff == 1 run remaining budget on the sole candidate;
-        // for m_eff >= 2 run ceil(log2(m_eff)) rounds, halving k -> ceil(k / 2) each round.
-        if survivors.len() == 1 {
-            let a = survivors[0];
-            for s in 0..remaining_budget {
-                let q = eval_action(a, s);
+        let mut q_sums = vec![0.0f64; raw_logits.len()];
+        run_gumbel_halving(
+            raw_logits,
+            v_root,
+            seed,
+            cfg,
+            true,
+            is_safety,
+            |a, sim_idx| {
+                let q = eval_action(a, sim_idx);
                 q_sums[a] += q as f64;
-                visit_counts[a] += 1;
-                q_means[a] = (q_sums[a] / visit_counts[a] as f64) as f32;
-                total_simulations += 1;
-            }
-        } else {
-            let total_rounds = survivors.len().next_power_of_two().trailing_zeros() as usize;
-            for r in 0..total_rounds {
-                let rem_rounds = total_rounds - r;
-                let cur_k = survivors.len();
-                if remaining_budget < cur_k {
-                    break;
-                }
-                let sims_per_survivor = (remaining_budget / (rem_rounds * cur_k))
-                    .max(1)
-                    .min(remaining_budget / cur_k);
+                (q_sums[a] / (sim_idx + 1) as f64) as f32
+            },
+        )
+    }
 
-                for _ in 0..sims_per_survivor {
-                    for &a in &survivors {
-                        let sim_idx = visit_counts[a] as usize;
-                        let q = eval_action(a, sim_idx);
-                        q_sums[a] += q as f64;
-                        visit_counts[a] += 1;
-                        q_means[a] = (q_sums[a] / visit_counts[a] as f64) as f32;
-                        total_simulations += 1;
-                        remaining_budget -= 1;
-                    }
-                }
+    /// Runs Gumbel Sequential Halving over a stochastic `ChanceEnv` root backed by `MctsArena`.
+    ///
+    /// Each root simulation evaluates its selected action through the chance node using exact
+    /// probability-weighted expectations (`OutcomeMode::Exact`) or draw-on-every-visit unbiased
+    /// empirical mean + aggregate tail (`OutcomeMode::Sampled`) — never maximizing over chance —
+    /// and feeds true expected Q values directly into `mctx_completed_q` and `mctx_sigma`.
+    pub fn search_chance<E: ChanceEnv, V: Evaluator<E>>(
+        root_state: &E,
+        goal: &E::Goal,
+        evaluator: &V,
+        gumbel_cfg: &GumbelConfig,
+        mcts_cfg: &StochasticMctsConfig,
+    ) -> GumbelChanceResult<E> {
+        let mut arena = MctsArena::with_capacity(
+            gumbel_cfg.num_simulations + 16,
+            (gumbel_cfg.num_simulations + 16) * 4,
+            gumbel_cfg.num_simulations + 16,
+            (gumbel_cfg.num_simulations + 16) * 4,
+        );
+        Self::search_chance_into(root_state, goal, evaluator, gumbel_cfg, mcts_cfg, &mut arena)
+    }
 
-                let max_n = visit_counts.iter().copied().max().unwrap_or(0);
-                let (_vmix, completed) =
-                    mctx_completed_q(v_root, raw_logits, &visit_counts, &q_means);
-                let sigma =
-                    mctx_sigma(&completed, max_n, cfg.c_visit, cfg.c_scale, cfg.min_q_range);
+    /// Reusable-arena variant of [`GumbelSearch::search_chance`].
+    pub fn search_chance_into<E: ChanceEnv, V: Evaluator<E>>(
+        root_state: &E,
+        goal: &E::Goal,
+        evaluator: &V,
+        gumbel_cfg: &GumbelConfig,
+        mcts_cfg: &StochasticMctsConfig,
+        arena: &mut MctsArena<E>,
+    ) -> GumbelChanceResult<E> {
+        let mut budget_pruned = 0u32;
+        let (v_root, k) = arena.init_root(root_state, goal, evaluator, mcts_cfg, &mut budget_pruned);
 
-                survivors.sort_by(|&a, &b| {
-                    (gumbel[b] + log_pi[b] + sigma[b])
-                        .total_cmp(&(gumbel[a] + log_pi[a] + sigma[a]))
-                        .then_with(|| a.cmp(&b))
-                });
-
-                if r + 1 < total_rounds {
-                    survivors.truncate(cur_k.div_ceil(2));
-                }
-            }
+        if root_state.is_terminal() || k == 0 {
+            return GumbelChanceResult {
+                actions: Vec::new(),
+                best_action: None,
+                best_value: v_root,
+                gumbel: GumbelResult {
+                    best_action: None,
+                    improved_policy: Vec::new(),
+                    visit_counts: Vec::new(),
+                    completed_q: Vec::new(),
+                    v_mix: v_root,
+                    total_simulations: 0,
+                },
+                tail_hits: 0,
+            };
         }
 
-        // Final Mctx completed-Q + sigma + clean (noise-free) improved policy target.
-        let max_n = visit_counts.iter().copied().max().unwrap_or(0);
-        let (v_mix, completed_q) = mctx_completed_q(v_root, raw_logits, &visit_counts, &q_means);
-        let sigma = mctx_sigma(
-            &completed_q,
-            max_n,
-            cfg.c_visit,
-            cfg.c_scale,
-            cfg.min_q_range,
+        let actions: Vec<E::Action> = (0..k).map(|i| arena.root_action(i).clone()).collect();
+        let mut raw_logits = Vec::with_capacity(k);
+        let raw_slice = arena.root_raw_priors();
+        for i in 0..k {
+            raw_logits.push(raw_slice.get(i).copied().unwrap_or(0.0));
+        }
+        let safety_flags: Vec<bool> = actions
+            .iter()
+            .map(|a| root_state.is_safety_action(a))
+            .collect();
+
+        let mut rng_state = mcts_cfg.rng_seed ^ root_state.state_hash();
+        if rng_state == 0 {
+            rng_state = 0x9E37_79B9_7F4A_7C15;
+        }
+        let gumbel_seed = rng_state ^ 0xA5A5_5A5A_5A5A_5A5A;
+        let mut cycles_detected = 0u32;
+        let mut tail_hits = 0u32;
+
+        let gumbel = run_gumbel_halving(
+            &raw_logits,
+            v_root,
+            gumbel_seed,
+            gumbel_cfg,
+            false,
+            |i| safety_flags[i],
+            |a, _sim_idx| {
+                arena.step_simulation(
+                    Some(a),
+                    goal,
+                    evaluator,
+                    mcts_cfg,
+                    &mut rng_state,
+                    &mut cycles_detected,
+                    &mut budget_pruned,
+                    &mut tail_hits,
+                );
+                arena.root_edge_q(a)
+            },
         );
 
-        let winner = survivors
-            .iter()
-            .copied()
-            .max_by(|&a, &b| {
-                (gumbel[a] + log_pi[a] + sigma[a])
-                    .total_cmp(&(gumbel[b] + log_pi[b] + sigma[b]))
-                    .then_with(|| b.cmp(&a))
-            })
-            .unwrap();
+        let best_idx = gumbel.best_action;
+        let best_action = best_idx.map(|i| actions[i].clone());
+        let best_value = best_idx.map_or(v_root, |i| gumbel.completed_q[i]);
 
-        let improved_logits: Vec<f32> = (0..k).map(|a| log_pi[a] + sigma[a]).collect();
-        let improved_policy = softmax(&improved_logits);
-
-        GumbelResult {
-            best_action: Some(winner),
-            improved_policy,
-            visit_counts,
-            completed_q,
-            v_mix,
-            total_simulations,
+        GumbelChanceResult {
+            actions,
+            best_action,
+            best_value,
+            gumbel,
+            tail_hits,
         }
     }
 }
