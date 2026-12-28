@@ -8,9 +8,14 @@ pub mod ffi;
 pub mod legacy;
 pub mod math;
 pub mod simd;
+pub mod v4_config;
+pub mod v4_cpu;
 
 #[cfg(feature = "burn-backend")]
 pub mod burn_model;
+
+#[cfg(feature = "burn-backend")]
+pub mod v4_burn;
 
 pub use config::{
     CBIN_MAGIC, CBIN_VERSION, CbinDtype, CbinHeader, HL_VMAX, HL_VMIN, LAYER_NORM_EPS, ModelConfig,
@@ -29,15 +34,26 @@ pub use legacy::{
 };
 pub use math::{
     erf_f32, gelu_f32, hl_gauss_bin_centers, hl_gauss_expectation, hl_gauss_target,
-    hl_gauss_target_into, router_entropy, sigmoid_f32,
+    hl_gauss_target_into, router_entropy, sigmoid_f32, silu_f32,
 };
 pub use simd::{SimdTier, active_tier};
+pub use v4_config::{
+    CBIN_V4_MAGIC, CBIN_V4_VERSION, CbinV4Header, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS,
+    PAIR_BUCKETS_TACTICAL, PAIR_JOINT_COUNT_TACTICAL, PairBiasSpec, RMS_NORM_EPS, V4Config,
+    V4LayerLayout, V4WeightLayout, load_cbin_v4, read_cbin_v4_header, save_cbin_v4,
+};
+pub use v4_cpu::{CpuV4Net, CpuV4Scratch, CpuV4Value};
 
 #[cfg(feature = "burn-backend")]
 pub use burn_model::{
     EntitySetSoftMoE, GpuEma, MultiTaskLosses, NetOutput, SimBaResBlock, ValueOutput,
     compute_multitask_losses, compute_ranking_loss, compute_ranking_loss_with_centers,
     hl_bin_centers_tensor,
+};
+
+#[cfg(feature = "burn-backend")]
+pub use v4_burn::{
+    V4Model, V4Output, V4PolicyQOutput, V4RmsNorm, V4TransformerBlock, V4ValueOutput,
 };
 
 #[cfg(test)]
@@ -587,5 +603,541 @@ mod tests {
             "[CUDA B={bs} N={bn} A={ba} params={}] {ms_per_step:.2} ms/step | {samples_per_s:.0} samples/s",
             bench_cfg.param_count()
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // PPNN v4 Transformer + 2D PairBias + Action Cross-Attn + Sibling Q-Head tests
+    // -----------------------------------------------------------------------
+
+    fn v4_supported_tiers() -> Vec<SimdTier> {
+        let mut tiers = vec![SimdTier::Scalar];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                tiers.push(SimdTier::Avx2);
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                tiers.push(SimdTier::Avx512);
+            }
+        }
+        tiers
+    }
+
+    /// Generates synthetic v4 test inputs with masked padding, rich non-zero 2D pair codes,
+    /// and actions with valid and `-1` (missing) actor/target indices.
+    fn make_v4_inputs(
+        cfg: &V4Config,
+        n_ent: usize,
+        n_act: usize,
+        seed: u64,
+    ) -> (Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>, Vec<f32>, Vec<i16>, Vec<i16>) {
+        let mut rng = SplitMix64::new(seed);
+        let entities: Vec<f32> = (0..n_ent * cfg.entity_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let mut mask = vec![1.0f32; n_ent];
+        // Mask out trailing 2 entities to verify padding isolation.
+        if n_ent >= 4 {
+            mask[n_ent - 1] = 0.0;
+            mask[n_ent - 2] = 0.0;
+        }
+        let mut pair_codes = Vec::with_capacity(n_ent * n_ent);
+        for i in 0..n_ent {
+            for j in 0..n_ent {
+                let code = PairBiasSpec::pack_pair_code(
+                    ((i * 5 + j * 3) % 16) as u8,
+                    ((i + j) % 2) as u8,
+                    ((i * 2 + j) % 2) as u8,
+                    ((i ^ j) % 2) as u8,
+                    ((i + 2 * j) % 9) as u8,
+                    if i == j || i == 0 || j == 0 { 1 } else { 0 },
+                );
+                pair_codes.push(code);
+            }
+        }
+        let goal: Vec<f32> = (0..cfg.goal_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let actions: Vec<f32> = (0..n_act * cfg.action_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let valid_n = n_ent.saturating_sub(2).max(1);
+        let actor_idx: Vec<i16> = (0..n_act)
+            .map(|a| if a % 5 == 0 { -1 } else { (a % valid_n) as i16 })
+            .collect();
+        let target_idx: Vec<i16> = (0..n_act)
+            .map(|a| {
+                if a % 4 == 0 {
+                    -1
+                } else {
+                    ((a * 3 + 1) % valid_n) as i16
+                }
+            })
+            .collect();
+        (entities, mask, pair_codes, goal, actions, actor_idx, target_idx)
+    }
+
+    /// Gives `CpuV4Net` non-zero FiLM weights too (on top of `deterministic_init`) so FiLM
+    /// modulation is actively exercised in parity tests.
+    fn make_v4_net_with_active_film(cfg: V4Config, seed: u64) -> CpuV4Net {
+        let base = CpuV4Net::deterministic_init(cfg, seed).expect("init");
+        let mut w = base.weights().to_vec();
+        let layout = cfg.layout();
+        if let Some(fl) = layout.film_proj {
+            let mut rng = SplitMix64::new(seed ^ 0xF11A);
+            for v in &mut w[fl.w_off..fl.w_off + fl.d_in * fl.d_out] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * 0.08;
+            }
+            for v in &mut w[fl.b_off..fl.b_off + fl.d_out] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * 0.04;
+            }
+        }
+        CpuV4Net::from_weights(cfg, w).expect("from_weights")
+    }
+
+    #[test]
+    fn v4_param_counts_and_pair_bias_spec() {
+        let c192 = V4Config::tactical_192x3();
+        let c256 = V4Config::tactical_256x2();
+        c192.validate().expect("192x3 valid");
+        c256.validate().expect("256x2 valid");
+
+        let p192 = c192.param_count();
+        let p256 = c256.param_count();
+        eprintln!("[V4 params] tactical_192x3={p192} | tactical_256x2={p256}");
+
+        // 192x3 ~1.57M (bias-free trunk), 256x2 ~1.82M.
+        assert!((1_500_000..=1_750_000).contains(&p192), "192x3 params={p192}");
+        assert!((1_750_000..=1_950_000).contains(&p256), "256x2 params={p256}");
+
+        // Exhaustive pack/unpack round-trip across all 2304 joint codes.
+        for code in 0..PAIR_JOINT_COUNT_TACTICAL as u32 {
+            let fields = PairBiasSpec::unpack_pair_code(code);
+            assert_eq!(PairBiasSpec::pack_pair_code_array(fields), code);
+        }
+    }
+
+    #[test]
+    fn v4_cbin_roundtrip_bit_exact_and_trunk_cache() {
+        let mut cfg = V4Config::tactical_192x3();
+        cfg.schema_hash = 0xDEAD_BEEF_CAFE_BABEu64;
+        let net = make_v4_net_with_active_film(cfg, 1337);
+        let path = std::env::temp_dir().join("cortex_core_test_v4_roundtrip.cbin");
+
+        net.save_cbin_v4(&path).expect("save cbin v4");
+        let hdr = read_cbin_v4_header(&path).expect("read v4 header");
+        assert_eq!(hdr.version, CBIN_V4_VERSION);
+        assert_eq!(hdr.config, cfg);
+        assert_eq!(hdr.param_count as usize, net.param_count());
+        assert_eq!(hdr.baked_lut_len as usize, net.baked_pair_lut().len());
+
+        // Strict schema hash rejection.
+        assert!(CpuV4Net::load_cbin_v4(&path, Some(cfg.schema_hash ^ 1)).is_err());
+
+        // Bit-exact reload of weights & baked pair-bias LUT.
+        let loaded = CpuV4Net::load_cbin_v4(&path, Some(cfg.schema_hash)).expect("load v4");
+        assert_eq!(loaded.weights(), net.weights());
+        assert_eq!(loaded.baked_pair_lut(), net.baked_pair_lut());
+
+        // Verify TrunkCache ring buffer + lazy policy K/V caching.
+        let (ent, mask, pairs, goal, acts, a_idx, t_idx) = make_v4_inputs(&cfg, 16, 16, 55);
+        let mut scratch = CpuV4Scratch::for_config(&cfg, 16, 16, 4);
+
+        let hit1 = loaded.forward_trunk_cached(100, 1, &ent, &mask, &pairs, &goal, &mut scratch);
+        assert!(!hit1, "first lookup must miss");
+        assert!(!scratch.active_kv_cached(), "policy K/V must stay lazy until queried");
+        let v1 = loaded.forward_value(&mut scratch);
+        assert!(!scratch.active_kv_cached(), "value-only eval must not compute policy K/V");
+
+        let (p1, q1) = loaded.forward_policy_q(&acts, &a_idx, &t_idx, &mut scratch);
+        let p1 = p1.to_vec();
+        let q1 = q1.to_vec();
+        assert!(scratch.active_kv_cached(), "policy/Q query must populate lazy K/V cache");
+
+        // Second lookup on same state hash hits cache and preserves lazy K/V.
+        let hit2 = loaded.forward_trunk_cached(100, 1, &ent, &mask, &pairs, &goal, &mut scratch);
+        assert!(hit2, "repeat state hash must hit TrunkCache");
+        assert!(scratch.active_kv_cached(), "cache hit must preserve lazy K/V");
+        let v2 = loaded.forward_value(&mut scratch);
+        let (p2, q2) = loaded.forward_policy_q(&acts, &a_idx, &t_idx, &mut scratch);
+        assert_eq!(v1.value_unit, v2.value_unit);
+        assert_eq!(p1.as_slice(), p2);
+        assert_eq!(q1.as_slice(), q2);
+
+        // Ring eviction after inserting 4 distinct newer hashes.
+        for h in 200..204u64 {
+            assert!(!loaded.forward_trunk_cached(h, 1, &ent, &mask, &pairs, &goal, &mut scratch));
+        }
+        assert!(!loaded.forward_trunk_cached(100, 1, &ent, &mask, &pairs, &goal, &mut scratch));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v4_simd_tiers_match_scalar_and_microbench() {
+        use std::time::Instant;
+
+        let tiers = v4_supported_tiers();
+        let cfg = V4Config::tactical_192x3();
+        let net_scalar = make_v4_net_with_active_film(cfg, 2026).with_tier(SimdTier::Scalar);
+
+        let mut max_diff_all = 0.0f32;
+        for &n_ent in &[16usize, 32usize] {
+            let n_act = 16usize;
+            let (ent, mask, pairs, goal, acts, a_idx, t_idx) =
+                make_v4_inputs(&cfg, n_ent, n_act, 700 + n_ent as u64);
+
+            let mut sc_ref = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+            net_scalar.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_ref);
+            let val_ref = net_scalar.forward_value(&mut sc_ref);
+            let hl_ref = sc_ref.hl_logits().to_vec();
+            let (pol_ref, q_ref) = net_scalar.forward_policy_q(&acts, &a_idx, &t_idx, &mut sc_ref);
+            let pol_ref = pol_ref.to_vec();
+            let q_ref = q_ref.to_vec();
+
+            for &tier in &tiers {
+                if tier == SimdTier::Scalar {
+                    continue;
+                }
+                let net_t = net_scalar.clone().with_tier(tier);
+                let mut sc_t = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+                net_t.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_t);
+                let val_t = net_t.forward_value(&mut sc_t);
+                let hl_t = sc_t.hl_logits().to_vec();
+                let (pol_t, q_t) = net_t.forward_policy_q(&acts, &a_idx, &t_idx, &mut sc_t);
+
+                let mut d = (val_t.value_unit - val_ref.value_unit).abs();
+                for (a, b) in hl_t.iter().zip(hl_ref.iter()) {
+                    d = d.max((a - b).abs());
+                }
+                for i in 0..cfg.aux_probs {
+                    d = d.max((val_t.aux_probs[i] - val_ref.aux_probs[i]).abs());
+                }
+                for i in 0..cfg.aux_scalars {
+                    d = d.max((val_t.aux_scalars[i] - val_ref.aux_scalars[i]).abs());
+                }
+                for (a, b) in pol_t.iter().zip(pol_ref.iter()) {
+                    d = d.max((a - b).abs());
+                }
+                for (a, b) in q_t.iter().zip(q_ref.iter()) {
+                    d = d.max((a - b).abs());
+                }
+                assert!(
+                    d < 1e-4,
+                    "V4 {tier:?} vs Scalar N={n_ent} max_abs_diff={d} >= 1e-4"
+                );
+                max_diff_all = max_diff_all.max(d);
+            }
+        }
+
+        // Micro-benchmark on native active SIMD tier at N=16 and N=32.
+        let net_native = make_v4_net_with_active_film(cfg, 2026);
+        for &n_ent in &[16usize, 32usize] {
+            let n_act = 16usize;
+            let (ent, mask, pairs, goal, acts, a_idx, t_idx) =
+                make_v4_inputs(&cfg, n_ent, n_act, 900 + n_ent as u64);
+            let mut sc = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+            let mut out_p = vec![0.0f32; n_act];
+            let mut out_q = vec![0.0f32; n_act];
+
+            // Warmup
+            for _ in 0..3 {
+                net_native.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+                let _ = net_native.forward_value(&mut sc);
+                net_native.forward_policy_q_into(
+                    &acts, &a_idx, &t_idx, &mut sc, &mut out_p, &mut out_q,
+                );
+            }
+
+            let iters = 20usize;
+            let t0 = Instant::now();
+            let mut sink = 0.0f32;
+            for _ in 0..iters {
+                net_native.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+                let v = net_native.forward_value(&mut sc);
+                sink += v.value_unit;
+            }
+            let us_trunk = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                // Force fresh lazy K/V + policy/Q each iter by running on active trunk slot.
+                net_native.forward_policy_q_into(
+                    &acts, &a_idx, &t_idx, &mut sc, &mut out_p, &mut out_q,
+                );
+                sink += out_p[0] + out_q[0];
+            }
+            let us_policy = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert!(sink.is_finite());
+            eprintln!(
+                "[V4 CPU {:?} 192x3 N={n_ent} A={n_act}] trunk+val={us_trunk:.1} us | policy+Q(cached KV)={us_policy:.1} us | max_simd_diff={max_diff_all:.2e}",
+                net_native.tier()
+            );
+        }
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn v4_burn_ndarray_matches_all_cpu_tiers_and_backprops() {
+        use burn::backend::{Autodiff, NdArray};
+        use burn::tensor::{Int, Tensor, TensorData};
+
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+        let cfg = V4Config::tactical_192x3();
+        let tiers = v4_supported_tiers();
+
+        // Build model with active non-zero FiLM + non-zero pair_table + non-zero projections.
+        let init_cpu = make_v4_net_with_active_film(cfg, 31415);
+        let model = V4Model::<B>::new(cfg, &device)
+            .load_weights_from_flat(init_cpu.weights(), &device)
+            .expect("load weights into Burn V4Model");
+
+        // Verify Burn -> CpuV4Net export & in-place zero-alloc copy.
+        let mut cpu_from_burn = model.to_cpu_v4();
+        let mut flat_scratch = Vec::with_capacity(cfg.param_count());
+        model.copy_weights_into_cpu_v4(&mut cpu_from_burn, &mut flat_scratch);
+        assert_eq!(cpu_from_burn.weights(), init_cpu.weights());
+
+        // Verify Burn save_cbin_v4 -> CpuV4Net::load_cbin_v4 roundtrip.
+        let path = std::env::temp_dir().join("cortex_core_test_v4_burn_export.cbin");
+        model.save_cbin_v4(&path).expect("burn save_cbin_v4");
+        let cpu_reloaded = CpuV4Net::load_cbin_v4(&path, Some(cfg.schema_hash)).expect("load");
+        assert_eq!(cpu_reloaded.weights(), init_cpu.weights());
+        assert_eq!(cpu_reloaded.baked_pair_lut(), init_cpu.baked_pair_lut());
+        let _ = std::fs::remove_file(&path);
+
+        for &n_ent in &[16usize, 32usize] {
+            let n_act = 16usize;
+            let (ent, mask, pairs, goal, acts, a_idx, t_idx) =
+                make_v4_inputs(&cfg, n_ent, n_act, 1000 + n_ent as u64);
+
+            let ent_t = Tensor::<B, 3>::from_data(
+                TensorData::new(ent.clone(), [1, n_ent, cfg.entity_dim]),
+                &device,
+            );
+            let mask_t = Tensor::<B, 2>::from_data(
+                TensorData::new(mask.clone(), [1, n_ent]),
+                &device,
+            );
+            let pairs_i32: Vec<i32> = pairs.iter().map(|&c| c as i32).collect();
+            let pairs_t = Tensor::<B, 3, Int>::from_data(
+                TensorData::new(pairs_i32, [1, n_ent, n_ent]),
+                &device,
+            );
+            let goal_t = Tensor::<B, 2>::from_data(
+                TensorData::new(goal.clone(), [1, cfg.goal_dim]),
+                &device,
+            );
+            let act_t = Tensor::<B, 3>::from_data(
+                TensorData::new(acts.clone(), [1, n_act, cfg.action_dim]),
+                &device,
+            );
+            let a_idx_t = Tensor::<B, 2, Int>::from_data(
+                TensorData::new(a_idx.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+                &device,
+            );
+            let t_idx_t = Tensor::<B, 2, Int>::from_data(
+                TensorData::new(t_idx.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+                &device,
+            );
+
+            let out = model.forward(
+                ent_t,
+                mask_t,
+                pairs_t,
+                Some(goal_t),
+                act_t,
+                a_idx_t,
+                t_idx_t,
+            );
+            let b_hl = out.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap();
+            let b_val = hl_gauss_expectation(&b_hl);
+            let b_aux_p: Vec<f32> = out
+                .value
+                .aux_prob_logits
+                .as_ref()
+                .unwrap()
+                .clone()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(sigmoid_f32)
+                .collect();
+            let b_aux_s = out
+                .value
+                .aux_scalars
+                .as_ref()
+                .unwrap()
+                .clone()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            let b_pol = out
+                .policy_q
+                .policy_logits
+                .clone()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            let b_q = out
+                .policy_q
+                .sibling_q
+                .clone()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+
+            for &tier in &tiers {
+                let cpu_t = cpu_from_burn.clone().with_tier(tier);
+                let mut sc = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+                cpu_t.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+                let c_val = cpu_t.forward_value(&mut sc);
+                let c_hl = sc.hl_logits().to_vec();
+                let (c_pol, c_q) = cpu_t.forward_policy_q(&acts, &a_idx, &t_idx, &mut sc);
+
+                let mut max_d = (b_val - c_val.value_unit).abs();
+                for (x, y) in b_hl.iter().zip(c_hl.iter()) {
+                    max_d = max_d.max((x - y).abs());
+                }
+                for i in 0..cfg.aux_probs {
+                    max_d = max_d.max((b_aux_p[i] - c_val.aux_probs[i]).abs());
+                }
+                for i in 0..cfg.aux_scalars {
+                    max_d = max_d.max((b_aux_s[i] - c_val.aux_scalars[i]).abs());
+                }
+                for (x, y) in b_pol.iter().zip(c_pol.iter()) {
+                    max_d = max_d.max((x - y).abs());
+                }
+                for (x, y) in b_q.iter().zip(c_q.iter()) {
+                    max_d = max_d.max((x - y).abs());
+                }
+                eprintln!("[V4 parity Burn NdArray vs {tier:?} N={n_ent}] max_abs_diff={max_d:.2e}");
+                assert!(
+                    max_d < 1e-4,
+                    "Burn NdArray vs {tier:?} N={n_ent} max_abs_diff={max_d} >= 1e-4"
+                );
+            }
+
+            // Verify gradients flow cleanly through pair_table, FiLM, trunk, value, and policy/Q.
+            if n_ent == 16 {
+                let loss = out.value.hl_logits.sum()
+                    + out.value.aux_prob_logits.unwrap().sum()
+                    + out.value.aux_scalars.unwrap().sum()
+                    + out.policy_q.policy_logits.sum()
+                    + out.policy_q.sibling_q.sum();
+                let grads = loss.backward();
+                assert!(model.pair_table.grad(&grads).is_some(), "pair_table must receive grad");
+                assert!(model.enc_linear.weight.grad(&grads).is_some(), "enc_linear grad");
+                assert!(
+                    model.film_proj.as_ref().unwrap().weight.grad(&grads).is_some(),
+                    "film_proj grad"
+                );
+                assert!(model.actor_proj.weight.grad(&grads).is_some(), "actor_proj grad");
+                assert!(model.pol_fc2.weight.grad(&grads).is_some(), "pol_fc2 grad");
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn v4_burn_cuda_matches_cpu_and_backprops() {
+        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
+        use burn::tensor::{Int, Tensor, TensorData};
+
+        type B = Autodiff<Cuda<f32>>;
+        let device = CudaDevice::default();
+        let cfg = V4Config::tactical_192x3();
+
+        let init_cpu = make_v4_net_with_active_film(cfg, 5070);
+        let model = V4Model::<B>::new(cfg, &device)
+            .load_weights_from_flat(init_cpu.weights(), &device)
+            .expect("load weights into CUDA V4Model");
+
+        let n_ent = 16usize;
+        let n_act = 16usize;
+        let (ent, mask, pairs, goal, acts, a_idx, t_idx) = make_v4_inputs(&cfg, n_ent, n_act, 5071);
+
+        let ent_t = Tensor::<B, 3>::from_data(
+            TensorData::new(ent.clone(), [1, n_ent, cfg.entity_dim]),
+            &device,
+        );
+        let mask_t =
+            Tensor::<B, 2>::from_data(TensorData::new(mask.clone(), [1, n_ent]), &device);
+        let pairs_t = Tensor::<B, 3, Int>::from_data(
+            TensorData::new(pairs.iter().map(|&c| c as i32).collect::<Vec<_>>(), [1, n_ent, n_ent]),
+            &device,
+        );
+        let goal_t =
+            Tensor::<B, 2>::from_data(TensorData::new(goal.clone(), [1, cfg.goal_dim]), &device);
+        let act_t = Tensor::<B, 3>::from_data(
+            TensorData::new(acts.clone(), [1, n_act, cfg.action_dim]),
+            &device,
+        );
+        let a_idx_t = Tensor::<B, 2, Int>::from_data(
+            TensorData::new(a_idx.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+            &device,
+        );
+        let t_idx_t = Tensor::<B, 2, Int>::from_data(
+            TensorData::new(t_idx.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+            &device,
+        );
+
+        let out = model.forward(
+            ent_t,
+            mask_t,
+            pairs_t,
+            Some(goal_t),
+            act_t,
+            a_idx_t,
+            t_idx_t,
+        );
+        let b_hl = out.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap();
+        let b_pol = out
+            .policy_q
+            .policy_logits
+            .clone()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let b_q = out
+            .policy_q
+            .sibling_q
+            .clone()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+
+        let mut sc = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+        init_cpu.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+        let _ = init_cpu.forward_value(&mut sc);
+        let c_hl = sc.hl_logits().to_vec();
+        let (c_pol, c_q) = init_cpu.forward_policy_q(&acts, &a_idx, &t_idx, &mut sc);
+
+        let mut max_d = 0.0f32;
+        for (x, y) in b_hl.iter().zip(c_hl.iter()) {
+            max_d = max_d.max((x - y).abs());
+        }
+        for (x, y) in b_pol.iter().zip(c_pol.iter()) {
+            max_d = max_d.max((x - y).abs());
+        }
+        for (x, y) in b_q.iter().zip(c_q.iter()) {
+            max_d = max_d.max((x - y).abs());
+        }
+        eprintln!("[V4 parity Burn CUDA vs CpuV4Net N={n_ent}] max_abs_diff={max_d:.2e}");
+        assert!(max_d < 1e-3, "CUDA vs CpuV4Net max_abs_diff={max_d} >= 1e-3");
+
+        let loss = out.value.hl_logits.sum()
+            + out.policy_q.policy_logits.sum()
+            + out.policy_q.sibling_q.sum();
+        let grads = loss.backward();
+        assert!(model.pair_table.grad(&grads).is_some());
+        assert!(model.enc_linear.weight.grad(&grads).is_some());
+        assert!(model.pol_fc2.weight.grad(&grads).is_some());
     }
 }

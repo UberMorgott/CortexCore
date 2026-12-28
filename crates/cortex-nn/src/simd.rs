@@ -5,7 +5,7 @@
 use core::arch::x86_64::*;
 
 use crate::config::LAYER_NORM_EPS;
-use crate::math::gelu_f32;
+use crate::math::{gelu_f32, silu_f32};
 
 /// 64-byte aligned f32 storage (cache-line & AVX-512 aligned) with zero unsafe allocation.
 #[repr(C, align(64))]
@@ -31,6 +31,13 @@ impl AlignedBuf {
         Self {
             blocks: vec![Align64([0.0; 16]); n_blocks],
         }
+    }
+
+    pub(crate) fn copy_from_slice_padded(&mut self, src: &[f32]) {
+        let dst = self.as_mut_slice();
+        debug_assert!(src.len() <= dst.len());
+        dst[..src.len()].copy_from_slice(src);
+        dst[src.len()..].fill(0.0);
     }
 
     #[inline]
@@ -450,7 +457,7 @@ pub(crate) fn attend_shared_kv(
 }
 
 #[inline]
-fn axpy_f32(tier: SimdTier, scale: f32, x: &[f32], acc: &mut [f32]) {
+pub(crate) fn axpy_f32(tier: SimdTier, scale: f32, x: &[f32], acc: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::axpy_f32(scale, x, acc) },
@@ -461,6 +468,114 @@ fn axpy_f32(tier: SimdTier, scale: f32, x: &[f32], acc: &mut [f32]) {
     {
         let _ = tier;
         scalar::axpy_f32(scale, x, acc);
+    }
+}
+
+/// Elementwise `acc[i] += delta[i]`.
+#[inline]
+pub(crate) fn add_inplace(tier: SimdTier, acc: &mut [f32], delta: &[f32]) {
+    debug_assert_eq!(acc.len(), delta.len());
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { avx512::add_inplace(acc, delta) },
+        SimdTier::Avx2 => unsafe { avx2::add_inplace(acc, delta) },
+        SimdTier::Scalar => scalar::add_inplace(acc, delta),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::add_inplace(acc, delta);
+    }
+}
+
+/// RMSNorm: `out[j] = x[j] * inv_rms * gamma[j]` (`len % 16 == 0`).
+#[inline]
+pub(crate) fn rms_norm_into(
+    tier: SimdTier,
+    x: &[f32],
+    gamma: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) {
+    debug_assert_eq!(x.len(), out.len());
+    debug_assert_eq!(x.len() % 16, 0);
+    debug_assert!(gamma.len() >= x.len());
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { avx512::rms_norm_into(x, gamma, eps, out) },
+        SimdTier::Avx2 => unsafe { avx2::rms_norm_into(x, gamma, eps, out) },
+        SimdTier::Scalar => scalar::rms_norm_into(x, gamma, eps, out),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::rms_norm_into(x, gamma, eps, out);
+    }
+}
+
+/// Fused RMSNorm + FiLM: `out[j] = (1.0 + film_g[j]) * (x[j] * inv_rms * gamma[j]) + film_b[j]`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn rms_norm_film_into(
+    tier: SimdTier,
+    x: &[f32],
+    gamma: &[f32],
+    film_g: &[f32],
+    film_b: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) {
+    debug_assert_eq!(x.len(), out.len());
+    debug_assert_eq!(x.len() % 16, 0);
+    debug_assert!(gamma.len() >= x.len() && film_g.len() >= x.len() && film_b.len() >= x.len());
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe {
+            avx512::rms_norm_film_into(x, gamma, film_g, film_b, eps, out)
+        },
+        SimdTier::Avx2 => unsafe { avx2::rms_norm_film_into(x, gamma, film_g, film_b, eps, out) },
+        SimdTier::Scalar => scalar::rms_norm_film_into(x, gamma, film_g, film_b, eps, out),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::rms_norm_film_into(x, gamma, film_g, film_b, eps, out);
+    }
+}
+
+/// Exact SiLU activation in-place (`len % 16 == 0`).
+#[inline]
+pub(crate) fn silu_inplace(tier: SimdTier, buf: &mut [f32]) {
+    debug_assert_eq!(buf.len() % 16, 0);
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { avx512::silu_inplace(buf) },
+        SimdTier::Avx2 => unsafe { avx2::silu_inplace(buf) },
+        SimdTier::Scalar => scalar::silu_inplace(buf),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::silu_inplace(buf);
+    }
+}
+
+/// SwiGLU activation: `out[j] = silu(gate_up[j]) * gate_up[d_ff + j]` (`d_ff % 16 == 0`).
+#[inline]
+pub(crate) fn swiglu_into(tier: SimdTier, gate_up: &[f32], out: &mut [f32]) {
+    let d_ff = out.len();
+    debug_assert_eq!(d_ff % 16, 0);
+    debug_assert!(gate_up.len() >= 2 * d_ff);
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { avx512::swiglu_into(gate_up, out) },
+        SimdTier::Avx2 => unsafe { avx2::swiglu_into(gate_up, out) },
+        SimdTier::Scalar => scalar::swiglu_into(gate_up, out),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::swiglu_into(gate_up, out);
     }
 }
 
@@ -1119,6 +1234,138 @@ pub(crate) mod avx512 {
             }
         }
     }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn add_inplace(acc: &mut [f32], delta: &[f32]) {
+        let n = acc.len();
+        let mut i = 0usize;
+        unsafe {
+            let ap = acc.as_mut_ptr();
+            let dp = delta.as_ptr();
+            while i + 16 <= n {
+                let v = _mm512_add_ps(_mm512_loadu_ps(ap.add(i)), _mm512_loadu_ps(dp.add(i)));
+                _mm512_storeu_ps(ap.add(i), v);
+                i += 16;
+            }
+        }
+        while i < n {
+            acc[i] += delta[i];
+            i += 1;
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn silu_zmm(x: __m512) -> __m512 {
+        let one = _mm512_set1_ps(1.0);
+        let abs_mask = _mm512_set1_epi32(0x7fff_ffffu32 as i32);
+        let ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x), abs_mask));
+        let z = _mm512_max_ps(_mm512_sub_ps(_mm512_setzero_ps(), ax), _mm512_set1_ps(-86.0));
+        let k = _mm512_roundscale_ps::<0x08>(_mm512_mul_ps(
+            z,
+            _mm512_set1_ps(core::f32::consts::LOG2_E),
+        ));
+        let r = _mm512_fmadd_ps(k, _mm512_set1_ps(-0.693145751953125), z);
+        let r = _mm512_fmadd_ps(k, _mm512_set1_ps(-1.428606765330187e-6), r);
+
+        let mut e = _mm512_set1_ps(1.0 / 120.0);
+        e = _mm512_fmadd_ps(e, r, _mm512_set1_ps(1.0 / 24.0));
+        e = _mm512_fmadd_ps(e, r, _mm512_set1_ps(1.0 / 6.0));
+        e = _mm512_fmadd_ps(e, r, _mm512_set1_ps(0.5));
+        e = _mm512_fmadd_ps(e, r, one);
+        e = _mm512_fmadd_ps(e, r, one);
+        let exp_neg_ax = _mm512_scalef_ps(e, k);
+
+        let neg_mask = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(x, _mm512_setzero_ps());
+        let num = _mm512_mask_blend_ps(neg_mask, one, exp_neg_ax);
+        _mm512_div_ps(_mm512_mul_ps(x, num), _mm512_add_ps(one, exp_neg_ax))
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn silu_inplace(buf: &mut [f32]) {
+        let ptr = buf.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 16 <= buf.len() {
+            unsafe {
+                let v = _mm512_loadu_ps(ptr.add(i));
+                _mm512_storeu_ps(ptr.add(i), silu_zmm(v));
+            }
+            i += 16;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn swiglu_into(gate_up: &[f32], out: &mut [f32]) {
+        let d_ff = out.len();
+        unsafe {
+            let gp = gate_up.as_ptr();
+            let up = gp.add(d_ff);
+            let op = out.as_mut_ptr();
+            for off in (0..d_ff).step_by(16) {
+                let g = silu_zmm(_mm512_loadu_ps(gp.add(off)));
+                let u = _mm512_loadu_ps(up.add(off));
+                _mm512_storeu_ps(op.add(off), _mm512_mul_ps(g, u));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
+        let d = x.len();
+        unsafe {
+            let xp = x.as_ptr();
+            let mut sq = _mm512_setzero_ps();
+            for off in (0..d).step_by(16) {
+                let v = _mm512_loadu_ps(xp.add(off));
+                sq = _mm512_fmadd_ps(v, v, sq);
+            }
+            let inv_rms = _mm512_set1_ps(1.0 / (_mm512_reduce_add_ps(sq) / d as f32 + eps).sqrt());
+            let gp = gamma.as_ptr();
+            let op = out.as_mut_ptr();
+            for off in (0..d).step_by(16) {
+                let v = _mm512_mul_ps(
+                    _mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), inv_rms),
+                    _mm512_loadu_ps(gp.add(off)),
+                );
+                _mm512_storeu_ps(op.add(off), v);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn rms_norm_film_into(
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        let d = x.len();
+        unsafe {
+            let xp = x.as_ptr();
+            let mut sq = _mm512_setzero_ps();
+            for off in (0..d).step_by(16) {
+                let v = _mm512_loadu_ps(xp.add(off));
+                sq = _mm512_fmadd_ps(v, v, sq);
+            }
+            let inv_rms = _mm512_set1_ps(1.0 / (_mm512_reduce_add_ps(sq) / d as f32 + eps).sqrt());
+            let gp = gamma.as_ptr();
+            let fgp = film_g.as_ptr();
+            let fbp = film_b.as_ptr();
+            let op = out.as_mut_ptr();
+            let one = _mm512_set1_ps(1.0);
+            for off in (0..d).step_by(16) {
+                let norm = _mm512_mul_ps(
+                    _mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), inv_rms),
+                    _mm512_loadu_ps(gp.add(off)),
+                );
+                let scale = _mm512_add_ps(one, _mm512_loadu_ps(fgp.add(off)));
+                let v = _mm512_fmadd_ps(scale, norm, _mm512_loadu_ps(fbp.add(off)));
+                _mm512_storeu_ps(op.add(off), v);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1535,6 +1782,143 @@ pub(crate) mod avx2 {
             }
         }
     }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn add_inplace(acc: &mut [f32], delta: &[f32]) {
+        let n = acc.len();
+        let mut i = 0usize;
+        unsafe {
+            let ap = acc.as_mut_ptr();
+            let dp = delta.as_ptr();
+            while i + 8 <= n {
+                let v = _mm256_add_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(dp.add(i)));
+                _mm256_storeu_ps(ap.add(i), v);
+                i += 8;
+            }
+        }
+        while i < n {
+            acc[i] += delta[i];
+            i += 1;
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn silu_ymm(x: __m256) -> __m256 {
+        let one = _mm256_set1_ps(1.0);
+        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffffu32 as i32));
+        let ax = _mm256_and_ps(x, abs_mask);
+        let z = _mm256_max_ps(_mm256_sub_ps(_mm256_setzero_ps(), ax), _mm256_set1_ps(-86.0));
+        let k = _mm256_round_ps::<0x08>(_mm256_mul_ps(
+            z,
+            _mm256_set1_ps(core::f32::consts::LOG2_E),
+        ));
+        let r = _mm256_fmadd_ps(k, _mm256_set1_ps(-0.693145751953125), z);
+        let r = _mm256_fmadd_ps(k, _mm256_set1_ps(-1.428606765330187e-6), r);
+
+        let mut e = _mm256_set1_ps(1.0 / 120.0);
+        e = _mm256_fmadd_ps(e, r, _mm256_set1_ps(1.0 / 24.0));
+        e = _mm256_fmadd_ps(e, r, _mm256_set1_ps(1.0 / 6.0));
+        e = _mm256_fmadd_ps(e, r, _mm256_set1_ps(0.5));
+        e = _mm256_fmadd_ps(e, r, one);
+        e = _mm256_fmadd_ps(e, r, one);
+
+        let ki = _mm256_cvtps_epi32(k);
+        let pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(
+            _mm256_add_epi32(ki, _mm256_set1_epi32(127)),
+            23,
+        ));
+        let exp_neg_ax = _mm256_mul_ps(e, pow2);
+
+        let num = _mm256_blendv_ps(one, exp_neg_ax, x);
+        _mm256_div_ps(_mm256_mul_ps(x, num), _mm256_add_ps(one, exp_neg_ax))
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn silu_inplace(buf: &mut [f32]) {
+        let ptr = buf.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 8 <= buf.len() {
+            unsafe {
+                let v = _mm256_loadu_ps(ptr.add(i));
+                _mm256_storeu_ps(ptr.add(i), silu_ymm(v));
+            }
+            i += 8;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn swiglu_into(gate_up: &[f32], out: &mut [f32]) {
+        let d_ff = out.len();
+        unsafe {
+            let gp = gate_up.as_ptr();
+            let up = gp.add(d_ff);
+            let op = out.as_mut_ptr();
+            for off in (0..d_ff).step_by(8) {
+                let g = silu_ymm(_mm256_loadu_ps(gp.add(off)));
+                let u = _mm256_loadu_ps(up.add(off));
+                _mm256_storeu_ps(op.add(off), _mm256_mul_ps(g, u));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
+        let d = x.len();
+        unsafe {
+            let xp = x.as_ptr();
+            let mut sq = _mm256_setzero_ps();
+            for off in (0..d).step_by(8) {
+                let v = _mm256_loadu_ps(xp.add(off));
+                sq = _mm256_fmadd_ps(v, v, sq);
+            }
+            let inv_rms = _mm256_set1_ps(1.0 / (hsum256(sq) / d as f32 + eps).sqrt());
+            let gp = gamma.as_ptr();
+            let op = out.as_mut_ptr();
+            for off in (0..d).step_by(8) {
+                let v = _mm256_mul_ps(
+                    _mm256_mul_ps(_mm256_loadu_ps(xp.add(off)), inv_rms),
+                    _mm256_loadu_ps(gp.add(off)),
+                );
+                _mm256_storeu_ps(op.add(off), v);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn rms_norm_film_into(
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        let d = x.len();
+        unsafe {
+            let xp = x.as_ptr();
+            let mut sq = _mm256_setzero_ps();
+            for off in (0..d).step_by(8) {
+                let v = _mm256_loadu_ps(xp.add(off));
+                sq = _mm256_fmadd_ps(v, v, sq);
+            }
+            let inv_rms = _mm256_set1_ps(1.0 / (hsum256(sq) / d as f32 + eps).sqrt());
+            let gp = gamma.as_ptr();
+            let fgp = film_g.as_ptr();
+            let fbp = film_b.as_ptr();
+            let op = out.as_mut_ptr();
+            let one = _mm256_set1_ps(1.0);
+            for off in (0..d).step_by(8) {
+                let norm = _mm256_mul_ps(
+                    _mm256_mul_ps(_mm256_loadu_ps(xp.add(off)), inv_rms),
+                    _mm256_loadu_ps(gp.add(off)),
+                );
+                let scale = _mm256_add_ps(one, _mm256_loadu_ps(fgp.add(off)));
+                let v = _mm256_fmadd_ps(scale, norm, _mm256_loadu_ps(fbp.add(off)));
+                _mm256_storeu_ps(op.add(off), v);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1683,6 +2067,51 @@ pub(crate) mod scalar {
         let d = h.len();
         for j in 0..d {
             h[j] = (1.0 + film[j]) * h[j] + film[d + j];
+        }
+    }
+
+    pub(crate) fn add_inplace(acc: &mut [f32], delta: &[f32]) {
+        for (a, &d) in acc.iter_mut().zip(delta.iter()) {
+            *a += d;
+        }
+    }
+
+    pub(crate) fn silu_inplace(buf: &mut [f32]) {
+        for v in buf.iter_mut() {
+            *v = silu_f32(*v);
+        }
+    }
+
+    pub(crate) fn swiglu_into(gate_up: &[f32], out: &mut [f32]) {
+        let d_ff = out.len();
+        for j in 0..d_ff {
+            out[j] = silu_f32(gate_up[j]) * gate_up[d_ff + j];
+        }
+    }
+
+    pub(crate) fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
+        let d = x.len();
+        let sum_sq: f32 = x.iter().map(|&v| v * v).sum();
+        let inv_rms = 1.0 / (sum_sq / d as f32 + eps).sqrt();
+        for j in 0..d {
+            out[j] = x[j] * inv_rms * gamma[j];
+        }
+    }
+
+    pub(crate) fn rms_norm_film_into(
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        let d = x.len();
+        let sum_sq: f32 = x.iter().map(|&v| v * v).sum();
+        let inv_rms = 1.0 / (sum_sq / d as f32 + eps).sqrt();
+        for j in 0..d {
+            let norm = x[j] * inv_rms * gamma[j];
+            out[j] = (1.0 + film_g[j]) * norm + film_b[j];
         }
     }
 }

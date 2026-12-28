@@ -30,6 +30,12 @@ pub fn sigmoid_f32(x: f32) -> f32 {
     }
 }
 
+/// Exact SiLU / Swish activation (`x * sigmoid(x)`) matching Burn's `activation::silu`.
+#[inline]
+pub fn silu_f32(x: f32) -> f32 {
+    x * sigmoid_f32(x)
+}
+
 /// Shannon entropy (nats) of a discrete gate distribution (max = `ln(gates.len())`).
 #[inline]
 pub fn router_entropy(gates: &[f32]) -> f32 {
