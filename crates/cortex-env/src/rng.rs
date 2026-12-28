@@ -15,17 +15,29 @@ impl SplitMix64 {
 
     #[inline]
     pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
+        Self::step_u64(&mut self.0)
+    }
+
+    /// Advances a raw SplitMix64 `u64` state in place (useful for `ChanceEnv::sample_outcome`).
+    #[inline]
+    pub fn step_u64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
 
+    /// Uniform `f32` in `[0.0, 1.0)` advancing a raw `u64` PRNG state in place.
+    #[inline]
+    pub fn step_f32(state: &mut u64) -> f32 {
+        ((Self::step_u64(state) >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
     /// Uniform `f32` in `[0.0, 1.0)`.
     #[inline]
     pub fn next_f32(&mut self) -> f32 {
-        ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+        Self::step_f32(&mut self.0)
     }
 
     /// Uniform `f64` strictly inside `(0.0, 1.0)`.
