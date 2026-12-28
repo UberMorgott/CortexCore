@@ -39,9 +39,10 @@ pub use math::{
 };
 pub use simd::{SimdTier, active_tier};
 pub use v4_config::{
-    CBIN_V4_MAGIC, CBIN_V4_VERSION, CbinV4Header, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS,
-    PAIR_BUCKETS_TACTICAL, PAIR_JOINT_COUNT_TACTICAL, PairBiasSpec, RMS_NORM_EPS, V4Config,
-    V4LayerLayout, V4WeightLayout, load_cbin_v4, read_cbin_v4_header, save_cbin_v4,
+    CBIN_V4_MAGIC, CBIN_V4_VERSION, CBIN_V5_FLAG_SMOLGEN, CBIN_V5_VERSION, CbinV4Header,
+    MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS, PAIR_BUCKETS_TACTICAL, PAIR_JOINT_COUNT_TACTICAL,
+    PairBiasSpec, RMS_NORM_EPS, V4Config, V4LayerLayout, V4WeightLayout, load_cbin_v4,
+    read_cbin_v4_header, save_cbin_v4,
 };
 pub use v4_cpu::{CpuV4Net, CpuV4Scratch, CpuV4Value};
 pub use v4_vnni::{
@@ -1074,6 +1075,7 @@ mod tests {
             aux_probs: 2,
             aux_scalars: 2,
             schema_hash: 0,
+            has_smolgen: false,
         };
         let init_cpu = make_v4_net_with_active_film(cfg, 424242);
         let model = V4Model::<B>::new(cfg, &device)
@@ -1873,5 +1875,358 @@ mod tests {
                 "[v4_wave6_simd_bench N={n_ent:2} A={n_act}] Scalar={us_scalar:8.1} us | AVX2_4x16={us_avx2:7.1} us | AVX512_packed={us_avx512:7.1} us | AVX512_VNNI={us_vnni:7.1} us"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-7A SOTA Core tests:
+    //   1. Variable-N Smolgen: init identity, .cbin v4 legacy load + v5 roundtrip,
+    //      CpuV4Net <-> CpuV4VnniNet parity, Burn <-> CpuV4Net (<1e-5) parity + grads
+    //   2. Training-only per-entity survival head: [B, N, 3] shape, finite non-zero grads
+    //      back into trunk weights, 0 bytes in .cbin
+    // -----------------------------------------------------------------------
+
+    /// Populates non-zero random FiLM + Smolgen (`pair_table_dyn` + `smolgen_projs`) weights.
+    fn make_v4_net_with_active_smolgen(cfg: V4Config, seed: u64) -> CpuV4Net {
+        assert!(cfg.has_smolgen, "expected has_smolgen == true");
+        let base = make_v4_net_with_active_film(cfg, seed);
+        let mut w = base.weights().to_vec();
+        let layout = cfg.layout();
+        let mut rng = SplitMix64::new(seed ^ 0x5A01_6E41);
+
+        if let Some(ptd) = layout.pair_table_dyn {
+            for v in &mut w[ptd.off..ptd.off + ptd.len] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * 0.25;
+            }
+        }
+        for sl in &layout.smolgen_projs {
+            let scale = 0.25 / (sl.d_in as f32).sqrt();
+            for v in &mut w[sl.w_off..sl.w_off + sl.d_in * sl.d_out] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * scale;
+            }
+            for v in &mut w[sl.b_off..sl.b_off + sl.d_out] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * 0.2;
+            }
+        }
+        CpuV4Net::from_weights(cfg, w).expect("from_weights smolgen")
+    }
+
+    #[test]
+    fn wave7_smolgen_init_identity_cbin_v4_legacy_and_v5_roundtrip() {
+        let mut cfg_v4 = V4Config::tactical_192x3();
+        cfg_v4.schema_hash = 0x7777_1234_5678_9ABCu64;
+        let cfg_v5 = cfg_v4.with_smolgen(true);
+
+        // 1. Zero-initialized Smolgen must match static PairBias identically.
+        let static_net = make_v4_net_with_active_film(cfg_v4, 7070);
+        let mut smol_zero_w = static_net.weights().to_vec();
+        smol_zero_w.resize(cfg_v5.param_count(), 0.0);
+        let smol_zero_net = CpuV4Net::from_weights(cfg_v5, smol_zero_w).expect("smol zero");
+
+        let (ent, mask, pairs, goal, acts, ai, ti) = make_v4_inputs(&cfg_v4, 16, 12, 7071);
+        let mut sc_s = CpuV4Scratch::for_config(&cfg_v4, 16, 12, 2);
+        let mut sc_z = CpuV4Scratch::for_config(&cfg_v5, 16, 12, 2);
+        static_net.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_s);
+        let vs = static_net.forward_value(&mut sc_s);
+        let (ps, qs) = static_net.forward_policy_q(&acts, &ai, &ti, &mut sc_s);
+
+        smol_zero_net.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_z);
+        let vz = smol_zero_net.forward_value(&mut sc_z);
+        let (pz, qz) = smol_zero_net.forward_policy_q(&acts, &ai, &ti, &mut sc_z);
+
+        assert!((vs.value_unit - vz.value_unit).abs() < 1e-6);
+        for (a, b) in ps.iter().zip(pz.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+        for (a, b) in qs.iter().zip(qz.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        // 2. Legacy .cbin v4 saves with version=4 and loads with has_smolgen=false.
+        let path_v4 = std::env::temp_dir().join("cortex_core_wave7_legacy_v4.cbin");
+        static_net.save_cbin_v4(&path_v4).expect("save v4");
+        let hdr_v4 = read_cbin_v4_header(&path_v4).expect("hdr v4");
+        assert_eq!(hdr_v4.version, CBIN_V4_VERSION);
+        assert!(!hdr_v4.config.has_smolgen);
+        let loaded_v4 = CpuV4Net::load_cbin_v4(&path_v4, Some(cfg_v4.schema_hash)).expect("load v4");
+        assert_eq!(loaded_v4.weights(), static_net.weights());
+        assert_eq!(loaded_v4.baked_pair_lut(), static_net.baked_pair_lut());
+
+        // 3. Smolgen .cbin v5 saves with version=5, flag=SMOLGEN, dual LUT, and roundtrips losslessly.
+        let smol_net = make_v4_net_with_active_smolgen(cfg_v5, 7072);
+        let path_v5 = std::env::temp_dir().join("cortex_core_wave7_smolgen_v5.cbin");
+        smol_net.save_cbin_v4(&path_v5).expect("save v5");
+        let hdr_v5 = read_cbin_v4_header(&path_v5).expect("hdr v5");
+        assert_eq!(hdr_v5.version, CBIN_V5_VERSION);
+        assert!(hdr_v5.config.has_smolgen);
+        assert_eq!(hdr_v5.baked_lut_len as usize, cfg_v5.baked_pair_lut_single_len() * 2);
+
+        let loaded_v5 = CpuV4Net::load_cbin_v4(&path_v5, Some(cfg_v5.schema_hash)).expect("load v5");
+        assert_eq!(loaded_v5.config(), smol_net.config());
+        assert_eq!(loaded_v5.weights(), smol_net.weights());
+        assert_eq!(loaded_v5.baked_pair_lut(), smol_net.baked_pair_lut());
+
+        // 4. Active non-zero Smolgen genuinely changes outputs vs zero-init Smolgen and matches across VNNI backends.
+        let mut sc_a = CpuV4Scratch::for_config(&cfg_v5, 16, 12, 2);
+        loaded_v5.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_a);
+        let va = loaded_v5.forward_value(&mut sc_a);
+        let (pa, qa) = loaded_v5.forward_policy_q(&acts, &ai, &ti, &mut sc_a);
+        let max_change = (va.value_unit - vz.value_unit)
+            .abs()
+            .max(pa.iter().zip(pz.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max))
+            .max(qa.iter().zip(qz.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max));
+        assert!(max_change > 1e-3, "non-zero Smolgen must modulate attention outputs (delta={max_change})");
+
+        let vnni_a = CpuV4VnniNet::load_cbin_v4(&path_v5, Some(cfg_v5.schema_hash)).expect("vnni v5");
+        let vnni_s = vnni_a.clone().with_backend(VnniBackend::Scalar);
+        let mut sc_va = CpuV4VnniScratch::for_config(&cfg_v5, 16, 12, 2);
+        let mut sc_vs = CpuV4VnniScratch::for_config(&cfg_v5, 16, 12, 2);
+        vnni_a.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_va);
+        let v_va = vnni_a.forward_value(&mut sc_va);
+        let (p_va, q_va) = vnni_a.forward_policy_q(&acts, &ai, &ti, &mut sc_va);
+        vnni_s.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_vs);
+        let v_vs = vnni_s.forward_value(&mut sc_vs);
+        let (p_vs, q_vs) = vnni_s.forward_policy_q(&acts, &ai, &ti, &mut sc_vs);
+
+        let mut vnni_backend_diff = (v_va.value_unit - v_vs.value_unit).abs();
+        for (x, y) in p_va.iter().zip(p_vs.iter()) {
+            vnni_backend_diff = vnni_backend_diff.max((x - y).abs());
+        }
+        for (x, y) in q_va.iter().zip(q_vs.iter()) {
+            vnni_backend_diff = vnni_backend_diff.max((x - y).abs());
+        }
+        assert!(vnni_backend_diff < 1e-4, "Smolgen VNNI backend diff {vnni_backend_diff:.3e}");
+        let pol_cos = cosine_similarity(pa, p_va);
+        assert!(pol_cos > 0.99, "Smolgen VNNI vs FP32 policy cosine {pol_cos:.5} <= 0.99");
+
+        let _ = std::fs::remove_file(&path_v4);
+        let _ = std::fs::remove_file(&path_v5);
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn wave7_smolgen_burn_cpu_vnni_parity_and_survival_head_grads() {
+        use burn::backend::{Autodiff, NdArray};
+        use burn::tensor::{Int, Tensor, TensorData};
+
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+
+        // Compact non-trivial config (n_heads=3 -> 2*n_heads=6, L*H=6, 2*L*H=12 -> exercises 16-align pad).
+        let cfg = V4Config {
+            entity_dim: 16,
+            action_dim: 12,
+            goal_dim: 8,
+            d_model: 48,
+            n_heads: 3,
+            n_layers: 2,
+            d_ff: 64,
+            d_pol: 32,
+            n_pol_heads: 2,
+            pair_buckets: PAIR_BUCKETS_TACTICAL,
+            hl_bins: 11,
+            aux_probs: 3,
+            aux_scalars: 2,
+            schema_hash: 0x07A0_0001,
+            has_smolgen: true,
+        };
+
+        let cpu_smol = make_v4_net_with_active_smolgen(cfg, 7777);
+        let model = V4Model::<B>::new(cfg, &device)
+            .load_weights_from_flat(cpu_smol.weights(), &device)
+            .expect("load smolgen into Burn");
+
+        // Verify survival_head adds 0 bytes to .cbin and flatten_weights matches cfg.param_count().
+        assert_eq!(model.flatten_weights().len(), cfg.param_count());
+        let path_v5 = std::env::temp_dir().join("cortex_core_wave7_burn_v5.cbin");
+        model.save_cbin_v4(&path_v5).expect("burn save v5");
+        let reloaded_burn = V4Model::<B>::new(cfg, &device)
+            .load_cbin_v4(&path_v5, &device)
+            .expect("burn load v5");
+        assert_eq!(reloaded_burn.flatten_weights(), cpu_smol.weights());
+
+        // Also verify legacy v4 warm-start into a smolgen-enabled Burn V4Model!
+        let cfg_v4 = cfg.with_smolgen(false);
+        let cpu_v4 = make_v4_net_with_active_film(cfg_v4, 7778);
+        let path_v4 = std::env::temp_dir().join("cortex_core_wave7_burn_legacy_v4.cbin");
+        cpu_v4.save_cbin_v4(&path_v4).expect("save legacy v4");
+        let warm_burn = V4Model::<B>::new(cfg, &device)
+            .load_cbin_v4(&path_v4, &device)
+            .expect("warm-start smolgen Burn from legacy v4");
+        let warm_flat = warm_burn.flatten_weights();
+        assert_eq!(&warm_flat[..cfg_v4.param_count()], cpu_v4.weights());
+        assert!(warm_flat[cfg_v4.param_count()..].iter().all(|&v| v == 0.0));
+        let _ = std::fs::remove_file(&path_v4);
+        let _ = std::fs::remove_file(&path_v5);
+
+        // 1. Burn <-> CpuV4Net (< 1e-5) <-> CpuV4VnniNet parity with active random Smolgen weights.
+        let n_ent = 10usize;
+        let n_act = 8usize;
+        let (ent, mask, pairs, goal, acts, ai, ti) = make_v4_inputs(&cfg, n_ent, n_act, 7779);
+
+        let ent_t = Tensor::<B, 3>::from_data(
+            TensorData::new(ent.clone(), [1, n_ent, cfg.entity_dim]),
+            &device,
+        );
+        let mask_t =
+            Tensor::<B, 2>::from_data(TensorData::new(mask.clone(), [1, n_ent]), &device);
+        let pairs_t = Tensor::<B, 3, Int>::from_data(
+            TensorData::new(pairs.iter().map(|&c| c as i32).collect::<Vec<_>>(), [1, n_ent, n_ent]),
+            &device,
+        );
+        let goal_t =
+            Tensor::<B, 2>::from_data(TensorData::new(goal.clone(), [1, cfg.goal_dim]), &device);
+        let act_t = Tensor::<B, 3>::from_data(
+            TensorData::new(acts.clone(), [1, n_act, cfg.action_dim]),
+            &device,
+        );
+        let ai_t = Tensor::<B, 2, Int>::from_data(
+            TensorData::new(ai.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+            &device,
+        );
+        let ti_t = Tensor::<B, 2, Int>::from_data(
+            TensorData::new(ti.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+            &device,
+        );
+
+        let out = model.forward(
+            ent_t.clone(),
+            mask_t.clone(),
+            pairs_t.clone(),
+            Some(goal_t.clone()),
+            act_t,
+            ai_t,
+            ti_t,
+        );
+        let b_hl = out.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap();
+        let b_pol = out.policy_q.policy_logits.clone().into_data().to_vec::<f32>().unwrap();
+        let b_q = out.policy_q.sibling_q.clone().into_data().to_vec::<f32>().unwrap();
+
+        let mut max_burn_cpu_diff = 0.0f32;
+        for tier in v4_supported_tiers() {
+            let cpu_t = cpu_smol.clone().with_tier(tier);
+            let mut sc = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+            cpu_t.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+            let _ = cpu_t.forward_value(&mut sc);
+            let c_hl = sc.hl_logits().to_vec();
+            let (c_pol, c_q) = cpu_t.forward_policy_q(&acts, &ai, &ti, &mut sc);
+
+            let mut d = 0.0f32;
+            for (x, y) in b_hl.iter().zip(c_hl.iter()) {
+                d = d.max((x - y).abs());
+            }
+            for (x, y) in b_pol.iter().zip(c_pol.iter()) {
+                d = d.max((x - y).abs());
+            }
+            for (x, y) in b_q.iter().zip(c_q.iter()) {
+                d = d.max((x - y).abs());
+            }
+            assert!(
+                d < 1e-5,
+                "Smolgen Burn vs CpuV4Net({tier:?}) max_diff={d:.3e} >= 1e-5"
+            );
+            max_burn_cpu_diff = max_burn_cpu_diff.max(d);
+        }
+
+        // Verify CpuV4VnniNet parity on the same Smolgen model.
+        let vnni = CpuV4VnniNet::from_cpu_v4(cpu_smol.clone());
+        let mut sc_v = CpuV4VnniScratch::for_config(&cfg, n_ent, n_act, 2);
+        vnni.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_v);
+        let _ = vnni.forward_value(&mut sc_v);
+        let (v_pol, v_q) = vnni.forward_policy_q(&acts, &ai, &ti, &mut sc_v);
+        let vnni_pol_cos = cosine_similarity(&b_pol, v_pol);
+        assert!(vnni_pol_cos > 0.99, "Smolgen Burn vs VNNI policy cos={vnni_pol_cos:.5}");
+        assert!(v_q.iter().all(|x| x.is_finite()));
+
+        // Verify Smolgen params receive finite non-zero gradients from main outputs.
+        let main_loss = (out.value.hl_logits.clone() * out.value.hl_logits).sum()
+            + (out.policy_q.policy_logits.clone() * out.policy_q.policy_logits).sum();
+        let main_grads = main_loss.backward();
+        let ptd_g = model
+            .pair_table_dyn
+            .as_ref()
+            .unwrap()
+            .grad(&main_grads)
+            .expect("pair_table_dyn grad")
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(ptd_g.iter().all(|v| v.is_finite()));
+        assert!(ptd_g.iter().map(|v| v.abs()).fold(0.0f32, f32::max) > 1e-6);
+
+        let sg0_g = model.layers[0]
+            .smolgen_proj
+            .as_ref()
+            .unwrap()
+            .weight
+            .grad(&main_grads)
+            .expect("smolgen_proj[0] grad")
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(sg0_g.iter().all(|v| v.is_finite()));
+        assert!(sg0_g.iter().map(|v| v.abs()).fold(0.0f32, f32::max) > 1e-6);
+
+        // 2. Survival head: [B, N, 3] shape + finite non-zero gradients back into trunk weights.
+        let tokens = model.forward_trunk(ent_t, mask_t, pairs_t, Some(goal_t));
+        let surv = model.forward_survival(tokens);
+        assert_eq!(surv.dims(), [1, n_ent, 3]);
+        let surv_vals = surv.clone().into_data().to_vec::<f32>().unwrap();
+        assert!(surv_vals.iter().all(|v| v.is_finite()));
+
+        let surv_loss = (surv.clone() * surv).mean();
+        let surv_grads = surv_loss.backward();
+        let check_grad = |name: &str, g: Vec<f32>| {
+            assert!(g.iter().all(|v| v.is_finite()), "{name} grad non-finite");
+            let max_g = g.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            assert!(max_g > 1e-6, "{name} survival grad unexpectedly zero ({max_g})");
+        };
+        check_grad(
+            "survival_head.w",
+            model
+                .survival_head
+                .weight
+                .grad(&surv_grads)
+                .expect("survival_head.w grad")
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+        );
+        check_grad(
+            "final_norm",
+            model
+                .final_norm
+                .gamma
+                .grad(&surv_grads)
+                .expect("final_norm grad")
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+        );
+        check_grad(
+            "layer0.qkv",
+            model.layers[0]
+                .qkv
+                .weight
+                .grad(&surv_grads)
+                .expect("layer0.qkv grad")
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+        );
+        check_grad(
+            "enc_linear",
+            model
+                .enc_linear
+                .weight
+                .grad(&surv_grads)
+                .expect("enc_linear grad")
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap(),
+        );
+
+        eprintln!(
+            "[Wave7A Smolgen & Survival] burn_vs_cpu_max_diff={max_burn_cpu_diff:.2e} | burn_vs_vnni_pol_cos={vnni_pol_cos:.5} | survival_dims=[1,{n_ent},3]"
+        );
     }
 }

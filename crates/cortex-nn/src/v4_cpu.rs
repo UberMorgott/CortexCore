@@ -22,6 +22,37 @@ pub(crate) struct PackedLinear {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct PackedSmolgen {
+    /// Pre-transposed `[2 * n_heads, d_model]` rows for direct SIMD dot products against `h_0`.
+    pub(crate) w_t: AlignedBuf,
+    pub(crate) b: AlignedBuf,
+}
+
+impl PackedSmolgen {
+    fn from_flat(sl: LinearSlice, flat: &[f32]) -> Self {
+        let mut out = Self {
+            w_t: AlignedBuf::zeros(sl.d_out * sl.d_in),
+            b: AlignedBuf::zeros(sl.d_out),
+        };
+        out.update_from_flat(sl, flat);
+        out
+    }
+
+    fn update_from_flat(&mut self, sl: LinearSlice, flat: &[f32]) {
+        let w = &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out];
+        let dst = self.w_t.as_mut_slice();
+        for o in 0..sl.d_out {
+            let row = &mut dst[o * sl.d_in..(o + 1) * sl.d_in];
+            for k in 0..sl.d_in {
+                row[k] = w[k * sl.d_out + o];
+            }
+        }
+        self.b
+            .copy_from_slice_padded(&flat[sl.b_off..sl.b_off + sl.d_out]);
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct PackedLayerV4 {
     pub(crate) norm1: AlignedBuf,
     pub(crate) qkv_w: AlignedBuf,
@@ -29,6 +60,7 @@ pub(crate) struct PackedLayerV4 {
     pub(crate) norm2: AlignedBuf,
     pub(crate) gate_up_w: AlignedBuf,
     pub(crate) down_w: AlignedBuf,
+    pub(crate) smolgen: Option<PackedSmolgen>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,13 +109,18 @@ impl PackedV4Weights {
         let layers = layout
             .layers
             .iter()
-            .map(|l| PackedLayerV4 {
+            .enumerate()
+            .map(|(i, l)| PackedLayerV4 {
                 norm1: pack_vec(l.norm1),
                 qkv_w: pack_mat(l.qkv),
                 o_w: pack_mat(l.o_proj),
                 norm2: pack_vec(l.norm2),
                 gate_up_w: pack_mat(l.gate_up),
                 down_w: pack_mat(l.down),
+                smolgen: layout
+                    .smolgen_projs
+                    .get(i)
+                    .map(|&sl| PackedSmolgen::from_flat(sl, flat)),
             })
             .collect();
 
@@ -168,13 +205,17 @@ impl PackedV4Weights {
         if let (Some(dst), Some(sl)) = (self.film_proj.as_mut(), layout.film_proj) {
             upd_lin(dst, sl);
         }
-        for (dst, sl) in self.layers.iter_mut().zip(layout.layers.iter()) {
+        for (i, (dst, sl)) in self.layers.iter_mut().zip(layout.layers.iter()).enumerate() {
             upd_vec(&mut dst.norm1, sl.norm1);
             upd_mat(&mut dst.qkv_w, sl.qkv);
             upd_mat(&mut dst.o_w, sl.o_proj);
             upd_vec(&mut dst.norm2, sl.norm2);
             upd_mat(&mut dst.gate_up_w, sl.gate_up);
             upd_mat(&mut dst.down_w, sl.down);
+            if let (Some(sg_dst), Some(&sg_sl)) = (dst.smolgen.as_mut(), layout.smolgen_projs.get(i))
+            {
+                sg_dst.update_from_flat(sg_sl, flat);
+            }
         }
         upd_vec(&mut self.final_norm, layout.final_norm);
         upd_lin(&mut self.val_fc1, layout.val_fc1);
@@ -346,6 +387,8 @@ pub struct CpuV4Scratch {
     pub(crate) swiglu: Vec<f32>,
     pub(crate) ffn_out: Vec<f32>,
     pub(crate) film: Vec<f32>,
+    pub(crate) smolgen_g1: Vec<f32>,
+    pub(crate) smolgen_g2: Vec<f32>,
 
     // Value head scratch
     val_h: Vec<f32>,
@@ -405,6 +448,8 @@ impl CpuV4Scratch {
             swiglu: vec![0.0; max_e * d_ff],
             ffn_out: vec![0.0; max_e * d],
             film: vec![0.0; film_dim],
+            smolgen_g1: vec![1.0; cfg.n_heads],
+            smolgen_g2: vec![0.0; cfg.n_heads],
             val_h: vec![0.0; d],
             val_out_pad: vec![0.0; val_out_pad],
             q_act: vec![0.0; max_a * d_pol],
@@ -520,8 +565,17 @@ impl CpuV4Net {
             ));
         }
         let pt = &weights[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len];
-        let baked_pair_lut =
+        let mut baked_pair_lut =
             PairBiasSpec::bake_lut(pt, config.n_layers, config.n_heads, config.pair_buckets);
+        if let Some(ptd) = layout.pair_table_dyn {
+            let lut2 = PairBiasSpec::bake_lut(
+                &weights[ptd.off..ptd.off + ptd.len],
+                config.n_layers,
+                config.n_heads,
+                config.pair_buckets,
+            );
+            baked_pair_lut.extend_from_slice(&lut2);
+        }
         let packed = PackedV4Weights::from_flat(&config, &weights);
         Ok(Self {
             config,
@@ -577,13 +631,23 @@ impl CpuV4Net {
         }
         self.weights.copy_from_slice(weights);
         let pt = &weights[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len];
+        let single_len = self.config.baked_pair_lut_single_len();
         PairBiasSpec::bake_lut_into(
             pt,
             self.config.n_layers,
             self.config.n_heads,
             self.config.pair_buckets,
-            &mut self.baked_pair_lut,
+            &mut self.baked_pair_lut[..single_len],
         );
+        if let Some(ptd) = layout.pair_table_dyn {
+            PairBiasSpec::bake_lut_into(
+                &weights[ptd.off..ptd.off + ptd.len],
+                self.config.n_layers,
+                self.config.n_heads,
+                self.config.pair_buckets,
+                &mut self.baked_pair_lut[single_len..2 * single_len],
+            );
+        }
         self.packed.update_from_flat(&self.config, weights);
         Ok(())
     }
@@ -828,10 +892,32 @@ impl CpuV4Net {
 
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         let qkv_stride = 3 * d;
+        let lut1_total = self.config.baked_pair_lut_single_len();
 
-        // 2. N Pre-RMSNorm Transformer blocks (Goal-FiLM + 2D PairBias Self-Attn + SwiGLU FFN)
+        // 2. N Pre-RMSNorm Transformer blocks (Goal-FiLM + 2D PairBias/Smolgen Self-Attn + SwiGLU FFN)
         for (l_idx, layer) in self.packed.layers.iter().enumerate() {
             let film_base = l_idx * 4 * d;
+
+            // Optional Variable-N Smolgen: compute per-head gates (g1, g2) from pre-layer global token h_0.
+            let has_smolgen = if let Some(ref sg) = layer.smolgen {
+                let h0 = &h_buf[..d];
+                let wt = sg.w_t.as_slice();
+                let sb = sg.b.as_slice();
+                for head in 0..n_heads {
+                    let alpha =
+                        simd::dot_f32(tier, h0, &wt[head * d..(head + 1) * d]) + sb[head];
+                    let beta = simd::dot_f32(
+                        tier,
+                        h0,
+                        &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                    ) + sb[n_heads + head];
+                    scratch.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                    scratch.smolgen_g2[head] = 0.5 * beta.tanh();
+                }
+                true
+            } else {
+                false
+            };
 
             // 2a. Pre-RMSNorm (+ optional Goal-FiLM) for Self-Attention
             let n1_g = layer.norm1.as_slice();
@@ -882,22 +968,47 @@ impl CpuV4Net {
                 let h_off = head * head_dim;
                 let lut_off = (l_idx * n_heads + head) * lut_entries;
                 let lut_lh = &self.baked_pair_lut[lut_off..lut_off + lut_entries];
+                let (lut2_lh, g1, g2) = if has_smolgen {
+                    (
+                        &self.baked_pair_lut[lut1_total + lut_off..lut1_total + lut_off + lut_entries],
+                        scratch.smolgen_g1[head],
+                        scratch.smolgen_g2[head],
+                    )
+                } else {
+                    (lut_lh, 1.0, 0.0)
+                };
 
                 for i in 0..n {
                     let qi = &qkv[i * qkv_stride + h_off..i * qkv_stride + h_off + head_dim];
                     let pair_row = &pair_codes[i * n..(i + 1) * n];
 
                     let mut max_s = f32::NEG_INFINITY;
-                    for j in 0..n {
-                        let k_off = j * qkv_stride + d + h_off;
-                        let kj = &qkv[k_off..k_off + head_dim];
-                        let code = (pair_row[j] as usize).min(lut_entries - 1);
-                        let s = simd::dot_f32(tier, qi, kj) * scale
-                            + lut_lh[code]
-                            + (1.0 - entity_mask[j]) * (-1e9f32);
-                        scores[j] = s;
-                        if s > max_s {
-                            max_s = s;
+                    if has_smolgen {
+                        for j in 0..n {
+                            let k_off = j * qkv_stride + d + h_off;
+                            let kj = &qkv[k_off..k_off + head_dim];
+                            let code = (pair_row[j] as usize).min(lut_entries - 1);
+                            let bias = g1 * lut_lh[code] + g2 * lut2_lh[code];
+                            let s = simd::dot_f32(tier, qi, kj) * scale
+                                + bias
+                                + (1.0 - entity_mask[j]) * (-1e9f32);
+                            scores[j] = s;
+                            if s > max_s {
+                                max_s = s;
+                            }
+                        }
+                    } else {
+                        for j in 0..n {
+                            let k_off = j * qkv_stride + d + h_off;
+                            let kj = &qkv[k_off..k_off + head_dim];
+                            let code = (pair_row[j] as usize).min(lut_entries - 1);
+                            let s = simd::dot_f32(tier, qi, kj) * scale
+                                + lut_lh[code]
+                                + (1.0 - entity_mask[j]) * (-1e9f32);
+                            scores[j] = s;
+                            if s > max_s {
+                                max_s = s;
+                            }
                         }
                     }
 

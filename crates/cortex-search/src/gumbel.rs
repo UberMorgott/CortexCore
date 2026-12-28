@@ -1,0 +1,610 @@
+//! Gumbel Sequential Halving + Mctx Completed-Q root search planner.
+//!
+//! Operates directly on raw policy logits (no sibling-Q addition, no simultaneous Dirichlet noise):
+//! 1. Samples top `min(K, m)` actions without replacement using seeded `Gumbel(0, 1)` perturbations,
+//!    preserving up to `max_safety_slots` distinct domain-tagged safety actions.
+//! 2. Runs Sequential Halving over the surviving actions with equal simulations per survivor per
+//!    round, calling `eval_action(action_idx, sim_index) -> f32`.
+//! 3. Computes exact Mctx completed-Q values (`Vmix` for unvisited actions) and monotonic `sigma(Q)`.
+//! 4. Returns the winning action and a noise-free improved policy target
+//!    `softmax(log_pi + sigma(Q_completed))`.
+
+use cortex_env::SplitMix64;
+
+/// Configuration for Gumbel Sequential Halving root search.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GumbelConfig {
+    /// Maximum number of root actions considered (`m`, default `16`).
+    pub max_considered_actions: usize,
+    /// Total simulation budget across all halving rounds (default `48`).
+    pub num_simulations: usize,
+    /// Maximum distinct safety-tagged actions reserved in the initial top-`m` set (default `3`).
+    pub max_safety_slots: usize,
+    /// Mctx visit offset `c_visit` in `sigma(Q) = c_scale * (c_visit + max_N) * ...` (default `50.0`).
+    pub c_visit: f32,
+    /// Mctx scale `c_scale` in `sigma(Q)` (default `0.1`).
+    pub c_scale: f32,
+    /// Floor on `max_Q - min_Q` to keep `sigma(Q)` well-conditioned (default `0.05`).
+    pub min_q_range: f32,
+}
+
+impl Default for GumbelConfig {
+    fn default() -> Self {
+        Self {
+            max_considered_actions: 16,
+            num_simulations: 48,
+            max_safety_slots: 3,
+            c_visit: 50.0,
+            c_scale: 0.1,
+            min_q_range: 0.05,
+        }
+    }
+}
+
+/// Output of `GumbelSearch::search`.
+#[derive(Debug, Clone)]
+pub struct GumbelResult {
+    /// Winning action index (`None` only when `raw_logits` is empty).
+    pub best_action: Option<usize>,
+    /// Noise-free improved policy target `softmax(log_pi + sigma(Q_completed))` (length `K`).
+    pub improved_policy: Vec<f32>,
+    /// Per-action simulation visit counts (length `K`).
+    pub visit_counts: Vec<u32>,
+    /// Per-action completed Q values: mean empirical `Q_a` if visited, `v_mix` otherwise (length `K`).
+    pub completed_q: Vec<f32>,
+    /// Exact Mctx mixed root value `Vmix`.
+    pub v_mix: f32,
+    /// Total simulations executed across all Sequential Halving rounds.
+    pub total_simulations: usize,
+}
+
+/// Computes `log_softmax(raw_logits)` stably.
+pub fn log_softmax(raw_logits: &[f32]) -> Vec<f32> {
+    if raw_logits.is_empty() {
+        return Vec::new();
+    }
+    let max_l = raw_logits
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let sum_exp: f64 = raw_logits
+        .iter()
+        .map(|&x| ((x - max_l) as f64).exp())
+        .sum();
+    let lse = max_l as f64 + sum_exp.max(1e-30).ln();
+    raw_logits.iter().map(|&x| (x as f64 - lse) as f32).collect()
+}
+
+/// Computes `softmax(logits)` stably.
+pub fn softmax(logits: &[f32]) -> Vec<f32> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut out = Vec::with_capacity(logits.len());
+    let mut sum = 0.0f64;
+    for &x in logits {
+        let w = ((x - max_l) as f64).exp();
+        out.push(w);
+        sum += w;
+    }
+    if sum > 0.0 {
+        let inv = 1.0 / sum;
+        out.into_iter().map(|w| (w * inv) as f32).collect()
+    } else {
+        vec![1.0 / logits.len() as f32; logits.len()]
+    }
+}
+
+/// Exact Mctx `Vmix` and completed-Q vector:
+/// `Vmix = (V_root + sum_N * sum_{visited} pi_tilde_a * Q_a) / (1 + sum_N)`,
+/// where `pi_tilde` is `softmax(raw_logits)` renormalized over visited actions (`N_a > 0`).
+/// Unvisited actions receive `Vmix`.
+pub fn mctx_completed_q(
+    v_root: f32,
+    raw_logits: &[f32],
+    visit_counts: &[u32],
+    q_means: &[f32],
+) -> (f32, Vec<f32>) {
+    let k = raw_logits.len();
+    debug_assert_eq!(visit_counts.len(), k);
+    debug_assert_eq!(q_means.len(), k);
+
+    let sum_n: u64 = visit_counts.iter().map(|&n| n as u64).sum();
+    if sum_n == 0 {
+        return (v_root, vec![v_root; k]);
+    }
+
+    let mut max_vis_logit = f32::NEG_INFINITY;
+    for i in 0..k {
+        if visit_counts[i] > 0 && raw_logits[i] > max_vis_logit {
+            max_vis_logit = raw_logits[i];
+        }
+    }
+
+    let mut sum_w = 0.0f64;
+    let mut weighted_q = 0.0f64;
+    for i in 0..k {
+        if visit_counts[i] > 0 {
+            let w = ((raw_logits[i] - max_vis_logit) as f64).exp();
+            sum_w += w;
+            weighted_q += w * q_means[i] as f64;
+        }
+    }
+    let avg_vis_q = if sum_w > 0.0 {
+        weighted_q / sum_w
+    } else {
+        v_root as f64
+    };
+
+    let sum_nf = sum_n as f64;
+    let v_mix = ((v_root as f64 + sum_nf * avg_vis_q) / (1.0 + sum_nf)) as f32;
+
+    let mut completed = Vec::with_capacity(k);
+    for i in 0..k {
+        completed.push(if visit_counts[i] > 0 {
+            q_means[i]
+        } else {
+            v_mix
+        });
+    }
+    (v_mix, completed)
+}
+
+/// Exact Mctx monotonic transformation:
+/// `sigma(Q) = c_scale * (c_visit + max_N) * (Q - min_Q) / max(range_Q, min_q_range)`.
+pub fn mctx_sigma(
+    completed_q: &[f32],
+    max_n: u32,
+    c_visit: f32,
+    c_scale: f32,
+    min_q_range: f32,
+) -> Vec<f32> {
+    if completed_q.is_empty() {
+        return Vec::new();
+    }
+    let mut min_q = f32::INFINITY;
+    let mut max_q = f32::NEG_INFINITY;
+    for &q in completed_q {
+        if q < min_q {
+            min_q = q;
+        }
+        if q > max_q {
+            max_q = q;
+        }
+    }
+    let range_q = (max_q - min_q).max(min_q_range.max(1e-6));
+    let scale = (c_scale as f64) * (c_visit as f64 + max_n as f64) / (range_q as f64);
+    completed_q
+        .iter()
+        .map(|&q| (scale * (q as f64 - min_q as f64)) as f32)
+        .collect()
+}
+
+/// Generic Gumbel Sequential Halving + Mctx Completed-Q root search planner.
+pub struct GumbelSearch;
+
+impl GumbelSearch {
+    /// Runs Gumbel Sequential Halving over `raw_logits.len()` legal actions.
+    ///
+    /// - `raw_logits`: unnormalized policy prior logits (length `K`).
+    /// - `v_root`: root value estimate in the same scale as `eval_action` returns.
+    /// - `seed`: deterministic RNG seed for `Gumbel(0, 1)` sampling.
+    /// - `is_safety`: returns `true` for domain-tagged safety actions to protect in top-`m`.
+    /// - `eval_action(action_idx, sim_index) -> f32`: evaluates action `action_idx` on its
+    ///   0-based simulation index `sim_index`, returning an action value sample `Q`.
+    pub fn search<FS, FE>(
+        raw_logits: &[f32],
+        v_root: f32,
+        seed: u64,
+        cfg: &GumbelConfig,
+        is_safety: FS,
+        mut eval_action: FE,
+    ) -> GumbelResult
+    where
+        FS: Fn(usize) -> bool,
+        FE: FnMut(usize, usize) -> f32,
+    {
+        let k = raw_logits.len();
+        if k == 0 {
+            return GumbelResult {
+                best_action: None,
+                improved_policy: Vec::new(),
+                visit_counts: Vec::new(),
+                completed_q: Vec::new(),
+                v_mix: v_root,
+                total_simulations: 0,
+            };
+        }
+
+        let log_pi = log_softmax(raw_logits);
+
+        // Singleton forced move: no simulations needed, exact policy [1.0].
+        if k == 1 {
+            return GumbelResult {
+                best_action: Some(0),
+                improved_policy: vec![1.0],
+                visit_counts: vec![0],
+                completed_q: vec![v_root],
+                v_mix: v_root,
+                total_simulations: 0,
+            };
+        }
+
+        // Seeded Gumbel(0, 1) noise: g_a = -ln(-ln(u)), u clamped safely inside (0, 1).
+        let mut rng = SplitMix64::new(seed);
+        let mut gumbel = Vec::with_capacity(k);
+        for _ in 0..k {
+            let u = rng.next_f64_open01().clamp(1e-7, 1.0 - 1e-7);
+            gumbel.push((-(-u.ln()).ln()) as f32);
+        }
+
+        let safety_flags: Vec<bool> = (0..k).map(&is_safety).collect();
+
+        // Zero-simulation edge case: choose argmax(g + log_pi), return prior softmax.
+        if cfg.num_simulations == 0 {
+            let best = (0..k)
+                .max_by(|&a, &b| {
+                    (gumbel[a] + log_pi[a])
+                        .total_cmp(&(gumbel[b] + log_pi[b]))
+                        .then_with(|| b.cmp(&a))
+                })
+                .unwrap();
+            return GumbelResult {
+                best_action: Some(best),
+                improved_policy: softmax(&log_pi),
+                visit_counts: vec![0; k],
+                completed_q: vec![v_root; k],
+                v_mix: v_root,
+                total_simulations: 0,
+            };
+        }
+
+        // Select initial top m_eff = min(K, m, budget) actions by g_a + log_pi_a,
+        // reserving up to max_safety_slots distinct safety actions.
+        let m_eff = k
+            .min(cfg.max_considered_actions.max(1))
+            .min(cfg.num_simulations);
+
+        let mut order: Vec<usize> = (0..k).collect();
+        order.sort_by(|&a, &b| {
+            (gumbel[b] + log_pi[b])
+                .total_cmp(&(gumbel[a] + log_pi[a]))
+                .then_with(|| a.cmp(&b))
+        });
+
+        let mut survivors: Vec<usize> = order[..m_eff].to_vec();
+        let total_safety = safety_flags.iter().filter(|&&f| f).count();
+        let target_safety = total_safety.min(cfg.max_safety_slots).min(m_eff);
+        let mut cur_safety = survivors.iter().filter(|&&a| safety_flags[a]).count();
+
+        if cur_safety < target_safety {
+            let mut extra_safety = order[m_eff..]
+                .iter()
+                .copied()
+                .filter(|&a| safety_flags[a]);
+            // Replace lowest-scoring non-safety survivors from the back.
+            for slot in survivors.iter_mut().rev() {
+                if cur_safety >= target_safety {
+                    break;
+                }
+                if !safety_flags[*slot] {
+                    if let Some(sa) = extra_safety.next() {
+                        *slot = sa;
+                        cur_safety += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut visit_counts = vec![0u32; k];
+        let mut q_sums = vec![0.0f64; k];
+        let mut q_means = vec![0.0f32; k];
+        let mut total_simulations = 0usize;
+        let mut remaining_budget = cfg.num_simulations;
+
+        // Sequential Halving: for m_eff == 1 run remaining budget on the sole candidate;
+        // for m_eff >= 2 run ceil(log2(m_eff)) rounds, halving k -> ceil(k / 2) each round.
+        if survivors.len() == 1 {
+            let a = survivors[0];
+            for s in 0..remaining_budget {
+                let q = eval_action(a, s);
+                q_sums[a] += q as f64;
+                visit_counts[a] += 1;
+                q_means[a] = (q_sums[a] / visit_counts[a] as f64) as f32;
+                total_simulations += 1;
+            }
+        } else {
+            let total_rounds = survivors.len().next_power_of_two().trailing_zeros() as usize;
+            for r in 0..total_rounds {
+                let rem_rounds = total_rounds - r;
+                let cur_k = survivors.len();
+                if remaining_budget < cur_k {
+                    break;
+                }
+                let sims_per_survivor = (remaining_budget / (rem_rounds * cur_k))
+                    .max(1)
+                    .min(remaining_budget / cur_k);
+
+                for _ in 0..sims_per_survivor {
+                    for &a in &survivors {
+                        let sim_idx = visit_counts[a] as usize;
+                        let q = eval_action(a, sim_idx);
+                        q_sums[a] += q as f64;
+                        visit_counts[a] += 1;
+                        q_means[a] = (q_sums[a] / visit_counts[a] as f64) as f32;
+                        total_simulations += 1;
+                        remaining_budget -= 1;
+                    }
+                }
+
+                let max_n = visit_counts.iter().copied().max().unwrap_or(0);
+                let (_vmix, completed) =
+                    mctx_completed_q(v_root, raw_logits, &visit_counts, &q_means);
+                let sigma =
+                    mctx_sigma(&completed, max_n, cfg.c_visit, cfg.c_scale, cfg.min_q_range);
+
+                survivors.sort_by(|&a, &b| {
+                    (gumbel[b] + log_pi[b] + sigma[b])
+                        .total_cmp(&(gumbel[a] + log_pi[a] + sigma[a]))
+                        .then_with(|| a.cmp(&b))
+                });
+
+                if r + 1 < total_rounds {
+                    survivors.truncate(cur_k.div_ceil(2));
+                }
+            }
+        }
+
+        // Final Mctx completed-Q + sigma + clean (noise-free) improved policy target.
+        let max_n = visit_counts.iter().copied().max().unwrap_or(0);
+        let (v_mix, completed_q) = mctx_completed_q(v_root, raw_logits, &visit_counts, &q_means);
+        let sigma = mctx_sigma(
+            &completed_q,
+            max_n,
+            cfg.c_visit,
+            cfg.c_scale,
+            cfg.min_q_range,
+        );
+
+        let winner = survivors
+            .iter()
+            .copied()
+            .max_by(|&a, &b| {
+                (gumbel[a] + log_pi[a] + sigma[a])
+                    .total_cmp(&(gumbel[b] + log_pi[b] + sigma[b]))
+                    .then_with(|| b.cmp(&a))
+            })
+            .unwrap();
+
+        let improved_logits: Vec<f32> = (0..k).map(|a| log_pi[a] + sigma[a]).collect();
+        let improved_policy = softmax(&improved_logits);
+
+        GumbelResult {
+            best_action: Some(winner),
+            improved_policy,
+            visit_counts,
+            completed_q,
+            v_mix,
+            total_simulations,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_mctx_vmix_completed_q_and_sigma_math() {
+        let raw_logits = [1.0f32, 0.0, -1.0, 2.0];
+        let v_root = 0.25f32;
+        let visits = [3u32, 0, 5, 0];
+        let q_means = [0.60f32, 0.0, -0.20, 0.0];
+
+        // Visited actions are 0 (logit 1.0, Q=0.6) and 2 (logit -1.0, Q=-0.2).
+        // pi_tilde_0 = exp(1) / (exp(1) + exp(-1)), pi_tilde_2 = exp(-1) / (exp(1) + exp(-1)).
+        let e1 = 1.0f64.exp();
+        let em1 = (-1.0f64).exp();
+        let pi0 = e1 / (e1 + em1);
+        let pi2 = em1 / (e1 + em1);
+        let sum_n = 8.0f64;
+        let expected_vmix = ((v_root as f64 + sum_n * (pi0 * 0.60 + pi2 * (-0.20)))
+            / (1.0 + sum_n)) as f32;
+
+        let (vmix, completed) = mctx_completed_q(v_root, &raw_logits, &visits, &q_means);
+        assert!(
+            (vmix - expected_vmix).abs() < 1e-6,
+            "vmix={vmix} expected={expected_vmix}"
+        );
+        assert_eq!(completed[0], 0.60);
+        assert_eq!(completed[1], vmix);
+        assert_eq!(completed[2], -0.20);
+        assert_eq!(completed[3], vmix);
+
+        let sigma = mctx_sigma(&completed, 5, 50.0, 0.1, 0.05);
+        // range_Q = 0.60 - (-0.20) = 0.80 > 0.05
+        // scale = 0.1 * (50 + 5) / 0.80 = 6.875
+        let scale = 0.1 * 55.0 / 0.80;
+        assert!((sigma[2] - 0.0).abs() < 1e-5);
+        assert!((sigma[0] - (scale * 0.80) as f32).abs() < 1e-5);
+        assert!((sigma[1] - (scale * (vmix - (-0.20)) as f64) as f32).abs() < 1e-5);
+
+        // Verify min_q_range floor (0.05) when all Q values are nearly identical.
+        let flat_q = [0.4f32, 0.41, 0.4];
+        let flat_sigma = mctx_sigma(&flat_q, 10, 50.0, 0.1, 0.05);
+        let expected_hi = (0.1 * 60.0 * (0.01 / 0.05)) as f32;
+        assert!((flat_sigma[1] - expected_hi).abs() < 1e-5);
+    }
+
+    #[test]
+    fn safety_slots_preserved_even_under_hostile_priors() {
+        // 32 legal actions; indices 28, 29, 30, 31 are safety actions with terrible raw logits.
+        let mut raw_logits = vec![2.0f32; 32];
+        for i in 28..32 {
+            raw_logits[i] = -20.0;
+        }
+        let cfg = GumbelConfig {
+            max_considered_actions: 16,
+            num_simulations: 48,
+            max_safety_slots: 3,
+            ..Default::default()
+        };
+
+        let mut max_sim_seen = vec![0usize; 32];
+        let res = GumbelSearch::search(
+            &raw_logits,
+            0.0,
+            12345,
+            &cfg,
+            |i| i >= 28,
+            |a, sim_idx| {
+                max_sim_seen[a] = max_sim_seen[a].max(sim_idx + 1);
+                if a == 30 { 1.0 } else { -0.5 }
+            },
+        );
+
+        assert_eq!(res.total_simulations, 48);
+        let visited_total = res.visit_counts.iter().filter(|&&n| n > 0).count();
+        assert_eq!(visited_total, 16, "exactly m=16 actions should be considered");
+        let safety_visited = (28..32).filter(|&i| res.visit_counts[i] > 0).count();
+        assert_eq!(
+            safety_visited, 3,
+            "exactly max_safety_slots=3 distinct safety actions must be preserved"
+        );
+        // Verify sequential sim_index increments cleanly per action.
+        for a in 0..32 {
+            assert_eq!(max_sim_seen[a], res.visit_counts[a] as usize);
+        }
+        // Check exact Sequential Halving budget distribution for (m=16, B=48):
+        // 8 eliminated after round 0 (1 visit), 4 after round 1 (2 visits),
+        // 2 after round 2 (5 visits), 2 finalists (11 visits).
+        let mut sorted_v: Vec<u32> = res.visit_counts.iter().copied().filter(|&n| n > 0).collect();
+        sorted_v.sort_unstable();
+        assert_eq!(
+            sorted_v,
+            vec![1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 5, 5, 11, 11]
+        );
+    }
+
+    #[test]
+    fn singleton_empty_and_small_k_edge_cases() {
+        let cfg = GumbelConfig::default();
+
+        // Empty
+        let empty = GumbelSearch::search(&[], 0.1, 1, &cfg, |_| false, |_, _| 0.0);
+        assert_eq!(empty.best_action, None);
+        assert!(empty.improved_policy.is_empty());
+
+        // Singleton (K=1)
+        let mut calls = 0usize;
+        let single = GumbelSearch::search(
+            &[0.5],
+            0.3,
+            1,
+            &cfg,
+            |_| false,
+            |_, _| {
+                calls += 1;
+                0.9
+            },
+        );
+        assert_eq!(single.best_action, Some(0));
+        assert_eq!(single.improved_policy, vec![1.0]);
+        assert_eq!(calls, 0);
+
+        // Small K=3 with small budget=10: verify clean noise-free improved_policy ranking
+        // and majority selection of the clearly best action (1) across seeds.
+        let small_cfg = GumbelConfig {
+            max_considered_actions: 16,
+            num_simulations: 10,
+            max_safety_slots: 3,
+            ..Default::default()
+        };
+        let mut wins_1 = 0usize;
+        for seed in 1..=12u64 {
+            let small = GumbelSearch::search(
+                &[0.0, 0.0, 0.0],
+                0.0,
+                seed,
+                &small_cfg,
+                |i| i == 2,
+                |a, _| match a {
+                    0 => -1.0,
+                    1 => 0.9,
+                    _ => -0.2,
+                },
+            );
+            assert!(small.best_action.is_some());
+            if small.best_action == Some(1) {
+                wins_1 += 1;
+            }
+            assert!(small.total_simulations <= 10 && small.total_simulations >= 6);
+            let psum: f32 = small.improved_policy.iter().sum();
+            assert!((psum - 1.0).abs() < 1e-5);
+            assert!(small.improved_policy[1] > small.improved_policy[2]);
+            assert!(small.improved_policy[2] > small.improved_policy[0]);
+        }
+        assert!(wins_1 >= 9, "expected action 1 to win >=9/12 seeds, got {wins_1}");
+    }
+
+    #[test]
+    fn policy_improvement_over_noisy_prior() {
+        // True action values have action 7 clearly best (+0.95), but noisy prior favors action 0.
+        let k = 20usize;
+        let mut true_q = vec![-0.3f32; k];
+        true_q[7] = 0.95;
+        true_q[3] = 0.45;
+        let mut raw_logits = vec![0.0f32; k];
+        raw_logits[0] = 1.6; // wrong prior favorite
+        raw_logits[7] = 0.2; // true best has modest prior
+
+        let prior_probs = softmax(&raw_logits);
+        let prior_ev: f32 = prior_probs
+            .iter()
+            .zip(true_q.iter())
+            .map(|(p, q)| p * q)
+            .sum();
+
+        let cfg = GumbelConfig::default();
+        let mut wins = 0usize;
+        let mut improved_ev_sum = 0.0f32;
+        let trials = 16usize;
+
+        for t in 0..trials {
+            let res = GumbelSearch::search(
+                &raw_logits,
+                -0.1,
+                1000 + t as u64,
+                &cfg,
+                |_| false,
+                |a, sim_idx| {
+                    // Mild deterministic per-sim stochastic perturbation around true_q.
+                    let jitter = (((a * 31 + sim_idx * 17 + t * 13) % 11) as f32 - 5.0) * 0.01;
+                    true_q[a] + jitter
+                },
+            );
+            if res.best_action == Some(7) {
+                wins += 1;
+            }
+            let psum: f32 = res.improved_policy.iter().sum();
+            assert!((psum - 1.0).abs() < 1e-5);
+            let ev: f32 = res
+                .improved_policy
+                .iter()
+                .zip(true_q.iter())
+                .map(|(p, q)| p * q)
+                .sum();
+            assert!(
+                ev > prior_ev + 0.3,
+                "improved policy EV ({ev}) must strongly beat noisy prior EV ({prior_ev})"
+            );
+            improved_ev_sum += ev;
+        }
+
+        assert!(wins >= 14, "expected best action 7 chosen in >=14/{trials} seeds, got {wins}");
+        assert!(improved_ev_sum / trials as f32 > 0.7);
+    }
+}

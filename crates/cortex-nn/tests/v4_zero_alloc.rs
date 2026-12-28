@@ -224,3 +224,109 @@ fn cpu_v4_vnni_zero_heap_allocations_on_repeated_forward() {
         "expected 0 heap allocations in CpuV4VnniNet hot path, observed {allocs}"
     );
 }
+
+#[test]
+fn cpu_v4_and_vnni_smolgen_zero_heap_allocations_on_repeated_forward() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let cfg = V4Config::tactical_192x3().with_smolgen(true);
+    let base = CpuV4Net::deterministic_init(cfg, 4243).expect("init v4 smolgen");
+    let mut w = base.weights().to_vec();
+    let layout = cfg.layout();
+    let mut rng_w = SplitMix64::new(77777);
+    if let Some(ptd) = layout.pair_table_dyn {
+        for v in &mut w[ptd.off..ptd.off + ptd.len] {
+            *v = (rng_w.next_f32() * 2.0 - 1.0) * 0.2;
+        }
+    }
+    for sl in &layout.smolgen_projs {
+        for v in &mut w[sl.w_off..sl.w_off + sl.d_in * sl.d_out] {
+            *v = (rng_w.next_f32() * 2.0 - 1.0) * 0.05;
+        }
+        for v in &mut w[sl.b_off..sl.b_off + sl.d_out] {
+            *v = (rng_w.next_f32() * 2.0 - 1.0) * 0.1;
+        }
+    }
+    let net_fp32 = CpuV4Net::from_weights(cfg, w).expect("from_weights smolgen");
+    let net_vnni = CpuV4VnniNet::from_cpu_v4(net_fp32.clone());
+
+    let n = 32usize;
+    let a = 16usize;
+    let mut rng = SplitMix64::new(9003);
+    let entities: Vec<f32> = (0..n * cfg.entity_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let mut mask = vec![1.0f32; n];
+    mask[n - 1] = 0.0;
+    mask[n - 2] = 0.0;
+    let pair_codes: Vec<u32> = (0..n * n)
+        .map(|k| {
+            PairBiasSpec::pack_pair_code(
+                (k % 16) as u8,
+                ((k / 3) % 2) as u8,
+                ((k / 5) % 2) as u8,
+                ((k / 7) % 2) as u8,
+                (k % 9) as u8,
+                if k % 17 == 0 { 1 } else { 0 },
+            )
+        })
+        .collect();
+    let goal: Vec<f32> = (0..cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+    let actions: Vec<f32> = (0..a * cfg.action_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let actor_idx: Vec<i16> = (0..a)
+        .map(|i| if i % 5 == 0 { -1 } else { (i % (n - 2)) as i16 })
+        .collect();
+    let target_idx: Vec<i16> = (0..a)
+        .map(|i| if i % 4 == 0 { -1 } else { ((i * 3 + 1) % (n - 2)) as i16 })
+        .collect();
+
+    let mut sc_fp = CpuV4Scratch::for_config(&cfg, n, a, 8);
+    let mut sc_vn = CpuV4VnniScratch::for_config(&cfg, n, a, 8);
+    let mut out_pol = vec![0.0f32; a];
+    let mut out_q = vec![0.0f32; a];
+
+    // Warmup both
+    net_fp32.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_fp);
+    let _ = net_fp32.forward_value(&mut sc_fp);
+    net_fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+
+    net_vnni.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_vn);
+    let _ = net_vnni.forward_value(&mut sc_vn);
+    net_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    TRACKING.store(true, Ordering::SeqCst);
+
+    let mut sink = 0.0f32;
+    for iter in 0..8u64 {
+        net_fp32.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_fp);
+        let v1 = net_fp32.forward_value(&mut sc_fp);
+        let (p1, q1) = net_fp32.forward_policy_q(&actions, &actor_idx, &target_idx, &mut sc_fp);
+        sink += v1.value_unit + p1[0] + q1[0];
+
+        let _ = net_fp32.forward_trunk_cached(iter % 4, 42, &entities, &mask, &pair_codes, &goal, &mut sc_fp);
+        let v2 = net_fp32.forward_value(&mut sc_fp);
+        net_fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+        sink += v2.value_unit + out_pol[0] + out_q[0];
+
+        net_vnni.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_vn);
+        let v3 = net_vnni.forward_value(&mut sc_vn);
+        let (p3, q3) = net_vnni.forward_policy_q(&actions, &actor_idx, &target_idx, &mut sc_vn);
+        sink += v3.value_unit + p3[0] + q3[0];
+
+        let _ = net_vnni.forward_trunk_cached(iter % 4, 42, &entities, &mask, &pair_codes, &goal, &mut sc_vn);
+        let v4 = net_vnni.forward_value(&mut sc_vn);
+        net_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+        sink += v4.value_unit + out_pol[a - 1] + out_q[a - 1];
+    }
+
+    TRACKING.store(false, Ordering::SeqCst);
+    let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+
+    assert!(sink.is_finite());
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations in Smolgen CpuV4Net + CpuV4VnniNet hot path, observed {allocs}"
+    );
+}

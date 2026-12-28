@@ -3,11 +3,13 @@
 
 pub mod beam;
 pub mod evaluators;
+pub mod gumbel;
 pub mod mcts;
 pub mod reanalyse;
 
 pub use beam::{BeamConfig, BeamScratch, BeamSearch, RootActionStat, SearchResult, SiblingSample};
 pub use evaluators::{CpuNetEvaluator, HybridEvaluator};
+pub use gumbel::{GumbelConfig, GumbelResult, GumbelSearch, mctx_completed_q, mctx_sigma};
 pub use mcts::{
     StochasticActionStat, StochasticMcts, StochasticMctsConfig, StochasticSearchResult,
 };
