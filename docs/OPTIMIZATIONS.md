@@ -145,3 +145,20 @@ Cumulative Wave-5A + Wave-5B architectural speedups proven on production `cortex
 | **`wave5-96k` `Hybrid (w=0.40)`** | `44.9` | `49.5` | **`47.20`** | **`+0.60`** pts (first time `w=0.40` beats Heuristic on unseen seeds); `20k`: `win=49.2%, zl=41.7%, hp=84.0%, evac=93.8%` |
 
 - **Live FFI inference (`real_maps_ffi`, 12 real maps)**: `PPNN-v3 avg=3.49 ms, max=6.12 ms`.
+
+---
+
+## 6. Waves 6–10 Engineering Summary
+
+Architecture, compression, zero-alloc, and DP-proof milestones (verified commits across `CortexCore` and `PhoenixPoint`; no unmeasured runtime claims):
+
+| Wave | Commits | Verified Milestones |
+|---|---|---|
+| **Wave-6A** | `afe4581` | Packed FP32 `[O/64, K, 64]` AVX-512 GEMM (`CpuV4Net max_diff=2.09e-7`), genuine `4x16` tiled AVX2+FMA GEMM (`max_diff=2.68e-7`), initial `v4_vnni.rs` (`0` allocs). |
+| **Wave-6B/C** | `PhoenixPoint` `bbc201b`, `35424c9` | 64-slot pre-extraction `TrunkCache` + `model_gen`, CPU Reanalyse root reuse, split eval (`--full-eval-every 128`), 1-step-lag Async CPU\|\|GPU pipeline, `--rollout-vnni` & `--bench-vnni`. |
+| **Wave-7A/B/C** | `14a9870`, `PhoenixPoint` `54e581d`, `c790615` | `Gumbel Sequential Halving + Mctx Completed-Q` (`gumbel.rs`), Variable-`N` Dual-Basis `Smolgen` (`max_diff=1.64e-7`, `0` allocs), training-only `Per-Entity Survival Head` (`0 B / 0 ms` at serving; microbatch grad eq `max_abs_diff=1.196e-6` across `1,572,866` params), fixed-shape `BatchedInferServer` (`infer_server.rs`), KataGo Forced-Move Early-Stop, Stockfish-style incremental `PairCodes` (`1,154` real transitions: `0` mismatches, `79.3%` hit rate, `76.5%` pair cells saved). |
+| **Wave-8** | `45e83b3` | Universal `W8/u7` SIMD (`0` diff bit-exact `i32` accumulators & `max_diff==0.0` across `Scalar == Avx2 == AvxVnni == Avx512Vnni`), eliminated duplicate FP32 copy in `CpuV4VnniNet`, native compressed `.cbin` v5 (`192x3`: `W8=1.584 MiB`, `W4Group32=0.901 MiB`, resident `1.87 MB`, `W4_pol_cos=0.9935`), `W8/u7` QAT STE (`max_diff=2.98e-7`, `pol_cos=1.000000`). |
+| **Wave-9** | `913848f` | Zero-alloc `ChanceEnv`, `ReversibleEnv`, `BatchTerminalScorer`, flat SoA `MctsArena` + aggregate tail bucket fix (`mcts.rs`), stochastic `GumbelSearch::search_chance`; PoE 4-stage crafting MDP exact DP match (`\|err\| < 1e-5`), `0` steady-state heap allocs across 50 stochastic searches (`search_zero_alloc.rs`). |
+| **Wave-10A/B** | `9a01512`, `PhoenixPoint` `ff55ad3` | Hardware-aligned student presets (`160x2` `W4=457 KB`, `128x2` `W4=320 KB`, `96x2` `W4=194 KB`), domain-agnostic `V4Config::for_domain` (PoE craft `291 KB`, `.kkrieger` AST `174 KB`), `distill.rs` (`masked_t2_kl_loss` + CI-gated `ParetoFrontier`), `pp-ffi` native compressed `.cbin` v5 loader (`944 KB` `W4Group32` loaded & decided cleanly), `--qat` & `--export-compressed`. |
+
+- **Pending benchmarks**: Wave-6/8 release SIMD `µs/state` and 524k `v4-192x3` final unseen-seed benchmarks are *pending completion of live 524k run (`task-2322`)*.
