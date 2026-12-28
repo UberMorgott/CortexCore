@@ -1002,10 +1002,32 @@ impl CpuV4VnniNet {
 
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         let qkv_stride = 3 * d;
+        let lut1_total = cfg.baked_pair_lut_single_len();
 
-        // 2. Transformer layers: W8A8 for QKV/O/GateUp/Down; exact FP32 for RMSNorm/Attn/SwiGLU
+        // 2. Transformer layers: W8A8 for QKV/O/GateUp/Down; exact FP32 for RMSNorm/Smolgen/Attn/SwiGLU
         for (l_idx, (layer, qlayer)) in packed.layers.iter().zip(self.q_layers.iter()).enumerate() {
             let film_base = l_idx * 4 * d;
+
+            // Optional Variable-N Smolgen in exact FP32 from pre-layer global token h_0.
+            let has_smolgen = if let Some(ref sg) = layer.smolgen {
+                let h0 = &h_buf[..d];
+                let wt = sg.w_t.as_slice();
+                let sb = sg.b.as_slice();
+                for head in 0..n_heads {
+                    let alpha =
+                        simd::dot_f32(tier, h0, &wt[head * d..(head + 1) * d]) + sb[head];
+                    let beta = simd::dot_f32(
+                        tier,
+                        h0,
+                        &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                    ) + sb[n_heads + head];
+                    v4.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                    v4.smolgen_g2[head] = 0.5 * beta.tanh();
+                }
+                true
+            } else {
+                false
+            };
 
             // 2a. Exact FP32 Pre-RMSNorm (+ optional Goal-FiLM)
             let n1_g = layer.norm1.as_slice();
@@ -1064,22 +1086,47 @@ impl CpuV4VnniNet {
                 let h_off = head * head_dim;
                 let lut_off = (l_idx * n_heads + head) * lut_entries;
                 let lut_lh = &baked_lut[lut_off..lut_off + lut_entries];
+                let (lut2_lh, g1, g2) = if has_smolgen {
+                    (
+                        &baked_lut[lut1_total + lut_off..lut1_total + lut_off + lut_entries],
+                        v4.smolgen_g1[head],
+                        v4.smolgen_g2[head],
+                    )
+                } else {
+                    (lut_lh, 1.0, 0.0)
+                };
 
                 for i in 0..n {
                     let qi = &qkv[i * qkv_stride + h_off..i * qkv_stride + h_off + head_dim];
                     let pair_row = &pair_codes[i * n..(i + 1) * n];
 
                     let mut max_s = f32::NEG_INFINITY;
-                    for j in 0..n {
-                        let k_off = j * qkv_stride + d + h_off;
-                        let kj = &qkv[k_off..k_off + head_dim];
-                        let code = (pair_row[j] as usize).min(lut_entries - 1);
-                        let s = simd::dot_f32(tier, qi, kj) * scale
-                            + lut_lh[code]
-                            + (1.0 - entity_mask[j]) * (-1e9f32);
-                        scores[j] = s;
-                        if s > max_s {
-                            max_s = s;
+                    if has_smolgen {
+                        for j in 0..n {
+                            let k_off = j * qkv_stride + d + h_off;
+                            let kj = &qkv[k_off..k_off + head_dim];
+                            let code = (pair_row[j] as usize).min(lut_entries - 1);
+                            let bias = g1 * lut_lh[code] + g2 * lut2_lh[code];
+                            let s = simd::dot_f32(tier, qi, kj) * scale
+                                + bias
+                                + (1.0 - entity_mask[j]) * (-1e9f32);
+                            scores[j] = s;
+                            if s > max_s {
+                                max_s = s;
+                            }
+                        }
+                    } else {
+                        for j in 0..n {
+                            let k_off = j * qkv_stride + d + h_off;
+                            let kj = &qkv[k_off..k_off + head_dim];
+                            let code = (pair_row[j] as usize).min(lut_entries - 1);
+                            let s = simd::dot_f32(tier, qi, kj) * scale
+                                + lut_lh[code]
+                                + (1.0 - entity_mask[j]) * (-1e9f32);
+                            scores[j] = s;
+                            if s > max_s {
+                                max_s = s;
+                            }
                         }
                     }
 

@@ -2,12 +2,16 @@
 //! ReST outcome filtering, clamped `DynamicTaskWeights`, Champion Gating, and JSONL telemetry.
 
 pub mod gating;
+pub mod infer_server;
 pub mod pipeline;
 pub mod replay;
 pub mod weights;
 
 pub use gating::{
     ChampionGate, ExperimentLedger, ExperimentRecord, IterTelemetry, TelemetryWriter,
+};
+pub use infer_server::{
+    BatchedInferServer, InferClient, InferServerConfig, InferServerStats, StartupWarmup,
 };
 pub use pipeline::{
     BatchPrefetcher, BucketStats, CpuNetBench, DEFAULT_PREFETCH_DEPTH, DeviceTarget, DispatchKey,

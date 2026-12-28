@@ -11,6 +11,8 @@ use crate::config::LinearSlice;
 
 pub const CBIN_V4_MAGIC: [u8; 4] = *b"CBIN";
 pub const CBIN_V4_VERSION: u32 = 4;
+pub const CBIN_V5_VERSION: u32 = 5;
+pub const CBIN_V5_FLAG_SMOLGEN: u32 = 1 << 0;
 pub const RMS_NORM_EPS: f32 = 1e-6;
 
 /// Factorized tactical pair-bias bucket layout:
@@ -181,6 +183,9 @@ pub struct V4Config {
     pub aux_probs: usize,
     pub aux_scalars: usize,
     pub schema_hash: u64,
+    /// Enables Variable-`N` Smolgen (dynamic dual-basis PairBias modulated by global token `h_0`).
+    #[serde(default)]
+    pub has_smolgen: bool,
 }
 
 impl V4Config {
@@ -201,6 +206,7 @@ impl V4Config {
             aux_probs: 5,
             aux_scalars: 5,
             schema_hash: 0,
+            has_smolgen: false,
         }
     }
 
@@ -221,7 +227,14 @@ impl V4Config {
             aux_probs: 5,
             aux_scalars: 5,
             schema_hash: 0,
+            has_smolgen: false,
         }
+    }
+
+    #[inline]
+    pub const fn with_smolgen(mut self, enabled: bool) -> Self {
+        self.has_smolgen = enabled;
+        self
     }
 
     #[inline]
@@ -254,8 +267,14 @@ impl V4Config {
     }
 
     #[inline]
-    pub const fn baked_pair_lut_len(&self) -> usize {
+    pub const fn baked_pair_lut_single_len(&self) -> usize {
         self.n_layers * self.n_heads * self.pair_lut_entries()
+    }
+
+    #[inline]
+    pub const fn baked_pair_lut_len(&self) -> usize {
+        let single = self.baked_pair_lut_single_len();
+        if self.has_smolgen { single * 2 } else { single }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -360,6 +379,10 @@ pub struct V4WeightLayout {
     pub pol_o: LinearSlice,
     pub pol_fc1: LinearSlice,
     pub pol_fc2: LinearSlice,
+    /// Optional trailing Smolgen dynamic pair-bias basis (`[n_layers * n_heads * pair_buckets]`).
+    pub pair_table_dyn: Option<VecSlice>,
+    /// Optional trailing per-layer Smolgen projections (`Linear(d_model -> 2 * n_heads)`).
+    pub smolgen_projs: Vec<LinearSlice>,
     pub total_params: usize,
 }
 
@@ -426,6 +449,17 @@ impl V4WeightLayout {
         let pol_fc1 = lin(&mut off, d_pol, d_pol);
         let pol_fc2 = lin(&mut off, d_pol, 2);
 
+        let (pair_table_dyn, smolgen_projs) = if cfg.has_smolgen {
+            let ptd = vec_sl(&mut off, cfg.n_layers * cfg.n_heads * cfg.pair_buckets);
+            let mut projs = Vec::with_capacity(cfg.n_layers);
+            for _ in 0..cfg.n_layers {
+                projs.push(lin(&mut off, d, 2 * cfg.n_heads));
+            }
+            (Some(ptd), projs)
+        } else {
+            (None, Vec::new())
+        };
+
         Self {
             enc_proj,
             film_proj,
@@ -442,6 +476,8 @@ impl V4WeightLayout {
             pol_o,
             pol_fc1,
             pol_fc2,
+            pair_table_dyn,
+            smolgen_projs,
             total_params: off,
         }
     }
@@ -492,8 +528,13 @@ pub fn save_cbin_v4(
 
     let file = File::create(path)?;
     let mut w = BufWriter::new(file);
+    let version = if cfg.has_smolgen {
+        CBIN_V5_VERSION
+    } else {
+        CBIN_V4_VERSION
+    };
     w.write_all(&CBIN_V4_MAGIC)?;
-    w.write_all(&CBIN_V4_VERSION.to_le_bytes())?;
+    w.write_all(&version.to_le_bytes())?;
     for v in [
         cfg.entity_dim,
         cfg.action_dim,
@@ -512,6 +553,14 @@ pub fn save_cbin_v4(
         w.write_all(&(v as u32).to_le_bytes())?;
     }
     w.write_all(&cfg.schema_hash.to_le_bytes())?;
+    if version == CBIN_V5_VERSION {
+        let flags = if cfg.has_smolgen {
+            CBIN_V5_FLAG_SMOLGEN
+        } else {
+            0
+        };
+        w.write_all(&flags.to_le_bytes())?;
+    }
     w.write_all(&(weights.len() as u32).to_le_bytes())?;
     w.write_all(&(baked_lut.len() as u32).to_le_bytes())?;
     for &f in weights {
@@ -544,28 +593,59 @@ fn read_v4_header_from<R: Read>(r: &mut R) -> io::Result<CbinV4Header> {
     };
 
     let version = read_u32(r)?;
-    if version != CBIN_V4_VERSION {
+    if version != CBIN_V4_VERSION && version != CBIN_V5_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unsupported .cbin v4 version {version}, expected {CBIN_V4_VERSION}"),
+            format!(
+                "unsupported .cbin v4/v5 version {version}, expected {CBIN_V4_VERSION} or {CBIN_V5_VERSION}"
+            ),
         ));
     }
 
+    let entity_dim = read_u32(r)? as usize;
+    let action_dim = read_u32(r)? as usize;
+    let goal_dim = read_u32(r)? as usize;
+    let d_model = read_u32(r)? as usize;
+    let n_heads = read_u32(r)? as usize;
+    let n_layers = read_u32(r)? as usize;
+    let d_ff = read_u32(r)? as usize;
+    let d_pol = read_u32(r)? as usize;
+    let n_pol_heads = read_u32(r)? as usize;
+    let pair_buckets = read_u32(r)? as usize;
+    let hl_bins = read_u32(r)? as usize;
+    let aux_probs = read_u32(r)? as usize;
+    let aux_scalars = read_u32(r)? as usize;
+    let schema_hash = read_u64(r)?;
+
+    let has_smolgen = if version == CBIN_V5_VERSION {
+        let flags = read_u32(r)?;
+        if (flags & !CBIN_V5_FLAG_SMOLGEN) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported .cbin v5 feature flags: {flags:#x}"),
+            ));
+        }
+        (flags & CBIN_V5_FLAG_SMOLGEN) != 0
+    } else {
+        false
+    };
+
     let config = V4Config {
-        entity_dim: read_u32(r)? as usize,
-        action_dim: read_u32(r)? as usize,
-        goal_dim: read_u32(r)? as usize,
-        d_model: read_u32(r)? as usize,
-        n_heads: read_u32(r)? as usize,
-        n_layers: read_u32(r)? as usize,
-        d_ff: read_u32(r)? as usize,
-        d_pol: read_u32(r)? as usize,
-        n_pol_heads: read_u32(r)? as usize,
-        pair_buckets: read_u32(r)? as usize,
-        hl_bins: read_u32(r)? as usize,
-        aux_probs: read_u32(r)? as usize,
-        aux_scalars: read_u32(r)? as usize,
-        schema_hash: read_u64(r)?,
+        entity_dim,
+        action_dim,
+        goal_dim,
+        d_model,
+        n_heads,
+        n_layers,
+        d_ff,
+        d_pol,
+        n_pol_heads,
+        pair_buckets,
+        hl_bins,
+        aux_probs,
+        aux_scalars,
+        schema_hash,
+        has_smolgen,
     };
     config
         .validate()

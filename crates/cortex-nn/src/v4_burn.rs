@@ -42,7 +42,8 @@ impl<B: Backend> V4RmsNorm<B> {
     }
 }
 
-/// One Pre-RMSNorm Transformer block: Goal-FiLM + 2D PairBias Self-Attention + Goal-FiLM + SwiGLU FFN.
+/// One Pre-RMSNorm Transformer block: Goal-FiLM + 2D PairBias (with optional Variable-`N` Smolgen)
+/// Self-Attention + Goal-FiLM + SwiGLU FFN.
 #[derive(Module, Debug)]
 pub struct V4TransformerBlock<B: Backend> {
     pub norm1: V4RmsNorm<B>,
@@ -51,10 +52,23 @@ pub struct V4TransformerBlock<B: Backend> {
     pub norm2: V4RmsNorm<B>,
     pub gate_up: Linear<B>,
     pub down: Linear<B>,
+    /// Optional zero-initialized Smolgen projection `Linear(d_model -> 2 * n_heads)` on `h_0`.
+    pub smolgen_proj: Option<Linear<B>>,
 }
 
 impl<B: Backend> V4TransformerBlock<B> {
-    pub fn new(d_model: usize, d_ff: usize, device: &B::Device) -> Self {
+    pub fn new(
+        d_model: usize,
+        d_ff: usize,
+        n_heads: usize,
+        has_smolgen: bool,
+        device: &B::Device,
+    ) -> Self {
+        let smolgen_proj = if has_smolgen {
+            Some(zero_init_linear(d_model, 2 * n_heads, device))
+        } else {
+            None
+        };
         Self {
             norm1: V4RmsNorm::new(d_model, device),
             qkv: LinearConfig::new(d_model, 3 * d_model)
@@ -70,6 +84,7 @@ impl<B: Backend> V4TransformerBlock<B> {
             down: LinearConfig::new(d_ff, d_model)
                 .with_bias(false)
                 .init(device),
+            smolgen_proj,
         }
     }
 
@@ -80,12 +95,33 @@ impl<B: Backend> V4TransformerBlock<B> {
         n_heads: usize,
         d_ff: usize,
         pair_bias: Tensor<B, 4>,
+        pair_bias_dyn: Option<Tensor<B, 4>>,
         pad_penalty: Tensor<B, 4>,
         film_layer: Option<Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
         let [b, n, d] = x.dims();
         let head_dim = d / n_heads;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        // Optional Variable-N Smolgen modulation from pre-layer global summary token h_0:
+        // bias = (1 + 0.5 * tanh(alpha_h)) * LUT1 + (0.5 * tanh(beta_h)) * LUT2
+        let eff_pair_bias = match (&self.smolgen_proj, pair_bias_dyn) {
+            (Some(sg), Some(pb_dyn)) => {
+                let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
+                let ab = sg.forward(h0);
+                let alpha = ab
+                    .clone()
+                    .slice([0..b, 0..n_heads])
+                    .reshape([b, n_heads, 1, 1]);
+                let beta = ab
+                    .slice([0..b, n_heads..2 * n_heads])
+                    .reshape([b, n_heads, 1, 1]);
+                let g1 = alpha.tanh() * 0.5 + 1.0;
+                let g2 = beta.tanh() * 0.5;
+                pair_bias * g1 + pb_dyn * g2
+            }
+            _ => pair_bias,
+        };
 
         // 1. Pre-RMSNorm + optional Goal-FiLM -> Self-Attention with additive 2D pair_bias
         let mut h = self.norm1.forward(x.clone());
@@ -113,7 +149,7 @@ impl<B: Backend> V4TransformerBlock<B> {
             .swap_dims(1, 2);
 
         // Explicit FP32 attention (never flash_attention — Burn 0.21 drops attn_bias in flash).
-        let scores = q.matmul(k_t) * scale + pair_bias + pad_penalty;
+        let scores = q.matmul(k_t) * scale + eff_pair_bias + pad_penalty;
         let attn = softmax(scores, 3);
         let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b, n, d]);
         let x = x + self.o_proj.forward(ctx);
@@ -170,8 +206,10 @@ pub struct V4Model<B: Backend> {
 
     pub enc_linear: Linear<B>,
     pub film_proj: Option<Linear<B>>,
-    /// `[n_layers, n_heads, pair_buckets]` trainable additive factorized pair-bias weights.
+    /// `[n_layers, n_heads, pair_buckets]` trainable additive factorized pair-bias weights (LUT1).
     pub pair_table: Param<Tensor<B, 3>>,
+    /// Optional `[n_layers, n_heads, pair_buckets]` dynamic pair-bias basis for Smolgen (LUT2).
+    pub pair_table_dyn: Option<Param<Tensor<B, 3>>>,
     pub layers: Vec<V4TransformerBlock<B>>,
     pub final_norm: V4RmsNorm<B>,
 
@@ -186,6 +224,10 @@ pub struct V4Model<B: Backend> {
     pub pol_o: Linear<B>,
     pub pol_fc1: Linear<B>,
     pub pol_fc2: Linear<B>,
+
+    /// Training-only per-entity survival auxiliary head (`d_model -> 3` raw logits for
+    /// `[alive_end, hp_frac_end, died_within_2_turns]`). Excluded from `.cbin` & CPU inference.
+    pub survival_head: Linear<B>,
 }
 
 impl<B: Backend> V4Model<B> {
@@ -197,16 +239,7 @@ impl<B: Backend> V4Model<B> {
 
         // Zero-initialized FiLM linear so initial modulation is exact identity: (1 + 0)*x + 0.
         let film_proj = if config.goal_dim > 0 {
-            let mut lin = LinearConfig::new(config.goal_dim, config.film_out_dim())
-                .with_initializer(Initializer::Zeros)
-                .init(device);
-            if let Some(bias) = lin.bias.take() {
-                lin.bias = Some(bias.map(|b| {
-                    let req = b.is_require_grad();
-                    Tensor::zeros(b.dims(), device).set_require_grad(req)
-                }));
-            }
-            Some(lin)
+            Some(zero_init_linear(config.goal_dim, config.film_out_dim(), device))
         } else {
             None
         };
@@ -215,9 +248,19 @@ impl<B: Backend> V4Model<B> {
             [config.n_layers, config.n_heads, config.pair_buckets],
             device,
         ));
+        let pair_table_dyn = if config.has_smolgen {
+            Some(Param::from_tensor(Tensor::zeros(
+                [config.n_layers, config.n_heads, config.pair_buckets],
+                device,
+            )))
+        } else {
+            None
+        };
 
         let layers = (0..config.n_layers)
-            .map(|_| V4TransformerBlock::new(d, d_ff, device))
+            .map(|_| {
+                V4TransformerBlock::new(d, d_ff, config.n_heads, config.has_smolgen, device)
+            })
             .collect();
 
         Self {
@@ -227,6 +270,7 @@ impl<B: Backend> V4Model<B> {
                 .init(device),
             film_proj,
             pair_table,
+            pair_table_dyn,
             layers,
             final_norm: V4RmsNorm::new(d, device),
             val_fc1: LinearConfig::new(d, d).init(device),
@@ -239,14 +283,16 @@ impl<B: Backend> V4Model<B> {
             pol_o: LinearConfig::new(d_pol, d_pol).init(device),
             pol_fc1: LinearConfig::new(d_pol, d_pol).init(device),
             pol_fc2: LinearConfig::new(d_pol, 2).init(device),
+            survival_head: LinearConfig::new(d, 3).init(device),
         }
     }
 
-    /// Computes `[n_layers, B, n_heads, N, N]` additive 2D pair-bias tensor purely on-device
+    /// Computes `[n_layers, B, n_heads, N, N]` additive 2D pair-bias tensor(s) purely on-device
     /// from dense `pair_codes: [B, N, N]` (`0..2304` for the 32-bucket tactical spec, or
-    /// `0..pair_buckets` otherwise). Uses an untracked 0/1 indicator GEMM instead of `select`
-    /// so CubeCL backward dispatches a matmul rather than serial `select_assign`.
-    fn gather_pair_bias(&self, pair_codes: Tensor<B, 3, Int>) -> Tensor<B, 5> {
+    /// `0..pair_buckets` otherwise). Uses an untracked 0/1 indicator GEMM (16-aligned columns,
+    /// zero `select_assign`). When `has_smolgen == true`, projects both `pair_table` and
+    /// `pair_table_dyn` in one fused 16-aligned GEMM.
+    fn gather_pair_biases(&self, pair_codes: Tensor<B, 3, Int>) -> (Tensor<B, 5>, Option<Tensor<B, 5>>) {
         let [b, n, _] = pair_codes.dims();
         let l = self.config.n_layers;
         let h = self.config.n_heads;
@@ -255,7 +301,6 @@ impl<B: Backend> V4Model<B> {
         let bnn = b * n * n;
         let device = pair_codes.device();
 
-        let pt = self.pair_table.val().reshape([lh, pb]);
         let flat_codes = pair_codes.reshape([bnn]);
 
         let indicator = if pb == PAIR_BUCKETS_TACTICAL {
@@ -291,20 +336,45 @@ impl<B: Backend> V4Model<B> {
             c.reshape([bnn, 1]).equal(r_pb).float()
         };
 
-        // [B*N*N, pb] @ [pb, pad_lh] -> [B*N*N, lh] -> [B, N, N, L, H] -> [L, B, H, N, N]
-        // Right-pad L*H to a multiple of 16 (e.g. 18 -> 32) so Blackwell MMA/TMA tiles stay 16-aligned.
-        let pt_t = pt.swap_dims(0, 1);
-        let pad_lh = lh.div_ceil(16) * 16;
-        let out_flat = if pad_lh > lh {
-            let zeros = Tensor::<B, 2>::zeros([pb, pad_lh - lh], &device);
-            let pt_padded = Tensor::cat(vec![pt_t, zeros], 1);
-            indicator.matmul(pt_padded).slice([0..bnn, 0..lh])
+        let pt1_t = self.pair_table.val().reshape([lh, pb]).swap_dims(0, 1);
+
+        if let Some(ref pt_dyn) = self.pair_table_dyn {
+            let pt2_t = pt_dyn.val().reshape([lh, pb]).swap_dims(0, 1);
+            let cols = 2 * lh;
+            let pad_cols = cols.div_ceil(16) * 16;
+            let combined = if pad_cols > cols {
+                let zeros = Tensor::<B, 2>::zeros([pb, pad_cols - cols], &device);
+                Tensor::cat(vec![pt1_t, pt2_t, zeros], 1)
+            } else {
+                Tensor::cat(vec![pt1_t, pt2_t], 1)
+            };
+            let out_both = indicator.matmul(combined);
+            let pb1 = out_both
+                .clone()
+                .slice([0..bnn, 0..lh])
+                .reshape([b, n, n, l, h])
+                .permute([3, 0, 4, 1, 2]);
+            let pb2 = out_both
+                .slice([0..bnn, lh..cols])
+                .reshape([b, n, n, l, h])
+                .permute([3, 0, 4, 1, 2]);
+            (pb1, Some(pb2))
         } else {
-            indicator.matmul(pt_t)
-        };
-        out_flat
-            .reshape([b, n, n, l, h])
-            .permute([3, 0, 4, 1, 2])
+            // [B*N*N, pb] @ [pb, pad_lh] -> [B*N*N, lh] -> [B, N, N, L, H] -> [L, B, H, N, N]
+            // Right-pad L*H to a multiple of 16 (e.g. 18 -> 32) so Blackwell MMA/TMA tiles stay 16-aligned.
+            let pad_lh = lh.div_ceil(16) * 16;
+            let out_flat = if pad_lh > lh {
+                let zeros = Tensor::<B, 2>::zeros([pb, pad_lh - lh], &device);
+                let pt_padded = Tensor::cat(vec![pt1_t, zeros], 1);
+                indicator.matmul(pt_padded).slice([0..bnn, 0..lh])
+            } else {
+                indicator.matmul(pt1_t)
+            };
+            let pb1 = out_flat
+                .reshape([b, n, n, l, h])
+                .permute([3, 0, 4, 1, 2]);
+            (pb1, None)
+        }
     }
 
     pub fn forward_trunk(
@@ -321,7 +391,7 @@ impl<B: Backend> V4Model<B> {
 
         let mut x = self.enc_linear.forward(entities);
         let pad_penalty = ((entity_mask.neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
-        let all_pair_bias = self.gather_pair_bias(pair_codes);
+        let (all_pair_bias, all_pair_bias_dyn) = self.gather_pair_biases(pair_codes);
 
         let all_film = match (&self.film_proj, goal) {
             (Some(fp), Some(g)) => Some(fp.forward(g)),
@@ -333,14 +403,34 @@ impl<B: Backend> V4Model<B> {
                 .clone()
                 .slice([l_idx..(l_idx + 1), 0..b, 0..n_heads, 0..n, 0..n])
                 .reshape([b, n_heads, n, n]);
+            let pb_dyn_l = all_pair_bias_dyn.as_ref().map(|pbd| {
+                pbd.clone()
+                    .slice([l_idx..(l_idx + 1), 0..b, 0..n_heads, 0..n, 0..n])
+                    .reshape([b, n_heads, n, n])
+            });
             let film_l = all_film.as_ref().map(|f| {
                 let start = l_idx * 4 * d;
                 f.clone().slice([0..b, start..(start + 4 * d)])
             });
-            x = layer.forward(x, n_heads, d_ff, pb_l, pad_penalty.clone(), film_l);
+            x = layer.forward(
+                x,
+                n_heads,
+                d_ff,
+                pb_l,
+                pb_dyn_l,
+                pad_penalty.clone(),
+                film_l,
+            );
         }
 
         self.final_norm.forward(x)
+    }
+
+    /// Training-only per-entity survival auxiliary head (`[B, N, d_model] -> [B, N, 3]` raw logits
+    /// for `[alive_end, hp_frac_end, died_within_2_turns]`).
+    /// Excluded from `.cbin` checkpoints (0 bytes) and CPU inference (0 ms).
+    pub fn forward_survival(&self, tokens: Tensor<B, 3>) -> Tensor<B, 3> {
+        self.survival_head.forward(tokens)
     }
 
     /// Evaluates Value + Multi-Task head from GlobalSummary token `H[:, 0, :]`.
@@ -506,51 +596,120 @@ impl<B: Backend> V4Model<B> {
         push_linear(&self.pol_o, out);
         push_linear(&self.pol_fc1, out);
         push_linear(&self.pol_fc2, out);
+        if self.config.has_smolgen {
+            out.extend_from_slice(
+                &self
+                    .pair_table_dyn
+                    .as_ref()
+                    .expect("pair_table_dyn")
+                    .val()
+                    .into_data()
+                    .convert::<f32>()
+                    .to_vec::<f32>()
+                    .expect("f32"),
+            );
+            for layer in &self.layers {
+                push_linear(layer.smolgen_proj.as_ref().expect("smolgen_proj"), out);
+            }
+        }
         assert_eq!(out.len(), expected, "v4 flattened parameter count mismatch");
     }
 
     pub fn load_weights_from_flat(&self, flat: &[f32], device: &B::Device) -> Result<Self, String> {
         let expected = self.config.param_count();
-        if flat.len() != expected {
+        let base_expected = self.config.with_smolgen(false).param_count();
+        let load_smolgen = if flat.len() == expected {
+            self.config.has_smolgen
+        } else if self.config.has_smolgen && flat.len() == base_expected {
+            // Backward-compatible warm-start: load legacy v4 weights and zero-init Smolgen.
+            false
+        } else {
             return Err(format!("expected {expected} weights, got {}", flat.len()));
-        }
-        let mut cursor = 0usize;
-        let loaded = Self {
-            config: self.config,
-            enc_linear: load_linear_nobias(&self.enc_linear, flat, &mut cursor, device),
-            film_proj: self
-                .film_proj
-                .as_ref()
-                .map(|fp| load_linear(fp, flat, &mut cursor, device)),
-            pair_table: load_param(&self.pair_table, flat, &mut cursor, device),
-            layers: self
-                .layers
-                .iter()
-                .map(|l| V4TransformerBlock {
-                    norm1: load_rmsnorm(&l.norm1, flat, &mut cursor, device),
-                    qkv: load_linear_nobias(&l.qkv, flat, &mut cursor, device),
-                    o_proj: load_linear_nobias(&l.o_proj, flat, &mut cursor, device),
-                    norm2: load_rmsnorm(&l.norm2, flat, &mut cursor, device),
-                    gate_up: load_linear_nobias(&l.gate_up, flat, &mut cursor, device),
-                    down: load_linear_nobias(&l.down, flat, &mut cursor, device),
-                })
-                .collect(),
-            final_norm: load_rmsnorm(&self.final_norm, flat, &mut cursor, device),
-            val_fc1: load_linear(&self.val_fc1, flat, &mut cursor, device),
-            val_fc2: load_linear(&self.val_fc2, flat, &mut cursor, device),
-            act_proj: load_linear(&self.act_proj, flat, &mut cursor, device),
-            actor_proj: load_linear_nobias(&self.actor_proj, flat, &mut cursor, device),
-            target_proj: load_linear_nobias(&self.target_proj, flat, &mut cursor, device),
-            pol_k: load_linear_nobias(&self.pol_k, flat, &mut cursor, device),
-            pol_v: load_linear_nobias(&self.pol_v, flat, &mut cursor, device),
-            pol_o: load_linear(&self.pol_o, flat, &mut cursor, device),
-            pol_fc1: load_linear(&self.pol_fc1, flat, &mut cursor, device),
-            pol_fc2: load_linear(&self.pol_fc2, flat, &mut cursor, device),
         };
-        if cursor != expected {
-            return Err(format!("v4 loader consumed {cursor} floats, expected {expected}"));
+
+        let mut cursor = 0usize;
+        let enc_linear = load_linear_nobias(&self.enc_linear, flat, &mut cursor, device);
+        let film_proj = self
+            .film_proj
+            .as_ref()
+            .map(|fp| load_linear(fp, flat, &mut cursor, device));
+        let pair_table = load_param(&self.pair_table, flat, &mut cursor, device);
+        let mut layers: Vec<V4TransformerBlock<B>> = self
+            .layers
+            .iter()
+            .map(|l| V4TransformerBlock {
+                norm1: load_rmsnorm(&l.norm1, flat, &mut cursor, device),
+                qkv: load_linear_nobias(&l.qkv, flat, &mut cursor, device),
+                o_proj: load_linear_nobias(&l.o_proj, flat, &mut cursor, device),
+                norm2: load_rmsnorm(&l.norm2, flat, &mut cursor, device),
+                gate_up: load_linear_nobias(&l.gate_up, flat, &mut cursor, device),
+                down: load_linear_nobias(&l.down, flat, &mut cursor, device),
+                smolgen_proj: l.smolgen_proj.as_ref().map(|sg| {
+                    zero_init_linear_preserve_id(sg, device)
+                }),
+            })
+            .collect();
+        let final_norm = load_rmsnorm(&self.final_norm, flat, &mut cursor, device);
+        let val_fc1 = load_linear(&self.val_fc1, flat, &mut cursor, device);
+        let val_fc2 = load_linear(&self.val_fc2, flat, &mut cursor, device);
+        let act_proj = load_linear(&self.act_proj, flat, &mut cursor, device);
+        let actor_proj = load_linear_nobias(&self.actor_proj, flat, &mut cursor, device);
+        let target_proj = load_linear_nobias(&self.target_proj, flat, &mut cursor, device);
+        let pol_k = load_linear_nobias(&self.pol_k, flat, &mut cursor, device);
+        let pol_v = load_linear_nobias(&self.pol_v, flat, &mut cursor, device);
+        let pol_o = load_linear(&self.pol_o, flat, &mut cursor, device);
+        let pol_fc1 = load_linear(&self.pol_fc1, flat, &mut cursor, device);
+        let pol_fc2 = load_linear(&self.pol_fc2, flat, &mut cursor, device);
+
+        let pair_table_dyn = if let Some(ref ptd) = self.pair_table_dyn {
+            if load_smolgen {
+                Some(load_param(ptd, flat, &mut cursor, device))
+            } else {
+                let old = ptd.val();
+                let req = old.is_require_grad();
+                Some(Param::initialized(
+                    ptd.id,
+                    Tensor::zeros(old.dims(), device).set_require_grad(req),
+                ))
+            }
+        } else {
+            None
+        };
+
+        if load_smolgen {
+            for (dst_l, src_l) in layers.iter_mut().zip(self.layers.iter()) {
+                let sg = src_l.smolgen_proj.as_ref().expect("smolgen_proj");
+                dst_l.smolgen_proj = Some(load_linear(sg, flat, &mut cursor, device));
+            }
         }
-        Ok(loaded)
+
+        if cursor != flat.len() {
+            return Err(format!(
+                "v4 loader consumed {cursor} floats, expected {}",
+                flat.len()
+            ));
+        }
+
+        Ok(Self {
+            config: self.config,
+            enc_linear,
+            film_proj,
+            pair_table,
+            pair_table_dyn,
+            layers,
+            final_norm,
+            val_fc1,
+            val_fc2,
+            act_proj,
+            actor_proj,
+            target_proj,
+            pol_k,
+            pol_v,
+            pol_o,
+            pol_fc1,
+            pol_fc2,
+            survival_head: self.survival_head.clone(),
+        })
     }
 
     /// Exports this Burn `V4Model` directly into a ready-to-run SIMD `CpuV4Net` (baking the 2D pair-bias LUT).
@@ -565,17 +724,27 @@ impl<B: Backend> V4Model<B> {
             .expect("matching v4 config");
     }
 
-    /// Exports `.cbin` v4 checkpoint with full `V4Config`, exact FP32 weights, and baked pair-bias LUT.
+    /// Exports `.cbin` v4 (or v5 when `has_smolgen == true`) checkpoint with full `V4Config`,
+    /// exact FP32 weights, and baked pair-bias LUT(s).
     pub fn save_cbin_v4(&self, path: impl AsRef<Path>) -> io::Result<()> {
         let flat = self.flatten_weights();
         let layout = self.config.layout();
         let pt = &flat[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len];
-        let baked_lut = PairBiasSpec::bake_lut(
+        let mut baked_lut = PairBiasSpec::bake_lut(
             pt,
             self.config.n_layers,
             self.config.n_heads,
             self.config.pair_buckets,
         );
+        if let Some(ptd) = layout.pair_table_dyn {
+            let lut2 = PairBiasSpec::bake_lut(
+                &flat[ptd.off..ptd.off + ptd.len],
+                self.config.n_layers,
+                self.config.n_heads,
+                self.config.pair_buckets,
+            );
+            baked_lut.extend_from_slice(&lut2);
+        }
         save_cbin_v4(path, &self.config, &flat, &baked_lut)
     }
 
@@ -586,7 +755,9 @@ impl<B: Backend> V4Model<B> {
     ) -> Result<Self, String> {
         let (cfg, flat, _lut) =
             load_cbin_v4(path, Some(self.config.schema_hash)).map_err(|e| e.to_string())?;
-        if cfg != self.config {
+        let compatible_legacy_v4 =
+            self.config.has_smolgen && !cfg.has_smolgen && cfg == self.config.with_smolgen(false);
+        if cfg != self.config && !compatible_legacy_v4 {
             return Err(format!(
                 "v4 config mismatch: file={cfg:?}, model={:?}",
                 self.config
@@ -597,6 +768,36 @@ impl<B: Backend> V4Model<B> {
 }
 
 // --- helpers ---
+
+fn zero_init_linear<B: Backend>(d_in: usize, d_out: usize, device: &B::Device) -> Linear<B> {
+    let mut lin = LinearConfig::new(d_in, d_out)
+        .with_initializer(Initializer::Zeros)
+        .init(device);
+    if let Some(bias) = lin.bias.take() {
+        lin.bias = Some(bias.map(|b| {
+            let req = b.is_require_grad();
+            Tensor::zeros(b.dims(), device).set_require_grad(req)
+        }));
+    }
+    lin
+}
+
+fn zero_init_linear_preserve_id<B: Backend>(lin: &Linear<B>, device: &B::Device) -> Linear<B> {
+    let mut out = lin.clone();
+    let w_old = lin.weight.val();
+    out.weight = Param::initialized(
+        lin.weight.id,
+        Tensor::zeros(w_old.dims(), device).set_require_grad(w_old.is_require_grad()),
+    );
+    if let Some(ref b) = lin.bias {
+        let b_old = b.val();
+        out.bias = Some(Param::initialized(
+            b.id,
+            Tensor::zeros(b_old.dims(), device).set_require_grad(b_old.is_require_grad()),
+        ));
+    }
+    out
+}
 
 fn push_linear_weight<B: Backend>(lin: &Linear<B>, out: &mut Vec<f32>) {
     out.extend_from_slice(
