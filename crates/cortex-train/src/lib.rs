@@ -1,11 +1,21 @@
 //! Overlapped Rayon CPU self-play + async trainer pipeline, stratified catastrophe replay,
 //! ReST outcome filtering, clamped `DynamicTaskWeights`, Champion Gating, and JSONL telemetry.
 
+pub mod distill;
 pub mod gating;
 pub mod infer_server;
 pub mod pipeline;
 pub mod replay;
 pub mod weights;
+
+pub use distill::{
+    CheckpointFormat, DEFAULT_MIN_TEACHER_RATIO, DistillConfig, DistillLadderSpec,
+    DistillTeacherTargets, ParetoFrontier, ParetoPoint, distill_q_mse_f32, distill_value_kl_f32,
+    format_pareto_table, masked_softmax_temp, masked_t2_kl_loss_f32, pareto_frontier,
+    select_smallest_within_gate,
+};
+#[cfg(feature = "burn-backend")]
+pub use distill::masked_t2_kl_loss;
 
 pub use gating::{
     ChampionGate, ExperimentLedger, ExperimentRecord, IterTelemetry, TelemetryWriter,

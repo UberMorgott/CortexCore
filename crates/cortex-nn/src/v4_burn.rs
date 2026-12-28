@@ -9,7 +9,7 @@ use std::path::Path;
 
 use burn::module::{Initializer, Module, Param};
 use burn::nn::{Linear, LinearConfig};
-use burn::tensor::activation::{silu, softmax};
+use burn::tensor::activation::{log_softmax, silu, softmax};
 use burn::tensor::backend::Backend;
 use burn::tensor::{Int, Tensor, TensorData};
 
@@ -890,6 +890,34 @@ impl<B: Backend> V4Model<B> {
         }
         self.load_weights_from_flat(&flat, device)
     }
+}
+
+// --- distillation helpers ---
+
+/// Masked temperature-scaled policy distillation loss `T^2 * KL(softmax(z_t / T) || softmax(z_s / T))`
+/// over `[B, A]` student/teacher logits and binary `action_mask` (`1.0` valid, `0.0` padded).
+/// Teacher logits are detached; rows with zero valid actions contribute `0.0`.
+pub fn masked_t2_kl_loss<B: Backend>(
+    student_logits: Tensor<B, 2>,
+    teacher_logits: Tensor<B, 2>,
+    action_mask: Tensor<B, 2>,
+    temperature: f32,
+) -> Tensor<B, 1> {
+    let t = temperature.max(1e-4);
+    let inv_t = 1.0f32 / t;
+    let mask = action_mask.detach();
+    let pad_penalty = (mask.clone().neg() + 1.0) * (-1e9f32);
+
+    let s_scaled = (student_logits * mask.clone()) * inv_t + pad_penalty.clone();
+    let t_scaled = (teacher_logits.detach() * mask.clone()) * inv_t + pad_penalty;
+
+    let p_t = softmax(t_scaled.clone(), 1) * mask.clone();
+    let log_p_t = log_softmax(t_scaled, 1) * mask.clone();
+    let log_p_s = log_softmax(s_scaled, 1) * mask.clone();
+
+    let kl_row = (p_t * (log_p_t - log_p_s)).sum_dim(1).clamp_min(0.0) * (t * t);
+    let row_valid = mask.sum_dim(1).greater_elem(0.0).float();
+    (kl_row * row_valid.clone()).sum() / row_valid.sum().clamp_min(1.0)
 }
 
 // --- helpers ---

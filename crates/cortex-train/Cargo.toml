@@ -6,9 +6,10 @@ license.workspace = true
 
 [features]
 default = []
-burn-ndarray = ["cortex-nn/burn-ndarray"]
-gpu-wgpu = ["cortex-nn/gpu-wgpu"]
-gpu-cuda = ["cortex-nn/gpu-cuda"]
+burn-backend = ["cortex-nn/burn-backend"]
+burn-ndarray = ["burn-backend", "cortex-nn/burn-ndarray"]
+gpu-wgpu = ["burn-backend", "cortex-nn/gpu-wgpu"]
+gpu-cuda = ["burn-backend", "cortex-nn/gpu-cuda"]
 
 [dependencies]
 cortex-env = { path = "../cortex-env" }

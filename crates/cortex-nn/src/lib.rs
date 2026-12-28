@@ -62,6 +62,7 @@ pub use burn_model::{
 #[cfg(feature = "burn-backend")]
 pub use v4_burn::{
     V4Model, V4Output, V4PolicyQOutput, V4RmsNorm, V4TransformerBlock, V4ValueOutput,
+    masked_t2_kl_loss,
 };
 
 #[cfg(test)]
@@ -2781,6 +2782,348 @@ mod tests {
             eprintln!(
                 "[Wave8 QAT STE smolgen={has_smolgen}] burn_qat_vs_vnni max_diff={max_diff:.2e} pol_cos={pol_cos:.6} | all 14 quantized linear grads finite & non-zero"
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-10A Universal Distillation Student Presets & Domain-Agnostic Tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn wave10_student_presets_and_cbin_v5_sizes() {
+        let ladder_static = V4Config::tactical_192x3().distillation_ladder();
+        assert_eq!(
+            ladder_static,
+            [
+                V4Config::tactical_192x3(),
+                V4Config::student_160x2(),
+                V4Config::student_128x2(),
+                V4Config::student_96x2(),
+            ]
+        );
+
+        let ladder_smol = V4Config::tactical_192x3().with_smolgen(true).distillation_ladder();
+        for (s, sm) in ladder_static.iter().zip(ladder_smol.iter()) {
+            assert!(!s.has_smolgen);
+            assert!(sm.has_smolgen);
+            assert_eq!(s.head_dim(), 32);
+            assert_eq!(s.pol_head_dim(), 32);
+            assert_eq!(s.d_ff % 64, 0, "d_ff must be a multiple of 64");
+            s.validate().expect("static preset valid");
+            sm.validate().expect("smolgen preset valid");
+            assert_eq!(s.with_smolgen(true), *sm);
+        }
+
+        let names = ["192x3", "160x2", "128x2", "96x2"];
+        let mut w8_sizes = [0u64; 4];
+        let mut w4_sizes = [0u64; 4];
+
+        for (idx, (name, &base_cfg)) in names.iter().zip(ladder_static.iter()).enumerate() {
+            let mut cfg = base_cfg;
+            cfg.schema_hash = 0x10A0_0000 + idx as u64;
+            let fp32 = make_realistic_v4_net(cfg, 10_000 + idx as u64);
+            let vnni_mem = CpuV4VnniNet::from_cpu_v4(fp32.clone());
+
+            let p_w8 = std::env::temp_dir().join(format!("cortex_wave10_{name}_w8.cbin"));
+            let p_w4 = std::env::temp_dir().join(format!("cortex_wave10_{name}_w4g32.cbin"));
+
+            fp32.save_cbin_v5_compressed(&p_w8, CbinFormat::W8)
+                .expect("save W8");
+            fp32.save_cbin_v5_compressed(&p_w4, CbinFormat::W4Group32)
+                .expect("save W4Group32");
+
+            let bytes_w8 = std::fs::metadata(&p_w8).expect("meta W8").len();
+            let bytes_w4 = std::fs::metadata(&p_w4).expect("meta W4").len();
+            w8_sizes[idx] = bytes_w8;
+            w4_sizes[idx] = bytes_w4;
+
+            let loaded_w8 =
+                load_cbin_v5_vnni(&p_w8, Some(cfg.schema_hash)).expect("load W8");
+            let loaded_w4 =
+                load_cbin_v5_vnni(&p_w4, Some(cfg.schema_hash)).expect("load W4G32");
+
+            let (ent, mask, pairs, goal, acts, ai, ti) =
+                make_v4_inputs(&cfg, 24, 16, 10_100 + idx as u64);
+            let mut sc_mem = CpuV4VnniScratch::for_config(&cfg, 24, 16, 2);
+            let mut sc_w8 = CpuV4VnniScratch::for_config(&cfg, 24, 16, 2);
+            let mut sc_w4 = CpuV4VnniScratch::for_config(&cfg, 24, 16, 2);
+
+            vnni_mem.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_mem);
+            let v_mem = vnni_mem.forward_value(&mut sc_mem);
+            let (pol_mem, q_mem) = vnni_mem.forward_policy_q(&acts, &ai, &ti, &mut sc_mem);
+
+            loaded_w8.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_w8);
+            let v_w8 = loaded_w8.forward_value(&mut sc_w8);
+            let (pol_w8, q_w8) = loaded_w8.forward_policy_q(&acts, &ai, &ti, &mut sc_w8);
+            assert_eq!(v_w8.value_unit, v_mem.value_unit);
+            assert_eq!(pol_w8, pol_mem);
+            assert_eq!(q_w8, q_mem);
+
+            loaded_w4.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_w4);
+            let v_w4 = loaded_w4.forward_value(&mut sc_w4);
+            let (pol_w4, q_w4) = loaded_w4.forward_policy_q(&acts, &ai, &ti, &mut sc_w4);
+            assert!(v_w4.value_unit.is_finite());
+            assert!(pol_w4.iter().all(|x| x.is_finite()) && q_w4.iter().all(|x| x.is_finite()));
+            let pol_cos = cosine_similarity(pol_mem, pol_w4);
+            assert!(
+                pol_cos > 0.90,
+                "student {name} W4Group32 policy cosine too low: {pol_cos:.5}"
+            );
+
+            eprintln!(
+                "[Wave10A {name}] params={} | W8={} B ({:.3} MB) | W4Group32={} B ({:.3} MB) | resident={} B | pol_cos={pol_cos:.4}",
+                cfg.param_count(),
+                bytes_w8,
+                bytes_w8 as f64 / 1_000_000.0,
+                bytes_w4,
+                bytes_w4 as f64 / 1_000_000.0,
+                loaded_w4.resident_bytes(),
+            );
+
+            let _ = std::fs::remove_file(&p_w8);
+            let _ = std::fs::remove_file(&p_w4);
+        }
+
+        // Strict monotonic compression across the ladder.
+        for i in 0..3 {
+            assert!(w8_sizes[i] > w8_sizes[i + 1], "W8 must shrink down ladder");
+            assert!(w4_sizes[i] > w4_sizes[i + 1], "W4Group32 must shrink down ladder");
+        }
+        // student_128x2 W4Group32 must land well under 0.55 MB and student_96x2 smaller still.
+        assert!(
+            w4_sizes[2] <= 550_000,
+            "student_128x2 W4Group32 {} B > 550_000 B",
+            w4_sizes[2]
+        );
+        assert!(w4_sizes[3] < w4_sizes[2], "student_96x2 must be smaller than 128x2");
+    }
+
+    #[test]
+    fn wave10_for_domain_non_tactical_vnni_and_w4g32_roundtrip() {
+        // 1. PoE crafting item/mod token graph (pair_buckets=16, global_dim=12).
+        let mut poe_cfg = V4Config::for_domain(36, 20, 12, 16, 128, 2, 4, 320, 64);
+        poe_cfg.schema_hash = 0x504F_4532_0001;
+        poe_cfg.validate().expect("PoE domain config valid");
+        assert_eq!(poe_cfg.pair_lut_entries(), 16);
+        assert_eq!(poe_cfg.n_pol_heads, 2);
+        assert_eq!(poe_cfg.aux_probs, 0);
+        assert_eq!(poe_cfg.aux_scalars, 0);
+
+        // Distillation ladder preserves PoE domain dimensions & pair_buckets=16.
+        let poe_ladder = poe_cfg.with_smolgen(true).distillation_ladder();
+        for rung in &poe_ladder {
+            rung.validate().expect("PoE ladder rung valid");
+            assert_eq!(rung.entity_dim, 36);
+            assert_eq!(rung.action_dim, 20);
+            assert_eq!(rung.goal_dim, 12);
+            assert_eq!(rung.pair_buckets, 16);
+            assert!(rung.has_smolgen);
+        }
+
+        // 2. .kkrieger AST frontier (pair_buckets=8, global_dim=0 -> no FiLM).
+        let mut ast_cfg = V4Config::for_domain(24, 16, 0, 8, 96, 2, 3, 256, 64);
+        ast_cfg.schema_hash = 0x4B4B_5247_0002;
+        ast_cfg.validate().expect("AST domain config valid");
+        assert_eq!(ast_cfg.pair_lut_entries(), 8);
+
+        for (tag, cfg) in [("poe_craft", poe_cfg), ("kkrieger_ast", ast_cfg)] {
+            let fp32 = make_realistic_v4_net(cfg, 10_500 + cfg.pair_buckets as u64);
+            let vnni_mem = CpuV4VnniNet::from_cpu_v4(fp32.clone());
+
+            let path = std::env::temp_dir().join(format!("cortex_wave10_{tag}_w4g32.cbin"));
+            fp32.save_cbin_v5_compressed(&path, CbinFormat::W4Group32)
+                .expect("save non-tactical W4Group32");
+            let hdr = read_cbin_v5_compressed_header(&path).expect("read header");
+            assert_eq!(hdr.config, cfg);
+            assert_eq!(hdr.format, CbinFormat::W4Group32);
+
+            let loaded = load_cbin_v5_vnni(&path, Some(cfg.schema_hash))
+                .expect("load non-tactical W4Group32");
+            let bytes = std::fs::metadata(&path).expect("meta").len();
+            let _ = std::fs::remove_file(&path);
+
+            let n_ent = 14usize;
+            let n_act = 10usize;
+            let mut rng = SplitMix64::new(10_600 + cfg.pair_buckets as u64);
+            let ent: Vec<f32> = (0..n_ent * cfg.entity_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let mut mask = vec![1.0f32; n_ent];
+            mask[n_ent - 1] = 0.0;
+            let pairs: Vec<u32> = (0..n_ent * n_ent)
+                .map(|k| (k % cfg.pair_buckets) as u32)
+                .collect();
+            let goal: Vec<f32> = (0..cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+            let acts: Vec<f32> = (0..n_act * cfg.action_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let ai: Vec<i16> = (0..n_act).map(|a| (a % (n_ent - 1)) as i16).collect();
+            let ti: Vec<i16> = (0..n_act)
+                .map(|a| if a % 3 == 0 { -1 } else { ((a + 2) % (n_ent - 1)) as i16 })
+                .collect();
+
+            let mut sc_fp = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+            let mut sc_mem = CpuV4VnniScratch::for_config(&cfg, n_ent, n_act, 2);
+            let mut sc_w4 = CpuV4VnniScratch::for_config(&cfg, n_ent, n_act, 2);
+
+            fp32.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_fp);
+            let v_fp = fp32.forward_value(&mut sc_fp);
+            let (p_fp, _) = fp32.forward_policy_q(&acts, &ai, &ti, &mut sc_fp);
+
+            vnni_mem.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_mem);
+            let v_mem = vnni_mem.forward_value(&mut sc_mem);
+            let (p_mem, q_mem) = vnni_mem.forward_policy_q(&acts, &ai, &ti, &mut sc_mem);
+
+            loaded.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_w4);
+            let v_w4 = loaded.forward_value(&mut sc_w4);
+            let (p_w4, q_w4) = loaded.forward_policy_q(&acts, &ai, &ti, &mut sc_w4);
+
+            assert_eq!(v_w4.aux_probs_len, 0);
+            assert_eq!(v_w4.aux_scalars_len, 0);
+            assert!(v_fp.value_unit.is_finite() && v_mem.value_unit.is_finite() && v_w4.value_unit.is_finite());
+            assert!(p_w4.iter().all(|x| x.is_finite()) && q_w4.iter().all(|x| x.is_finite()));
+            let cos_fp_w4 = cosine_similarity(p_fp, p_w4);
+            let cos_mem_w4 = cosine_similarity(p_mem, p_w4);
+            assert!(
+                cos_fp_w4 > 0.90 && cos_mem_w4 > 0.90,
+                "{tag} W4G32 policy cosine too low: fp={cos_fp_w4:.4}, mem={cos_mem_w4:.4}"
+            );
+            assert!(q_mem.iter().all(|x| x.is_finite()));
+
+            eprintln!(
+                "[Wave10A for_domain {tag}] pair_buckets={} goal_dim={} params={} W4Group32={} B | cos(fp,w4)={cos_fp_w4:.4}",
+                cfg.pair_buckets,
+                cfg.goal_dim,
+                cfg.param_count(),
+                bytes
+            );
+        }
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn wave10_student_burn_forward_backward_and_masked_t2_kl() {
+        use burn::backend::{Autodiff, NdArray};
+        use burn::tensor::{Int, Tensor, TensorData};
+
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+
+        // 1. masked_t2_kl_loss invariants: exact 0 on identical logits, mask invariance, finite grads.
+        let t_logits = Tensor::<B, 2>::from_data(
+            TensorData::new(vec![1.5f32, -0.5, 0.2, 999.0, 0.4, -1.0, 2.0, -999.0], [2, 4]),
+            &device,
+        );
+        let s_same = Tensor::<B, 2>::from_data(
+            TensorData::new(vec![1.5f32, -0.5, 0.2, -500.0, 0.4, -1.0, 2.0, 500.0], [2, 4]),
+            &device,
+        );
+        let mask_2x4 = Tensor::<B, 2>::from_data(
+            TensorData::new(vec![1.0f32, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0], [2, 4]),
+            &device,
+        );
+        let zero_kl = masked_t2_kl_loss(s_same, t_logits.clone(), mask_2x4.clone(), 2.0)
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()[0];
+        assert!(zero_kl.abs() < 1e-5, "identical valid logits KL must be ~0, got {zero_kl}");
+
+        // 2. Forward + backward + .cbin v5 W8 & W4Group32 export for all 3 compact student presets.
+        let students = [
+            ("160x2", V4Config::student_160x2()),
+            ("128x2", V4Config::student_128x2()),
+            ("96x2", V4Config::student_96x2()),
+        ];
+
+        let n_ent = 8usize;
+        let n_act = 6usize;
+        for (idx, (name, cfg)) in students.iter().enumerate() {
+            let model = V4Model::<B>::new(*cfg, &device);
+            let (ent, mask, pairs, goal, acts, ai, ti) =
+                make_v4_inputs(cfg, n_ent, n_act, 10_900 + idx as u64);
+
+            let ent_t = Tensor::<B, 3>::from_data(
+                TensorData::new(ent.clone(), [1, n_ent, cfg.entity_dim]),
+                &device,
+            );
+            let mask_t =
+                Tensor::<B, 2>::from_data(TensorData::new(mask.clone(), [1, n_ent]), &device);
+            let pairs_t = Tensor::<B, 3, Int>::from_data(
+                TensorData::new(
+                    pairs.iter().map(|&c| c as i32).collect::<Vec<_>>(),
+                    [1, n_ent, n_ent],
+                ),
+                &device,
+            );
+            let goal_t = Tensor::<B, 2>::from_data(
+                TensorData::new(goal.clone(), [1, cfg.goal_dim]),
+                &device,
+            );
+            let act_t = Tensor::<B, 3>::from_data(
+                TensorData::new(acts.clone(), [1, n_act, cfg.action_dim]),
+                &device,
+            );
+            let ai_t = Tensor::<B, 2, Int>::from_data(
+                TensorData::new(ai.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+                &device,
+            );
+            let ti_t = Tensor::<B, 2, Int>::from_data(
+                TensorData::new(ti.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+                &device,
+            );
+
+            let out = model.forward(ent_t, mask_t, pairs_t, Some(goal_t), act_t, ai_t, ti_t);
+            let teacher_pol = Tensor::<B, 2>::from_data(
+                TensorData::new(vec![0.8f32, -0.3, 0.5, 1.2, -0.7, 99.0], [1, n_act]),
+                &device,
+            );
+            let act_mask = Tensor::<B, 2>::from_data(
+                TensorData::new(vec![1.0f32, 1.0, 1.0, 1.0, 1.0, 0.0], [1, n_act]),
+                &device,
+            );
+
+            let kl = masked_t2_kl_loss(
+                out.policy_q.policy_logits.clone(),
+                teacher_pol,
+                act_mask,
+                2.0,
+            );
+            let kl_val = kl.clone().into_data().to_vec::<f32>().unwrap()[0];
+            assert!(kl_val.is_finite() && kl_val >= 0.0, "{name} KL invalid: {kl_val}");
+
+            let loss = kl
+                + (out.value.hl_logits.clone() * out.value.hl_logits).mean()
+                + (out.policy_q.sibling_q.clone() * out.policy_q.sibling_q).mean();
+            let grads = loss.backward();
+            let enc_g = model
+                .enc_linear
+                .weight
+                .grad(&grads)
+                .expect("enc_linear grad")
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            assert!(enc_g.iter().all(|v| v.is_finite()));
+            assert!(enc_g.iter().map(|v| v.abs()).fold(0.0f32, f32::max) > 1e-7);
+
+            // Roundtrip Burn -> .cbin v5 W8 & W4Group32 -> CpuV4VnniNet.
+            let p_w8 = std::env::temp_dir().join(format!("cortex_wave10_burn_{name}_w8.cbin"));
+            let p_w4 = std::env::temp_dir().join(format!("cortex_wave10_burn_{name}_w4.cbin"));
+            model
+                .save_cbin_v5_compressed(&p_w8, CbinFormat::W8)
+                .expect("burn save W8");
+            model
+                .save_cbin_v5_compressed(&p_w4, CbinFormat::W4Group32)
+                .expect("burn save W4G32");
+            let loaded_w8 = load_cbin_v5_vnni(&p_w8, Some(cfg.schema_hash)).expect("load W8");
+            let loaded_w4 = load_cbin_v5_vnni(&p_w4, Some(cfg.schema_hash)).expect("load W4");
+            let mut sc = CpuV4VnniScratch::for_config(cfg, n_ent, n_act, 2);
+            loaded_w8.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+            assert!(loaded_w8.forward_value(&mut sc).value_unit.is_finite());
+            loaded_w4.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+            assert!(loaded_w4.forward_value(&mut sc).value_unit.is_finite());
+            let _ = std::fs::remove_file(&p_w8);
+            let _ = std::fs::remove_file(&p_w4);
         }
     }
 }

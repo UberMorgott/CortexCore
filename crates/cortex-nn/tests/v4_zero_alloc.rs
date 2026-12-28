@@ -391,3 +391,77 @@ fn cpu_v4_vnni_loaded_from_w4g32_zero_heap_allocations() {
         "expected 0 heap allocations in W4Group32-loaded CpuV4VnniNet hot path, observed {allocs}"
     );
 }
+
+#[test]
+fn cpu_v4_students_zero_heap_allocations() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let presets = [
+        ("160x2", V4Config::student_160x2()),
+        ("128x2", V4Config::student_128x2()),
+        ("96x2", V4Config::student_96x2()),
+    ];
+
+    let n = 32usize;
+    let a = 16usize;
+
+    for (idx, (name, cfg)) in presets.iter().enumerate() {
+        let cfg = cfg.with_smolgen(idx % 2 == 1);
+        let fp32 = CpuV4Net::deterministic_init(cfg, 10_400 + idx as u64).expect("init student");
+        let path = std::env::temp_dir().join(format!("cortex_zero_alloc_student_{name}.cbin"));
+        fp32.save_cbin_v5_compressed(&path, CbinFormat::W4Group32)
+            .expect("save student w4g32");
+        let vnni = load_cbin_v5_vnni(&path, Some(cfg.schema_hash)).expect("load student w4g32");
+        let _ = std::fs::remove_file(&path);
+
+        let mut rng = SplitMix64::new(10_500 + idx as u64);
+        let entities: Vec<f32> = (0..n * cfg.entity_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let mask = vec![1.0f32; n];
+        let pair_codes: Vec<u32> = (0..n * n).map(|k| (k % 2304) as u32).collect();
+        let goal: Vec<f32> = (0..cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+        let actions: Vec<f32> = (0..a * cfg.action_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let actor_idx: Vec<i16> = (0..a).map(|i| (i % n) as i16).collect();
+        let target_idx: Vec<i16> = (0..a).map(|i| ((i + 1) % n) as i16).collect();
+
+        let mut sc_fp = CpuV4Scratch::for_config(&cfg, n, a, 4);
+        let mut sc_vn = CpuV4VnniScratch::for_config(&cfg, n, a, 4);
+        let mut out_pol = vec![0.0f32; a];
+        let mut out_q = vec![0.0f32; a];
+
+        fp32.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_fp);
+        let _ = fp32.forward_value(&mut sc_fp);
+        fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+
+        vnni.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_vn);
+        let _ = vnni.forward_value(&mut sc_vn);
+        vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+
+        ALLOC_COUNT.store(0, Ordering::SeqCst);
+        TRACKING.store(true, Ordering::SeqCst);
+
+        let mut sink = 0.0f32;
+        for iter in 0..4u64 {
+            let _ = fp32.forward_trunk_cached(iter % 2, 7, &entities, &mask, &pair_codes, &goal, &mut sc_fp);
+            let v1 = fp32.forward_value(&mut sc_fp);
+            let (p1, q1) = fp32.forward_policy_q(&actions, &actor_idx, &target_idx, &mut sc_fp);
+            sink += v1.value_unit + p1[0] + q1[0];
+
+            let _ = vnni.forward_trunk_cached(iter % 2, 7, &entities, &mask, &pair_codes, &goal, &mut sc_vn);
+            let v2 = vnni.forward_value(&mut sc_vn);
+            vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+            sink += v2.value_unit + out_pol[a - 1] + out_q[a - 1];
+        }
+
+        TRACKING.store(false, Ordering::SeqCst);
+        let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+
+        assert!(sink.is_finite());
+        assert_eq!(
+            allocs, 0,
+            "expected 0 heap allocations for student {name}, observed {allocs}"
+        );
+    }
+}

@@ -336,6 +336,92 @@ impl V4Config {
         }
     }
 
+    /// Compact hardware-aligned student preset (`d_model=160, n_layers=2, n_heads=5, head_dim=32, d_ff=384, d_pol=96`).
+    pub const fn student_160x2() -> Self {
+        Self::tactical_192x3().with_arch(160, 5, 2, 384, 96, 3)
+    }
+
+    /// Compact hardware-aligned student preset (`d_model=128, n_layers=2, n_heads=4, head_dim=32, d_ff=320, d_pol=96`).
+    pub const fn student_128x2() -> Self {
+        Self::tactical_192x3().with_arch(128, 4, 2, 320, 96, 3)
+    }
+
+    /// Ultra-compact hardware-aligned student preset (`d_model=96, n_layers=2, n_heads=3, head_dim=32, d_ff=256, d_pol=64`).
+    pub const fn student_96x2() -> Self {
+        Self::tactical_192x3().with_arch(96, 3, 2, 256, 64, 2)
+    }
+
+    /// Domain-agnostic constructor for arbitrary entity/action/global/pair-bucket graphs
+    /// (e.g., PoE crafting mod graphs with `pair_buckets=16` or `.kkrieger` AST frontiers with `pair_buckets=8`).
+    #[allow(clippy::too_many_arguments)]
+    pub const fn for_domain(
+        entity_dim: usize,
+        action_dim: usize,
+        global_dim: usize,
+        pair_buckets: usize,
+        d_model: usize,
+        n_layers: usize,
+        n_heads: usize,
+        d_ff: usize,
+        d_pol: usize,
+    ) -> Self {
+        let n_pol_heads = if d_pol >= 32 && d_pol % 32 == 0 {
+            d_pol / 32
+        } else if d_pol >= 16 && d_pol % 16 == 0 {
+            d_pol / 16
+        } else {
+            1
+        };
+        Self {
+            entity_dim,
+            action_dim,
+            goal_dim: global_dim,
+            d_model,
+            n_heads,
+            n_layers,
+            d_ff,
+            d_pol,
+            n_pol_heads,
+            pair_buckets,
+            hl_bins: 51,
+            aux_probs: 0,
+            aux_scalars: 0,
+            schema_hash: 0,
+            has_smolgen: false,
+        }
+    }
+
+    /// Returns the 4-rung hardware-aligned distillation ladder
+    /// `[tactical_192x3, student_160x2, student_128x2, student_96x2]`,
+    /// preserving `self`'s `has_smolgen` flag and all domain dimensions.
+    pub const fn distillation_ladder(&self) -> [Self; 4] {
+        [
+            self.with_arch(192, 6, 3, 512, 128, 4),
+            self.with_arch(160, 5, 2, 384, 96, 3),
+            self.with_arch(128, 4, 2, 320, 96, 3),
+            self.with_arch(96, 3, 2, 256, 64, 2),
+        ]
+    }
+
+    #[inline]
+    const fn with_arch(
+        mut self,
+        d_model: usize,
+        n_heads: usize,
+        n_layers: usize,
+        d_ff: usize,
+        d_pol: usize,
+        n_pol_heads: usize,
+    ) -> Self {
+        self.d_model = d_model;
+        self.n_heads = n_heads;
+        self.n_layers = n_layers;
+        self.d_ff = d_ff;
+        self.d_pol = d_pol;
+        self.n_pol_heads = n_pol_heads;
+        self
+    }
+
     #[inline]
     pub const fn with_smolgen(mut self, enabled: bool) -> Self {
         self.has_smolgen = enabled;
