@@ -10,6 +10,7 @@ pub mod math;
 pub mod simd;
 pub mod v4_config;
 pub mod v4_cpu;
+pub mod v4_vnni;
 
 #[cfg(feature = "burn-backend")]
 pub mod burn_model;
@@ -43,6 +44,9 @@ pub use v4_config::{
     V4LayerLayout, V4WeightLayout, load_cbin_v4, read_cbin_v4_header, save_cbin_v4,
 };
 pub use v4_cpu::{CpuV4Net, CpuV4Scratch, CpuV4Value};
+pub use v4_vnni::{
+    CpuV4VnniNet, CpuV4VnniScratch, VnniBackend, active_vnni_backend, has_avx512_vnni,
+};
 
 #[cfg(feature = "burn-backend")]
 pub use burn_model::{
@@ -1355,5 +1359,519 @@ mod tests {
         assert!(model.pair_table.grad(&grads).is_some());
         assert!(model.enc_linear.weight.grad(&grads).is_some());
         assert!(model.pol_fc2.weight.grad(&grads).is_some());
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave-6A SIMD hyper-optimization tests:
+    //   1. Packed FP32 [O/64, K, 64] AVX-512 GEMM parity vs Scalar
+    //   2. Genuine 4x16 tiled AVX2+FMA GEMM parity vs Scalar (incl. odd N & O % 16 != 0)
+    //   3. AVX-512 VNNI W8A8 parity vs Scalar W8A8 and vs FP32 CpuV4Net
+    //   4. Ignored microbench across N=16, 32, 48, 64
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn wave6_packed_avx512_and_avx2_4x16_gemm_parity() {
+        let tiers = v4_supported_tiers();
+        let mut rng = SplitMix64::new(0x5741_5645_3641);
+
+        let mut max_avx512_packed = 0.0f32;
+        let mut max_avx2_tiled = 0.0f32;
+        let mut max_avx2_packed = 0.0f32;
+
+        let n_cases = [1usize, 3, 4, 16, 32];
+        let o_cases = [1usize, 7, 13, 16, 17, 25, 48, 61, 64, 65, 192];
+        let k_cases = [1usize, 15, 64, 128];
+
+        for &k in &k_cases {
+            for &o in &o_cases {
+                let w: Vec<f32> = (0..k * o)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.25)
+                    .collect();
+                let b: Vec<f32> = (0..o)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.1)
+                    .collect();
+                let w_packed = simd::pack_matrix_o64(&w, k, o);
+
+                for &n in &n_cases {
+                    let x: Vec<f32> = (0..n * k)
+                        .map(|_| rng.next_f32() * 2.0 - 1.0)
+                        .collect();
+
+                    let mut ref_out = vec![0.0f32; n * o];
+                    simd::gemm_tiled_pad16(SimdTier::Scalar, n, k, o, &x, &w, &b, &mut ref_out);
+
+                    // Scalar packed64 must be bit-exact vs Scalar row-major.
+                    let mut sc_packed = vec![0.0f32; n * o];
+                    simd::gemm_packed64(
+                        SimdTier::Scalar,
+                        n,
+                        k,
+                        o,
+                        &x,
+                        w_packed.as_slice(),
+                        &b,
+                        &mut sc_packed,
+                    );
+                    assert_eq!(
+                        sc_packed, ref_out,
+                        "Scalar packed64 mismatch for N={n} K={k} O={o}"
+                    );
+
+                    for &tier in &tiers {
+                        if tier == SimdTier::Scalar {
+                            continue;
+                        }
+                        let mut out_tiled = vec![0.0f32; n * o];
+                        simd::gemm_tiled_pad16(tier, n, k, o, &x, &w, &b, &mut out_tiled);
+                        let d_tiled = out_tiled
+                            .iter()
+                            .zip(ref_out.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            d_tiled < 1e-5,
+                            "{tier:?} gemm_tiled_pad16 drift {d_tiled:.3e} >= 1e-5 (N={n} K={k} O={o})"
+                        );
+
+                        let mut out_packed = vec![0.0f32; n * o];
+                        simd::gemm_packed64(
+                            tier,
+                            n,
+                            k,
+                            o,
+                            &x,
+                            w_packed.as_slice(),
+                            &b,
+                            &mut out_packed,
+                        );
+                        let d_packed = out_packed
+                            .iter()
+                            .zip(ref_out.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            d_packed < 1e-5,
+                            "{tier:?} gemm_packed64 drift {d_packed:.3e} >= 1e-5 (N={n} K={k} O={o})"
+                        );
+
+                        match tier {
+                            SimdTier::Avx512 => max_avx512_packed = max_avx512_packed.max(d_packed),
+                            SimdTier::Avx2 => {
+                                max_avx2_tiled = max_avx2_tiled.max(d_tiled);
+                                max_avx2_packed = max_avx2_packed.max(d_packed);
+                            }
+                            SimdTier::Scalar => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also test full CpuV4Net (192x3) parity across AVX-512 packed & AVX2 4x16 vs Scalar.
+        let cfg = V4Config::tactical_192x3();
+        let net_ref = make_v4_net_with_active_film(cfg, 0x00CA_FE6A).with_tier(SimdTier::Scalar);
+        let (ent, mask, pairs, goal, acts, a_idx, t_idx) = make_v4_inputs(&cfg, 32, 16, 777);
+        let mut sc_ref = CpuV4Scratch::for_config(&cfg, 32, 16, 2);
+        net_ref.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_ref);
+        let v_ref = net_ref.forward_value(&mut sc_ref);
+        let (p_ref, q_ref) = net_ref.forward_policy_q(&acts, &a_idx, &t_idx, &mut sc_ref);
+        let (p_ref, q_ref) = (p_ref.to_vec(), q_ref.to_vec());
+
+        let mut net_avx512_diff = 0.0f32;
+        let mut net_avx2_diff = 0.0f32;
+        for &tier in &tiers {
+            if tier == SimdTier::Scalar {
+                continue;
+            }
+            let net_t = net_ref.clone().with_tier(tier);
+            let mut sc = CpuV4Scratch::for_config(&cfg, 32, 16, 2);
+            net_t.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+            let v_t = net_t.forward_value(&mut sc);
+            let (p_t, q_t) = net_t.forward_policy_q(&acts, &a_idx, &t_idx, &mut sc);
+            let mut d = (v_t.value_unit - v_ref.value_unit).abs();
+            for (a, b) in p_t.iter().zip(p_ref.iter()) {
+                d = d.max((a - b).abs());
+            }
+            for (a, b) in q_t.iter().zip(q_ref.iter()) {
+                d = d.max((a - b).abs());
+            }
+            assert!(d < 1e-5, "CpuV4Net {tier:?} vs Scalar drift {d:.3e} >= 1e-5");
+            match tier {
+                SimdTier::Avx512 => net_avx512_diff = d,
+                SimdTier::Avx2 => net_avx2_diff = d,
+                SimdTier::Scalar => {}
+            }
+        }
+        eprintln!(
+            "[Wave6A GEMM parity] avx512_packed={max_avx512_packed:.2e} avx2_tiled={max_avx2_tiled:.2e} avx2_packed={max_avx2_packed:.2e} | CpuV4Net avx512={net_avx512_diff:.2e} avx2={net_avx2_diff:.2e}"
+        );
+    }
+
+    fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let (xf, yf) = (x as f64, y as f64);
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        let denom = (na * nb).sqrt();
+        if denom > 1e-12 {
+            (dot / denom) as f32
+        } else {
+            1.0
+        }
+    }
+
+    fn spearman_rank_corr(a: &[f32], b: &[f32]) -> f32 {
+        let n = a.len();
+        if n < 2 {
+            return 1.0;
+        }
+        let ranks = |vals: &[f32]| -> Vec<f64> {
+            let mut idx: Vec<usize> = (0..vals.len()).collect();
+            idx.sort_by(|&i, &j| vals[i].total_cmp(&vals[j]));
+            let mut r = vec![0.0f64; vals.len()];
+            for (pos, &i) in idx.iter().enumerate() {
+                r[i] = pos as f64;
+            }
+            r
+        };
+        let ra = ranks(a);
+        let rb = ranks(b);
+        let mean = (n as f64 - 1.0) * 0.5;
+        let mut num = 0.0f64;
+        let mut da = 0.0f64;
+        let mut db = 0.0f64;
+        for i in 0..n {
+            let xa = ra[i] - mean;
+            let xb = rb[i] - mean;
+            num += xa * xb;
+            da += xa * xa;
+            db += xb * xb;
+        }
+        let denom = (da * db).sqrt();
+        if denom > 1e-12 {
+            (num / denom) as f32
+        } else {
+            1.0
+        }
+    }
+
+    fn argmax_idx(xs: &[f32]) -> usize {
+        xs.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    /// Creates a realistic trained-like `CpuV4Net` with structured low-rank + smooth weights
+    /// (stronger directional signal than pure isotropic noise, resembling converged tactical nets).
+    fn make_realistic_v4_net(cfg: V4Config, seed: u64) -> CpuV4Net {
+        let base = make_v4_net_with_active_film(cfg, seed);
+        let mut w = base.weights().to_vec();
+        let layout = cfg.layout();
+        let mut rng = SplitMix64::new(seed ^ 0xA11C_E5ED);
+
+        let add_low_rank = |w: &mut [f32], off: usize, d_in: usize, d_out: usize, rng: &mut SplitMix64| {
+            let rank = 6usize;
+            let u: Vec<f32> = (0..d_in * rank)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.25)
+                .collect();
+            let v: Vec<f32> = (0..rank * d_out)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.25)
+                .collect();
+            let scale = 1.0 / (d_in as f32).sqrt();
+            for i in 0..d_in {
+                for j in 0..d_out {
+                    let mut s = 0.0f32;
+                    for r in 0..rank {
+                        s += u[i * rank + r] * v[r * d_out + j];
+                    }
+                    w[off + i * d_out + j] = w[off + i * d_out + j] * 0.6 + s * scale * 2.2;
+                }
+            }
+        };
+
+        for l in &layout.layers {
+            add_low_rank(&mut w, l.qkv.w_off, l.qkv.d_in, l.qkv.d_out, &mut rng);
+            add_low_rank(&mut w, l.o_proj.w_off, l.o_proj.d_in, l.o_proj.d_out, &mut rng);
+            add_low_rank(&mut w, l.gate_up.w_off, l.gate_up.d_in, l.gate_up.d_out, &mut rng);
+            add_low_rank(&mut w, l.down.w_off, l.down.d_in, l.down.d_out, &mut rng);
+        }
+        // Give policy/Q and value heads clear decisiveness like trained checkpoints.
+        for v in &mut w[layout.val_fc2.w_off..layout.val_fc2.w_off + layout.val_fc2.d_in * layout.val_fc2.d_out] {
+            *v *= 2.5;
+        }
+        for v in &mut w[layout.pol_fc2.w_off..layout.pol_fc2.w_off + layout.pol_fc2.d_in * layout.pol_fc2.d_out] {
+            *v *= 3.0;
+        }
+        CpuV4Net::from_weights(cfg, w).expect("realistic from_weights")
+    }
+
+    #[test]
+    fn wave6_v4_vnni_parity_random_and_realistic() {
+        let cfg = V4Config::tactical_192x3();
+
+        // 0. Direct W8A8 micro-kernel parity (AVX-512 VNNI vs Scalar W8A8) across odd N/K/O
+        //    and edge cases (negative weights, >127 u8 activations, constant token rows).
+        if has_avx512_vnni() {
+            let mut rng = SplitMix64::new(0x766E_6E69_0001);
+            let mut max_raw_diff = 0.0f32;
+            for &k in &[1usize, 15, 64] {
+                for &o in &[7usize, 16, 17, 64, 65] {
+                    let w: Vec<f32> = (0..k * o)
+                        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                        .collect();
+                    let w_q = v4_vnni::PackedI8Matrix::from_f32(&w, k, o);
+                    let k_pad4 = k.div_ceil(4) * 4;
+                    for &n in &[1usize, 3, 4, 16, 32] {
+                        let mut x: Vec<f32> = (0..n * k)
+                            .map(|_| rng.next_f32() * 4.0 - 2.0)
+                            .collect();
+                        if n >= 3 {
+                            // Constant non-zero row to exercise zero-range activation path.
+                            for v in &mut x[k..2 * k] {
+                                *v = 0.75;
+                            }
+                        }
+                        let (mut u8_a, mut sc_a, mut mn_a, mut out_a) = (
+                            vec![0u8; n * k_pad4],
+                            vec![0.0f32; n],
+                            vec![0.0f32; n],
+                            vec![0.0f32; n * o],
+                        );
+                        let (mut u8_s, mut sc_s, mut mn_s, mut out_s) = (
+                            vec![0u8; n * k_pad4],
+                            vec![0.0f32; n],
+                            vec![0.0f32; n],
+                            vec![0.0f32; n * o],
+                        );
+                        v4_vnni::quantize_activations_u8(
+                            VnniBackend::Avx512Vnni,
+                            n,
+                            k,
+                            &x,
+                            &mut u8_a,
+                            &mut sc_a,
+                            &mut mn_a,
+                        );
+                        v4_vnni::quantize_activations_u8(
+                            VnniBackend::Scalar,
+                            n,
+                            k,
+                            &x,
+                            &mut u8_s,
+                            &mut sc_s,
+                            &mut mn_s,
+                        );
+                        assert_eq!(u8_a, u8_s, "u8 quant mismatch N={n} K={k}");
+                        v4_vnni::gemm_w8a8(
+                            VnniBackend::Avx512Vnni,
+                            n,
+                            &w_q,
+                            &u8_a,
+                            &sc_a,
+                            &mn_a,
+                            &mut out_a,
+                        );
+                        v4_vnni::gemm_w8a8(
+                            VnniBackend::Scalar,
+                            n,
+                            &w_q,
+                            &u8_s,
+                            &sc_s,
+                            &mn_s,
+                            &mut out_s,
+                        );
+                        for (a, b) in out_a.iter().zip(out_s.iter()) {
+                            let d = (a - b).abs();
+                            assert!(
+                                d < 1e-5,
+                                "raw VNNI vs Scalar W8A8 drift {d:.3e} >= 1e-5 (N={n} K={k} O={o})"
+                            );
+                            max_raw_diff = max_raw_diff.max(d);
+                        }
+                    }
+                }
+            }
+            eprintln!("[Wave6A raw VNNI vs Scalar W8A8] max_diff={max_raw_diff:.2e}");
+        }
+
+        // 1. Verify AVX-512 VNNI backend matches Scalar W8A8 backend bit-exact / < 1e-5
+        //    (keeping the same FP32 tier so pre-quant activations don't cross a .5 u8 boundary).
+        let fp32_rand = make_v4_net_with_active_film(cfg, 202606);
+        let vnni_active = CpuV4VnniNet::from_cpu_v4(fp32_rand.clone());
+        let vnni_scalar = vnni_active.clone().with_backend(VnniBackend::Scalar);
+
+        let (ent0, mask0, pairs0, goal0, acts0, ai0, ti0) = make_v4_inputs(&cfg, 32, 16, 404);
+        let mut sc_a = CpuV4VnniScratch::for_config(&cfg, 32, 16, 2);
+        let mut sc_s = CpuV4VnniScratch::for_config(&cfg, 32, 16, 2);
+        vnni_active.forward_trunk(&ent0, &mask0, &pairs0, &goal0, &mut sc_a);
+        let va = vnni_active.forward_value(&mut sc_a);
+        let (pa, qa) = vnni_active.forward_policy_q(&acts0, &ai0, &ti0, &mut sc_a);
+
+        vnni_scalar.forward_trunk(&ent0, &mask0, &pairs0, &goal0, &mut sc_s);
+        let vs = vnni_scalar.forward_value(&mut sc_s);
+        let (ps, qs) = vnni_scalar.forward_policy_q(&acts0, &ai0, &ti0, &mut sc_s);
+
+        let mut backend_diff = (va.value_unit - vs.value_unit).abs();
+        for (x, y) in pa.iter().zip(ps.iter()) {
+            backend_diff = backend_diff.max((x - y).abs());
+        }
+        for (x, y) in qa.iter().zip(qs.iter()) {
+            backend_diff = backend_diff.max((x - y).abs());
+        }
+        assert!(
+            backend_diff < 1e-4,
+            "VNNI {:?} vs Scalar W8A8 drift {backend_diff:.3e} >= 1e-4",
+            vnni_active.backend()
+        );
+
+        // 2. Measure W8A8 VNNI vs FP32 CpuV4Net accuracy on random AND realistic weights.
+        let fp32_real = make_realistic_v4_net(cfg, 202607);
+        for (label, fp32_net) in [("random", &fp32_rand), ("realistic", &fp32_real)] {
+            let vnni_net = CpuV4VnniNet::from_cpu_v4(fp32_net.clone());
+            let mut sc_fp = CpuV4Scratch::for_config(&cfg, 32, 24, 2);
+            let mut sc_vn = CpuV4VnniScratch::for_config(&cfg, 32, 24, 2);
+
+            let n_samples = 16usize;
+            let mut val_abs_err_sum = 0.0f64;
+            let mut pol_cos_sum = 0.0f64;
+            let mut pol_top1_ok = 0usize;
+            let mut q_spear_sum = 0.0f64;
+            let mut q_top1_ok = 0usize;
+
+            for s in 0..n_samples {
+                let n_ent = if s % 2 == 0 { 16 } else { 32 };
+                let n_act = 24usize;
+                let (ent, mask, pairs, goal, acts, ai, ti) =
+                    make_v4_inputs(&cfg, n_ent, n_act, 8000 + s as u64);
+
+                fp32_net.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_fp);
+                let v_fp = fp32_net.forward_value(&mut sc_fp);
+                let (p_fp, q_fp) = fp32_net.forward_policy_q(&acts, &ai, &ti, &mut sc_fp);
+                let (p_fp, q_fp) = (p_fp.to_vec(), q_fp.to_vec());
+
+                vnni_net.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_vn);
+                let v_vn = vnni_net.forward_value(&mut sc_vn);
+                let (p_vn, q_vn) = vnni_net.forward_policy_q(&acts, &ai, &ti, &mut sc_vn);
+
+                val_abs_err_sum += (v_fp.value_unit - v_vn.value_unit).abs() as f64;
+                pol_cos_sum += cosine_similarity(&p_fp, p_vn) as f64;
+                if argmax_idx(&p_fp) == argmax_idx(p_vn) {
+                    pol_top1_ok += 1;
+                }
+                q_spear_sum += spearman_rank_corr(&q_fp, q_vn) as f64;
+                if argmax_idx(&q_fp) == argmax_idx(q_vn) {
+                    q_top1_ok += 1;
+                }
+            }
+
+            let val_mae = val_abs_err_sum / n_samples as f64;
+            let pol_cos = pol_cos_sum / n_samples as f64;
+            let pol_top1 = pol_top1_ok as f64 / n_samples as f64;
+            let q_spear = q_spear_sum / n_samples as f64;
+            let q_top1 = q_top1_ok as f64 / n_samples as f64;
+
+            eprintln!(
+                "[Wave6A VNNI ({:?}) vs FP32 | {label}] backend_diff={backend_diff:.2e} | val_MAE={val_mae:.5} | pol_cos={pol_cos:.5} pol_top1={pol_top1_ok}/{n_samples} ({:.1}%) | q_spearman={q_spear:.5} q_top1={q_top1_ok}/{n_samples} ({:.1}%)",
+                vnni_net.backend(),
+                pol_top1 * 100.0,
+                q_top1 * 100.0
+            );
+            assert!(val_mae < 0.03, "{label}: VNNI value MAE too high: {val_mae}");
+            assert!(pol_cos > 0.99, "{label}: VNNI policy cosine too low: {pol_cos}");
+            assert!(q_spear > 0.97, "{label}: VNNI Q spearman too low: {q_spear}");
+        }
+    }
+
+    #[ignore = "Run on idle CPU: cargo test -p cortex-nn --release -- --ignored v4_wave6_simd_bench --nocapture"]
+    #[test]
+    fn v4_wave6_simd_bench() {
+        use std::time::Instant;
+
+        let cfg = V4Config::tactical_192x3();
+        let base = make_v4_net_with_active_film(cfg, 202606);
+        let net_scalar = base.clone().with_tier(SimdTier::Scalar);
+        let net_avx2 = base.clone().with_tier(SimdTier::Avx2);
+        let net_avx512 = base.clone().with_tier(SimdTier::Avx512);
+        let net_vnni = CpuV4VnniNet::from_cpu_v4(base);
+
+        let tiers = v4_supported_tiers();
+        let has_avx2 = tiers.contains(&SimdTier::Avx2);
+        let has_avx512 = tiers.contains(&SimdTier::Avx512);
+        let has_vnni = has_avx512_vnni();
+
+        for &n_ent in &[16usize, 32, 48, 64] {
+            let n_act = 16usize;
+            let (ent, mask, pairs, goal, acts, ai, ti) =
+                make_v4_inputs(&cfg, n_ent, n_act, 1200 + n_ent as u64);
+            let mut out_p = vec![0.0f32; n_act];
+            let mut out_q = vec![0.0f32; n_act];
+
+            let mut bench_fp32 = |net: &CpuV4Net, iters: usize| -> f64 {
+                let mut sc = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+                for _ in 0..5 {
+                    net.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+                    let _ = net.forward_value(&mut sc);
+                    net.forward_policy_q_into(&acts, &ai, &ti, &mut sc, &mut out_p, &mut out_q);
+                }
+                let t0 = Instant::now();
+                let mut sink = 0.0f32;
+                for _ in 0..iters {
+                    net.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+                    let v = net.forward_value(&mut sc);
+                    net.forward_policy_q_into(&acts, &ai, &ti, &mut sc, &mut out_p, &mut out_q);
+                    sink += v.value_unit + out_p[0] + out_q[0];
+                }
+                assert!(sink.is_finite());
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            };
+
+            let iters = if n_ent <= 32 { 200 } else { 100 };
+            let us_scalar = bench_fp32(&net_scalar, 20);
+            let us_avx2 = if has_avx2 {
+                bench_fp32(&net_avx2, iters)
+            } else {
+                f64::NAN
+            };
+            let us_avx512 = if has_avx512 {
+                bench_fp32(&net_avx512, iters)
+            } else {
+                f64::NAN
+            };
+            let us_vnni = if has_vnni {
+                let mut sc = CpuV4VnniScratch::for_config(&cfg, n_ent, n_act, 2);
+                for _ in 0..5 {
+                    net_vnni.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+                    let _ = net_vnni.forward_value(&mut sc);
+                    net_vnni.forward_policy_q_into(
+                        &acts, &ai, &ti, &mut sc, &mut out_p, &mut out_q,
+                    );
+                }
+                let t0 = Instant::now();
+                let mut sink = 0.0f32;
+                for _ in 0..iters {
+                    net_vnni.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+                    let v = net_vnni.forward_value(&mut sc);
+                    net_vnni.forward_policy_q_into(
+                        &acts, &ai, &ti, &mut sc, &mut out_p, &mut out_q,
+                    );
+                    sink += v.value_unit + out_p[0] + out_q[0];
+                }
+                assert!(sink.is_finite());
+                t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+            } else {
+                f64::NAN
+            };
+
+            eprintln!(
+                "[v4_wave6_simd_bench N={n_ent:2} A={n_act}] Scalar={us_scalar:8.1} us | AVX2_4x16={us_avx2:7.1} us | AVX512_packed={us_avx512:7.1} us | AVX512_VNNI={us_vnni:7.1} us"
+            );
+        }
     }
 }

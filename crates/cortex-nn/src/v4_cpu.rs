@@ -16,43 +16,43 @@ use crate::v4_config::{
 };
 
 #[derive(Debug, Clone)]
-struct PackedLinear {
-    w: AlignedBuf,
-    b: AlignedBuf,
+pub(crate) struct PackedLinear {
+    pub(crate) w: AlignedBuf,
+    pub(crate) b: AlignedBuf,
 }
 
 #[derive(Debug, Clone)]
-struct PackedLayerV4 {
-    norm1: AlignedBuf,
-    qkv_w: AlignedBuf,
-    o_w: AlignedBuf,
-    norm2: AlignedBuf,
-    gate_up_w: AlignedBuf,
-    down_w: AlignedBuf,
+pub(crate) struct PackedLayerV4 {
+    pub(crate) norm1: AlignedBuf,
+    pub(crate) qkv_w: AlignedBuf,
+    pub(crate) o_w: AlignedBuf,
+    pub(crate) norm2: AlignedBuf,
+    pub(crate) gate_up_w: AlignedBuf,
+    pub(crate) down_w: AlignedBuf,
 }
 
 #[derive(Debug, Clone)]
-struct PackedV4Weights {
-    enc_w: AlignedBuf,
-    film_proj: Option<PackedLinear>,
-    layers: Vec<PackedLayerV4>,
-    final_norm: AlignedBuf,
-    val_fc1: PackedLinear,
-    val_fc2_w_pad: AlignedBuf,
-    val_fc2_b_pad: AlignedBuf,
-    val_out_pad: usize,
-    act_proj: PackedLinear,
-    actor_w: AlignedBuf,
-    target_w: AlignedBuf,
-    pol_k_w: AlignedBuf,
-    pol_v_w: AlignedBuf,
-    pol_o: PackedLinear,
-    pol_fc1: PackedLinear,
-    pol_fc2_w0: AlignedBuf,
-    pol_fc2_w1: AlignedBuf,
-    pol_fc2_b: [f32; 2],
+pub(crate) struct PackedV4Weights {
+    pub(crate) enc_w: AlignedBuf,
+    pub(crate) film_proj: Option<PackedLinear>,
+    pub(crate) layers: Vec<PackedLayerV4>,
+    pub(crate) final_norm: AlignedBuf,
+    pub(crate) val_fc1: PackedLinear,
+    pub(crate) val_fc2_w_pad: AlignedBuf,
+    pub(crate) val_fc2_b_pad: AlignedBuf,
+    pub(crate) val_out_pad: usize,
+    pub(crate) act_proj: PackedLinear,
+    pub(crate) actor_w: AlignedBuf,
+    pub(crate) target_w: AlignedBuf,
+    pub(crate) pol_k_w: AlignedBuf,
+    pub(crate) pol_v_w: AlignedBuf,
+    pub(crate) pol_o: PackedLinear,
+    pub(crate) pol_fc1: PackedLinear,
+    pub(crate) pol_fc2_w0: AlignedBuf,
+    pub(crate) pol_fc2_w1: AlignedBuf,
+    pub(crate) pol_fc2_b: [f32; 2],
     /// Shared zero bias buffer for bias-free GEMMs (`len >= max(3*d_model, 2*d_ff, d_pol)`).
-    zero_bias: AlignedBuf,
+    pub(crate) zero_bias: AlignedBuf,
 }
 
 impl PackedV4Weights {
@@ -61,10 +61,14 @@ impl PackedV4Weights {
         assert_eq!(flat.len(), layout.total_params);
 
         let pack_mat = |sl: MatrixSlice| {
-            AlignedBuf::from_slice_padded(&flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out])
+            simd::pack_matrix_o64(&flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out], sl.d_in, sl.d_out)
         };
         let pack_lin = |sl: LinearSlice| PackedLinear {
-            w: AlignedBuf::from_slice_padded(&flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out]),
+            w: simd::pack_matrix_o64(
+                &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
+                sl.d_in,
+                sl.d_out,
+            ),
             b: AlignedBuf::from_slice_padded(&flat[sl.b_off..sl.b_off + sl.d_out]),
         };
         let pack_vec =
@@ -83,10 +87,10 @@ impl PackedV4Weights {
             })
             .collect();
 
-        // Pad val_fc2 output dim to a multiple of 16 for SIMD GEMV.
+        // Pad val_fc2 output dim to a multiple of 16 and pack into [O/64, K, 64] panels.
         let val_out = cfg.val_out_dim();
         let val_out_pad = val_out.div_ceil(16) * 16;
-        let mut val_fc2_w_pad = AlignedBuf::zeros(cfg.d_model * val_out_pad);
+        let mut val_fc2_w_pad = AlignedBuf::zeros(simd::pack_o64_len(cfg.d_model, val_out_pad));
         let mut val_fc2_b_pad = AlignedBuf::zeros(val_out_pad);
         Self::pack_val_fc2(
             cfg,
@@ -139,11 +143,20 @@ impl PackedV4Weights {
         assert_eq!(flat.len(), layout.total_params);
 
         let upd_mat = |dst: &mut AlignedBuf, sl: MatrixSlice| {
-            dst.copy_from_slice_padded(&flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out]);
+            simd::pack_matrix_o64_into(
+                &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
+                sl.d_in,
+                sl.d_out,
+                dst.as_mut_slice(),
+            );
         };
         let upd_lin = |dst: &mut PackedLinear, sl: LinearSlice| {
-            dst.w
-                .copy_from_slice_padded(&flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out]);
+            simd::pack_matrix_o64_into(
+                &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
+                sl.d_in,
+                sl.d_out,
+                dst.w.as_mut_slice(),
+            );
             dst.b
                 .copy_from_slice_padded(&flat[sl.b_off..sl.b_off + sl.d_out]);
         };
@@ -200,10 +213,22 @@ impl PackedV4Weights {
         let val_out = cfg.val_out_dim();
         let vw = &flat[vsl.w_off..vsl.w_off + cfg.d_model * val_out];
         let vdst = w_pad.as_mut_slice();
-        vdst.fill(0.0);
-        for i in 0..cfg.d_model {
-            vdst[i * val_out_pad..i * val_out_pad + val_out]
-                .copy_from_slice(&vw[i * val_out..(i + 1) * val_out]);
+        let n_panels = val_out_pad.div_ceil(64);
+        let panel_elems = cfg.d_model * 64;
+        for p in 0..n_panels {
+            let col = p * 64;
+            let valid = val_out.saturating_sub(col).min(64);
+            let p_dst = &mut vdst[p * panel_elems..(p + 1) * panel_elems];
+            for k in 0..cfg.d_model {
+                let d = k * 64;
+                if valid > 0 {
+                    let s = k * val_out + col;
+                    p_dst[d..d + valid].copy_from_slice(&vw[s..s + valid]);
+                }
+                if valid < 64 {
+                    p_dst[d + valid..d + 64].fill(0.0);
+                }
+            }
         }
         let bdst = b_pad.as_mut_slice();
         bdst.fill(0.0);
@@ -243,23 +268,23 @@ pub struct CpuV4Value {
 
 /// One ring-buffer entry inside `TrunkCache` storing trunk token states + lazy policy K/V projections.
 #[derive(Debug, Clone)]
-struct TrunkCacheSlot {
-    valid: bool,
-    keyed: bool,
-    net_ptr: usize,
-    state_hash: u64,
-    goal_hash: u64,
-    n_entities: usize,
+pub(crate) struct TrunkCacheSlot {
+    pub(crate) valid: bool,
+    pub(crate) keyed: bool,
+    pub(crate) net_ptr: usize,
+    pub(crate) state_hash: u64,
+    pub(crate) goal_hash: u64,
+    pub(crate) n_entities: usize,
     /// Final trunk hidden states `H: [n_entities, d_model]`.
-    h: Vec<f32>,
+    pub(crate) h: Vec<f32>,
     /// Entity validity mask `[n_entities]` (1.0 valid, 0.0 padded).
-    entity_mask: Vec<f32>,
+    pub(crate) entity_mask: Vec<f32>,
     /// Lazy policy/Q entity projections (computed only on first `forward_policy_q` call for this slot).
-    kv_valid: bool,
-    pol_k: Vec<f32>,
-    pol_v: Vec<f32>,
-    pol_actor: Vec<f32>,
-    pol_target: Vec<f32>,
+    pub(crate) kv_valid: bool,
+    pub(crate) pol_k: Vec<f32>,
+    pub(crate) pol_v: Vec<f32>,
+    pub(crate) pol_actor: Vec<f32>,
+    pub(crate) pol_target: Vec<f32>,
 }
 
 impl TrunkCacheSlot {
@@ -282,7 +307,7 @@ impl TrunkCacheSlot {
     }
 
     #[inline]
-    fn ensure_entities(&mut self, n: usize, d_model: usize, d_pol: usize) {
+    pub(crate) fn ensure_entities(&mut self, n: usize, d_model: usize, d_pol: usize) {
         if self.h.len() < n * d_model {
             self.h.resize(n * d_model, 0.0);
         }
@@ -301,9 +326,9 @@ impl TrunkCacheSlot {
 /// Reusable zero-allocation scratch buffers + ring-buffered `TrunkCache` for `CpuV4Net`.
 #[derive(Debug, Clone)]
 pub struct CpuV4Scratch {
-    slots: Vec<TrunkCacheSlot>,
-    active_slot: usize,
-    next_evict: usize,
+    pub(crate) slots: Vec<TrunkCacheSlot>,
+    pub(crate) active_slot: usize,
+    pub(crate) next_evict: usize,
     d_model: usize,
     d_ff: usize,
     d_pol: usize,
@@ -312,15 +337,15 @@ pub struct CpuV4Scratch {
     aux_scalars: usize,
 
     // Trunk scratch
-    normed: Vec<f32>,
-    qkv: Vec<f32>,
-    attn_ctx: Vec<f32>,
-    attn_out: Vec<f32>,
-    scores: Vec<f32>,
-    gate_up: Vec<f32>,
-    swiglu: Vec<f32>,
-    ffn_out: Vec<f32>,
-    film: Vec<f32>,
+    pub(crate) normed: Vec<f32>,
+    pub(crate) qkv: Vec<f32>,
+    pub(crate) attn_ctx: Vec<f32>,
+    pub(crate) attn_out: Vec<f32>,
+    pub(crate) scores: Vec<f32>,
+    pub(crate) gate_up: Vec<f32>,
+    pub(crate) swiglu: Vec<f32>,
+    pub(crate) ffn_out: Vec<f32>,
+    pub(crate) film: Vec<f32>,
 
     // Value head scratch
     val_h: Vec<f32>,
@@ -441,7 +466,7 @@ impl CpuV4Scratch {
     }
 
     #[inline]
-    fn ensure_trunk_capacity(&mut self, n_entities: usize) {
+    pub(crate) fn ensure_trunk_capacity(&mut self, n_entities: usize) {
         let d = self.d_model;
         let d_ff = self.d_ff;
         if self.normed.len() < n_entities * d {
@@ -478,7 +503,7 @@ pub struct CpuV4Net {
     config: V4Config,
     weights: Vec<f32>,
     baked_pair_lut: Vec<f32>,
-    packed: PackedV4Weights,
+    pub(crate) packed: PackedV4Weights,
     tier: SimdTier,
 }
 
@@ -771,8 +796,11 @@ impl CpuV4Net {
             if scratch.film.len() < film_dim {
                 scratch.film.resize(film_dim, 0.0);
             }
-            simd::gemv_pad16(
+            simd::gemm_packed64(
                 tier,
+                1,
+                self.config.goal_dim,
+                film_dim,
                 goal,
                 film_lin.w.as_slice(),
                 film_lin.b.as_slice(),
@@ -787,7 +815,7 @@ impl CpuV4Net {
         let h_buf = &mut scratch.slots[slot_idx].h[..n * d];
 
         // 1. Bias-free input projection: H = entities @ enc_w
-        simd::gemm_tiled_pad16(
+        simd::gemm_packed64(
             tier,
             n,
             self.config.entity_dim,
@@ -834,7 +862,7 @@ impl CpuV4Net {
             }
 
             // Packed QKV projection: [N, d] -> [N, 3*d]
-            simd::gemm_tiled_pad16(
+            simd::gemm_packed64(
                 tier,
                 n,
                 d,
@@ -893,7 +921,7 @@ impl CpuV4Net {
             }
 
             // Output projection + residual
-            simd::gemm_tiled_pad16(
+            simd::gemm_packed64(
                 tier,
                 n,
                 d,
@@ -934,7 +962,7 @@ impl CpuV4Net {
             }
 
             // SwiGLU: gate_up [N, 2*d_ff] -> silu(gate) * up [N, d_ff] -> down [N, d] + residual
-            simd::gemm_tiled_pad16(
+            simd::gemm_packed64(
                 tier,
                 n,
                 d,
@@ -951,7 +979,7 @@ impl CpuV4Net {
                     &mut scratch.swiglu[i * d_ff..(i + 1) * d_ff],
                 );
             }
-            simd::gemm_tiled_pad16(
+            simd::gemm_packed64(
                 tier,
                 n,
                 d_ff,
@@ -999,8 +1027,11 @@ impl CpuV4Net {
 
         let h0 = &slot.h[..d];
         let val_h = &mut scratch.val_h[..d];
-        simd::gemv_pad16(
+        simd::gemm_packed64(
             tier,
+            1,
+            d,
+            d,
             h0,
             self.packed.val_fc1.w.as_slice(),
             self.packed.val_fc1.b.as_slice(),
@@ -1010,8 +1041,11 @@ impl CpuV4Net {
 
         let val_out_pad = self.packed.val_out_pad;
         let out_raw = &mut scratch.val_out_pad[..val_out_pad];
-        simd::gemv_pad16(
+        simd::gemm_packed64(
             tier,
+            1,
+            d,
+            val_out_pad,
             val_h,
             self.packed.val_fc2_w_pad.as_slice(),
             self.packed.val_fc2_b_pad.as_slice(),
@@ -1058,7 +1092,7 @@ impl CpuV4Net {
         let zero_b = self.packed.zero_bias.as_slice();
         let h = &slot.h[..n * d];
 
-        simd::gemm_tiled_pad16(
+        simd::gemm_packed64(
             tier,
             n,
             d,
@@ -1068,7 +1102,7 @@ impl CpuV4Net {
             zero_b,
             &mut slot.pol_k[..n * d_pol],
         );
-        simd::gemm_tiled_pad16(
+        simd::gemm_packed64(
             tier,
             n,
             d,
@@ -1078,7 +1112,7 @@ impl CpuV4Net {
             zero_b,
             &mut slot.pol_v[..n * d_pol],
         );
-        simd::gemm_tiled_pad16(
+        simd::gemm_packed64(
             tier,
             n,
             d,
@@ -1088,7 +1122,7 @@ impl CpuV4Net {
             zero_b,
             &mut slot.pol_actor[..n * d_pol],
         );
-        simd::gemm_tiled_pad16(
+        simd::gemm_packed64(
             tier,
             n,
             d,
@@ -1122,7 +1156,7 @@ impl CpuV4Net {
         let tier = self.tier;
 
         // 1. Q_a = W_act(action_feat) + b_act
-        simd::gemm_tiled_pad16(
+        simd::gemm_packed64(
             tier,
             n_act,
             self.config.action_dim,
@@ -1169,7 +1203,7 @@ impl CpuV4Net {
         }
 
         // 3. Residual O: res_a = Q_a + pol_o(ctx_a)
-        simd::gemm_tiled_pad16(
+        simd::gemm_packed64(
             tier,
             n_act,
             d_pol,
@@ -1186,7 +1220,7 @@ impl CpuV4Net {
         );
 
         // 4. Linear(d_pol -> d_pol) + SiLU
-        simd::gemm_tiled_pad16(
+        simd::gemm_packed64(
             tier,
             n_act,
             d_pol,
