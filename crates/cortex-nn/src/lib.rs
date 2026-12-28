@@ -1039,9 +1039,225 @@ mod tests {
                     "film_proj grad"
                 );
                 assert!(model.actor_proj.weight.grad(&grads).is_some(), "actor_proj grad");
+                assert!(model.target_proj.weight.grad(&grads).is_some(), "target_proj grad");
                 assert!(model.pol_fc2.weight.grad(&grads).is_some(), "pol_fc2 grad");
             }
         }
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn v4_burn_edge_indices_parity_and_pair_table_finite_diff_grad() {
+        use burn::backend::{Autodiff, NdArray};
+        use burn::tensor::{Tensor, TensorData};
+
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+
+        // Compact toy config for exact <1e-5 forward parity + central finite-difference grad check.
+        let cfg = V4Config {
+            entity_dim: 12,
+            action_dim: 10,
+            goal_dim: 6,
+            d_model: 16,
+            n_heads: 2,
+            n_layers: 2,
+            d_ff: 16,
+            d_pol: 16,
+            n_pol_heads: 2,
+            pair_buckets: PAIR_BUCKETS_TACTICAL,
+            hl_bins: 7,
+            aux_probs: 2,
+            aux_scalars: 2,
+            schema_hash: 0,
+        };
+        let init_cpu = make_v4_net_with_active_film(cfg, 424242);
+        let model = V4Model::<B>::new(cfg, &device)
+            .load_weights_from_flat(init_cpu.weights(), &device)
+            .expect("load toy weights");
+
+        let b = 2usize;
+        let n_ent = 5usize;
+        let n_act = 6usize;
+        let (e0, m0, mut p0, g0, ac0, _, _) = make_v4_inputs(&cfg, n_ent, n_act, 101);
+        let (e1, m1, mut p1, g1, ac1, _, _) = make_v4_inputs(&cfg, n_ent, n_act, 202);
+        // Exercise boundary/out-of-range pair codes (0, 2303, >2303 clamped to 2303).
+        p0[0] = 0;
+        p0[1] = (PAIR_JOINT_COUNT_TACTICAL - 1) as u32;
+        p1[2] = (PAIR_JOINT_COUNT_TACTICAL + 17) as u32;
+        // Exercise valid, -1, < -1, == N, and > N actor/target indices.
+        let a_idx0: Vec<i16> = vec![0, -1, 2, n_ent as i16, -4, (n_ent + 5) as i16];
+        let t_idx0: Vec<i16> = vec![-1, 1, n_ent as i16, 0, (n_ent + 3) as i16, -2];
+        let a_idx1: Vec<i16> = vec![1, 2, -1, 0, n_ent as i16, 2];
+        let t_idx1: Vec<i16> = vec![2, -3, 1, (n_ent + 1) as i16, 0, -1];
+
+        let ent_b: Vec<f32> = e0.iter().chain(e1.iter()).copied().collect();
+        let mask_b: Vec<f32> = m0.iter().chain(m1.iter()).copied().collect();
+        let pair_b: Vec<i32> = p0.iter().chain(p1.iter()).map(|&c| c as i32).collect();
+        let goal_b: Vec<f32> = g0.iter().chain(g1.iter()).copied().collect();
+        let act_b: Vec<f32> = ac0.iter().chain(ac1.iter()).copied().collect();
+        let a_idx_b: Vec<i32> = a_idx0.iter().chain(a_idx1.iter()).map(|&v| v as i32).collect();
+        let t_idx_b: Vec<i32> = t_idx0.iter().chain(t_idx1.iter()).map(|&v| v as i32).collect();
+
+        let run_fwd = |m: &V4Model<B>| {
+            m.forward(
+                Tensor::from_data(TensorData::new(ent_b.clone(), [b, n_ent, cfg.entity_dim]), &device),
+                Tensor::from_data(TensorData::new(mask_b.clone(), [b, n_ent]), &device),
+                Tensor::from_data(TensorData::new(pair_b.clone(), [b, n_ent, n_ent]), &device),
+                Some(Tensor::from_data(TensorData::new(goal_b.clone(), [b, cfg.goal_dim]), &device)),
+                Tensor::from_data(TensorData::new(act_b.clone(), [b, n_act, cfg.action_dim]), &device),
+                Tensor::from_data(TensorData::new(a_idx_b.clone(), [b, n_act]), &device),
+                Tensor::from_data(TensorData::new(t_idx_b.clone(), [b, n_act]), &device),
+            )
+        };
+
+        // (a) Forward parity < 1e-5 vs CpuV4Net on every output including edge/OOB indices.
+        let out = run_fwd(&model);
+        let b_hl = out.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap();
+        let b_pol = out.policy_q.policy_logits.clone().into_data().to_vec::<f32>().unwrap();
+        let b_q = out.policy_q.sibling_q.clone().into_data().to_vec::<f32>().unwrap();
+
+        let mut max_d = 0.0f32;
+        let cpu_scalar = init_cpu.clone().with_tier(SimdTier::Scalar);
+        let mut sc = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+        for (bi, (e, m, p, g, ac, ai, ti)) in [
+            (&e0, &m0, &p0, &g0, &ac0, &a_idx0, &t_idx0),
+            (&e1, &m1, &p1, &g1, &ac1, &a_idx1, &t_idx1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cpu_scalar.forward_trunk(e, m, p, g, &mut sc);
+            let _ = cpu_scalar.forward_value(&mut sc);
+            let c_hl = sc.hl_logits().to_vec();
+            let (c_pol, c_q) = cpu_scalar.forward_policy_q(ac, ai, ti, &mut sc);
+            for k in 0..cfg.hl_bins {
+                max_d = max_d.max((b_hl[bi * cfg.hl_bins + k] - c_hl[k]).abs());
+            }
+            for k in 0..n_act {
+                max_d = max_d.max((b_pol[bi * n_act + k] - c_pol[k]).abs());
+                max_d = max_d.max((b_q[bi * n_act + k] - c_q[k]).abs());
+            }
+        }
+        assert!(
+            max_d < 1e-5,
+            "Burn vs CpuV4Net edge-index parity drift {max_d:.3e} >= 1e-5"
+        );
+
+        // (b) Non-zero finite gradients on pair_table, actor_proj, target_proj, and trunk weights.
+        let scalar_loss = |o: V4Output<B>| {
+            (o.value.hl_logits.clone() * o.value.hl_logits).sum()
+                + (o.policy_q.policy_logits.clone() * o.policy_q.policy_logits).sum()
+                + (o.policy_q.sibling_q.clone() * o.policy_q.sibling_q).sum()
+        };
+        let loss = scalar_loss(out);
+        let grads = loss.backward();
+
+        let assert_grad_nz_finite = |name: &str, g: Vec<f32>| {
+            assert!(g.iter().all(|v| v.is_finite()), "{name} grad has non-finite values");
+            let max_abs = g.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            assert!(max_abs > 1e-6, "{name} grad is unexpectedly zero (max_abs={max_abs})");
+        };
+        let pt_grad = model
+            .pair_table
+            .grad(&grads)
+            .expect("pair_table grad")
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_grad_nz_finite("pair_table", pt_grad.clone());
+        assert_grad_nz_finite(
+            "actor_proj",
+            model.actor_proj.weight.grad(&grads).expect("actor_proj grad").into_data().to_vec::<f32>().unwrap(),
+        );
+        assert_grad_nz_finite(
+            "target_proj",
+            model.target_proj.weight.grad(&grads).expect("target_proj grad").into_data().to_vec::<f32>().unwrap(),
+        );
+        assert_grad_nz_finite(
+            "enc_linear",
+            model.enc_linear.weight.grad(&grads).expect("enc_linear grad").into_data().to_vec::<f32>().unwrap(),
+        );
+        assert_grad_nz_finite(
+            "layer0.qkv",
+            model.layers[0].qkv.weight.grad(&grads).expect("qkv grad").into_data().to_vec::<f32>().unwrap(),
+        );
+        assert_grad_nz_finite(
+            "layer0.down",
+            model.layers[0].down.weight.grad(&grads).expect("down grad").into_data().to_vec::<f32>().unwrap(),
+        );
+
+        // (c) Central finite-difference check across pair_table buckets (dist, los, lof, faction, elev, special).
+        let layout = cfg.layout();
+        let base_w = init_cpu.weights().to_vec();
+        let eps = 1e-3f32;
+        let eval_loss_at = |w: &[f32]| -> f32 {
+            let m = model.load_weights_from_flat(w, &device).expect("reload");
+            scalar_loss(run_fwd(&m)).into_data().to_vec::<f32>().unwrap()[0]
+        };
+        let mut max_grad_err = 0.0f32;
+        for &lh_idx in &[0usize, 1, 3] {
+            for &bucket in &[0usize, 5, 16, 17, 18, 19, 20, 21, 22, 26, 31] {
+                let pt_idx = lh_idx * PAIR_BUCKETS_TACTICAL + bucket;
+                let w_idx = layout.pair_table.off + pt_idx;
+                let mut w_plus = base_w.clone();
+                let mut w_minus = base_w.clone();
+                w_plus[w_idx] += eps;
+                w_minus[w_idx] -= eps;
+                let num_g = (eval_loss_at(&w_plus) - eval_loss_at(&w_minus)) / (2.0 * eps);
+                let ana_g = pt_grad[pt_idx];
+                let err = (ana_g - num_g).abs();
+                let tol = 2e-3 * (1.0 + num_g.abs());
+                assert!(
+                    err < tol,
+                    "pair_table[{lh_idx},{bucket}] grad mismatch: analytic={ana_g} numeric={num_g} err={err}"
+                );
+                max_grad_err = max_grad_err.max(err);
+            }
+        }
+        eprintln!(
+            "[V4 Burn edge parity & grad check] max_fwd_diff={max_d:.2e} | max_pt_grad_err={max_grad_err:.2e}"
+        );
+
+        // (d) Also verify non-tactical pair_buckets != 32 path (forward parity + grad).
+        let mut cfg_small_pb = cfg;
+        cfg_small_pb.pair_buckets = 8;
+        let cpu_pb8 = make_v4_net_with_active_film(cfg_small_pb, 9988);
+        let model_pb8 = V4Model::<B>::new(cfg_small_pb, &device)
+            .load_weights_from_flat(cpu_pb8.weights(), &device)
+            .expect("load pb8");
+        let p8_u32: Vec<u32> = (0..n_ent * n_ent).map(|k| (k % 10) as u32).collect();
+        let p8_i32: Vec<i32> = p8_u32.iter().map(|&c| c as i32).collect();
+        let out8 = model_pb8.forward(
+            Tensor::from_data(TensorData::new(e0.clone(), [1, n_ent, cfg.entity_dim]), &device),
+            Tensor::from_data(TensorData::new(m0.clone(), [1, n_ent]), &device),
+            Tensor::from_data(TensorData::new(p8_i32, [1, n_ent, n_ent]), &device),
+            Some(Tensor::from_data(TensorData::new(g0.clone(), [1, cfg.goal_dim]), &device)),
+            Tensor::from_data(TensorData::new(ac0.clone(), [1, n_act, cfg.action_dim]), &device),
+            Tensor::from_data(
+                TensorData::new(a_idx0.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+                &device,
+            ),
+            Tensor::from_data(
+                TensorData::new(t_idx0.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+                &device,
+            ),
+        );
+        let b8_hl = out8.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap();
+        let mut sc8 = CpuV4Scratch::for_config(&cfg_small_pb, n_ent, n_act, 2);
+        cpu_pb8.forward_trunk(&e0, &m0, &p8_u32, &g0, &mut sc8);
+        let _ = cpu_pb8.forward_value(&mut sc8);
+        let d8 = b8_hl
+            .iter()
+            .zip(sc8.hl_logits().iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(d8 < 1e-5, "pb=8 forward parity drift {d8:.3e} >= 1e-5");
+        let g8 = scalar_loss(out8).backward();
+        assert_grad_nz_finite(
+            "pb8.pair_table",
+            model_pb8.pair_table.grad(&g8).expect("pb8 grad").into_data().to_vec::<f32>().unwrap(),
+        );
     }
 
     #[cfg(feature = "gpu-cuda")]

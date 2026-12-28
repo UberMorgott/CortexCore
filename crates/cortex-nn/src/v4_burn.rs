@@ -244,7 +244,8 @@ impl<B: Backend> V4Model<B> {
 
     /// Computes `[n_layers, B, n_heads, N, N]` additive 2D pair-bias tensor purely on-device
     /// from dense `pair_codes: [B, N, N]` (`0..2304` for the 32-bucket tactical spec, or
-    /// `0..pair_buckets` otherwise). Zero host-to-device transfers.
+    /// `0..pair_buckets` otherwise). Uses an untracked 0/1 indicator GEMM instead of `select`
+    /// so CubeCL backward dispatches a matmul rather than serial `select_assign`.
     fn gather_pair_bias(&self, pair_codes: Tensor<B, 3, Int>) -> Tensor<B, 5> {
         let [b, n, _] = pair_codes.dims();
         let l = self.config.n_layers;
@@ -252,39 +253,49 @@ impl<B: Backend> V4Model<B> {
         let pb = self.config.pair_buckets;
         let lh = l * h;
         let bnn = b * n * n;
+        let device = pair_codes.device();
 
         let pt = self.pair_table.val().reshape([lh, pb]);
         let flat_codes = pair_codes.reshape([bnn]);
 
-        let gathered = if pb == PAIR_BUCKETS_TACTICAL {
-            // Unpack dense code 0..2304 on-device matching PairBiasSpec::unpack_pair_code.
+        let indicator = if pb == PAIR_BUCKETS_TACTICAL {
+            // Unpack dense code 0..2304 on-device matching PairBiasSpec::unpack_pair_code:
+            // dist[0..16], los[16..18], lof[18..20], faction[20..22], elev[22..31], special[31].
             let c = flat_codes.clamp(0, (PairBiasSpec::JOINT_COUNT - 1) as i32);
             let t1 = c.clone().div_scalar(2);
             let special = c - t1.clone().mul_scalar(2);
             let t2 = t1.clone().div_scalar(9);
-            let elev = (t1 - t2.clone().mul_scalar(9)).add_scalar(22);
+            let elev = t1 - t2.clone().mul_scalar(9);
             let t3 = t2.clone().div_scalar(2);
-            let faction = (t2 - t3.clone().mul_scalar(2)).add_scalar(20);
+            let faction = t2 - t3.clone().mul_scalar(2);
             let t4 = t3.clone().div_scalar(2);
-            let lof = (t3 - t4.clone().mul_scalar(2)).add_scalar(18);
+            let lof = t3 - t4.clone().mul_scalar(2);
             let dist = t4.clone().div_scalar(2);
-            let los = (t4 - dist.clone().mul_scalar(2)).add_scalar(16);
+            let los = t4 - dist.clone().mul_scalar(2);
 
-            let mut bias = pt.clone().select(1, dist)
-                + pt.clone().select(1, los)
-                + pt.clone().select(1, lof)
-                + pt.clone().select(1, faction)
-                + pt.clone().select(1, elev);
-            let sp_w = pt.slice([0..lh, 31..32]);
-            bias = bias + sp_w * special.float().reshape([1, bnn]);
-            bias
+            let r16 = Tensor::<B, 1, Int>::arange(0..16, &device).reshape([1, 16]);
+            let r2 = Tensor::<B, 1, Int>::arange(0..2, &device).reshape([1, 2]);
+            let r9 = Tensor::<B, 1, Int>::arange(0..9, &device).reshape([1, 9]);
+
+            let dist_oh = dist.reshape([bnn, 1]).equal(r16).float();
+            let los_oh = los.reshape([bnn, 1]).equal(r2.clone()).float();
+            let lof_oh = lof.reshape([bnn, 1]).equal(r2.clone()).float();
+            let fac_oh = faction.reshape([bnn, 1]).equal(r2).float();
+            let elev_oh = elev.reshape([bnn, 1]).equal(r9).float();
+            let sp_col = special.reshape([bnn, 1]).float();
+
+            Tensor::cat(vec![dist_oh, los_oh, lof_oh, fac_oh, elev_oh, sp_col], 1)
         } else {
             let c = flat_codes.clamp(0, (pb - 1) as i32);
-            pt.select(1, c)
+            let r_pb = Tensor::<B, 1, Int>::arange(0..pb as i64, &device).reshape([1, pb]);
+            c.reshape([bnn, 1]).equal(r_pb).float()
         };
 
-        // [L*H, B*N*N] -> [L, H, B, N, N] -> [L, B, H, N, N]
-        gathered.reshape([l, h, b, n, n]).swap_dims(1, 2)
+        // [B*N*N, pb] @ [pb, L*H] -> [B*N*N, L*H] -> [B, N, N, L, H] -> [L, B, H, N, N]
+        indicator
+            .matmul(pt.swap_dims(0, 1))
+            .reshape([b, n, n, l, h])
+            .permute([3, 0, 4, 1, 2])
     }
 
     pub fn forward_trunk(
@@ -354,7 +365,7 @@ impl<B: Backend> V4Model<B> {
     }
 
     /// Evaluates Action-to-Entity Cross-Attention + Sibling Q-Head.
-    /// `actor_idx` and `target_idx` are `[B, A]` integer tensors where `-1` (or `< 0`) gathers zero.
+    /// `actor_idx` and `target_idx` are `[B, A]` integer tensors where `< 0` or `>= N` gathers zero.
     pub fn forward_policy_q(
         &self,
         tokens: &Tensor<B, 3>,
@@ -370,24 +381,14 @@ impl<B: Backend> V4Model<B> {
         let pol_head_dim = self.config.pol_head_dim();
         let device = tokens.device();
 
-        // Prepend a zero token row so shifted index (idx + 1) maps -1 -> 0 (exact zero gather).
-        let zero_row = Tensor::<B, 3>::zeros([b, 1, d_pol], &device);
-        let h_actor_pad =
-            Tensor::cat(vec![zero_row.clone(), self.actor_proj.forward(tokens.clone())], 1)
-                .reshape([b * (n + 1), d_pol]);
-        let h_target_pad =
-            Tensor::cat(vec![zero_row, self.target_proj.forward(tokens.clone())], 1)
-                .reshape([b * (n + 1), d_pol]);
+        // Untracked [B, A, N] 0/1 masks map both `< 0` and `>= N` to zero (matching CpuV4Net)
+        // and replace CubeCL's slow `select_assign` backward with batched GEMM.
+        let n_range = Tensor::<B, 1, Int>::arange(0..n as i64, &device).reshape([1, 1, n]);
+        let actor_oh = actor_idx.reshape([b, a, 1]).equal(n_range.clone()).float();
+        let target_oh = target_idx.reshape([b, a, 1]).equal(n_range).float();
 
-        let batch_offsets =
-            Tensor::<B, 1, Int>::arange(0..b as i64, &device).reshape([b, 1]) * (n as i32 + 1);
-        let actor_flat = ((actor_idx + 1).clamp(0, n as i32) + batch_offsets.clone())
-            .reshape([b * a]);
-        let target_flat =
-            ((target_idx + 1).clamp(0, n as i32) + batch_offsets).reshape([b * a]);
-
-        let g_actor = h_actor_pad.select(0, actor_flat).reshape([b, a, d_pol]);
-        let g_target = h_target_pad.select(0, target_flat).reshape([b, a, d_pol]);
+        let g_actor = actor_oh.matmul(self.actor_proj.forward(tokens.clone()));
+        let g_target = target_oh.matmul(self.target_proj.forward(tokens.clone()));
 
         let q_a = self.act_proj.forward(actions) + g_actor + g_target;
 
