@@ -125,3 +125,23 @@ Cumulative Wave-5A + Wave-5B architectural speedups proven on production `cortex
 
 - **Pre-Wave-5 baseline**: `~6.5 hours` wall-clock
 - **Post-Wave-5 (Selective Reanalyse + `B=2048` CUDA + `BatchPrefetcher` + `--eval-every`)**: **`5.3 minutes`** wall-clock (**~73×** architectural speedup)
+
+### 5.3 Wave-5 98k-Battle CUDA Campaign (`wave5-96k`) & Astra RL Fixes (`b3adf66`)
+
+- **Promoted artifact**: `ppnn-v3-final.bin` (SHA256 `52CF1F1BE115`, `447,746` params, `1,790,996` B), multi-scale `16×16..70×70` TFTV (10 train real maps ×8 D4 + 2 held-out real maps + synthetic).
+- **Training setup**: `192 iters × 512 eps` (**`98,304` episodes**), FP32, `B=2048`, `train_steps=48`, `--reanalyse-budget 6`, `--fast-sample-rate 0.25`, `train_beam=6×3`, `hybrid_val_weight=0.10`, `eval_hybrid_val_weight=0.40`, `lr=2e-4`, `teacher_ratio=0.08`, resumed from `6434b4c`.
+- **Measured end-to-end throughput** (Ryzen 7 9800X3D + RTX 5070 Ti, CUDA 13.4): **`3.5–4.3 s` per 512-episode iter (`170–224 ep/s` overlapped CPU+GPU)**, `~70–88 ms/step` at `B=2048` FP32.
+- **RL bug fixes (Astra `gpt-6.3-astra` review, commit `b3adf66`)**:
+  1. **Ranking-target inversion fix**: rank siblings with raw `sib_ev.priority_score(goal, dt)` instead of reconstructing `MultiEval` from compressed `eval_to_hl() * 100` — jumped `corr(H_ps, NN_ps)` **`+0.136 -> +0.387` (pooled `+0.778`)** and `corr(H_val, NN_val)` **`+0.118 -> +0.323` (pooled `+0.685`)**.
+  2. **`p_death` target alignment**: played MC `p_death` target now returns `1.0` both pre-death (`<=8` actions / `<=2` turns) and post-death (`>= death_idx`), matching `eval.rs` `any_original_dead => 1.0`.
+  3. **Continuous value-observable facing feature**: `EF_SHIELD_ACTIVE = 0.25 + 0.75 * blocked_hostile_frac` removes value-head blindness without changing `ENTITY_FEAT_DIM`.
+
+#### Unbiased Unseen Eval (`n=240` disjoint seeds: `offset=10000` `n=120` + `offset=20000` `n=120`, `beam=8×3`)
+
+| Evaluator | `offset=10000` (`n=120`) | `offset=20000` (`n=120`) | Avg (`n=240`) | Key Breakdown / Δ vs Heuristic |
+|---|---:|---:|---:|---|
+| **`H_val + H_pri` (upgraded Heuristic)** | `47.3` | `45.9` | **`46.60`** | Baseline |
+| **`wave5-96k` `H_val + NN_pri (w=0.0)`** | `48.0` (`small=62.2, large=33.8`) | `51.5` (`small=65.7, large=37.4`) | **`49.75`** | **`+3.15`** pts; `20k`: `win=52.5%, zl=40.8%, evac=92.9%` |
+| **`wave5-96k` `Hybrid (w=0.40)`** | `44.9` | `49.5` | **`47.20`** | **`+0.60`** pts (first time `w=0.40` beats Heuristic on unseen seeds); `20k`: `win=49.2%, zl=41.7%, hp=84.0%, evac=93.8%` |
+
+- **Live FFI inference (`real_maps_ffi`, 12 real maps)**: `PPNN-v3 avg=3.49 ms, max=6.12 ms`.
