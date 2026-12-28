@@ -12,7 +12,8 @@ pub use mcts::{
     StochasticActionStat, StochasticMcts, StochasticMctsConfig, StochasticSearchResult,
 };
 pub use reanalyse::{
-    CriticalCandidate, ReanalyseCollector, ReanalyseConfig, prior_top2_prob_gap,
+    CriticalCandidate, ReanalyseCollector, ReanalyseConfig, SliceFailureTracker, SliceStats,
+    prior_top2_prob_gap,
 };
 
 #[cfg(test)]

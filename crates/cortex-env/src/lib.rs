@@ -1,12 +1,17 @@
 //! Domain-agnostic environment, feature encoding, evaluation, and PRNG traits for CortexCore.
 
 pub mod memo;
+pub mod parity;
 pub mod rng;
 
 use core::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 
 pub use memo::{AtomicBitMemo, BoundedMemoCache, DEFAULT_MAX_MEMO_ENTRIES};
+pub use parity::{
+    CoverageTable, DedupMismatch, Fact, FactKind, FactValue, Mismatch, MismatchClass, ParityEnv,
+    ParityReport, diff_facts,
+};
 pub use rng::SplitMix64;
 
 /// Maximum inline auxiliary heads stored per `EvalScore` without heap allocation.
