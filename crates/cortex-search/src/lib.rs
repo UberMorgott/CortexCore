@@ -10,7 +10,8 @@ pub mod reanalyse;
 pub use beam::{BeamConfig, BeamScratch, BeamSearch, RootActionStat, SearchResult, SiblingSample};
 pub use evaluators::{CpuNetEvaluator, HybridEvaluator};
 pub use gumbel::{
-    GumbelChanceResult, GumbelConfig, GumbelResult, GumbelSearch, mctx_completed_q, mctx_sigma,
+    GumbelChanceResult, GumbelConfig, GumbelResult, GumbelScratch, GumbelSearch, mctx_completed_q,
+    mctx_sigma,
 };
 pub use mcts::{
     EdgeRange, MctsArena, NONE_ID, NodeId, StochasticActionStat, StochasticMcts,
@@ -203,5 +204,174 @@ mod tests {
             0,
             "HybridEvaluator(w==0.0) must never invoke neural.eval_state"
         );
+    }
+
+    #[test]
+    fn hybrid_evaluator_batch_and_shared_goal_terminal_parity_and_nested_tls() {
+        let non_term = CounterEnv { val: 2, step: 1 };
+        let term = CounterEnv { val: 6, step: 3 };
+        assert!(!non_term.is_terminal());
+        assert!(term.is_terminal());
+
+        struct DistinctHeur;
+        impl Evaluator<CounterEnv> for DistinctHeur {
+            fn eval_state(&self, state: &CounterEnv, _goal: &()) -> EvalScore {
+                if state.is_terminal() {
+                    EvalScore::with_aux(777.0, 777.0, &[1.0, 0.25])
+                } else {
+                    EvalScore::with_aux(state.val as f32 * 10.0, state.val as f32 * 10.0, &[0.2, 0.8])
+                }
+            }
+            fn prior_actions(&self, _s: &CounterEnv, a: &[i32], _g: &(), out: &mut Vec<f32>) {
+                out.clear();
+                out.resize(a.len(), 0.0);
+            }
+        }
+        struct DistinctNeural;
+        impl Evaluator<CounterEnv> for DistinctNeural {
+            fn eval_state(&self, state: &CounterEnv, _goal: &()) -> EvalScore {
+                // Intentionally returns a different value even on terminal to verify Hybrid overrides it!
+                EvalScore::with_aux(state.val as f32 * -5.0, state.val as f32 * -5.0, &[0.9, 0.1])
+            }
+            fn prior_actions(&self, _s: &CounterEnv, a: &[i32], _g: &(), out: &mut Vec<f32>) {
+                out.clear();
+                out.resize(a.len(), 1.0);
+            }
+        }
+
+        let states = [non_term.clone(), term.clone(), CounterEnv { val: -1, step: 2 }, term.clone()];
+        let goals = [(), (), (), ()];
+        for w in [0.0f32, 0.35, 1.0] {
+            let hyb = HybridEvaluator::new(DistinctHeur, DistinctNeural, w);
+            let expected: Vec<EvalScore> = states.iter().map(|s| hyb.eval_state(s, &())).collect();
+
+            let mut out_batch = Vec::new();
+            hyb.eval_states_batch(&states, &goals, &mut out_batch);
+            assert_eq!(out_batch, expected, "eval_states_batch mismatch at w={w}");
+
+            let mut out_shared = Vec::new();
+            hyb.eval_states_shared_goal(&states, &(), &mut out_shared);
+            assert_eq!(out_shared, expected, "eval_states_shared_goal mismatch at w={w}");
+
+            // Terminal rows MUST always equal heuristic even when w == 1.0.
+            let h_term = DistinctHeur.eval_state(&term, &());
+            assert_eq!(out_batch[1], h_term);
+            assert_eq!(out_shared[3], h_term);
+        }
+
+        // Nested HybridEvaluator inside HybridEvaluator must not panic on TLS borrow.
+        let inner = HybridEvaluator::new(DistinctHeur, DistinctNeural, 0.4);
+        let outer = HybridEvaluator::new(DistinctHeur, inner, 0.5);
+        let mut nested_out = Vec::new();
+        outer.eval_states_shared_goal(&states, &(), &mut nested_out);
+        for (i, s) in states.iter().enumerate() {
+            assert_eq!(nested_out[i], outer.eval_state(s, &()));
+        }
+    }
+
+    #[test]
+    fn cpu_net_evaluator_preencode_goal_hash_skips_reencode_and_avoids_stale_hits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PreEnc {
+            bias: f32,
+            enc_calls: Arc<AtomicUsize>,
+        }
+        impl FeatureEncoder<CounterEnv> for PreEnc {
+            fn schema(&self) -> FeatureSchema {
+                FeatureSchema::new("counter_pre", 8, 4, 2)
+            }
+            fn encode_state(
+                &self,
+                state: &CounterEnv,
+                _goal: &(),
+                entities_out: &mut Vec<f32>,
+                goal_out: &mut Vec<f32>,
+            ) -> usize {
+                self.enc_calls.fetch_add(1, Ordering::Relaxed);
+                entities_out.clear();
+                entities_out.extend_from_slice(&[
+                    state.val as f32 / 10.0 + self.bias,
+                    state.step as f32 / 3.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]);
+                goal_out.clear();
+                goal_out.extend_from_slice(&[1.0 + self.bias, 0.5]);
+                1
+            }
+            fn encode_actions(&self, _state: &CounterEnv, actions: &[i32], actions_out: &mut Vec<f32>) {
+                actions_out.clear();
+                for &a in actions {
+                    actions_out.extend_from_slice(&[a as f32 / 3.0, 0.0, 0.0, 0.0]);
+                }
+            }
+            fn preencode_goal_hash(&self, _state: &CounterEnv, _goal: &()) -> Option<u64> {
+                Some(self.goal_hash(&[1.0 + self.bias, 0.5]))
+            }
+        }
+
+        let schema = FeatureSchema::new("counter_pre", 8, 4, 2);
+        let mcfg = ModelConfig {
+            entity_dim: schema.entity_dim,
+            action_dim: schema.action_dim,
+            goal_dim: schema.goal_dim,
+            d_model: 32,
+            num_heads: 4,
+            num_experts: 2,
+            value_bins: 21,
+            num_aux_heads: 2,
+            schema_hash: schema.schema_hash,
+        };
+        let net = Arc::new(CpuNet::deterministic_init(mcfg, 77).unwrap());
+        let calls1 = Arc::new(AtomicUsize::new(0));
+        let calls2 = Arc::new(AtomicUsize::new(0));
+
+        let eval1 = CpuNetEvaluator::new(
+            Arc::clone(&net),
+            PreEnc {
+                bias: 0.0,
+                enc_calls: Arc::clone(&calls1),
+            },
+            100.0,
+        );
+        // Second evaluator shares the exact same Arc<CpuNet> but has a different encoder bias!
+        let eval2 = CpuNetEvaluator::new(
+            Arc::clone(&net),
+            PreEnc {
+                bias: 0.75,
+                enc_calls: Arc::clone(&calls2),
+            },
+            100.0,
+        );
+
+        let env = CounterEnv { val: 2, step: 1 };
+        let acts = env.legal_actions();
+
+        let v1_a = eval1.eval_state(&env, &());
+        assert_eq!(calls1.load(Ordering::Relaxed), 1);
+        let mut p1_hit = Vec::new();
+        eval1.prior_actions(&env, &acts, &(), &mut p1_hit);
+        // Trunk cache hit BEFORE encode_state: calls1 must remain 1!
+        assert_eq!(
+            calls1.load(Ordering::Relaxed),
+            1,
+            "preencode_goal_hash should hit trunk cache before encode_state"
+        );
+
+        // Switching to eval2 (same net_ptr, same state_hash) MUST NOT return stale eval1 cache.
+        let v2 = eval2.eval_state(&env, &());
+        assert_eq!(calls2.load(Ordering::Relaxed), 1);
+        assert_ne!(v1_a.value.to_bits(), v2.value.to_bits());
+
+        // Switching back to eval1 re-encodes (cache overwritten by eval2) and matches priors bit-for-bit.
+        let mut p1_fresh = Vec::new();
+        eval1.prior_actions(&env, &acts, &(), &mut p1_fresh);
+        assert_eq!(calls1.load(Ordering::Relaxed), 2);
+        assert_eq!(p1_hit, p1_fresh, "cached TLS goal must produce identical priors on hit");
     }
 }

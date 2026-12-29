@@ -114,6 +114,9 @@ struct DecisionSlot {
     visits: u32,
     value_sum: f64,
     bellman_value: f64,
+    min_q: f64,
+    max_q: f64,
+    child_visits: u32,
     edges: EdgeRange,
 }
 
@@ -129,6 +132,9 @@ impl DecisionSlot {
             visits: 0,
             value_sum: 0.0,
             bellman_value: eval_value as f64,
+            min_q: f64::INFINITY,
+            max_q: f64::NEG_INFINITY,
+            child_visits: 0,
             edges: EdgeRange::default(),
         }
     }
@@ -159,6 +165,8 @@ struct ChanceNodeSlot {
     exact: bool,
     visits: u32,
     q_value: f64,
+    /// Cached `1.0 / sum(o.prob as f64)` for `OutcomeMode::Exact` (`0.0` if zero mass or sampled).
+    inv_mass: f64,
     first_outcome: NodeId,
     last_outcome: NodeId,
     outcome_count: u32,
@@ -192,7 +200,6 @@ pub struct MctsArena<E: ChanceEnv> {
     scratch_actions: Vec<E::Action>,
     scratch_outcomes: Vec<(E::Outcome, f32)>,
     scratch_priors: Vec<f32>,
-    scratch_goals: Vec<E::Goal>,
     scratch_evals: Vec<EvalScore>,
     scratch_path: Vec<(u64, NodeId, f32)>,
     scratch_trace: Vec<(NodeId, u32, NodeId, NodeId)>,
@@ -217,7 +224,6 @@ impl<E: ChanceEnv> MctsArena<E> {
             scratch_actions: Vec::new(),
             scratch_outcomes: Vec::new(),
             scratch_priors: Vec::new(),
-            scratch_goals: Vec::new(),
             scratch_evals: Vec::new(),
             scratch_path: Vec::new(),
             scratch_trace: Vec::new(),
@@ -236,7 +242,6 @@ impl<E: ChanceEnv> MctsArena<E> {
             scratch_actions: Vec::with_capacity(32),
             scratch_outcomes: Vec::with_capacity(32),
             scratch_priors: Vec::with_capacity(32),
-            scratch_goals: Vec::with_capacity(32),
             scratch_evals: Vec::with_capacity(32),
             scratch_path: Vec::with_capacity(64),
             scratch_trace: Vec::with_capacity(64),
@@ -295,16 +300,6 @@ impl<E: ChanceEnv> MctsArena<E> {
             self.states.push(cloned);
         }
         id
-    }
-
-    #[inline]
-    fn prepare_goals(&mut self, count: usize, goal: &E::Goal) {
-        if self.scratch_goals.len() < count {
-            self.scratch_goals.resize(count, goal.clone());
-        }
-        for g in &mut self.scratch_goals[..count] {
-            g.clone_from(goal);
-        }
     }
 
     #[inline]
@@ -460,27 +455,13 @@ impl<E: ChanceEnv> MctsArena<E> {
     }
 
     fn select_puct_edge(&self, dec_id: NodeId, c_puct: f32) -> u32 {
-        let range = self.decisions[dec_id as usize].edges;
+        let dec = &self.decisions[dec_id as usize];
+        let range = dec.edges;
         let start = range.start as usize;
         let len = range.len as usize;
-        let mut min_q = f64::INFINITY;
-        let mut max_q = f64::NEG_INFINITY;
-        let mut total_n = 0u32;
-
-        for e in &self.edges[start..start + len] {
-            if e.chance_child != NONE_ID {
-                let ch = &self.chance_nodes[e.chance_child as usize];
-                if ch.visits > 0 {
-                    total_n = total_n.saturating_add(ch.visits);
-                    if ch.q_value < min_q {
-                        min_q = ch.q_value;
-                    }
-                    if ch.q_value > max_q {
-                        max_q = ch.q_value;
-                    }
-                }
-            }
-        }
+        let min_q = dec.min_q;
+        let max_q = dec.max_q;
+        let total_n = dec.child_visits;
 
         let sqrt_n = ((total_n.max(1)) as f64).sqrt();
         let q_span = (max_q - min_q).max(1e-5);
@@ -543,6 +524,7 @@ impl<E: ChanceEnv> MctsArena<E> {
                 exact: true,
                 visits: 0,
                 q_value: -(action_cost as f64),
+                inv_mass: 0.0,
                 first_outcome: NONE_ID,
                 last_outcome: NONE_ID,
                 outcome_count: 0,
@@ -562,6 +544,7 @@ impl<E: ChanceEnv> MctsArena<E> {
             self.scratch_fresh_outcomes.clear();
             let num_raw = self.scratch_outcomes.len();
             let check_cycle = cfg.budget.is_none() || action_cost <= 0.0;
+            let mut exact_mass = 0.0f64;
 
             for i in 0..num_raw {
                 let (outcome, p_raw) = self.scratch_outcomes[i];
@@ -569,6 +552,7 @@ impl<E: ChanceEnv> MctsArena<E> {
                 if prob <= 0.0 {
                     continue;
                 }
+                exact_mass += prob as f64;
 
                 let sid = self.alloc_state_clone_from(parent_dec as usize);
                 self.states[sid].apply_outcome(&self.edges[edge_idx as usize].action, outcome);
@@ -630,13 +614,18 @@ impl<E: ChanceEnv> MctsArena<E> {
                 }
             }
 
+            self.chance_nodes[ch_id as usize].inv_mass = if exact_mass > 0.0 {
+                1.0 / exact_mass
+            } else {
+                0.0
+            };
+
             let batch_end = self.num_states;
             let batch_len = batch_end - batch_start;
             if batch_len > 0 {
-                self.prepare_goals(batch_len, goal);
-                evaluator.eval_states_batch(
+                evaluator.eval_states_shared_goal(
                     &self.states[batch_start..batch_end],
-                    &self.scratch_goals[..batch_len],
+                    goal,
                     &mut self.scratch_evals,
                 );
                 for k in 0..batch_len {
@@ -661,6 +650,7 @@ impl<E: ChanceEnv> MctsArena<E> {
                 exact: false,
                 visits: 0,
                 q_value: -(action_cost as f64),
+                inv_mass: 0.0,
                 first_outcome: NONE_ID,
                 last_outcome: NONE_ID,
                 outcome_count: 0,
@@ -832,31 +822,24 @@ impl<E: ChanceEnv> MctsArena<E> {
         let cost = ch.action_cost as f64;
         let gamma = cfg.discount as f64;
 
-        let total_w: f64 = if ch.exact {
-            let mut s = 0.0f64;
-            let mut oi = ch.first_outcome;
-            while oi != NONE_ID {
-                let o = &self.chance_outcomes[oi as usize];
-                s += o.prob as f64;
-                oi = o.next_outcome;
+        let inv_w: f64 = if ch.exact {
+            if ch.inv_mass <= 0.0 {
+                return -cost;
             }
-            s
+            ch.inv_mass
         } else {
-            let mut s = (ch.tail_visits as f64) + (ch.tail_self_loops as f64);
+            let mut total_w = (ch.tail_visits as f64) + (ch.tail_self_loops as f64);
             let mut oi = ch.first_outcome;
             while oi != NONE_ID {
                 let o = &self.chance_outcomes[oi as usize];
-                s += o.sample_count as f64;
+                total_w += o.sample_count as f64;
                 oi = o.next_outcome;
             }
-            s
+            if total_w <= 0.0 {
+                return -cost;
+            }
+            1.0 / total_w
         };
-
-        if total_w <= 0.0 {
-            return -cost;
-        }
-
-        let inv_w = 1.0 / total_w;
         let mut p_self = if ch.exact {
             0.0
         } else {
@@ -1052,12 +1035,20 @@ impl<E: ChanceEnv> MctsArena<E> {
             let range = self.decisions[dec_id as usize].edges;
             let start = range.start as usize;
             let end = start + range.len as usize;
-            let mut best_q = f64::NEG_INFINITY;
+            let mut min_q = f64::INFINITY;
+            let mut max_q = f64::NEG_INFINITY;
+            let mut total_n = 0u32;
             for e in &self.edges[start..end] {
                 if e.chance_child != NONE_ID {
                     let ch = &self.chance_nodes[e.chance_child as usize];
-                    if ch.visits > 0 && ch.q_value > best_q {
-                        best_q = ch.q_value;
+                    if ch.visits > 0 {
+                        total_n = total_n.saturating_add(ch.visits);
+                        if ch.q_value < min_q {
+                            min_q = ch.q_value;
+                        }
+                        if ch.q_value > max_q {
+                            max_q = ch.q_value;
+                        }
                     }
                 }
             }
@@ -1065,8 +1056,11 @@ impl<E: ChanceEnv> MctsArena<E> {
             let d = &mut self.decisions[dec_id as usize];
             d.visits = d.visits.saturating_add(1);
             d.value_sum += q;
-            if best_q.is_finite() {
-                d.bellman_value = best_q;
+            d.min_q = min_q;
+            d.max_q = max_q;
+            d.child_visits = total_n;
+            if max_q.is_finite() {
+                d.bellman_value = max_q;
             }
         }
 
@@ -1625,6 +1619,250 @@ mod tests {
         assert_eq!(r1.best_action, r2.best_action);
         assert!((r1.best_value - r2.best_value).abs() < 1e-6);
         assert!(r1.root_stats.iter().all(|s| !s.exact_chance));
-        assert!((r1.best_value - 8.0).abs() < 1.0, "got {}", r1.best_value);
+        assert!((r1.best_value - 8.0).abs() < 1e-6 || (r1.best_value - 8.0).abs() < 1.0, "got {}", r1.best_value);
+    }
+
+    #[test]
+    fn wave14_mcts_exact_backup_and_cached_puct_bit_exact_parity() {
+        let root = WideExactEnv {
+            depth: 0,
+            state_id: 7,
+        };
+        let cfg = StochasticMctsConfig {
+            simulations: 512,
+            c_puct: 1.5,
+            max_depth: 4,
+            rng_seed: 2026,
+            ..Default::default()
+        };
+        let res = StochasticMcts::search(&root, &(), &WideExactEval, &cfg);
+        assert_eq!(res.best_action, Some(10));
+        // Exact pre-Wave-14 baseline fingerprints verified before editing mcts.rs:
+        let fp0: Vec<(u8, u32, u32)> = res.root_stats[..4]
+            .iter()
+            .map(|s| (s.action, s.visits, s.q_value.to_bits()))
+            .collect();
+        assert_eq!(
+            fp0,
+            vec![
+                (0, 7, 3199311526),
+                (1, 1, 3217543804),
+                (2, 11, 3198850670),
+                (3, 8, 3214069263),
+            ]
+        );
+
+        // Zero-mass exact chance node must safely return `-cost`.
+        #[derive(Clone)]
+        struct ZeroMassEnv;
+        impl Env for ZeroMassEnv {
+            type Action = u8;
+            type Goal = ();
+            fn legal_actions_into(&self, out: &mut Vec<u8>) {
+                out.clear();
+                out.push(0);
+            }
+            fn apply(&mut self, _a: &u8) -> Result<(), &'static str> {
+                Ok(())
+            }
+            fn is_terminal(&self) -> bool {
+                false
+            }
+            fn terminal_metrics(&self) -> TerminalMetrics {
+                TerminalMetrics::default()
+            }
+            fn state_hash(&self) -> u64 {
+                1
+            }
+            fn default_goal(&self) {}
+        }
+        impl ChanceEnv for ZeroMassEnv {
+            type Outcome = u8;
+            fn action_cost(&self, _a: &u8) -> f32 {
+                3.5
+            }
+            fn outcomes_into(&self, _a: &u8, out: &mut Vec<(u8, f32)>) -> OutcomeMode {
+                out.clear();
+                out.push((0, 0.0));
+                OutcomeMode::Exact
+            }
+            fn sample_outcome(&self, _a: &u8, _rng: &mut u64) -> u8 {
+                0
+            }
+            fn apply_outcome(&mut self, _a: &u8, _o: u8) {}
+        }
+        struct FlatEval;
+        impl Evaluator<ZeroMassEnv> for FlatEval {
+            fn eval_state(&self, _s: &ZeroMassEnv, _g: &()) -> EvalScore {
+                EvalScore::scalar(0.0)
+            }
+            fn prior_actions(&self, _s: &ZeroMassEnv, a: &[u8], _g: &(), out: &mut Vec<f32>) {
+                out.clear();
+                out.resize(a.len(), 0.0);
+            }
+        }
+        let zcfg = StochasticMctsConfig {
+            simulations: 4,
+            ..Default::default()
+        };
+        let zres = StochasticMcts::search(&ZeroMassEnv, &(), &FlatEval, &zcfg);
+        assert_eq!(zres.root_stats.len(), 1);
+        assert!((zres.root_stats[0].q_value - (-3.5)).abs() < 1e-6);
+    }
+
+    #[derive(Clone)]
+    struct WideExactEnv {
+        depth: u8,
+        state_id: u32,
+    }
+
+    impl Env for WideExactEnv {
+        type Action = u8;
+        type Goal = ();
+
+        fn legal_actions_into(&self, out: &mut Vec<u8>) {
+            out.clear();
+            if self.depth < 4 {
+                for a in 0..16u8 {
+                    out.push(a);
+                }
+            }
+        }
+        fn apply(&mut self, action: &u8) -> Result<(), &'static str> {
+            self.depth += 1;
+            self.state_id = self.state_id.wrapping_mul(31).wrapping_add(*action as u32 + 1);
+            Ok(())
+        }
+        fn is_terminal(&self) -> bool {
+            self.depth >= 4
+        }
+        fn terminal_metrics(&self) -> TerminalMetrics {
+            TerminalMetrics {
+                value: ((self.state_id % 97) as f32) * 0.1,
+                ..Default::default()
+            }
+        }
+        fn state_hash(&self) -> u64 {
+            ((self.depth as u64) << 32) | (self.state_id as u64)
+        }
+        fn default_goal(&self) {}
+    }
+
+    impl ChanceEnv for WideExactEnv {
+        type Outcome = u8;
+
+        fn action_cost(&self, action: &u8) -> f32 {
+            0.25 + (*action as f32) * 0.05
+        }
+
+        fn outcomes_into(&self, _action: &u8, out: &mut Vec<(u8, f32)>) -> OutcomeMode {
+            out.clear();
+            // 8 non-uniform exact outcomes summing to 1.0 (unnormalized weights exercise normalization).
+            for o in 0..8u8 {
+                out.push((o, (o as f32 + 1.0) * 0.1));
+            }
+            OutcomeMode::Exact
+        }
+
+        fn sample_outcome(&self, _action: &u8, rng: &mut u64) -> u8 {
+            (SplitMix64::step_u64(rng) % 8) as u8
+        }
+
+        fn apply_outcome(&mut self, action: &u8, outcome: u8) {
+            self.depth += 1;
+            self.state_id = self
+                .state_id
+                .wrapping_mul(131)
+                .wrapping_add((*action as u32) * 17 + (outcome as u32) + 3);
+        }
+    }
+
+    struct WideExactEval;
+    impl Evaluator<WideExactEnv> for WideExactEval {
+        fn eval_state(&self, s: &WideExactEnv, _g: &()) -> EvalScore {
+            EvalScore::scalar((((s.state_id ^ 0x5A5A) % 101) as f32) * 0.1 - 5.0)
+        }
+        fn prior_actions(&self, _s: &WideExactEnv, a: &[u8], _g: &(), out: &mut Vec<f32>) {
+            out.clear();
+            for &act in a {
+                out.push(((act as f32) - 7.5) * 0.15);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn wave14_mcts_exact_backup_bench() {
+        let root = WideExactEnv {
+            depth: 0,
+            state_id: 7,
+        };
+        let cfg = StochasticMctsConfig {
+            simulations: 512,
+            c_puct: 1.5,
+            max_depth: 4,
+            rng_seed: 2026,
+            ..Default::default()
+        };
+        let mut arena = MctsArena::<WideExactEnv>::with_capacity(4096, 16384, 4096, 16384);
+        let mut res = StochasticSearchResult::<WideExactEnv>::default();
+        // Warmup + print exact fingerprint for parity check.
+        for _ in 0..5 {
+            StochasticMcts::search_into(&root, &(), &WideExactEval, &cfg, &mut arena, &mut res);
+        }
+        let fingerprint: Vec<(u8, u32, u32)> = res
+            .root_stats
+            .iter()
+            .map(|s| (s.action, s.visits, s.q_value.to_bits()))
+            .collect();
+        let iters = 200usize;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0.0f64;
+        for _ in 0..iters {
+            StochasticMcts::search_into(&root, &(), &WideExactEval, &cfg, &mut arena, &mut res);
+            acc += res.best_value as f64;
+        }
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        std::hint::black_box(acc);
+        println!(
+            "[Wave14 MCTS Exact Bench] 512 sims (16A x 8O): {:.2} us/search | best={:?} val={:.6} | fp0={:?}",
+            us,
+            res.best_action,
+            res.best_value,
+            &fingerprint[..4]
+        );
+        // Also measure PoE crafting SSP env (with self-loops + multi-step cycles).
+        let craft = PoeCraftEnv {
+            st: CraftState::Base,
+            alt_cost: 3.0,
+            annul_cost: 4.0,
+            include_zero_loop: true,
+        };
+        let craft_cfg = StochasticMctsConfig {
+            simulations: 600,
+            c_puct: 1.5,
+            rng_seed: 42,
+            ..Default::default()
+        };
+        let mut c_arena = MctsArena::<PoeCraftEnv>::with_capacity(1024, 4096, 1024, 4096);
+        let mut c_res = StochasticSearchResult::<PoeCraftEnv>::default();
+        for _ in 0..5 {
+            StochasticMcts::search_into(&craft, &(), &ZeroEval, &craft_cfg, &mut c_arena, &mut c_res);
+        }
+        let t1 = std::time::Instant::now();
+        let mut c_acc = 0.0f64;
+        for _ in 0..iters {
+            StochasticMcts::search_into(&craft, &(), &ZeroEval, &craft_cfg, &mut c_arena, &mut c_res);
+            c_acc += c_res.best_value as f64;
+        }
+        let c_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        std::hint::black_box(c_acc);
+        println!(
+            "[Wave14 MCTS Craft SSP Bench] 600 sims: {:.2} us/search | best={:?} val={:.6} bits={:#x}",
+            c_us,
+            c_res.best_action,
+            c_res.best_value,
+            c_res.best_value.to_bits()
+        );
     }
 }

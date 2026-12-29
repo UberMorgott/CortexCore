@@ -176,19 +176,43 @@ impl RingBucket {
         !self.prior_slots.is_empty()
     }
 
-    fn sample<'a>(&'a self, rng: &mut SplitMix64) -> &'a Transition {
-        let idx = rng.gen_range_usize(self.items.len());
-        &self.items[idx]
+    fn sample_index(&self, rng: &mut SplitMix64) -> usize {
+        rng.gen_range_usize(self.items.len())
     }
 
-    fn sample_prior<'a>(&'a self, rng: &mut SplitMix64) -> &'a Transition {
+    fn sample_prior_index(&self, rng: &mut SplitMix64) -> usize {
         let p_idx = rng.gen_range_usize(self.prior_slots.len());
-        &self.items[self.prior_slots[p_idx]]
+        self.prior_slots[p_idx]
     }
 }
 
+/// Reusable scratch buffers for zero-allocation steady-state `ReplayRing` and `SiblingPairReplay` sampling.
+#[derive(Debug, Clone, Default)]
+pub struct ReplayScratch {
+    non_empty: Vec<usize>,
+    with_prior: Vec<usize>,
+    /// `(bucket_idx, item_idx)` where `bucket_idx == usize::MAX` selects the catastrophe bucket.
+    picked: Vec<(usize, usize)>,
+    sibling_picked: Vec<usize>,
+}
+
+impl ReplayScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[inline]
+fn reset_zero_buf(buf: &mut Vec<f32>, len: usize) {
+    buf.clear();
+    buf.resize(len, 0.0);
+}
+
+const ROLLING_MAX_N_WINDOW: usize = 64;
+
 /// Packed GPU-ready training batch with fixed shape bucketing (`max_n` multiple of 16, fixed `max_a`)
 /// so CUDA/CubeCL compiles and autotunes kernels once without shape-thrashing.
+#[derive(Default)]
 pub struct ReplayBatch {
     pub batch_size: usize,
     pub max_n: usize,
@@ -225,6 +249,9 @@ pub struct ReplayRing {
     max_recorded_actions: usize,
     catastrophe_max_pct: usize,
     max_n_high_water: usize,
+    max_n_window: [usize; ROLLING_MAX_N_WINDOW],
+    max_n_window_len: usize,
+    max_n_window_cursor: usize,
 }
 
 impl ReplayRing {
@@ -251,6 +278,9 @@ impl ReplayRing {
             max_recorded_actions: max_recorded_actions.max(1),
             catastrophe_max_pct: 5,
             max_n_high_water: 0,
+            max_n_window: [0; ROLLING_MAX_N_WINDOW],
+            max_n_window_len: 0,
+            max_n_window_cursor: 0,
         }
     }
 
@@ -279,6 +309,17 @@ impl ReplayRing {
         self.sample_batch_with_min_n(batch_size, 0, rng)
     }
 
+    /// Zero-allocation steady-state variant of [`ReplayRing::sample_batch`].
+    pub fn sample_batch_into(
+        &self,
+        batch_size: usize,
+        rng: &mut SplitMix64,
+        out: &mut ReplayBatch,
+        scratch: &mut ReplayScratch,
+    ) {
+        self.sample_batch_with_min_n_into(batch_size, 0, rng, out, scratch);
+    }
+
     /// Samples a batch with monotonic shape bucketing (`max_n` never shrinks below the observed
     /// high-water multiple of 16), preventing CubeCL/CUDA kernel recompilation churn.
     pub fn sample_batch_monotonic(
@@ -291,6 +332,43 @@ impl ReplayRing {
         batch
     }
 
+    /// Opt-in rolling-window monotonic bucketing: tracks the last 64 raw sampled batch maxima
+    /// and rounds their maximum up to a multiple of 16 so transient entity spikes decay gracefully.
+    pub fn sample_batch_monotonic_window(
+        &mut self,
+        batch_size: usize,
+        rng: &mut SplitMix64,
+    ) -> ReplayBatch {
+        let mut out = ReplayBatch::default();
+        let mut scratch = ReplayScratch::new();
+        self.sample_batch_monotonic_window_into(batch_size, rng, &mut out, &mut scratch);
+        out
+    }
+
+    /// Zero-allocation steady-state variant of [`ReplayRing::sample_batch_monotonic_window`].
+    pub fn sample_batch_monotonic_window_into(
+        &mut self,
+        batch_size: usize,
+        rng: &mut SplitMix64,
+        out: &mut ReplayBatch,
+        scratch: &mut ReplayScratch,
+    ) {
+        let raw_max_n = self.pick_batch(batch_size, rng, scratch);
+        self.max_n_window[self.max_n_window_cursor] = raw_max_n;
+        self.max_n_window_cursor = (self.max_n_window_cursor + 1) % ROLLING_MAX_N_WINDOW;
+        if self.max_n_window_len < ROLLING_MAX_N_WINDOW {
+            self.max_n_window_len += 1;
+        }
+        let win_max = self.max_n_window[..self.max_n_window_len]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let max_n = win_max.div_ceil(16) * 16;
+        self.pack_picked(max_n, out, scratch);
+    }
+
     /// Samples a batch guaranteeing `max_n >= min_max_n` (rounded up to a multiple of 16).
     pub fn sample_batch_with_min_n(
         &self,
@@ -298,19 +376,50 @@ impl ReplayRing {
         min_max_n: usize,
         rng: &mut SplitMix64,
     ) -> ReplayBatch {
-        let non_empty: Vec<usize> = (0..self.buckets.len())
-            .filter(|&i| !self.buckets[i].is_empty())
-            .collect();
-        let with_prior: Vec<usize> = (0..self.buckets.len())
-            .filter(|&i| self.buckets[i].has_prior())
-            .collect();
+        let mut out = ReplayBatch::default();
+        let mut scratch = ReplayScratch::new();
+        self.sample_batch_with_min_n_into(batch_size, min_max_n, rng, &mut out, &mut scratch);
+        out
+    }
+
+    /// Zero-allocation steady-state variant of [`ReplayRing::sample_batch_with_min_n`] reusing
+    /// all 10 `ReplayBatch` buffers and `ReplayScratch` with bitwise-identical RNG/sample outputs.
+    pub fn sample_batch_with_min_n_into(
+        &self,
+        batch_size: usize,
+        min_max_n: usize,
+        rng: &mut SplitMix64,
+        out: &mut ReplayBatch,
+        scratch: &mut ReplayScratch,
+    ) {
+        let raw_max_n = self.pick_batch(batch_size, rng, scratch);
+        let max_n = raw_max_n.max(min_max_n).max(1).div_ceil(16) * 16;
+        self.pack_picked(max_n, out, scratch);
+    }
+
+    fn pick_batch(
+        &self,
+        batch_size: usize,
+        rng: &mut SplitMix64,
+        scratch: &mut ReplayScratch,
+    ) -> usize {
+        scratch.non_empty.clear();
+        scratch.with_prior.clear();
+        for i in 0..self.buckets.len() {
+            if !self.buckets[i].is_empty() {
+                scratch.non_empty.push(i);
+            }
+            if self.buckets[i].has_prior() {
+                scratch.with_prior.push(i);
+            }
+        }
         let has_cat = !self.catastrophe.is_empty();
         assert!(
-            !non_empty.is_empty() || has_cat,
+            !scratch.non_empty.is_empty() || has_cat,
             "cannot sample from empty ReplayRing"
         );
 
-        let n_prior = if !with_prior.is_empty() {
+        let n_prior = if !scratch.with_prior.is_empty() {
             batch_size.div_ceil(2)
         } else {
             0
@@ -322,75 +431,89 @@ impl ReplayRing {
         };
         let n_general = batch_size - n_prior - n_cat;
 
-        let mut picked: Vec<&Transition> = Vec::with_capacity(batch_size);
+        scratch.picked.clear();
+        scratch.picked.reserve(batch_size);
+        let mut raw_max_n = 1usize;
+
         for i in 0..n_prior {
-            picked.push(self.buckets[with_prior[i % with_prior.len()]].sample_prior(rng));
+            let b_idx = scratch.with_prior[i % scratch.with_prior.len()];
+            let item_idx = self.buckets[b_idx].sample_prior_index(rng);
+            raw_max_n = raw_max_n.max(self.buckets[b_idx].items[item_idx].num_entities);
+            scratch.picked.push((b_idx, item_idx));
         }
         for _ in 0..n_cat {
-            picked.push(self.catastrophe.sample(rng));
+            let item_idx = self.catastrophe.sample_index(rng);
+            raw_max_n = raw_max_n.max(self.catastrophe.items[item_idx].num_entities);
+            scratch.picked.push((usize::MAX, item_idx));
         }
         for i in 0..n_general {
-            if !non_empty.is_empty() {
-                picked.push(self.buckets[non_empty[i % non_empty.len()]].sample(rng));
+            if !scratch.non_empty.is_empty() {
+                let b_idx = scratch.non_empty[i % scratch.non_empty.len()];
+                let item_idx = self.buckets[b_idx].sample_index(rng);
+                raw_max_n = raw_max_n.max(self.buckets[b_idx].items[item_idx].num_entities);
+                scratch.picked.push((b_idx, item_idx));
             } else {
-                picked.push(self.catastrophe.sample(rng));
+                let item_idx = self.catastrophe.sample_index(rng);
+                raw_max_n = raw_max_n.max(self.catastrophe.items[item_idx].num_entities);
+                scratch.picked.push((usize::MAX, item_idx));
             }
         }
+        raw_max_n
+    }
 
-        let raw_max_n = picked
-            .iter()
-            .map(|t| t.num_entities)
-            .max()
-            .unwrap_or(1)
-            .max(min_max_n)
-            .max(1);
-        let max_n = raw_max_n.div_ceil(16) * 16;
+    fn pack_picked(&self, max_n: usize, out: &mut ReplayBatch, scratch: &ReplayScratch) {
         let max_a = self.max_recorded_actions;
-        let b = picked.len();
+        let b = scratch.picked.len();
         let ed = self.entity_dim;
         let ad = self.action_dim;
         let gd = self.goal_dim;
         let vb = self.value_bins;
         let ah = self.num_aux_heads;
 
-        let mut entities = vec![0.0f32; b * max_n * ed];
-        let mut entity_mask = vec![0.0f32; b * max_n];
-        let mut goal = vec![0.0f32; b * gd];
-        let mut actions = vec![0.0f32; b * max_a * ad];
-        let mut action_mask = vec![0.0f32; b * max_a];
-        let mut target_probs = vec![0.0f32; b * max_a];
-        let mut policy_mask = vec![0.0f32; b];
-        let mut hl_targets = vec![0.0f32; b * vb];
-        let mut aux_targets = vec![0.0f32; b * ah];
-        let mut aux_masks = vec![0.0f32; b * ah];
+        reset_zero_buf(&mut out.entities, b * max_n * ed);
+        reset_zero_buf(&mut out.entity_mask, b * max_n);
+        reset_zero_buf(&mut out.goal, b * gd);
+        reset_zero_buf(&mut out.actions, b * max_a * ad);
+        reset_zero_buf(&mut out.action_mask, b * max_a);
+        reset_zero_buf(&mut out.target_probs, b * max_a);
+        reset_zero_buf(&mut out.policy_mask, b);
+        reset_zero_buf(&mut out.hl_targets, b * vb);
+        reset_zero_buf(&mut out.aux_targets, b * ah);
+        reset_zero_buf(&mut out.aux_masks, b * ah);
         let mut active_counts = [0.0f32; 3];
         active_counts[1] = b as f32;
 
-        for (bi, tr) in picked.iter().enumerate() {
+        for (bi, &(b_idx, item_idx)) in scratch.picked.iter().enumerate() {
+            let tr = if b_idx == usize::MAX {
+                &self.catastrophe.items[item_idx]
+            } else {
+                &self.buckets[b_idx].items[item_idx]
+            };
+
             let n_ent = tr.num_entities.min(max_n);
             if n_ent > 0 {
                 let src_len = (n_ent * ed).min(tr.entities.len());
                 let dst_off = bi * max_n * ed;
-                entities[dst_off..dst_off + src_len].copy_from_slice(&tr.entities[..src_len]);
-                entity_mask[bi * max_n..bi * max_n + n_ent].fill(1.0);
+                out.entities[dst_off..dst_off + src_len].copy_from_slice(&tr.entities[..src_len]);
+                out.entity_mask[bi * max_n..bi * max_n + n_ent].fill(1.0);
             } else {
-                entity_mask[bi * max_n] = 1.0;
+                out.entity_mask[bi * max_n] = 1.0;
             }
 
             if gd > 0 && tr.goal.len() >= gd {
-                goal[bi * gd..(bi + 1) * gd].copy_from_slice(&tr.goal[..gd]);
+                out.goal[bi * gd..(bi + 1) * gd].copy_from_slice(&tr.goal[..gd]);
             }
 
             let n_act = tr.num_actions.min(tr.root_probs.len()).min(max_a);
             if n_act == 0 {
                 // Keep slot 0 unmasked so log_softmax remains finite when policy_mask == 0.
-                action_mask[bi * max_a] = 1.0;
+                out.action_mask[bi * max_a] = 1.0;
             } else {
                 let act_floats = (n_act * ad).min(tr.actions.len());
                 let dst_off = bi * max_a * ad;
-                actions[dst_off..dst_off + act_floats].copy_from_slice(&tr.actions[..act_floats]);
-                action_mask[bi * max_a..bi * max_a + n_act].fill(1.0);
-                target_probs[bi * max_a..bi * max_a + n_act]
+                out.actions[dst_off..dst_off + act_floats].copy_from_slice(&tr.actions[..act_floats]);
+                out.action_mask[bi * max_a..bi * max_a + n_act].fill(1.0);
+                out.target_probs[bi * max_a..bi * max_a + n_act]
                     .copy_from_slice(&tr.root_probs[..n_act]);
             }
 
@@ -399,41 +522,29 @@ impl ReplayRing {
             } else {
                 0.0
             };
-            policy_mask[bi] = pw;
+            out.policy_mask[bi] = pw;
             active_counts[0] += pw;
 
             if tr.hl_target.len() == vb {
-                hl_targets[bi * vb..(bi + 1) * vb].copy_from_slice(&tr.hl_target);
+                out.hl_targets[bi * vb..(bi + 1) * vb].copy_from_slice(&tr.hl_target);
             }
             if ah > 0 {
                 let len = ah.min(tr.aux_targets.len()).min(tr.aux_masks.len());
-                aux_targets[bi * ah..bi * ah + len].copy_from_slice(&tr.aux_targets[..len]);
-                aux_masks[bi * ah..bi * ah + len].copy_from_slice(&tr.aux_masks[..len]);
+                out.aux_targets[bi * ah..bi * ah + len].copy_from_slice(&tr.aux_targets[..len]);
+                out.aux_masks[bi * ah..bi * ah + len].copy_from_slice(&tr.aux_masks[..len]);
                 active_counts[2] += tr.aux_masks[..len].iter().sum::<f32>();
             }
         }
 
-        ReplayBatch {
-            batch_size: b,
-            max_n,
-            max_a,
-            entity_dim: ed,
-            action_dim: ad,
-            goal_dim: gd,
-            value_bins: vb,
-            num_aux_heads: ah,
-            entities,
-            entity_mask,
-            goal,
-            actions,
-            action_mask,
-            target_probs,
-            policy_mask,
-            hl_targets,
-            aux_targets,
-            aux_masks,
-            active_counts,
-        }
+        out.batch_size = b;
+        out.max_n = max_n;
+        out.max_a = max_a;
+        out.entity_dim = ed;
+        out.action_dim = ad;
+        out.goal_dim = gd;
+        out.value_bins = vb;
+        out.num_aux_heads = ah;
+        out.active_counts = active_counts;
     }
 }
 
@@ -450,6 +561,7 @@ pub struct SiblingPair {
 }
 
 /// Stacked `[good; bad]` batch (`2 * pair_count` rows) for single-pass GPU `L_rank`.
+#[derive(Default)]
 pub struct SiblingPairBatch {
     pub pair_count: usize,
     pub max_n: usize,
@@ -473,6 +585,9 @@ pub struct SiblingPairReplay {
     min_delta_value: f32,
     min_delta_priority: f32,
     max_n_high_water: usize,
+    max_n_window: [usize; ROLLING_MAX_N_WINDOW],
+    max_n_window_len: usize,
+    max_n_window_cursor: usize,
 }
 
 impl SiblingPairReplay {
@@ -492,6 +607,9 @@ impl SiblingPairReplay {
             min_delta_value,
             min_delta_priority,
             max_n_high_water: 0,
+            max_n_window: [0; ROLLING_MAX_N_WINDOW],
+            max_n_window_len: 0,
+            max_n_window_cursor: 0,
         }
     }
 
@@ -524,6 +642,17 @@ impl SiblingPairReplay {
         self.sample_batch_with_min_n(pair_batch_size, 0, rng)
     }
 
+    /// Zero-allocation steady-state variant of [`SiblingPairReplay::sample_batch`].
+    pub fn sample_batch_into(
+        &self,
+        pair_batch_size: usize,
+        rng: &mut SplitMix64,
+        out: &mut SiblingPairBatch,
+        scratch: &mut ReplayScratch,
+    ) {
+        self.sample_batch_with_min_n_into(pair_batch_size, 0, rng, out, scratch);
+    }
+
     /// Samples a sibling-pair batch with monotonic shape bucketing (`max_n` never shrinks).
     pub fn sample_batch_monotonic(
         &mut self,
@@ -535,39 +664,106 @@ impl SiblingPairReplay {
         batch
     }
 
+    /// Opt-in rolling-window monotonic bucketing over the last 64 raw sampled pair maxima.
+    pub fn sample_batch_monotonic_window(
+        &mut self,
+        pair_batch_size: usize,
+        rng: &mut SplitMix64,
+    ) -> SiblingPairBatch {
+        let mut out = SiblingPairBatch::default();
+        let mut scratch = ReplayScratch::new();
+        self.sample_batch_monotonic_window_into(pair_batch_size, rng, &mut out, &mut scratch);
+        out
+    }
+
+    /// Zero-allocation steady-state variant of [`SiblingPairReplay::sample_batch_monotonic_window`].
+    pub fn sample_batch_monotonic_window_into(
+        &mut self,
+        pair_batch_size: usize,
+        rng: &mut SplitMix64,
+        out: &mut SiblingPairBatch,
+        scratch: &mut ReplayScratch,
+    ) {
+        let raw_max_n = self.pick_pairs(pair_batch_size, rng, scratch);
+        self.max_n_window[self.max_n_window_cursor] = raw_max_n;
+        self.max_n_window_cursor = (self.max_n_window_cursor + 1) % ROLLING_MAX_N_WINDOW;
+        if self.max_n_window_len < ROLLING_MAX_N_WINDOW {
+            self.max_n_window_len += 1;
+        }
+        let win_max = self.max_n_window[..self.max_n_window_len]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let max_n = win_max.div_ceil(16) * 16;
+        self.pack_pairs(max_n, out, scratch);
+    }
+
     pub fn sample_batch_with_min_n(
         &self,
         pair_batch_size: usize,
         min_max_n: usize,
         rng: &mut SplitMix64,
     ) -> SiblingPairBatch {
+        let mut out = SiblingPairBatch::default();
+        let mut scratch = ReplayScratch::new();
+        self.sample_batch_with_min_n_into(pair_batch_size, min_max_n, rng, &mut out, &mut scratch);
+        out
+    }
+
+    /// Zero-allocation steady-state variant of [`SiblingPairReplay::sample_batch_with_min_n`].
+    pub fn sample_batch_with_min_n_into(
+        &self,
+        pair_batch_size: usize,
+        min_max_n: usize,
+        rng: &mut SplitMix64,
+        out: &mut SiblingPairBatch,
+        scratch: &mut ReplayScratch,
+    ) {
+        let raw_max_n = self.pick_pairs(pair_batch_size, rng, scratch);
+        let max_n = raw_max_n.max(min_max_n).max(1).div_ceil(16) * 16;
+        self.pack_pairs(max_n, out, scratch);
+    }
+
+    fn pick_pairs(
+        &self,
+        pair_batch_size: usize,
+        rng: &mut SplitMix64,
+        scratch: &mut ReplayScratch,
+    ) -> usize {
         assert!(!self.items.is_empty(), "empty SiblingPairReplay");
         let p = pair_batch_size.max(1);
-        let mut picked: Vec<&SiblingPair> = Vec::with_capacity(p);
+        scratch.sibling_picked.clear();
+        scratch.sibling_picked.reserve(p);
+        let mut raw_max_n = 1usize;
         for _ in 0..p {
-            picked.push(&self.items[rng.gen_range_usize(self.items.len())]);
+            let idx = rng.gen_range_usize(self.items.len());
+            let pr = &self.items[idx];
+            raw_max_n = raw_max_n.max(pr.good_num_entities.max(pr.bad_num_entities));
+            scratch.sibling_picked.push(idx);
         }
+        raw_max_n
+    }
 
-        let raw_max_n = picked
-            .iter()
-            .map(|pr| pr.good_num_entities.max(pr.bad_num_entities))
-            .max()
-            .unwrap_or(1)
-            .max(min_max_n)
-            .max(1);
-        let max_n = raw_max_n.div_ceil(16) * 16;
+    fn pack_pairs(&self, max_n: usize, out: &mut SiblingPairBatch, scratch: &ReplayScratch) {
+        let p = scratch.sibling_picked.len();
         let total_rows = 2 * p;
         let ed = self.entity_dim;
         let gd = self.goal_dim;
 
-        let mut entities = vec![0.0f32; total_rows * max_n * ed];
-        let mut entity_mask = vec![0.0f32; total_rows * max_n];
-        let mut goal = vec![0.0f32; total_rows * gd];
-        let mut delta_value = Vec::with_capacity(p);
-        let mut target_sign = Vec::with_capacity(p);
-        let mut sign_mask = Vec::with_capacity(p);
+        reset_zero_buf(&mut out.entities, total_rows * max_n * ed);
+        reset_zero_buf(&mut out.entity_mask, total_rows * max_n);
+        reset_zero_buf(&mut out.goal, total_rows * gd);
+        out.delta_value.clear();
+        out.delta_value.reserve(p);
+        out.target_sign.clear();
+        out.target_sign.reserve(p);
+        out.sign_mask.clear();
+        out.sign_mask.reserve(p);
 
-        for (i, pr) in picked.iter().enumerate() {
+        for (i, &idx) in scratch.sibling_picked.iter().enumerate() {
+            let pr = &self.items[idx];
             for (row, obs, n_obs) in [
                 (i, &pr.good_entities, pr.good_num_entities),
                 (p + i, &pr.bad_entities, pr.bad_num_entities),
@@ -576,39 +772,31 @@ impl SiblingPairReplay {
                 if n > 0 {
                     let len = (n * ed).min(obs.len());
                     let off = row * max_n * ed;
-                    entities[off..off + len].copy_from_slice(&obs[..len]);
-                    entity_mask[row * max_n..row * max_n + n].fill(1.0);
+                    out.entities[off..off + len].copy_from_slice(&obs[..len]);
+                    out.entity_mask[row * max_n..row * max_n + n].fill(1.0);
                 } else {
-                    entity_mask[row * max_n] = 1.0;
+                    out.entity_mask[row * max_n] = 1.0;
                 }
                 if gd > 0 && pr.goal.len() >= gd {
-                    goal[row * gd..(row + 1) * gd].copy_from_slice(&pr.goal[..gd]);
+                    out.goal[row * gd..(row + 1) * gd].copy_from_slice(&pr.goal[..gd]);
                 }
             }
-            delta_value.push(pr.delta_value);
+            out.delta_value.push(pr.delta_value);
             if pr.delta_priority > 1e-6 {
-                target_sign.push(1.0);
-                sign_mask.push(1.0);
+                out.target_sign.push(1.0);
+                out.sign_mask.push(1.0);
             } else if pr.delta_priority < -1e-6 {
-                target_sign.push(-1.0);
-                sign_mask.push(1.0);
+                out.target_sign.push(-1.0);
+                out.sign_mask.push(1.0);
             } else {
-                target_sign.push(0.0);
-                sign_mask.push(0.0);
+                out.target_sign.push(0.0);
+                out.sign_mask.push(0.0);
             }
         }
 
-        SiblingPairBatch {
-            pair_count: p,
-            max_n,
-            entity_dim: ed,
-            goal_dim: gd,
-            entities,
-            entity_mask,
-            goal,
-            delta_value,
-            target_sign,
-            sign_mask,
-        }
+        out.pair_count = p;
+        out.max_n = max_n;
+        out.entity_dim = ed;
+        out.goal_dim = gd;
     }
 }

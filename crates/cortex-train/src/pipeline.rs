@@ -76,6 +76,43 @@ impl RolloutBatch {
     }
 }
 
+/// Lightweight stats-only summary of one rollout batch after draining transitions into replay.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RolloutStats {
+    pub episodes: usize,
+    pub wins: usize,
+    pub mean_score: f32,
+    pub full_beam_steps: usize,
+    pub fast_steps: usize,
+    pub elapsed_ms: f32,
+}
+
+impl RolloutStats {
+    pub fn from_batch(batch: &RolloutBatch) -> Self {
+        Self {
+            episodes: batch.episodes,
+            wins: batch.wins,
+            mean_score: batch.mean_score,
+            full_beam_steps: batch.full_beam_steps,
+            fast_steps: batch.fast_steps,
+            elapsed_ms: batch.elapsed_ms,
+        }
+    }
+
+    pub fn win_rate(&self) -> f32 {
+        if self.episodes == 0 {
+            0.0
+        } else {
+            self.wins as f32 / self.episodes as f32
+        }
+    }
+
+    pub fn eps_per_s(&self) -> f32 {
+        let secs = (self.elapsed_ms / 1000.0).max(1e-5);
+        self.episodes as f32 / secs
+    }
+}
+
 struct PendingStep {
     entities: Vec<f32>,
     num_entities: usize,
@@ -379,6 +416,75 @@ where
 
     let (tr_added, sp_added) = ingest_batch(&batch, replay, pair_replay);
     (batch, train_out, train_ms, tr_added, sp_added)
+}
+
+/// Consuming stats-only variant of [`run_overlapped_iteration`]: moves transitions and sibling
+/// pairs into replay via [`ingest_batch_drain`] instead of cloning them.
+#[allow(clippy::too_many_arguments)]
+pub fn run_iteration_consuming<E, F, V, Mk, Tr, Out>(
+    overlap: bool,
+    seeds: &[u64],
+    make_env: &Mk,
+    encoder: &F,
+    evaluator: &V,
+    beam_cfg: &BeamConfig,
+    sp_cfg: &SelfPlayConfig,
+    replay: &mut ReplayRing,
+    pair_replay: &mut SiblingPairReplay,
+    train_fn: Tr,
+) -> (RolloutStats, Out, f32, usize, usize)
+where
+    E: Env,
+    F: FeatureEncoder<E>,
+    V: Evaluator<E>,
+    Mk: Fn(u64) -> E + Send + Sync,
+    Tr: FnOnce(&ReplayRing, &SiblingPairReplay) -> Out + Send,
+{
+    let (mut batch, train_out, train_ms) = if overlap && !replay.is_empty() {
+        std::thread::scope(|s| {
+            let cpu_handle = s.spawn(|| {
+                collect_rollouts_parallel(seeds, make_env, encoder, evaluator, beam_cfg, sp_cfg)
+            });
+            let t_tr = Instant::now();
+            let out = train_fn(replay, pair_replay);
+            let tr_ms = t_tr.elapsed().as_secs_f32() * 1000.0;
+            let batch = cpu_handle.join().expect("CPU self-play thread panicked");
+            (batch, out, tr_ms)
+        })
+    } else {
+        let mut batch =
+            collect_rollouts_parallel(seeds, make_env, encoder, evaluator, beam_cfg, sp_cfg);
+        let stats = RolloutStats::from_batch(&batch);
+        let (tr_added, sp_added) = ingest_batch_drain(&mut batch, replay, pair_replay);
+        let t_tr = Instant::now();
+        let out = train_fn(replay, pair_replay);
+        let tr_ms = t_tr.elapsed().as_secs_f32() * 1000.0;
+        return (stats, out, tr_ms, tr_added, sp_added);
+    };
+
+    let stats = RolloutStats::from_batch(&batch);
+    let (tr_added, sp_added) = ingest_batch_drain(&mut batch, replay, pair_replay);
+    (stats, train_out, train_ms, tr_added, sp_added)
+}
+
+/// Moves transitions and sibling pairs out of `batch` into replay via `drain(..)` without cloning.
+pub fn ingest_batch_drain(
+    batch: &mut RolloutBatch,
+    replay: &mut ReplayRing,
+    pair_replay: &mut SiblingPairReplay,
+) -> (usize, usize) {
+    let mut tr_added = 0usize;
+    for t in batch.transitions.drain(..) {
+        replay.push(t);
+        tr_added += 1;
+    }
+    let mut sp_added = 0usize;
+    for p in batch.sibling_pairs.drain(..) {
+        if pair_replay.push(p) {
+            sp_added += 1;
+        }
+    }
+    (tr_added, sp_added)
 }
 
 fn ingest_batch(

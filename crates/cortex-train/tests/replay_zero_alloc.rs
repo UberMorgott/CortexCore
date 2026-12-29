@@ -1,0 +1,108 @@
+//! Counting `GlobalAlloc` integration test proving **0 steady-state heap allocations**
+//! across 100 consecutive warmed calls to `ReplayRing::sample_batch_with_min_n_into`,
+//! `ReplayRing::sample_batch_monotonic_window_into`, and `SiblingPairReplay::sample_batch_with_min_n_into`.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use cortex_env::SplitMix64;
+use cortex_train::{
+    ReplayBatch, ReplayRing, ReplayScratch, SiblingPair, SiblingPairBatch, SiblingPairReplay,
+    Transition,
+};
+
+struct CountingAlloc;
+
+thread_local! {
+    static ALLOC_COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+fn record_alloc() {
+    let _ = ALLOC_COUNT.try_with(|count| {
+        if let Some(n) = count.get() {
+            count.set(Some(n + 1));
+        }
+    });
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_alloc();
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_alloc();
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[test]
+fn replay_sample_into_zero_heap_allocations() {
+    let mut ring = ReplayRing::new(4, 128, 16, 8, 4, 21, 2, 16);
+    let mut pairs = SiblingPairReplay::new(128, 16, 4, 0.1, 0.1);
+
+    for i in 0..128 {
+        let n_ent = 6 + (i % 18); // max 23 -> bucket 32
+        let has_prior = i % 2 == 0;
+        ring.push(Transition::new(
+            i % 4,
+            i % 9 == 0,
+            vec![0.25; n_ent * 16],
+            n_ent,
+            vec![0.5; 4],
+            if has_prior { vec![0.1; 8 * 8] } else { Vec::new() },
+            if has_prior { 8 } else { 0 },
+            if has_prior { vec![0.125; 8] } else { Vec::new() },
+            if has_prior { 1.0 } else { 0.0 },
+            false,
+            0.2,
+            21,
+            vec![0.8, 0.2],
+            vec![1.0, 1.0],
+        ));
+        pairs.push(SiblingPair {
+            good_entities: vec![0.3; n_ent * 16],
+            good_num_entities: n_ent,
+            bad_entities: vec![-0.1; 6 * 16],
+            bad_num_entities: 6,
+            goal: vec![0.5; 4],
+            delta_value: 1.5,
+            delta_priority: 0.8,
+        });
+    }
+
+    let mut rng = SplitMix64::new(0xC0DE_1414);
+    let mut batch = ReplayBatch::default();
+    let mut pbatch = SiblingPairBatch::default();
+    let mut scratch = ReplayScratch::new();
+
+    // Warm up all 10 ReplayBatch buffers, 6 SiblingPairBatch buffers, and ReplayScratch at max_n=32.
+    ring.sample_batch_with_min_n_into(64, 32, &mut rng, &mut batch, &mut scratch);
+    ring.sample_batch_monotonic_window_into(64, &mut rng, &mut batch, &mut scratch);
+    pairs.sample_batch_with_min_n_into(32, 32, &mut rng, &mut pbatch, &mut scratch);
+
+    ALLOC_COUNT.with(|c| c.set(Some(0)));
+    let mut acc = 0.0f64;
+    for _ in 0..100 {
+        ring.sample_batch_with_min_n_into(64, 32, &mut rng, &mut batch, &mut scratch);
+        acc += batch.active_counts[0] as f64;
+        ring.sample_batch_monotonic_window_into(64, &mut rng, &mut batch, &mut scratch);
+        acc += batch.entities[0] as f64;
+        pairs.sample_batch_with_min_n_into(32, 32, &mut rng, &mut pbatch, &mut scratch);
+        acc += pbatch.delta_value[0] as f64;
+    }
+    let allocs = ALLOC_COUNT.with(|c| c.replace(None).unwrap());
+    assert!(acc.is_finite());
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations across 300 warmed replay *_into calls, got {allocs}"
+    );
+}

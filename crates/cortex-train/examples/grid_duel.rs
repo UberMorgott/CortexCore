@@ -11,8 +11,9 @@ use cortex_env::{Env, EvalScore, Evaluator, FeatureEncoder, FeatureSchema, Split
 use cortex_nn::{CpuNet, ModelConfig};
 use cortex_search::{BeamConfig, CpuNetEvaluator, HybridEvaluator};
 use cortex_train::{
-    ChampionGate, DynamicTaskWeights, IterTelemetry, LoadBalancer, ReplayRing, SelfPlayConfig,
-    SiblingPairReplay, TelemetryWriter, bench_cpu_net, run_overlapped_iteration,
+    ChampionGate, DynamicTaskWeights, IterTelemetry, LoadBalancer, ReplayBatch, ReplayRing,
+    ReplayScratch, SelfPlayConfig, SiblingPairBatch, SiblingPairReplay, TelemetryWriter,
+    bench_cpu_net, run_iteration_consuming,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,13 +142,14 @@ impl Env for GridDuel {
     }
 
     fn state_hash(&self) -> u64 {
-        ((self.px as u64) << 40)
+        ((self.heals as u64) << 56)
+            ^ ((self.turn as u64) << 48)
+            ^ ((self.px as u64) << 40)
             ^ ((self.py as u64) << 32)
             ^ ((self.php as u64) << 24)
             ^ ((self.ex as u64) << 16)
             ^ ((self.ey as u64) << 8)
             ^ (self.ehp as u64)
-            ^ ((self.turn as u64) << 48)
     }
 
     fn default_goal(&self) {}
@@ -195,6 +197,10 @@ impl FeatureEncoder<GridDuel> for DuelEncoder {
         goal_out.clear();
         goal_out.extend_from_slice(&[1.0, 0.5, 0.25, 0.0]);
         3
+    }
+
+    fn preencode_goal_hash(&self, _state: &GridDuel, _goal: &()) -> Option<u64> {
+        Some(self.goal_hash(&[1.0, 0.5, 0.25, 0.0]))
     }
 
     fn encode_actions(&self, s: &GridDuel, actions: &[DuelAction], out: &mut Vec<f32>) {
@@ -292,6 +298,9 @@ fn main() {
 
     let mut total_ep = 0usize;
     let mut total_cpu_ms = 0.0f32;
+    let mut sample_batch = ReplayBatch::default();
+    let mut pair_batch = SiblingPairBatch::default();
+    let mut replay_scratch = ReplayScratch::new();
     for iter in 1..=4 {
         let seeds: Vec<u64> = (0..lb.episodes_per_iter)
             .map(|i| (iter as u64) * 10_000 + i as u64)
@@ -299,7 +308,7 @@ fn main() {
         let overlap = iter >= 2;
         let mut rng = SplitMix64::new(iter as u64 * 97);
 
-        let (batch, (loss_tot, active_masks), train_ms, tr_add, sp_add) = run_overlapped_iteration(
+        let (batch, (loss_tot, active_masks), train_ms, tr_add, sp_add) = run_iteration_consuming(
             overlap,
             &seeds,
             &GridDuel::from_seed,
@@ -310,11 +319,13 @@ fn main() {
             &mut replay,
             &mut pair_replay,
             |ring, pairs| {
-                // Sample real fixed-shape GPU batches (placeholder for Burn CUDA step).
-                let b = ring.sample_batch(64, &mut rng);
-                let _pb = (!pairs.is_empty()).then(|| pairs.sample_batch(16, &mut rng));
+                // Sample real fixed-shape GPU batches reusing scratch/output buffers.
+                ring.sample_batch_with_min_n_into(64, 0, &mut rng, &mut sample_batch, &mut replay_scratch);
+                if !pairs.is_empty() {
+                    pairs.sample_batch_with_min_n_into(16, 0, &mut rng, &mut pair_batch, &mut replay_scratch);
+                }
                 std::thread::sleep(Duration::from_millis(5));
-                (0.5 / iter as f32, b.active_counts)
+                (0.5 / iter as f32, sample_batch.active_counts)
             },
         );
 

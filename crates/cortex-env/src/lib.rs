@@ -288,6 +288,14 @@ pub trait FeatureEncoder<E: Env>: Send + Sync {
         }
         h
     }
+
+    /// Optional fast pre-encode hash of `(state, goal)` allowing `CpuNetEvaluator` to check the
+    /// trunk cache before running full `encode_state`. Must change whenever encoded `goal_out`
+    /// floats would change; returning `None` falls back to `encode_state` + `goal_hash`.
+    #[inline]
+    fn preencode_goal_hash(&self, _state: &E, _goal: &E::Goal) -> Option<u64> {
+        None
+    }
 }
 
 /// Unified value + action-prior evaluator implemented by heuristics, `CpuNet`, and hybrids.
@@ -299,6 +307,15 @@ pub trait Evaluator<E: Env>: Send + Sync {
         out.reserve(states.len());
         for (s, g) in states.iter().zip(goals.iter()) {
             out.push(self.eval_state(s, g));
+        }
+    }
+
+    /// Evaluates a slice of states sharing a single `goal` without per-state `goal.clone()`.
+    fn eval_states_shared_goal(&self, states: &[E], goal: &E::Goal, out: &mut Vec<EvalScore>) {
+        out.clear();
+        out.reserve(states.len());
+        for s in states {
+            out.push(self.eval_state(s, goal));
         }
     }
 

@@ -238,3 +238,25 @@ Synchronized (`B::sync(&device)` before/after, grads consumed) RTX 5070 Ti CUDA 
 | **`static`, `N=64`** (`27%` bg GPU) | `81.40 -> 69.97 ->` **`7.70 ms`** (`10.57×`) | `133.69 ->` **`70.65 ms`** (`7,247 s/s`, **`1.89×`**) | `sk128/256/512`: `7.67 / 7.70 / 7.63 ms` |
 | **`smolgen`, `N=32`** (`27%` bg GPU) | `22.51 -> 20.81 ->` **`4.75 ms`** (`4.74×`; `sk128=4.45 ms`) | `184.49 ->` **`153.96 ms`** (`1.20×` @ `g=512`; **`1.36×`** @ `g=256`) | `sk512=16.14 ms` cliff motivated `MAX_G=256` cap |
 | **`static`, `N=32 / 64`** (`96%` PoE2 load, `MAX_G=256`) | `81.80 -> 7.38 ms` (**`11.09×`**) / `253.90 -> 22.38 ms` (**`11.35×`**) | `206.81 -> 174.09 ms` (**`1.19×`**) / `498.40 -> 269.38 ms` (**`1.85×`**) | `smolgen N=32/64` gather: `3.94×` / `3.17×` (`9.8 GiB` free VRAM; `smolgen N=64` full step WDDM-spilled under PoE2) |
+
+
+---
+
+## 10. Wave 14 — Search, Evaluator & Replay/Pipeline Zero-Alloc & Hot-Path Optimizations
+
+Implemented across `cortex-env`, `cortex-search`, and `cortex-train` with bit-exact parity (`select_beam_partitioned_matches_reference_across_all_edge_cases`, `wave14_mcts_exact_backup_and_cached_puct_bit_exact_parity`, `gumbel_search_into_matches_reference_bit_for_bit`, `replay_into_bitwise_rng_tensor_parity_and_rolling_window`, `chance_dp_proof`) and verified **0 steady-state heap allocations** (`search_zero_alloc`, `zero_alloc_hot_search`, `replay_zero_alloc`):
+- **Shared-goal batching & pre-encode trunk cache** (`cortex-env/src/lib.rs`, `evaluators.rs`): added `Evaluator::eval_states_shared_goal` (eliminating per-child `goal.clone()` in `BeamSearch` and `MctsArena`), `FeatureEncoder::preencode_goal_hash` checked before `encode_state` in `CpuNetEvaluator::ensure_trunk` (keyed by unique monotonic `eval_id` + `net_ptr` + `state_hash` + `goal_hash`, preserving `tls.goal` for `prior_actions`), and fixed `HybridEvaluator::eval_states_batch`/`eval_states_shared_goal` to batch into reusable TLS-detached buffers while always routing terminal rows to `heuristic` even at `w == 1.0`.
+- **Beam final-depth fast path & partitioned safety selection** (`beam.rs`): `run_beam_pass` skips hashing, candidate construction, terminal carry clones, and final selection at `d + 1 == depth` (preserving `depth <= 1` siblings & adaptive deepening); `select_beam_with_safety_in_place` partitions safety items first and uses `select_nth_unstable_by` on both reserved safety and suffix slices.
+- **Single-pass MCTS exact backup & PUCT selection** (`mcts.rs`): cached `ChanceNodeSlot::inv_mass` for 1-pass exact `recompute_chance_q` and cached `DecisionSlot::{min_q, max_q, child_visits}` during backup for single-pass `select_puct_edge` (exact bit-identical fingerprints & SSP DP convergence).
+- **Zero-alloc Gumbel Sequential Halving** (`gumbel.rs`): added `GumbelScratch`, `GumbelSearch::search_into`, and `GumbelSearch::search_chance_with_scratch` reusing all working/output `Vec`s, caching latest `completed_q`/`v_mix`/`sigma`, and skipping the redundant final survivor sort.
+- **Zero-alloc Replay sampling, rolling-window bucketing & consuming pipeline** (`replay.rs`, `pipeline.rs`, `examples/grid_duel.rs`): added `ReplayScratch` + `sample_batch_with_min_n_into` (for both `ReplayRing` and `SiblingPairReplay`), opt-in 64-batch rolling-window `sample_batch_monotonic_window[_into]`, consuming `run_iteration_consuming` / `ingest_batch_drain` (zero transition/pair clones), and fixed `GridDuel::state_hash` to include `heals << 56`.
+
+Release benchmarks (`RUSTFLAGS="-C target-cpu=native"`, AMD Zen-5):
+
+| Benchmark | Before (baseline) | **Wave 14** | Speedup / Notes |
+|---|---:|---:|---|
+| **`ReplayRing::sample_batch_with_min_n_into`** (`B=256, N=32, ed=32`) | `222.04–237.00 µs` | **`39.18–39.67 µs`** | **`5.67–5.97×`** (`0` steady-state allocs) |
+| **`GumbelSearch::search_into`** (`K=32, m=16, B=48`) | `3558.7–4401.9 ns` | **`2635.8–3390.3 ns`** | **`1.30–1.35×`** (`0` steady-state allocs, bit-exact) |
+| **`StochasticMcts` exact backup** (`512 sims, 16A×8O`, best / med of 3) | `151.67 / 195.38 µs` | **`136.72 / 166.03 µs`** | **`1.11×` best / `1.18×` med** (bit-exact fp) |
+| **`StochasticMcts` Craft SSP** (`600 sims`, best / med of 3) | `34.72 / 40.93 µs` | **`30.06 / 36.95 µs`** | **`1.16×` best / `1.11×` med** (`-14.000000` exact) |
+| **`examples/grid_duel`** (`512 ep`, 3 runs, consuming + `heals<<56` fix) | `10526 / 11303 / 11988 ep/s` (`replay=2743`) | `9116 / 9772 / 11062 ep/s` (iter peak `13006 ep/s`, `replay=2758`) | `CpuNet` trunk-dominated; `heals<<56` fixes hash collisions (+15 transitions), zero-clone ingest |

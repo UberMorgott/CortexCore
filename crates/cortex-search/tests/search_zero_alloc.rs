@@ -6,7 +6,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use cortex_env::{ChanceEnv, Env, EvalScore, Evaluator, OutcomeMode, SplitMix64, TerminalMetrics};
-use cortex_search::{MctsArena, StochasticMcts, StochasticMctsConfig, StochasticSearchResult};
+use cortex_search::{
+    GumbelChanceResult, GumbelConfig, GumbelResult, GumbelScratch, GumbelSearch, MctsArena,
+    StochasticMcts, StochasticMctsConfig, StochasticSearchResult,
+};
 
 struct CountingAlloc;
 
@@ -410,5 +413,131 @@ fn mcts_arena_zero_heap_allocations_across_50_sampled_tail_searches() {
     assert_eq!(
         allocs, 0,
         "expected 0 heap allocations across 50 consecutive Sampled+Tail MCTS searches, got {allocs}"
+    );
+}
+
+
+#[test]
+fn gumbel_search_into_and_search_chance_with_scratch_zero_heap_allocations() {
+    let raw_logits = [
+        0.5f32, -0.2, 1.1, 0.0, -0.8, 0.3, 0.9, -1.2, 0.4, 0.1, -0.5, 0.7, -0.1, 0.2, -0.3, 0.6,
+        -0.4, 0.8, -0.9, 0.15,
+    ];
+    let gcfg = GumbelConfig {
+        max_considered_actions: 16,
+        num_simulations: 48,
+        max_safety_slots: 3,
+        ..Default::default()
+    };
+    let mut gsc = GumbelScratch::new();
+    let mut gres = GumbelResult::default();
+
+    // Warm up GumbelSearch::search_into.
+    GumbelSearch::search_into(
+        &raw_logits,
+        0.2,
+        777,
+        &gcfg,
+        |i| i >= 17,
+        |a, sim| ((a * 19 + sim * 11) % 23) as f32 * 0.1 - 0.5,
+        &mut gsc,
+        &mut gres,
+    );
+    assert!(gres.best_action.is_some());
+
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
+    let mut acc = 0usize;
+    for i in 0..100u64 {
+        GumbelSearch::search_into(
+            &raw_logits,
+            0.2,
+            777 + i,
+            &gcfg,
+            |idx| idx >= 17,
+            |a, sim| ((a * 19 + sim * 11) % 23) as f32 * 0.1 - 0.5,
+            &mut gsc,
+            &mut gres,
+        );
+        acc += gres.best_action.unwrap_or(0);
+    }
+    let gumbel_allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+    assert!(acc > 0);
+    assert_eq!(
+        gumbel_allocs, 0,
+        "expected 0 heap allocations across 100 warmed GumbelSearch::search_into calls, got {gumbel_allocs}"
+    );
+
+    // Warm up GumbelSearch::search_chance_with_scratch (and verify bit-exact parity vs search_chance_into).
+    let root = ZeroAllocPoeCraftEnv {
+        stage: Stage::Base,
+        budget: 6,
+        sampled_mode: false,
+    };
+    let mcfg = StochasticMctsConfig {
+        simulations: 64,
+        c_puct: 1.5,
+        max_depth: 16,
+        rng_seed: 2026,
+        ..Default::default()
+    };
+    let gcfg_ch = GumbelConfig {
+        max_considered_actions: 8,
+        num_simulations: 64,
+        max_safety_slots: 1,
+        ..Default::default()
+    };
+    let mut arena = MctsArena::<ZeroAllocPoeCraftEnv>::with_capacity(1024, 4096, 1024, 4096);
+    let mut csc = GumbelScratch::new();
+    let mut cout = GumbelChanceResult::<ZeroAllocPoeCraftEnv>::default();
+
+    let ref_res =
+        GumbelSearch::search_chance_into(&root, &(), &CraftEval, &gcfg_ch, &mcfg, &mut arena);
+    GumbelSearch::search_chance_with_scratch(
+        &root,
+        &(),
+        &CraftEval,
+        &gcfg_ch,
+        &mcfg,
+        &mut arena,
+        &mut csc,
+        &mut cout,
+    );
+    assert_eq!(cout.best_action, ref_res.best_action);
+    assert_eq!(cout.best_value.to_bits(), ref_res.best_value.to_bits());
+    assert_eq!(cout.gumbel.visit_counts, ref_res.gumbel.visit_counts);
+    assert_eq!(
+        cout.gumbel
+            .improved_policy
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        ref_res
+            .gumbel
+            .improved_policy
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>()
+    );
+
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
+    let mut val_acc = 0.0f64;
+    for _ in 0..50 {
+        GumbelSearch::search_chance_with_scratch(
+            &root,
+            &(),
+            &CraftEval,
+            &gcfg_ch,
+            &mcfg,
+            &mut arena,
+            &mut csc,
+            &mut cout,
+        );
+        val_acc += cout.best_value as f64;
+    }
+    let chance_allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+    assert!(val_acc.is_finite());
+    assert_eq!(
+        chance_allocs, 0,
+        "expected 0 heap allocations across 50 warmed search_chance_with_scratch calls, got {chance_allocs}"
     );
 }
