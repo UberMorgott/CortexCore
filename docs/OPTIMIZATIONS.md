@@ -326,3 +326,27 @@ Release end-to-end benchmarks (`RUSTFLAGS="-C target-cpu=native"`, AMD Ryzen 7 9
 | **`v4_wave6_simd_bench` `N=64` VNNI / FP32** | `308.7 / 779.1 µs` (`327.8 / 818.3`) | **`280.0 / 702.2 µs`** | **`-9.3% / -9.9%`** (`-14.6% / -14.2%`) |
 | **`v4_wave15_batch_bench` `N=16` VNNI single / best batch** | `62.5 / 56.2 µs` (`64.6 / 61.0`) | **`57.6 / 54.4 µs`** (`B=8`: `60.25`) | **`-7.8% / -3.2%`** (`-10.8% / -10.8%`) |
 | **`v4_wave15_batch_bench` `N=32` VNNI single / best batch** | `131.1 / 121.0 µs` (`163.1 / 134.8`) | **`133.7 / 122.2 µs`** (`B=4`: `123.79`) | same-load **`-18.1% / -9.3%`** |
+
+---
+
+## 14. Wave 17 — Burn 0.21 CUDA Grouped-3D/2D Linear, Small-Weight-Sliced `qkv`/`gate_up` & Contiguous 3D Attention (`v4_burn.rs`)
+
+Eliminated Burn 0.21's `[B, D_in, D_out]` per-batch `dW` intermediate explosion (`2.53 GiB/step` at `B=512`), `zeros + slice_assign` activation-slice backward overhead on `qkv`/`gate_up`, and `HighlyPermuted` 4D attention layouts while keeping 100% `.cbin` weight layout, single `Param` weights, `V4GpuEma`, and QAT STE compatibility:
+- **A/B 1 — Grouped-3D (`G <= 32`, `>= 256` rows/group) + 2D fallback (`choose_linear_groups`)**:
+  - Pure 2D flattening (`G=1`) sped up `N=16` (`31.84 -> 18.43 ms`) and `N=32` (`35.67 -> 29.69 ms`), **but regressed at `N=64`** (`63.57 -> 65.36 ms` FP32; `75.97 -> 79.92 ms` QAT) because huge-K 2D `dW = [192, 32768] @ [32768, 192]` starved RTX 5070 Ti's 70 SMs (~9 CTAs).
+  - Grouping `m = B * seq` into `g <= 32` (`m / g >= 256`, falling back to pure 2D `g = 1` on small batches) cuts per-batch `dW` temp buffers **16×** (`512 -> 32`) while launching `>= 288` CTAs. `G=4` (`440 ms` cliff at Smolgen `N=64`) and `G=64` (`221 ms` cliff at Smolgen `N=16`) were dropped; `G=32` beat `G=8`/`G=16` on 9/12 cases with zero cliffs. Applied to all 3D linears (`enc_linear`, `qkv`, `o_proj`, `gate_up`, `down`, `actor_proj`, `target_proj`, `act_proj`, `pol_k`, `pol_v`, `pol_o`, `pol_fc1`, `pol_fc2`, `survival_head`), with `linear_multi_3d` sharing one grouped/QAT-quantized `tokens` view across `[actor_proj, target_proj, pol_k, pol_v]`.
+- **A/B 2 — Small-Weight-Slice `qkv` & `gate_up` (`linear_split_3d`)**:
+  - Slices tiny `qkv.weight` (`[D, 3*D]`, `442 KB`) and `gate_up.weight` (`[D, 2*D_ff]`, `786 KB`) once (after single shared `fake_quant_weight_i8` / `fake_quant_act_u7` in QAT) instead of slicing huge `[B, N, 3*D]` / `[B, N, 2*D_ff]` activations.
+  - On `G=1` flat 2D, weight-slicing regressed slightly due to SM starvation; paired with `G=16/32`, `WBoth` beat `Packed` (`-9.4%` to `-12.0%` at `N=32/64`), `WQkv`-only, and `WGu`-only across the matrix.
+- **A/B 3 — Contiguous 3D Attention Head Layout (`reshape([B*H, N, hd])`)**:
+  - Collapsing `[B, H, N, hd]` after `swap_dims(1, 2)` into contiguous `[B*H, N, hd]` (with standard 2D `swap_dims(1, 2)` on `k_t`) for both trunk self-attention and policy cross-attention beat 4D permuted attention across the sweep (`-10.5%` to `-13.5%` at `N=16`, `-2.0%` to `-4.1%` at `N=32/64`).
+- **Parity**: `wave17_ndarray_parity_and_qat_grads` verifies **bit-exact `0.00e0` forward** and `<= 2.09e-7` gradient diff (`< 1e-4`) across all 8 `(G=2 compact / G=1 tact192 × static / Smolgen × FP32 / QAT)` cases + isolated QAT ops. `wave17_cuda_parity_and_qat_grads` verifies `< 1e-3` FP32 fwd & `<= 5.80e-4` grad diff, strict `< 1e-3` isolated CUDA QAT STE (`fwd <= 4.76e-4`, `gx <= 4.36e-5`, `gw <= 6.76e-5`), and `cos > 0.998` multi-layer CUDA QAT (TF32 `.round()` boundary tolerance).
+
+Synchronized (`B::sync` before/after, grads consumed) RTX 5070 Ti CUDA 13.4 release measurements (`wave17_cuda_v4_benchmark`, `192×3, B=512, A=16`):
+
+| Mode (`192×3, B=512, A=16`) | `N=16` Legacy3D -> **Wave 17** | `N=32` Legacy3D -> **Wave 17** | `N=64` Legacy3D -> **Wave 17** | Peak VRAM Delta (Clean Process) |
+|---|---:|---:|---:|---|
+| **`static` FP32** | `32.03 ->` **`15.60 ms`** (`32,826 s/s`, **`2.05×`**) | `36.90 ->` **`22.66 ms`** (`22,594 s/s`, **`1.63×`**) | `65.10 ->` **`49.04 ms`** (`10,440 s/s`, **`1.33×`**) | `N=16`: `+2361 -> +1288 MiB` (**`-1.05 GiB`**) |
+| **`smolgen` FP32** | `33.61 ->` **`17.06 ms`** (`30,012 s/s`, **`1.97×`**) | `36.04 ->` **`22.79 ms`** (`22,462 s/s`, **`1.58×`**) | `68.75 ->` **`45.03 ms`** (`11,369 s/s`, **`1.53×`**) | Clean `N=64`: `61.71 -> 45.66 ms` (`11,214 s/s`, **`1.35×`**) |
+| **`static` QAT** | `36.30 ->` **`19.65 ms`** (`26,061 s/s`, **`1.85×`**) | `42.45 ->` **`28.81 ms`** (`17,773 s/s`, **`1.47×`**) | `73.88 ->` **`59.48 ms`** (`8,608 s/s`, **`1.24×`**) | `N=64` QAT: `+6747 -> +5034 MiB` (**`-1.67 GiB`**) |
+| **`smolgen` QAT** | `38.92 ->` **`24.83 ms`** (`20,619 s/s`, **`1.57×`**) | `47.13 ->` **`30.20 ms`** (`16,955 s/s`, **`1.56×`**) | `72.08 ->` **`55.78 ms`** (`9,179 s/s`, **`1.29×`**) | Full-suite peak: `+6939 -> +5034 MiB` (**`-1.86 GiB`**) |

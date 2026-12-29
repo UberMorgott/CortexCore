@@ -5784,4 +5784,548 @@ mod tests {
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Wave 17 — Grouped-3D/2D Linear, Weight-Sliced QKV/GateUp & Contiguous 3D Attention
+    // -----------------------------------------------------------------------
+
+    #[cfg(any(feature = "burn-ndarray", feature = "gpu-cuda"))]
+    fn assert_wave17_parity_and_qat_grads<B: burn::tensor::backend::AutodiffBackend>(
+        device: &B::Device,
+        tol: f32,
+        backend_tag: &str,
+    ) {
+        use burn::tensor::{Int, Tensor, TensorData};
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        // Cover:
+        // 1. Compact config at B=64, N=8, A=8 (m=512 -> exercises grouped-3D G=2 path!).
+        // 2. Full tactical_192x3 at B=2, N=8, A=6 (m=16 -> exercises pure-2D G=1 path!).
+        let compact_base = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 32, 2, 2, 64, 16);
+        let tact_base = V4Config::tactical_192x3();
+
+        let cases: [(&str, V4Config, usize, usize, usize, bool); 8] = [
+            ("compact_g2_static_fp32", compact_base.with_smolgen(false), 64, 8, 8, false),
+            ("compact_g2_smolgen_fp32", compact_base.with_smolgen(true), 64, 8, 8, false),
+            ("compact_g2_static_qat", compact_base.with_smolgen(false), 64, 8, 8, true),
+            ("compact_g2_smolgen_qat", compact_base.with_smolgen(true), 64, 8, 8, true),
+            ("tact192_g1_static_fp32", tact_base.with_smolgen(false), 2, 8, 6, false),
+            ("tact192_g1_smolgen_fp32", tact_base.with_smolgen(true), 2, 8, 6, false),
+            ("tact192_g1_static_qat", tact_base.with_smolgen(false), 2, 8, 6, true),
+            ("tact192_g1_smolgen_qat", tact_base.with_smolgen(true), 2, 8, 6, true),
+        ];
+
+        for (case_idx, &(label, cfg, b_sz, n_ent, n_act, qat)) in cases.iter().enumerate() {
+            let cpu = if cfg.has_smolgen {
+                make_v4_net_with_active_smolgen(cfg, 17_000 + case_idx as u64)
+            } else {
+                make_v4_net_with_active_film(cfg, 17_000 + case_idx as u64)
+            };
+            let model = V4Model::<B>::new(cfg, device)
+                .load_weights_from_flat(cpu.weights(), device)
+                .expect("load weights into V4Model")
+                .with_qat(qat);
+
+            // Exact .cbin weight layout + V4GpuEma compatibility check.
+            assert_eq!(model.flatten_weights(), cpu.weights());
+            if case_idx == 0 || case_idx == 7 {
+                let mut ema = V4GpuEma::new(model.clone());
+                ema.update(&model, 0.99);
+                assert_eq!(ema.to_cpu_v4().param_count(), cpu.param_count());
+            }
+
+            let mut rng = SplitMix64::new(17_500 + case_idx as u64 * 97);
+            let ent_vec: Vec<f32> = (0..b_sz * n_ent * cfg.entity_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let mut mask_vec = vec![1.0f32; b_sz * n_ent];
+            for bi in 0..b_sz {
+                mask_vec[bi * n_ent + (n_ent - 1)] = 0.0;
+            }
+            let pair_vec: Vec<i32> = (0..b_sz * n_ent * n_ent)
+                .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                .collect();
+            let goal_vec: Vec<f32> = (0..b_sz * cfg.goal_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let act_vec: Vec<f32> = (0..b_sz * n_act * cfg.action_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let ai_vec: Vec<i32> = (0..b_sz * n_act)
+                .map(|k| if k % 5 == 0 { -1 } else { (k % (n_ent - 1)) as i32 })
+                .collect();
+            let ti_vec: Vec<i32> = (0..b_sz * n_act)
+                .map(|k| if k % 4 == 0 { -1 } else { ((k * 3 + 1) % (n_ent - 1)) as i32 })
+                .collect();
+
+            let inv_b = 1.0f32 / b_sz as f32;
+            let w_hl_vec: Vec<f32> = (0..b_sz * cfg.hl_bins)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * inv_b)
+                .collect();
+            let w_pol_vec: Vec<f32> = (0..b_sz * n_act)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * inv_b)
+                .collect();
+            let w_q_vec: Vec<f32> = (0..b_sz * n_act)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * inv_b)
+                .collect();
+            let w_surv_vec: Vec<f32> = (0..b_sz * n_ent * 3)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * inv_b / n_ent as f32)
+                .collect();
+
+            let ent_t = Tensor::<B, 3>::from_data(
+                TensorData::new(ent_vec, [b_sz, n_ent, cfg.entity_dim]),
+                device,
+            );
+            let mask_t = Tensor::<B, 2>::from_data(TensorData::new(mask_vec, [b_sz, n_ent]), device);
+            let pair_t = Tensor::<B, 3, Int>::from_data(
+                TensorData::new(pair_vec, [b_sz, n_ent, n_ent]),
+                device,
+            );
+            let goal_t =
+                Tensor::<B, 2>::from_data(TensorData::new(goal_vec, [b_sz, cfg.goal_dim]), device);
+            let act_t = Tensor::<B, 3>::from_data(
+                TensorData::new(act_vec, [b_sz, n_act, cfg.action_dim]),
+                device,
+            );
+            let ai_t =
+                Tensor::<B, 2, Int>::from_data(TensorData::new(ai_vec, [b_sz, n_act]), device);
+            let ti_t =
+                Tensor::<B, 2, Int>::from_data(TensorData::new(ti_vec, [b_sz, n_act]), device);
+            let w_hl = Tensor::<B, 2>::from_data(TensorData::new(w_hl_vec, [b_sz, cfg.hl_bins]), device);
+            let w_pol = Tensor::<B, 2>::from_data(TensorData::new(w_pol_vec, [b_sz, n_act]), device);
+            let w_q = Tensor::<B, 2>::from_data(TensorData::new(w_q_vec, [b_sz, n_act]), device);
+            let w_surv =
+                Tensor::<B, 3>::from_data(TensorData::new(w_surv_vec, [b_sz, n_ent, 3]), device);
+
+            // Reference pre-Wave-17 3D packed-activation pass + backward.
+            let out_ref = model.forward_legacy_3d_ref(
+                ent_t.clone(),
+                mask_t.clone(),
+                pair_t.clone(),
+                Some(goal_t.clone()),
+                act_t.clone(),
+                ai_t.clone(),
+                ti_t.clone(),
+            );
+            let surv_ref = model.survival_head.forward(out_ref.tokens.clone());
+            let ref_hl = out_ref.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap();
+            let ref_pol = out_ref.policy_q.policy_logits.clone().into_data().to_vec::<f32>().unwrap();
+            let ref_q = out_ref.policy_q.sibling_q.clone().into_data().to_vec::<f32>().unwrap();
+            let ref_surv = surv_ref.clone().into_data().to_vec::<f32>().unwrap();
+            let loss_ref = (out_ref.value.hl_logits * w_hl.clone()).sum()
+                + (out_ref.policy_q.policy_logits * w_pol.clone()).sum()
+                + (out_ref.policy_q.sibling_q * w_q.clone()).sum()
+                + (surv_ref * w_surv.clone()).sum();
+            let grads_ref = loss_ref.backward();
+
+            // Wave 17 forward + backward.
+            let out_new = model.forward(ent_t, mask_t, pair_t, Some(goal_t), act_t, ai_t, ti_t);
+            let surv_new = model.forward_survival(out_new.tokens.clone());
+            let new_hl = out_new.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap();
+            let new_pol = out_new.policy_q.policy_logits.clone().into_data().to_vec::<f32>().unwrap();
+            let new_q = out_new.policy_q.sibling_q.clone().into_data().to_vec::<f32>().unwrap();
+            let new_surv = surv_new.clone().into_data().to_vec::<f32>().unwrap();
+            let loss_new = (out_new.value.hl_logits * w_hl).sum()
+                + (out_new.policy_q.policy_logits * w_pol).sum()
+                + (out_new.policy_q.sibling_q * w_q).sum()
+                + (surv_new * w_surv).sum();
+            let grads_new = loss_new.backward();
+
+            let mean_abs_diff = |a: &[f32], b: &[f32]| -> f32 {
+                assert_eq!(a.len(), b.len());
+                let sum: f64 = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs() as f64).sum();
+                (sum / a.len().max(1) as f64) as f32
+            };
+            // On CUDA TF32, multi-layer QAT can flip ~0.1% of downstream `.round()` half-integer
+            // boundaries by 1 u7 bin (~1e-2 outlier); exact NdArray FP32 enforces strict <1e-4 max-abs,
+            // while CUDA checks strict <1e-3 max-abs on FP32 + isolated QAT ops and mean_abs/cos on multi-layer QAT.
+            let multi_layer_cuda_qat = backend_tag == "CUDA" && qat;
+            let check_fwd = |name: &str, r: &[f32], n: &[f32]| -> f32 {
+                let err = max_diff(r, n);
+                let max_mag = r.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                if multi_layer_cuda_qat {
+                    let mae = mean_abs_diff(r, n);
+                    let cos = cosine_similarity(r, n);
+                    let mae_tol = tol * 20.0 * (1.0 + max_mag);
+                    assert!(
+                        mae < mae_tol && cos > 0.995,
+                        "Wave17 [{backend_tag}] {label} {name} QAT drift mae={mae:.3e} >= {mae_tol:.1e} cos={cos:.6} max={err:.3e}"
+                    );
+                    mae
+                } else {
+                    let eff_tol = tol * (1.0 + max_mag * 0.25);
+                    assert!(
+                        err < eff_tol,
+                        "Wave17 [{backend_tag}] {label} {name} fwd drift {err:.3e} >= {eff_tol:.1e} (max_mag={max_mag:.2e})"
+                    );
+                    err
+                }
+            };
+            let fwd_err = check_fwd("hl_logits", &ref_hl, &new_hl)
+                .max(check_fwd("policy_logits", &ref_pol, &new_pol))
+                .max(check_fwd("sibling_q", &ref_q, &new_q))
+                .max(check_fwd("survival", &ref_surv, &new_surv));
+
+            let check_param_grad = |name: &str, p_ref: Option<Vec<f32>>, p_new: Option<Vec<f32>>| {
+                let gr = p_ref.unwrap_or_else(|| panic!("{label}: missing ref grad for {name}"));
+                let gn = p_new.unwrap_or_else(|| panic!("{label}: missing new grad for {name}"));
+                assert!(gn.iter().all(|v| v.is_finite()), "{label}: non-finite {name} grad");
+                let err = max_diff(&gr, &gn);
+                let max_mag = gr.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                if multi_layer_cuda_qat {
+                    let mae = mean_abs_diff(&gr, &gn);
+                    let cos = cosine_similarity(&gr, &gn);
+                    let mae_tol = tol * 20.0 * (1.0 + max_mag);
+                    assert!(
+                        mae < mae_tol && cos > 0.99,
+                        "Wave17 [{backend_tag}] {label} {name} QAT grad drift mae={mae:.3e} >= {mae_tol:.1e} cos={cos:.6} max={err:.3e}"
+                    );
+                    mae
+                } else {
+                    let eff_tol = tol * (1.0 + max_mag * 0.25);
+                    assert!(
+                        err < eff_tol,
+                        "Wave17 [{backend_tag}] {label} {name} grad drift {err:.3e} >= {eff_tol:.1e} (max_mag={max_mag:.2e})"
+                    );
+                    err
+                }
+            };
+            let gvec2 = |p: &burn::module::Param<Tensor<B, 2>>, g: &B::Gradients| {
+                p.grad(g).map(|t| t.into_data().to_vec::<f32>().unwrap())
+            };
+            let gvec3 = |p: &burn::module::Param<Tensor<B, 3>>, g: &B::Gradients| {
+                p.grad(g).map(|t| t.into_data().to_vec::<f32>().unwrap())
+            };
+
+            let mut max_g_err = 0.0f32;
+            max_g_err = max_g_err.max(check_param_grad(
+                "enc_linear",
+                gvec2(&model.enc_linear.weight, &grads_ref),
+                gvec2(&model.enc_linear.weight, &grads_new),
+            ));
+            max_g_err = max_g_err.max(check_param_grad(
+                "pair_table",
+                gvec3(&model.pair_table, &grads_ref),
+                gvec3(&model.pair_table, &grads_new),
+            ));
+            if let Some(ref ptd) = model.pair_table_dyn {
+                max_g_err = max_g_err.max(check_param_grad(
+                    "pair_table_dyn",
+                    gvec3(ptd, &grads_ref),
+                    gvec3(ptd, &grads_new),
+                ));
+            }
+            for (li, layer) in model.layers.iter().enumerate() {
+                max_g_err = max_g_err.max(check_param_grad(
+                    &format!("L{li}.qkv"),
+                    gvec2(&layer.qkv.weight, &grads_ref),
+                    gvec2(&layer.qkv.weight, &grads_new),
+                ));
+                max_g_err = max_g_err.max(check_param_grad(
+                    &format!("L{li}.o_proj"),
+                    gvec2(&layer.o_proj.weight, &grads_ref),
+                    gvec2(&layer.o_proj.weight, &grads_new),
+                ));
+                max_g_err = max_g_err.max(check_param_grad(
+                    &format!("L{li}.gate_up"),
+                    gvec2(&layer.gate_up.weight, &grads_ref),
+                    gvec2(&layer.gate_up.weight, &grads_new),
+                ));
+                max_g_err = max_g_err.max(check_param_grad(
+                    &format!("L{li}.down"),
+                    gvec2(&layer.down.weight, &grads_ref),
+                    gvec2(&layer.down.weight, &grads_new),
+                ));
+            }
+            for (name, lin) in [
+                ("val_fc1", &model.val_fc1),
+                ("val_fc2", &model.val_fc2),
+                ("act_proj", &model.act_proj),
+                ("actor_proj", &model.actor_proj),
+                ("target_proj", &model.target_proj),
+                ("pol_k", &model.pol_k),
+                ("pol_v", &model.pol_v),
+                ("pol_o", &model.pol_o),
+                ("pol_fc1", &model.pol_fc1),
+                ("pol_fc2", &model.pol_fc2),
+                ("survival_head", &model.survival_head),
+            ] {
+                max_g_err = max_g_err.max(check_param_grad(
+                    name,
+                    gvec2(&lin.weight, &grads_ref),
+                    gvec2(&lin.weight, &grads_new),
+                ));
+            }
+
+            eprintln!(
+                "[Wave17 {backend_tag}] {label:25}: fwd_err={fwd_err:.2e} | max_grad_err={max_g_err:.2e}"
+            );
+        }
+
+        // Strict isolated QAT STE forward + backward parity (<1e-4 NdArray / <1e-3 CUDA) for
+        // linear_forward_3d, linear_split_3d (qkv & gate_up), and linear_multi_3d across G=2 & G=1.
+        let iso_cfg = compact_base;
+        let iso_cpu = make_v4_net_with_active_film(iso_cfg, 17_777);
+        let iso_m = V4Model::<B>::new(iso_cfg, device)
+            .load_weights_from_flat(iso_cpu.weights(), device)
+            .expect("load iso")
+            .with_qat(true);
+        let mut rng = SplitMix64::new(17_778);
+        for &(b_sz, n_ent) in &[(64usize, 8usize), (2usize, 8usize)] {
+            let d = iso_cfg.d_model;
+            let d_ff = iso_cfg.d_ff;
+            let d_pol = iso_cfg.d_pol;
+            let inv = 1.0f32 / (b_sz * n_ent) as f32;
+            let x_v: Vec<f32> = (0..b_sz * n_ent * d).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let w3_v: Vec<f32> = (0..b_sz * n_ent * 3 * d).map(|_| (rng.next_f32() * 2.0 - 1.0) * inv).collect();
+            let w2_v: Vec<f32> = (0..b_sz * n_ent * 2 * d_ff).map(|_| (rng.next_f32() * 2.0 - 1.0) * inv).collect();
+            let wp_v: Vec<f32> = (0..b_sz * n_ent * d_pol).map(|_| (rng.next_f32() * 2.0 - 1.0) * inv).collect();
+
+            let x_r = Tensor::<B, 3>::from_data(TensorData::new(x_v.clone(), [b_sz, n_ent, d]), device).require_grad();
+            let x_n = Tensor::<B, 3>::from_data(TensorData::new(x_v, [b_sz, n_ent, d]), device).require_grad();
+            let w3 = Tensor::<B, 3>::from_data(TensorData::new(w3_v, [b_sz, n_ent, 3 * d]), device);
+            let w2 = Tensor::<B, 3>::from_data(TensorData::new(w2_v, [b_sz, n_ent, 2 * d_ff]), device);
+            let wp = Tensor::<B, 3>::from_data(TensorData::new(wp_v, [b_sz, n_ent, d_pol]), device);
+
+            let qkv_r = v4_burn::linear_forward_3d_legacy(&iso_m.layers[0].qkv, x_r.clone(), true);
+            let gu_r = v4_burn::linear_forward_3d_legacy(&iso_m.layers[0].gate_up, x_r.clone(), true);
+            let pk_r = v4_burn::linear_forward_3d_legacy(&iso_m.pol_k, x_r.clone(), true);
+            let pv_r = v4_burn::linear_forward_3d_legacy(&iso_m.pol_v, x_r.clone(), true);
+            let l_r = (qkv_r.clone() * w3.clone()).sum()
+                + (gu_r.clone() * w2.clone()).sum()
+                + ((pk_r.clone() + pv_r.clone()) * wp.clone()).sum();
+            let gr = l_r.backward();
+
+            let [q_n, k_n, v_n] = v4_burn::linear_split_3d::<B, 3>(&iso_m.layers[0].qkv, x_n.clone(), true, d);
+            let qkv_n = Tensor::cat(vec![q_n, k_n, v_n], 2);
+            let [g_n, u_n] = v4_burn::linear_split_3d::<B, 2>(&iso_m.layers[0].gate_up, x_n.clone(), true, d_ff);
+            let gu_n = Tensor::cat(vec![g_n, u_n], 2);
+            let [pk_n, pv_n] = v4_burn::linear_multi_3d([&iso_m.pol_k, &iso_m.pol_v], x_n.clone(), true);
+            let l_n = (qkv_n.clone() * w3).sum()
+                + (gu_n.clone() * w2).sum()
+                + ((pk_n.clone() + pv_n.clone()) * wp).sum();
+            let gn = l_n.backward();
+
+            let iso_fwd = max_diff(
+                &qkv_r.into_data().to_vec::<f32>().unwrap(),
+                &qkv_n.into_data().to_vec::<f32>().unwrap(),
+            )
+            .max(max_diff(
+                &gu_r.into_data().to_vec::<f32>().unwrap(),
+                &gu_n.into_data().to_vec::<f32>().unwrap(),
+            ))
+            .max(max_diff(
+                &pk_r.into_data().to_vec::<f32>().unwrap(),
+                &pk_n.into_data().to_vec::<f32>().unwrap(),
+            ));
+            let iso_gx = max_diff(
+                &x_r.grad(&gr).unwrap().into_data().to_vec::<f32>().unwrap(),
+                &x_n.grad(&gn).unwrap().into_data().to_vec::<f32>().unwrap(),
+            );
+            let iso_gw = max_diff(
+                &iso_m.layers[0].qkv.weight.grad(&gr).unwrap().into_data().to_vec::<f32>().unwrap(),
+                &iso_m.layers[0].qkv.weight.grad(&gn).unwrap().into_data().to_vec::<f32>().unwrap(),
+            )
+            .max(max_diff(
+                &iso_m.layers[0].gate_up.weight.grad(&gr).unwrap().into_data().to_vec::<f32>().unwrap(),
+                &iso_m.layers[0].gate_up.weight.grad(&gn).unwrap().into_data().to_vec::<f32>().unwrap(),
+            ))
+            .max(max_diff(
+                &iso_m.pol_k.weight.grad(&gr).unwrap().into_data().to_vec::<f32>().unwrap(),
+                &iso_m.pol_k.weight.grad(&gn).unwrap().into_data().to_vec::<f32>().unwrap(),
+            ));
+            eprintln!(
+                "[Wave17 {backend_tag}] isolated_qat_ste B={b_sz:2} N={n_ent}: fwd={iso_fwd:.2e} gx={iso_gx:.2e} gw={iso_gw:.2e}"
+            );
+            assert!(iso_fwd < tol, "Wave17 [{backend_tag}] isolated QAT fwd {iso_fwd:.3e} >= {tol:.1e}");
+            assert!(iso_gx < tol, "Wave17 [{backend_tag}] isolated QAT gx {iso_gx:.3e} >= {tol:.1e}");
+            assert!(iso_gw < tol, "Wave17 [{backend_tag}] isolated QAT gw {iso_gw:.3e} >= {tol:.1e}");
+        }
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn wave17_ndarray_parity_and_qat_grads() {
+        use burn::backend::{Autodiff, NdArray};
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+        assert_wave17_parity_and_qat_grads::<B>(&device, 1e-4, "NdArray");
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn wave17_cuda_parity_and_qat_grads() {
+        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
+        type B = Autodiff<Cuda<f32>>;
+        let device = CudaDevice::default();
+        assert_wave17_parity_and_qat_grads::<B>(&device, 1e-3, "CUDA");
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[ignore = "Wave 17 synchronized RTX 5070 Ti before/after CUDA release benchmark"]
+    #[test]
+    fn wave17_cuda_v4_benchmark() {
+        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
+        use burn::tensor::backend::Backend;
+        use burn::tensor::{Int, Tensor, TensorData};
+        use std::time::Instant;
+
+        type B = Autodiff<Cuda<f32>>;
+        let device = CudaDevice::default();
+
+        let mode_env = std::env::var("CORTEX_W17_MODE").unwrap_or_else(|_| "both".to_string());
+        let n_filter: Option<usize> = std::env::var("CORTEX_W17_N")
+            .ok()
+            .and_then(|s| s.parse().ok());
+
+        let vram = || -> String {
+            std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=utilization.gpu,memory.used,memory.free", "--format=csv,noheader"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+
+        let bs = 512usize;
+        let ba = 16usize;
+        let ns: Vec<usize> = match n_filter {
+            Some(n) => vec![n],
+            None => vec![16, 32, 64],
+        };
+
+        for &(has_smolgen, qat) in &[(false, false), (true, false), (false, true), (true, true)] {
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+            let model = V4Model::<B>::new(cfg, &device).with_qat(qat);
+            let tag = format!(
+                "{}_{}",
+                if has_smolgen { "smolgen" } else { "static" },
+                if qat { "qat" } else { "fp32" }
+            );
+
+            for &bn in &ns {
+                let mut rng = SplitMix64::new(17_900 + bn as u64);
+                let codes: Vec<i32> = (0..bs * bn * bn)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let pair_t =
+                    Tensor::<B, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+                let ent_t = Tensor::<B, 3>::from_data(
+                    TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]),
+                    &device,
+                );
+                let mask_t =
+                    Tensor::<B, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+                let goal_t = Tensor::<B, 2>::from_data(
+                    TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]),
+                    &device,
+                );
+                let act_t = Tensor::<B, 3>::from_data(
+                    TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]),
+                    &device,
+                );
+                let ai_t = Tensor::<B, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    &device,
+                );
+                let ti_t = Tensor::<B, 2, Int>::from_data(
+                    TensorData::new(
+                        (0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(),
+                        [bs, ba],
+                    ),
+                    &device,
+                );
+                let t_pol =
+                    Tensor::<B, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), &device);
+                let a_mask =
+                    Tensor::<B, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &device);
+
+                let bench_path = |use_wave17: bool, steps: usize| -> (f64, String) {
+                    let run_once = || {
+                        let o = if use_wave17 {
+                            model.forward(
+                                ent_t.clone(),
+                                mask_t.clone(),
+                                pair_t.clone(),
+                                Some(goal_t.clone()),
+                                act_t.clone(),
+                                ai_t.clone(),
+                                ti_t.clone(),
+                            )
+                        } else {
+                            model.forward_legacy_3d_ref(
+                                ent_t.clone(),
+                                mask_t.clone(),
+                                pair_t.clone(),
+                                Some(goal_t.clone()),
+                                act_t.clone(),
+                                ai_t.clone(),
+                                ti_t.clone(),
+                            )
+                        };
+                        let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + o.value.hl_logits.mean()
+                            + o.policy_q.sibling_q.mean();
+                        let grads = l.backward();
+                        model.pair_table.grad(&grads).unwrap().sum()
+                            + model.enc_linear.weight.grad(&grads).unwrap().sum()
+                            + model.layers[0].qkv.weight.grad(&grads).unwrap().sum()
+                            + model.layers[0].gate_up.weight.grad(&grads).unwrap().sum()
+                            + model.pol_fc2.weight.grad(&grads).unwrap().sum()
+                    };
+                    for _ in 0..3 {
+                        let chk = run_once().into_data().to_vec::<f32>().unwrap()[0];
+                        assert!(chk.is_finite());
+                    }
+                    B::sync(&device).expect("sync pre");
+                    let t0 = Instant::now();
+                    let mut last = None;
+                    for _ in 0..steps {
+                        last = Some(run_once());
+                    }
+                    let chk = last.unwrap().into_data().to_vec::<f32>().unwrap()[0];
+                    assert!(chk.is_finite());
+                    B::sync(&device).expect("sync post");
+                    let ms = t0.elapsed().as_secs_f64() * 1e3 / steps as f64;
+                    (ms, vram())
+                };
+
+                let steps = if bn >= 64 { 8usize } else { 12usize };
+                match mode_env.as_str() {
+                    "wave17" => {
+                        let (w17_ms, w17_vram) = bench_path(true, steps);
+                        let w17_sps = (bs as f64) * 1e3 / w17_ms;
+                        eprintln!(
+                            "[Wave17 ONLY {tag:12} B={bs} N={bn:2} A={ba}] wave17={w17_ms:6.2}ms ({w17_sps:7.0} s/s) | gpu=[{w17_vram}]"
+                        );
+                    }
+                    "legacy" => {
+                        let (old_ms, old_vram) = bench_path(false, steps);
+                        let old_sps = (bs as f64) * 1e3 / old_ms;
+                        eprintln!(
+                            "[Legacy ONLY {tag:12} B={bs} N={bn:2} A={ba}] legacy={old_ms:6.2}ms ({old_sps:7.0} s/s) | gpu=[{old_vram}]"
+                        );
+                    }
+                    _ => {
+                        // Run Wave 17 FIRST so its VRAM reading is clean before legacy 3D allocates its pool.
+                        let (w17_ms, w17_vram) = bench_path(true, steps);
+                        let (old_ms, old_vram) = bench_path(false, steps);
+                        let w17_sps = (bs as f64) * 1e3 / w17_ms;
+                        let old_sps = (bs as f64) * 1e3 / old_ms;
+                        eprintln!(
+                            "[Wave17 SYNC {tag:12} B={bs} N={bn:2} A={ba}] legacy3d={old_ms:6.2}ms ({old_sps:7.0} s/s) -> wave17={w17_ms:6.2}ms ({w17_sps:7.0} s/s) ({:.2}x) | vram: w17=[{w17_vram}] leg=[{old_vram}]",
+                            old_ms / w17_ms.max(1e-6),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

@@ -53,8 +53,170 @@ fn fake_quant_weight_i8<B: Backend>(w: Tensor<B, 2>) -> Tensor<B, 2> {
     w + (w_fq - w_off)
 }
 
+/// Picks the largest Split-K group count `g <= 32` dividing `m = B * seq` with at least 256
+/// rows per group (or `1` for pure 2D matmul on small batches). Avoids both Burn's `[B, D_in, D_out]`
+/// 3D `dW` explosion (`2.53 GiB/step` at `B = 512`) and huge-K 2D backward SM starvation (`G = 1`
+/// at `N = 64`), cutting `dW` intermediates 16x while saturating all SMs.
 #[inline]
-fn linear_forward_3d<B: Backend>(lin: &Linear<B>, x: Tensor<B, 3>, qat: bool) -> Tensor<B, 3> {
+fn choose_linear_groups(m: usize) -> usize {
+    const MAX_G: usize = 32;
+    const MIN_ROWS_PER_GROUP: usize = 256;
+    let max_g = (m / MIN_ROWS_PER_GROUP).min(MAX_G);
+    if max_g < 2 {
+        return 1;
+    }
+    let mut g = max_g;
+    while g >= 2 {
+        if m.is_multiple_of(g) {
+            return g;
+        }
+        g -= 1;
+    }
+    1
+}
+
+#[inline]
+pub(crate) fn linear_forward_3d<B: Backend>(
+    lin: &Linear<B>,
+    x: Tensor<B, 3>,
+    qat: bool,
+) -> Tensor<B, 3> {
+    let [b, seq, d_in] = x.dims();
+    let [_, d_out] = lin.weight.val().dims();
+    let m = b * seq;
+    let g = choose_linear_groups(m);
+    if g >= 2 {
+        let xg = x.reshape([g, m / g, d_in]);
+        let out = if !qat {
+            lin.forward(xg)
+        } else {
+            let x_q = fake_quant_act_u7(xg);
+            let w_q = fake_quant_weight_i8(lin.weight.val());
+            let o = x_q.matmul(w_q.unsqueeze());
+            match &lin.bias {
+                Some(bias) => o + bias.val().unsqueeze::<2>().unsqueeze::<3>(),
+                None => o,
+            }
+        };
+        out.reshape([b, seq, d_out])
+    } else {
+        linear_forward_2d(lin, x.reshape([m, d_in]), qat).reshape([b, seq, d_out])
+    }
+}
+
+/// Slices a packed `[d_in, K * part_dim]` weight matrix (and optional bias) into `K` `[d_in, part_dim]`
+/// projections instead of slicing `[B, seq, K * part_dim]` activations, avoiding Burn's `zeros +
+/// slice_assign` activation-slice backward buffers while keeping `lin.weight` as a single `Param`.
+#[inline]
+pub(crate) fn linear_split_3d<B: Backend, const K: usize>(
+    lin: &Linear<B>,
+    x: Tensor<B, 3>,
+    qat: bool,
+    part_dim: usize,
+) -> [Tensor<B, 3>; K] {
+    let [b, seq, d_in] = x.dims();
+    let m = b * seq;
+    let g = choose_linear_groups(m);
+    let w = if qat {
+        fake_quant_weight_i8(lin.weight.val())
+    } else {
+        lin.weight.val()
+    };
+    let bias_val = lin.bias.as_ref().map(|bi| bi.val());
+    if g >= 2 {
+        let xg = x.reshape([g, m / g, d_in]);
+        let xq = if qat { fake_quant_act_u7(xg) } else { xg };
+        core::array::from_fn(|p| {
+            let start = p * part_dim;
+            let wp = w
+                .clone()
+                .slice([0..d_in, start..(start + part_dim)])
+                .unsqueeze::<3>();
+            let o = xq.clone().matmul(wp);
+            let o = match &bias_val {
+                Some(bv) => {
+                    o + bv
+                        .clone()
+                        .slice([start..(start + part_dim)])
+                        .reshape([1, 1, part_dim])
+                }
+                None => o,
+            };
+            o.reshape([b, seq, part_dim])
+        })
+    } else {
+        let x2 = x.reshape([m, d_in]);
+        let xq = if qat { fake_quant_act_u7(x2) } else { x2 };
+        core::array::from_fn(|p| {
+            let start = p * part_dim;
+            let wp = w.clone().slice([0..d_in, start..(start + part_dim)]);
+            let o = xq.clone().matmul(wp);
+            let o = match &bias_val {
+                Some(bv) => o + bv.clone().slice([start..(start + part_dim)]).unsqueeze::<2>(),
+                None => o,
+            };
+            o.reshape([b, seq, part_dim])
+        })
+    }
+}
+
+/// Projects one shared `[B, seq, d_in]` tensor through `K` linear layers, reusing a single
+/// grouped/2D reshape and (when `qat == true`) a single `fake_quant_act_u7` pass.
+#[inline]
+pub(crate) fn linear_multi_3d<B: Backend, const K: usize>(
+    lins: [&Linear<B>; K],
+    x: Tensor<B, 3>,
+    qat: bool,
+) -> [Tensor<B, 3>; K] {
+    let [b, seq, d_in] = x.dims();
+    let m = b * seq;
+    let g = choose_linear_groups(m);
+    if g >= 2 {
+        let xg = x.reshape([g, m / g, d_in]);
+        let xq = if qat { fake_quant_act_u7(xg) } else { xg };
+        core::array::from_fn(|i| {
+            let lin = lins[i];
+            let w = if qat {
+                fake_quant_weight_i8(lin.weight.val())
+            } else {
+                lin.weight.val()
+            };
+            let [_, d_out] = w.dims();
+            let o = xq.clone().matmul(w.unsqueeze::<3>());
+            let o = match &lin.bias {
+                Some(bias) => o + bias.val().unsqueeze::<2>().unsqueeze::<3>(),
+                None => o,
+            };
+            o.reshape([b, seq, d_out])
+        })
+    } else {
+        let x2 = x.reshape([m, d_in]);
+        let xq = if qat { fake_quant_act_u7(x2) } else { x2 };
+        core::array::from_fn(|i| {
+            let lin = lins[i];
+            let w = if qat {
+                fake_quant_weight_i8(lin.weight.val())
+            } else {
+                lin.weight.val()
+            };
+            let [_, d_out] = w.dims();
+            let o = xq.clone().matmul(w);
+            let o = match &lin.bias {
+                Some(bias) => o + bias.val().unsqueeze::<2>(),
+                None => o,
+            };
+            o.reshape([b, seq, d_out])
+        })
+    }
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn linear_forward_3d_legacy<B: Backend>(
+    lin: &Linear<B>,
+    x: Tensor<B, 3>,
+    qat: bool,
+) -> Tensor<B, 3> {
     if !qat {
         return lin.forward(x);
     }
@@ -328,7 +490,68 @@ impl<B: Backend> V4TransformerBlock<B> {
             h = (fg + 1.0) * h + fb;
         }
 
-        let qkv = linear_forward_3d(&self.qkv, h, qat);
+        let [q_raw, k_raw, v_raw] = linear_split_3d::<B, 3>(&self.qkv, h, qat, d);
+        let bh = b * n_heads;
+        let q = q_raw
+            .reshape([b, n, n_heads, head_dim])
+            .swap_dims(1, 2)
+            .reshape([bh, n, head_dim]);
+        let k_t = k_raw
+            .reshape([b, n, n_heads, head_dim])
+            .swap_dims(1, 2)
+            .reshape([bh, n, head_dim])
+            .swap_dims(1, 2);
+        let v = v_raw
+            .reshape([b, n, n_heads, head_dim])
+            .swap_dims(1, 2)
+            .reshape([bh, n, head_dim]);
+
+        // Explicit FP32 attention (never flash_attention — Burn 0.21 drops attn_bias in flash).
+        let scores = q.matmul(k_t).reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
+        let attn = softmax(scores, 3).reshape([bh, n, n]);
+        let ctx = attn
+            .matmul(v)
+            .reshape([b, n_heads, n, head_dim])
+            .swap_dims(1, 2)
+            .reshape([b, n, d]);
+        let x = x + linear_forward_3d(&self.o_proj, ctx, qat);
+
+        // 2. Pre-RMSNorm + optional Goal-FiLM -> SwiGLU FFN
+        let mut h2 = self.norm2.forward(x.clone());
+        if let Some(fl) = film_layer {
+            let fg = fl.clone().slice([0..b, 2 * d..3 * d]).reshape([b, 1, d]);
+            let fb = fl.slice([0..b, 3 * d..4 * d]).reshape([b, 1, d]);
+            h2 = (fg + 1.0) * h2 + fb;
+        }
+        let [gate, up] = linear_split_3d::<B, 2>(&self.gate_up, h2, qat, d_ff);
+        let ffn = linear_forward_3d(&self.down, silu(gate) * up, qat);
+        x + ffn
+    }
+
+    /// Pre-Wave-17 3D packed-activation reference used by parity tests and before/after benchmarks.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_eff_pair_bias_legacy_3d(
+        &self,
+        x: Tensor<B, 3>,
+        n_heads: usize,
+        d_ff: usize,
+        eff_pair_bias: Tensor<B, 4>,
+        pad_penalty: Tensor<B, 4>,
+        film_layer: Option<Tensor<B, 2>>,
+        qat: bool,
+    ) -> Tensor<B, 3> {
+        let [b, n, d] = x.dims();
+        let head_dim = d / n_heads;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let mut h = self.norm1.forward(x.clone());
+        if let Some(ref fl) = film_layer {
+            let fg = fl.clone().slice([0..b, 0..d]).reshape([b, 1, d]);
+            let fb = fl.clone().slice([0..b, d..2 * d]).reshape([b, 1, d]);
+            h = (fg + 1.0) * h + fb;
+        }
+        let qkv = linear_forward_3d_legacy(&self.qkv, h, qat);
         let q = qkv
             .clone()
             .slice([0..b, 0..n, 0..d])
@@ -344,24 +567,21 @@ impl<B: Backend> V4TransformerBlock<B> {
             .slice([0..b, 0..n, 2 * d..3 * d])
             .reshape([b, n, n_heads, head_dim])
             .swap_dims(1, 2);
-
-        // Explicit FP32 attention (never flash_attention — Burn 0.21 drops attn_bias in flash).
         let scores = q.matmul(k_t) * scale + eff_pair_bias + pad_penalty;
         let attn = softmax(scores, 3);
         let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b, n, d]);
-        let x = x + linear_forward_3d(&self.o_proj, ctx, qat);
+        let x = x + linear_forward_3d_legacy(&self.o_proj, ctx, qat);
 
-        // 2. Pre-RMSNorm + optional Goal-FiLM -> SwiGLU FFN
         let mut h2 = self.norm2.forward(x.clone());
         if let Some(fl) = film_layer {
             let fg = fl.clone().slice([0..b, 2 * d..3 * d]).reshape([b, 1, d]);
             let fb = fl.slice([0..b, 3 * d..4 * d]).reshape([b, 1, d]);
             h2 = (fg + 1.0) * h2 + fb;
         }
-        let gu = linear_forward_3d(&self.gate_up, h2, qat);
+        let gu = linear_forward_3d_legacy(&self.gate_up, h2, qat);
         let gate = gu.clone().slice([0..b, 0..n, 0..d_ff]);
         let up = gu.slice([0..b, 0..n, d_ff..2 * d_ff]);
-        let ffn = linear_forward_3d(&self.down, silu(gate) * up, qat);
+        let ffn = linear_forward_3d_legacy(&self.down, silu(gate) * up, qat);
         x + ffn
     }
 }
@@ -757,7 +977,7 @@ impl<B: Backend> V4Model<B> {
     /// for `[alive_end, hp_frac_end, died_within_2_turns]`).
     /// Excluded from `.cbin` checkpoints (0 bytes) and CPU inference (0 ms).
     pub fn forward_survival(&self, tokens: Tensor<B, 3>) -> Tensor<B, 3> {
-        self.survival_head.forward(tokens)
+        linear_forward_3d(&self.survival_head, tokens, false)
     }
 
     /// Evaluates Value + Multi-Task head from GlobalSummary token `H[:, 0, :]`.
@@ -813,35 +1033,47 @@ impl<B: Backend> V4Model<B> {
         let actor_oh = actor_idx.reshape([b, a, 1]).equal(n_range.clone()).float();
         let target_oh = target_idx.reshape([b, a, 1]).equal(n_range).float();
 
-        let g_actor = actor_oh.matmul(linear_forward_3d(&self.actor_proj, tokens.clone(), self.qat));
-        let g_target =
-            target_oh.matmul(linear_forward_3d(&self.target_proj, tokens.clone(), self.qat));
+        let [actor_e, target_e, pol_k_raw, pol_v_raw] = linear_multi_3d(
+            [&self.actor_proj, &self.target_proj, &self.pol_k, &self.pol_v],
+            tokens.clone(),
+            self.qat,
+        );
+        let g_actor = actor_oh.matmul(actor_e);
+        let g_target = target_oh.matmul(target_e);
 
         let q_a = linear_forward_3d(&self.act_proj, actions, self.qat) + g_actor + g_target;
 
-        // Entity K, V for cross-attention
-        let k_t = linear_forward_3d(&self.pol_k, tokens.clone(), self.qat)
-            .reshape([b, n, n_pol_heads, pol_head_dim])
-            .swap_dims(1, 2)
-            .swap_dims(2, 3);
-        let v = linear_forward_3d(&self.pol_v, tokens.clone(), self.qat)
-            .reshape([b, n, n_pol_heads, pol_head_dim])
-            .swap_dims(1, 2);
-
+        // Contiguous [B*H, seq, head_dim] cross-attention avoids HighlyPermuted layouts in CubeCL.
+        let bh = b * n_pol_heads;
         let q_h = q_a
             .clone()
             .reshape([b, a, n_pol_heads, pol_head_dim])
+            .swap_dims(1, 2)
+            .reshape([bh, a, pol_head_dim]);
+        let k_t = pol_k_raw
+            .reshape([b, n, n_pol_heads, pol_head_dim])
+            .swap_dims(1, 2)
+            .reshape([bh, n, pol_head_dim])
             .swap_dims(1, 2);
+        let v = pol_v_raw
+            .reshape([b, n, n_pol_heads, pol_head_dim])
+            .swap_dims(1, 2)
+            .reshape([bh, n, pol_head_dim]);
+
         let scale = 1.0f32 / (pol_head_dim as f32).sqrt();
         let pad_penalty = ((entity_mask.clone().neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
 
-        let scores = q_h.matmul(k_t) * scale + pad_penalty;
-        let attn = softmax(scores, 3);
-        let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b, a, d_pol]);
+        let scores = q_h.matmul(k_t).reshape([b, n_pol_heads, a, n]) * scale + pad_penalty;
+        let attn = softmax(scores, 3).reshape([bh, a, n]);
+        let ctx = attn
+            .matmul(v)
+            .reshape([b, n_pol_heads, a, pol_head_dim])
+            .swap_dims(1, 2)
+            .reshape([b, a, d_pol]);
 
         let res = q_a + linear_forward_3d(&self.pol_o, ctx, self.qat);
         let h = silu(linear_forward_3d(&self.pol_fc1, res, self.qat));
-        let out = self.pol_fc2.forward(h);
+        let out = linear_forward_3d(&self.pol_fc2, h, false);
 
         let policy_logits = out.clone().slice([0..b, 0..a, 0..1]).reshape([b, a]);
         let sibling_q = out.slice([0..b, 0..a, 1..2]).reshape([b, a]);
@@ -870,6 +1102,129 @@ impl<B: Backend> V4Model<B> {
             tokens,
             value,
             policy_q,
+        }
+    }
+
+    /// Pre-Wave-17 3D packed-activation reference forward (keeps Wave 15B factorized Smolgen
+    /// so Wave 17 parity & benchmarks isolate the exact Wave 17 changes).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_legacy_3d_ref(
+        &self,
+        entities: Tensor<B, 3>,
+        entity_mask: Tensor<B, 2>,
+        pair_codes: Tensor<B, 3, Int>,
+        goal: Option<Tensor<B, 2>>,
+        actions: Tensor<B, 3>,
+        actor_idx: Tensor<B, 2, Int>,
+        target_idx: Tensor<B, 2, Int>,
+    ) -> V4Output<B> {
+        let [b, n, _] = entities.dims();
+        let d = self.config.d_model;
+        let n_heads = self.config.n_heads;
+        let d_ff = self.config.d_ff;
+        let pb = self.config.pair_buckets;
+
+        let mut x = linear_forward_3d_legacy(&self.enc_linear, entities, self.qat);
+        let pad_penalty = ((entity_mask.clone().neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
+        let all_film = match (&self.film_proj, goal) {
+            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat)),
+            _ => None,
+        };
+
+        if let Some(ref pt_dyn) = self.pair_table_dyn {
+            let indicator = self.build_pair_indicator(pair_codes).reshape([b, n * n, pb]);
+            let pt1 = self.pair_table.val();
+            let pt2 = pt_dyn.val();
+            for (l_idx, layer) in self.layers.iter().enumerate() {
+                let w1_l = pt1.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
+                let w2_l = pt2.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
+                let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
+                let eff_pb =
+                    layer.smolgen_pair_bias_factorized(h0, n, n_heads, &indicator, w1_l, w2_l);
+                let film_l = all_film.as_ref().map(|f| {
+                    let start = l_idx * 4 * d;
+                    f.clone().slice([0..b, start..(start + 4 * d)])
+                });
+                x = layer.forward_with_eff_pair_bias_legacy_3d(
+                    x,
+                    n_heads,
+                    d_ff,
+                    eff_pb,
+                    pad_penalty.clone(),
+                    film_l,
+                    self.qat,
+                );
+            }
+        } else {
+            let (all_pb, _) = self.gather_pair_biases(pair_codes);
+            for (l_idx, layer) in self.layers.iter().enumerate() {
+                let pb_l = all_pb
+                    .clone()
+                    .slice([l_idx..(l_idx + 1), 0..b, 0..n_heads, 0..n, 0..n])
+                    .reshape([b, n_heads, n, n]);
+                let film_l = all_film.as_ref().map(|f| {
+                    let start = l_idx * 4 * d;
+                    f.clone().slice([0..b, start..(start + 4 * d)])
+                });
+                x = layer.forward_with_eff_pair_bias_legacy_3d(
+                    x,
+                    n_heads,
+                    d_ff,
+                    pb_l,
+                    pad_penalty.clone(),
+                    film_l,
+                    self.qat,
+                );
+            }
+        }
+        let tokens = self.final_norm.forward(x);
+        let value = self.forward_value(&tokens);
+
+        let [_, a, _] = actions.dims();
+        let d_pol = self.config.d_pol;
+        let n_pol_heads = self.config.n_pol_heads;
+        let pol_head_dim = self.config.pol_head_dim();
+        let device = tokens.device();
+        let n_range = Tensor::<B, 1, Int>::arange(0..n as i64, &device).reshape([1, 1, n]);
+        let actor_oh = actor_idx.reshape([b, a, 1]).equal(n_range.clone()).float();
+        let target_oh = target_idx.reshape([b, a, 1]).equal(n_range).float();
+
+        let g_actor =
+            actor_oh.matmul(linear_forward_3d_legacy(&self.actor_proj, tokens.clone(), self.qat));
+        let g_target =
+            target_oh.matmul(linear_forward_3d_legacy(&self.target_proj, tokens.clone(), self.qat));
+        let q_a = linear_forward_3d_legacy(&self.act_proj, actions, self.qat) + g_actor + g_target;
+
+        let k_t = linear_forward_3d_legacy(&self.pol_k, tokens.clone(), self.qat)
+            .reshape([b, n, n_pol_heads, pol_head_dim])
+            .swap_dims(1, 2)
+            .swap_dims(2, 3);
+        let v = linear_forward_3d_legacy(&self.pol_v, tokens.clone(), self.qat)
+            .reshape([b, n, n_pol_heads, pol_head_dim])
+            .swap_dims(1, 2);
+        let q_h = q_a
+            .clone()
+            .reshape([b, a, n_pol_heads, pol_head_dim])
+            .swap_dims(1, 2);
+        let scale = 1.0f32 / (pol_head_dim as f32).sqrt();
+        let scores = q_h.matmul(k_t) * scale + pad_penalty;
+        let attn = softmax(scores, 3);
+        let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b, a, d_pol]);
+
+        let res = q_a + linear_forward_3d_legacy(&self.pol_o, ctx, self.qat);
+        let h = silu(linear_forward_3d_legacy(&self.pol_fc1, res, self.qat));
+        let out = self.pol_fc2.forward(h);
+
+        let policy_logits = out.clone().slice([0..b, 0..a, 0..1]).reshape([b, a]);
+        let sibling_q = out.slice([0..b, 0..a, 1..2]).reshape([b, a]);
+        V4Output {
+            tokens,
+            value,
+            policy_q: V4PolicyQOutput {
+                policy_logits,
+                sibling_q,
+            },
         }
     }
 
