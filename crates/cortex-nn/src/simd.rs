@@ -951,6 +951,84 @@ pub(crate) fn swiglu_into(tier: SimdTier, gate_up: &[f32], out: &mut [f32]) {
     }
 }
 
+/// Row RMSNorm returning `(min, max)` of `out` in the same pass (`len % 16 == 0`).
+#[inline]
+pub(crate) fn rms_norm_row_with_minmax(
+    tier: SimdTier,
+    x: &[f32],
+    gamma: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) -> (f32, f32) {
+    debug_assert_eq!(x.len(), out.len());
+    debug_assert_eq!(x.len() % 16, 0);
+    debug_assert!(gamma.len() >= x.len());
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { avx512::rms_norm_row_with_minmax(x, gamma, eps, out) },
+        SimdTier::Avx2 => unsafe { avx2::rms_norm_row_with_minmax(x, gamma, eps, out) },
+        SimdTier::Scalar => scalar::rms_norm_row_with_minmax(x, gamma, eps, out),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::rms_norm_row_with_minmax(x, gamma, eps, out)
+    }
+}
+
+/// Row RMSNorm + FiLM returning `(min, max)` of `out` in the same pass (`len % 16 == 0`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn rms_norm_film_row_with_minmax(
+    tier: SimdTier,
+    x: &[f32],
+    gamma: &[f32],
+    film_g: &[f32],
+    film_b: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) -> (f32, f32) {
+    debug_assert_eq!(x.len(), out.len());
+    debug_assert_eq!(x.len() % 16, 0);
+    debug_assert!(gamma.len() >= x.len() && film_g.len() >= x.len() && film_b.len() >= x.len());
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe {
+            avx512::rms_norm_film_row_with_minmax(x, gamma, film_g, film_b, eps, out)
+        },
+        SimdTier::Avx2 => unsafe {
+            avx2::rms_norm_film_row_with_minmax(x, gamma, film_g, film_b, eps, out)
+        },
+        SimdTier::Scalar => {
+            scalar::rms_norm_film_row_with_minmax(x, gamma, film_g, film_b, eps, out)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::rms_norm_film_row_with_minmax(x, gamma, film_g, film_b, eps, out)
+    }
+}
+
+/// Row SwiGLU returning `(min, max)` of `out` in the same pass (`d_ff % 16 == 0`).
+#[inline]
+pub(crate) fn swiglu_row_with_minmax(tier: SimdTier, gate_up: &[f32], out: &mut [f32]) -> (f32, f32) {
+    let d_ff = out.len();
+    debug_assert_eq!(d_ff % 16, 0);
+    debug_assert!(gate_up.len() >= 2 * d_ff);
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { avx512::swiglu_row_with_minmax(gate_up, out) },
+        SimdTier::Avx2 => unsafe { avx2::swiglu_row_with_minmax(gate_up, out) },
+        SimdTier::Scalar => scalar::swiglu_row_with_minmax(gate_up, out),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::swiglu_row_with_minmax(gate_up, out)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AVX-512F + FMA kernels (16-wide f32, 32 ZMM registers — Zen 5 peak path)
 // ---------------------------------------------------------------------------
@@ -1379,6 +1457,51 @@ pub(crate) mod avx512 {
         unsafe {
             let mut panel = 0usize;
             let mut col = 0usize;
+            // Specialized 1x128 GEMV fast path (2 adjacent panels, 8 ZMM accumulators,
+            // preserving ascending K order and bias initialization).
+            if n == 1 {
+                let xp = inputs.as_ptr();
+                let op_base = out.as_mut_ptr();
+                while col + 128 <= d_out {
+                    let bp = b.as_ptr().add(col);
+                    let mut c0 = _mm512_loadu_ps(bp);
+                    let mut c1 = _mm512_loadu_ps(bp.add(16));
+                    let mut c2 = _mm512_loadu_ps(bp.add(32));
+                    let mut c3 = _mm512_loadu_ps(bp.add(48));
+                    let mut c4 = _mm512_loadu_ps(bp.add(64));
+                    let mut c5 = _mm512_loadu_ps(bp.add(80));
+                    let mut c6 = _mm512_loadu_ps(bp.add(96));
+                    let mut c7 = _mm512_loadu_ps(bp.add(112));
+
+                    let mut wp0 = w_packed.as_ptr().add(panel * panel_elems);
+                    let mut wp1 = wp0.add(panel_elems);
+                    for i in 0..d_in {
+                        let xv = _mm512_set1_ps(*xp.add(i));
+                        c0 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp0), c0);
+                        c1 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp0.add(16)), c1);
+                        c2 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp0.add(32)), c2);
+                        c3 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp0.add(48)), c3);
+                        c4 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp1), c4);
+                        c5 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp1.add(16)), c5);
+                        c6 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp1.add(32)), c6);
+                        c7 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp1.add(48)), c7);
+                        wp0 = wp0.add(64);
+                        wp1 = wp1.add(64);
+                    }
+
+                    let op = op_base.add(col);
+                    _mm512_storeu_ps(op, c0);
+                    _mm512_storeu_ps(op.add(16), c1);
+                    _mm512_storeu_ps(op.add(32), c2);
+                    _mm512_storeu_ps(op.add(48), c3);
+                    _mm512_storeu_ps(op.add(64), c4);
+                    _mm512_storeu_ps(op.add(80), c5);
+                    _mm512_storeu_ps(op.add(96), c6);
+                    _mm512_storeu_ps(op.add(112), c7);
+                    col += 128;
+                    panel += 2;
+                }
+            }
             while col + 64 <= d_out {
                 let panel_ptr = w_packed.as_ptr().add(panel * panel_elems);
                 let bp = b.as_ptr().add(col);
@@ -2005,6 +2128,124 @@ pub(crate) mod avx512 {
                 let v = _mm512_fmadd_ps(scale, norm, _mm512_loadu_ps(fbp.add(off)));
                 _mm512_storeu_ps(op.add(off), v);
             }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn rms_norm_row_with_minmax(
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) -> (f32, f32) {
+        let d = x.len();
+        if d == 0 {
+            return (0.0, 0.0);
+        }
+        unsafe {
+            let xp = x.as_ptr();
+            let mut sq = _mm512_setzero_ps();
+            for off in (0..d).step_by(16) {
+                let v = _mm512_loadu_ps(xp.add(off));
+                sq = _mm512_fmadd_ps(v, v, sq);
+            }
+            let inv_rms = _mm512_set1_ps(1.0 / (_mm512_reduce_add_ps(sq) / d as f32 + eps).sqrt());
+            let gp = gamma.as_ptr();
+            let op = out.as_mut_ptr();
+            let mut vmin = _mm512_set1_ps(f32::INFINITY);
+            let mut vmax = _mm512_set1_ps(f32::NEG_INFINITY);
+            let mut nan_mask: __mmask16 = 0;
+            for off in (0..d).step_by(16) {
+                let v = _mm512_mul_ps(
+                    _mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), inv_rms),
+                    _mm512_loadu_ps(gp.add(off)),
+                );
+                _mm512_storeu_ps(op.add(off), v);
+                vmin = _mm512_min_ps(vmin, v);
+                vmax = _mm512_max_ps(vmax, v);
+                nan_mask |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+            }
+            if nan_mask != 0 {
+                return (f32::NAN, f32::NAN);
+            }
+            (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
+        }
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn rms_norm_film_row_with_minmax(
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) -> (f32, f32) {
+        let d = x.len();
+        if d == 0 {
+            return (0.0, 0.0);
+        }
+        unsafe {
+            let xp = x.as_ptr();
+            let mut sq = _mm512_setzero_ps();
+            for off in (0..d).step_by(16) {
+                let v = _mm512_loadu_ps(xp.add(off));
+                sq = _mm512_fmadd_ps(v, v, sq);
+            }
+            let inv_rms = _mm512_set1_ps(1.0 / (_mm512_reduce_add_ps(sq) / d as f32 + eps).sqrt());
+            let gp = gamma.as_ptr();
+            let fgp = film_g.as_ptr();
+            let fbp = film_b.as_ptr();
+            let op = out.as_mut_ptr();
+            let one = _mm512_set1_ps(1.0);
+            let mut vmin = _mm512_set1_ps(f32::INFINITY);
+            let mut vmax = _mm512_set1_ps(f32::NEG_INFINITY);
+            let mut nan_mask: __mmask16 = 0;
+            for off in (0..d).step_by(16) {
+                let norm = _mm512_mul_ps(
+                    _mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), inv_rms),
+                    _mm512_loadu_ps(gp.add(off)),
+                );
+                let scale = _mm512_add_ps(one, _mm512_loadu_ps(fgp.add(off)));
+                let v = _mm512_fmadd_ps(scale, norm, _mm512_loadu_ps(fbp.add(off)));
+                _mm512_storeu_ps(op.add(off), v);
+                vmin = _mm512_min_ps(vmin, v);
+                vmax = _mm512_max_ps(vmax, v);
+                nan_mask |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+            }
+            if nan_mask != 0 {
+                return (f32::NAN, f32::NAN);
+            }
+            (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
+        }
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn swiglu_row_with_minmax(gate_up: &[f32], out: &mut [f32]) -> (f32, f32) {
+        let d_ff = out.len();
+        if d_ff == 0 {
+            return (0.0, 0.0);
+        }
+        unsafe {
+            let gp = gate_up.as_ptr();
+            let up = gp.add(d_ff);
+            let op = out.as_mut_ptr();
+            let mut vmin = _mm512_set1_ps(f32::INFINITY);
+            let mut vmax = _mm512_set1_ps(f32::NEG_INFINITY);
+            let mut nan_mask: __mmask16 = 0;
+            for off in (0..d_ff).step_by(16) {
+                let g = silu_zmm(_mm512_loadu_ps(gp.add(off)));
+                let u = _mm512_loadu_ps(up.add(off));
+                let v = _mm512_mul_ps(g, u);
+                _mm512_storeu_ps(op.add(off), v);
+                vmin = _mm512_min_ps(vmin, v);
+                vmax = _mm512_max_ps(vmax, v);
+                nan_mask |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+            }
+            if nan_mask != 0 {
+                return (f32::NAN, f32::NAN);
+            }
+            (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
         }
     }
 
@@ -2679,6 +2920,18 @@ pub(crate) mod avx2 {
         let sh = _mm_movehdup_ps(m4);
         let m2 = _mm_max_ps(m4, sh);
         let m1 = _mm_max_ss(m2, _mm_movehl_ps(sh, m2));
+        _mm_cvtss_f32(m1)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn hmin256(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let m4 = _mm_min_ps(lo, hi);
+        let sh = _mm_movehdup_ps(m4);
+        let m2 = _mm_min_ps(m4, sh);
+        let m1 = _mm_min_ss(m2, _mm_movehl_ps(sh, m2));
         _mm_cvtss_f32(m1)
     }
 
@@ -3543,6 +3796,124 @@ pub(crate) mod avx2 {
                 let v = _mm256_fmadd_ps(scale, norm, _mm256_loadu_ps(fbp.add(off)));
                 _mm256_storeu_ps(op.add(off), v);
             }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn rms_norm_row_with_minmax(
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) -> (f32, f32) {
+        let d = x.len();
+        if d == 0 {
+            return (0.0, 0.0);
+        }
+        unsafe {
+            let xp = x.as_ptr();
+            let mut sq = _mm256_setzero_ps();
+            for off in (0..d).step_by(8) {
+                let v = _mm256_loadu_ps(xp.add(off));
+                sq = _mm256_fmadd_ps(v, v, sq);
+            }
+            let inv_rms = _mm256_set1_ps(1.0 / (hsum256(sq) / d as f32 + eps).sqrt());
+            let gp = gamma.as_ptr();
+            let op = out.as_mut_ptr();
+            let mut vmin = _mm256_set1_ps(f32::INFINITY);
+            let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut nan_mask = _mm256_setzero_ps();
+            for off in (0..d).step_by(8) {
+                let v = _mm256_mul_ps(
+                    _mm256_mul_ps(_mm256_loadu_ps(xp.add(off)), inv_rms),
+                    _mm256_loadu_ps(gp.add(off)),
+                );
+                _mm256_storeu_ps(op.add(off), v);
+                vmin = _mm256_min_ps(vmin, v);
+                vmax = _mm256_max_ps(vmax, v);
+                nan_mask = _mm256_or_ps(nan_mask, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+            }
+            if _mm256_movemask_ps(nan_mask) != 0 {
+                return (f32::NAN, f32::NAN);
+            }
+            (hmin256(vmin), hmax256(vmax))
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn rms_norm_film_row_with_minmax(
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) -> (f32, f32) {
+        let d = x.len();
+        if d == 0 {
+            return (0.0, 0.0);
+        }
+        unsafe {
+            let xp = x.as_ptr();
+            let mut sq = _mm256_setzero_ps();
+            for off in (0..d).step_by(8) {
+                let v = _mm256_loadu_ps(xp.add(off));
+                sq = _mm256_fmadd_ps(v, v, sq);
+            }
+            let inv_rms = _mm256_set1_ps(1.0 / (hsum256(sq) / d as f32 + eps).sqrt());
+            let gp = gamma.as_ptr();
+            let fgp = film_g.as_ptr();
+            let fbp = film_b.as_ptr();
+            let op = out.as_mut_ptr();
+            let one = _mm256_set1_ps(1.0);
+            let mut vmin = _mm256_set1_ps(f32::INFINITY);
+            let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut nan_mask = _mm256_setzero_ps();
+            for off in (0..d).step_by(8) {
+                let norm = _mm256_mul_ps(
+                    _mm256_mul_ps(_mm256_loadu_ps(xp.add(off)), inv_rms),
+                    _mm256_loadu_ps(gp.add(off)),
+                );
+                let scale = _mm256_add_ps(one, _mm256_loadu_ps(fgp.add(off)));
+                let v = _mm256_fmadd_ps(scale, norm, _mm256_loadu_ps(fbp.add(off)));
+                _mm256_storeu_ps(op.add(off), v);
+                vmin = _mm256_min_ps(vmin, v);
+                vmax = _mm256_max_ps(vmax, v);
+                nan_mask = _mm256_or_ps(nan_mask, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+            }
+            if _mm256_movemask_ps(nan_mask) != 0 {
+                return (f32::NAN, f32::NAN);
+            }
+            (hmin256(vmin), hmax256(vmax))
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn swiglu_row_with_minmax(gate_up: &[f32], out: &mut [f32]) -> (f32, f32) {
+        let d_ff = out.len();
+        if d_ff == 0 {
+            return (0.0, 0.0);
+        }
+        unsafe {
+            let gp = gate_up.as_ptr();
+            let up = gp.add(d_ff);
+            let op = out.as_mut_ptr();
+            let mut vmin = _mm256_set1_ps(f32::INFINITY);
+            let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut nan_mask = _mm256_setzero_ps();
+            for off in (0..d_ff).step_by(8) {
+                let g = silu_ymm(_mm256_loadu_ps(gp.add(off)));
+                let u = _mm256_loadu_ps(up.add(off));
+                let v = _mm256_mul_ps(g, u);
+                _mm256_storeu_ps(op.add(off), v);
+                vmin = _mm256_min_ps(vmin, v);
+                vmax = _mm256_max_ps(vmax, v);
+                nan_mask = _mm256_or_ps(nan_mask, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+            }
+            if _mm256_movemask_ps(nan_mask) != 0 {
+                return (f32::NAN, f32::NAN);
+            }
+            (hmin256(vmin), hmax256(vmax))
         }
     }
 
@@ -4444,6 +4815,104 @@ pub(crate) mod scalar {
             let norm = x[j] * inv_rms * gamma[j];
             out[j] = (1.0 + film_g[j]) * norm + film_b[j];
         }
+    }
+
+    pub(crate) fn rms_norm_row_with_minmax(
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) -> (f32, f32) {
+        let d = x.len();
+        if d == 0 {
+            return (0.0, 0.0);
+        }
+        let sum_sq: f32 = x.iter().map(|&v| v * v).sum();
+        let inv_rms = 1.0 / (sum_sq / d as f32 + eps).sqrt();
+        let mut x_min = f32::INFINITY;
+        let mut x_max = f32::NEG_INFINITY;
+        let mut has_nan = false;
+        for j in 0..d {
+            let v = x[j] * inv_rms * gamma[j];
+            out[j] = v;
+            if v.is_nan() {
+                has_nan = true;
+            }
+            if v < x_min {
+                x_min = v;
+            }
+            if v > x_max {
+                x_max = v;
+            }
+        }
+        if has_nan {
+            return (f32::NAN, f32::NAN);
+        }
+        (x_min, x_max)
+    }
+
+    pub(crate) fn rms_norm_film_row_with_minmax(
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) -> (f32, f32) {
+        let d = x.len();
+        if d == 0 {
+            return (0.0, 0.0);
+        }
+        let sum_sq: f32 = x.iter().map(|&v| v * v).sum();
+        let inv_rms = 1.0 / (sum_sq / d as f32 + eps).sqrt();
+        let mut x_min = f32::INFINITY;
+        let mut x_max = f32::NEG_INFINITY;
+        let mut has_nan = false;
+        for j in 0..d {
+            let norm = x[j] * inv_rms * gamma[j];
+            let v = (1.0 + film_g[j]) * norm + film_b[j];
+            out[j] = v;
+            if v.is_nan() {
+                has_nan = true;
+            }
+            if v < x_min {
+                x_min = v;
+            }
+            if v > x_max {
+                x_max = v;
+            }
+        }
+        if has_nan {
+            return (f32::NAN, f32::NAN);
+        }
+        (x_min, x_max)
+    }
+
+    pub(crate) fn swiglu_row_with_minmax(gate_up: &[f32], out: &mut [f32]) -> (f32, f32) {
+        let d_ff = out.len();
+        if d_ff == 0 {
+            return (0.0, 0.0);
+        }
+        let mut x_min = f32::INFINITY;
+        let mut x_max = f32::NEG_INFINITY;
+        let mut has_nan = false;
+        for j in 0..d_ff {
+            let v = silu_f32(gate_up[j]) * gate_up[d_ff + j];
+            out[j] = v;
+            if v.is_nan() {
+                has_nan = true;
+            }
+            if v < x_min {
+                x_min = v;
+            }
+            if v > x_max {
+                x_max = v;
+            }
+        }
+        if has_nan {
+            return (f32::NAN, f32::NAN);
+        }
+        (x_min, x_max)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -3519,4 +3519,387 @@ mod tests {
         // to_cpu_v4 matches inner().to_cpu_v4() bit-for-bit.
         assert_eq!(ema.to_cpu_v4().weights(), ema.inner().to_cpu_v4().weights());
     }
+
+    #[test]
+    fn wave12_w8_u7_edge_shapes_bit_exact() {
+        let backends = wave8_supported_vnni_backends();
+        let tiers = v4_supported_tiers();
+        let mut rng = SplitMix64::new(0x12_0001);
+
+        // 1. Edge shapes N=1..=8, K=15/16/17/192/512, O=1/7/8/9/31/32/33/63/64/65, +/-bias,
+        //    plus constant, signed-zero, exact .5 tie, extreme finite/overflow, and NaN rows.
+        for &k in &[15usize, 16, 17, 192, 512] {
+            let k_pad4 = k.div_ceil(4) * 4;
+            for &o in &[1usize, 7, 8, 9, 31, 32, 33, 63, 64, 65] {
+                let mut w: Vec<f32> = (0..k * o)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                    .collect();
+                for kk in 0..k {
+                    w[kk * o] = if (kk % 4) < 2 { 1.0 } else { -1.0 };
+                }
+                let w_q = v4_vnni::PackedI8Matrix::from_f32(&w, k, o);
+                let bias: Vec<f32> = (0..o).map(|_| rng.next_f32() * 0.4 - 0.2).collect();
+
+                for n in 1usize..=8 {
+                    let mut x: Vec<f32> = (0..n * k)
+                        .map(|_| rng.next_f32() * 4.0 - 2.0)
+                        .collect();
+                    // Row 0: exact .5 tie stress (scale = 1.0 -> half-integers hit round_ties_even)
+                    for kk in 0..k {
+                        x[kk] = match kk {
+                            0 => 0.0,
+                            1 => 127.0,
+                            _ => ((kk % 126) as f32) + 0.5,
+                        };
+                    }
+                    if n >= 2 {
+                        // Row 1: constant non-zero row (range = 0)
+                        x[k..2 * k].fill(0.75);
+                    }
+                    if n >= 3 {
+                        // Row 2: signed-zero mix (-0.0 and +0.0)
+                        for kk in 0..k {
+                            x[2 * k + kk] = if kk % 2 == 0 { -0.0 } else { 0.0 };
+                        }
+                    }
+                    if n >= 4 {
+                        // Row 3: NaN at non-zero index (must trigger nonfinite -> (0, 0) & zero u7)
+                        x[3 * k + (k / 2)] = f32::NAN;
+                    }
+                    if n >= 5 {
+                        // Row 4: extreme finite values whose range overflows to +inf
+                        x[4 * k] = -3.0e38;
+                        x[4 * k + 1] = 3.0e38;
+                    }
+                    if n >= 6 {
+                        // Row 5: NaN at index 0
+                        x[5 * k] = f32::NAN;
+                    }
+                    if n >= 7 {
+                        // Row 6: +/-inf
+                        x[6 * k] = f32::NEG_INFINITY;
+                        x[6 * k + 1] = 1.0;
+                    }
+                    if n >= 8 {
+                        // Row 7: large finite non-overflowing range
+                        x[7 * k] = -1.0e38;
+                        x[7 * k + 1] = 1.0e38;
+                    }
+
+                    let mut u7_ref = vec![0u8; n * k_pad4];
+                    let mut sc_ref = vec![0.0f32; n];
+                    let mut mn_ref = vec![0.0f32; n];
+                    v4_vnni::quantize_activations_u7(
+                        VnniBackend::Scalar,
+                        n,
+                        k,
+                        &x,
+                        &mut u7_ref,
+                        &mut sc_ref,
+                        &mut mn_ref,
+                    );
+                    assert!(u7_ref.iter().all(|&v| v <= 127));
+                    if n >= 3 {
+                        assert_eq!(mn_ref[2].to_bits(), 0.0f32.to_bits(), "signed-zero must normalize to +0.0");
+                        assert_eq!(sc_ref[2].to_bits(), 0.0f32.to_bits());
+                    }
+                    if n >= 4 {
+                        assert_eq!(sc_ref[3].to_bits(), 0.0f32.to_bits());
+                        assert_eq!(mn_ref[3].to_bits(), 0.0f32.to_bits());
+                        assert!(u7_ref[3 * k_pad4..4 * k_pad4].iter().all(|&v| v == 0));
+                    }
+                    if n >= 5 {
+                        assert_eq!(sc_ref[4].to_bits(), 0.0f32.to_bits());
+                        assert_eq!(mn_ref[4].to_bits(), 0.0f32.to_bits());
+                        assert!(u7_ref[4 * k_pad4..5 * k_pad4].iter().all(|&v| v == 0));
+                    }
+
+                    let mut i32_ref = vec![0i32; n * o];
+                    let mut f32_ref = vec![0.0f32; n * o];
+                    let mut f32_b_ref = vec![0.0f32; n * o];
+                    v4_vnni::gemm_w8u7_i32(VnniBackend::Scalar, n, &w_q, &u7_ref, &mut i32_ref);
+                    v4_vnni::gemm_w8u7(
+                        VnniBackend::Scalar,
+                        n,
+                        &w_q,
+                        &u7_ref,
+                        &sc_ref,
+                        &mn_ref,
+                        None,
+                        &mut f32_ref,
+                    );
+                    v4_vnni::gemm_w8u7(
+                        VnniBackend::Scalar,
+                        n,
+                        &w_q,
+                        &u7_ref,
+                        &sc_ref,
+                        &mn_ref,
+                        Some(&bias),
+                        &mut f32_b_ref,
+                    );
+
+                    for &b in &backends {
+                        if b == VnniBackend::Scalar {
+                            continue;
+                        }
+                        let mut u7_b = vec![0u8; n * k_pad4];
+                        let mut sc_b = vec![0.0f32; n];
+                        let mut mn_b = vec![0.0f32; n];
+                        v4_vnni::quantize_activations_u7(
+                            b, n, k, &x, &mut u7_b, &mut sc_b, &mut mn_b,
+                        );
+                        assert_eq!(u7_b, u7_ref, "Wave12 {b:?} u7 mismatch N={n} K={k}");
+                        for r in 0..n {
+                            assert_eq!(
+                                sc_b[r].to_bits(),
+                                sc_ref[r].to_bits(),
+                                "Wave12 {b:?} scale bits mismatch row={r} N={n} K={k}"
+                            );
+                            assert_eq!(
+                                mn_b[r].to_bits(),
+                                mn_ref[r].to_bits(),
+                                "Wave12 {b:?} min bits mismatch row={r} N={n} K={k}"
+                            );
+                        }
+
+                        let mut i32_b = vec![0i32; n * o];
+                        v4_vnni::gemm_w8u7_i32(b, n, &w_q, &u7_b, &mut i32_b);
+                        assert_eq!(i32_b, i32_ref, "Wave12 {b:?} RAW_I32 mismatch N={n} K={k} O={o}");
+
+                        let mut f32_b = vec![0.0f32; n * o];
+                        v4_vnni::gemm_w8u7(b, n, &w_q, &u7_b, &sc_b, &mn_b, None, &mut f32_b);
+                        for idx in 0..n * o {
+                            assert_eq!(
+                                f32_b[idx].to_bits(),
+                                f32_ref[idx].to_bits(),
+                                "Wave12 {b:?} f32(no-bias) bits mismatch idx={idx} N={n} K={k} O={o}"
+                            );
+                        }
+
+                        let mut f32_bb = vec![0.0f32; n * o];
+                        v4_vnni::gemm_w8u7(
+                            b,
+                            n,
+                            &w_q,
+                            &u7_b,
+                            &sc_b,
+                            &mn_b,
+                            Some(&bias),
+                            &mut f32_bb,
+                        );
+                        for idx in 0..n * o {
+                            assert_eq!(
+                                f32_bb[idx].to_bits(),
+                                f32_b_ref[idx].to_bits(),
+                                "Wave12 {b:?} f32(+bias) bits mismatch idx={idx} N={n} K={k} O={o}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Row-level fused helpers (*_row_with_minmax + quantize_row_u7_with_extrema) match
+        //    separate FP32 op + quantize_activations_u7 bit-for-bit across all tiers & backends.
+        for &tier in &tiers {
+            for &d in &[16usize, 48, 192, 512] {
+                let x: Vec<f32> = (0..d).map(|_| rng.next_f32() * 4.0 - 2.0).collect();
+                let gamma: Vec<f32> = (0..d).map(|_| rng.next_f32() + 0.5).collect();
+                let fg: Vec<f32> = (0..d).map(|_| rng.next_f32() * 0.4 - 0.2).collect();
+                let fb: Vec<f32> = (0..d).map(|_| rng.next_f32() * 0.4 - 0.2).collect();
+                let gate_up: Vec<f32> = (0..2 * d).map(|_| rng.next_f32() * 4.0 - 2.0).collect();
+
+                let mut ref_rn = vec![0.0f32; d];
+                let mut fused_rn = vec![0.0f32; d];
+                simd::rms_norm_into(tier, &x, &gamma, RMS_NORM_EPS, &mut ref_rn);
+                let (rn_mn, rn_mx) =
+                    simd::rms_norm_row_with_minmax(tier, &x, &gamma, RMS_NORM_EPS, &mut fused_rn);
+                assert_eq!(
+                    fused_rn.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_rn.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "rms_norm_row_with_minmax FP32 bits mismatch tier={tier:?} d={d}"
+                );
+
+                let mut ref_rnf = vec![0.0f32; d];
+                let mut fused_rnf = vec![0.0f32; d];
+                simd::rms_norm_film_into(tier, &x, &gamma, &fg, &fb, RMS_NORM_EPS, &mut ref_rnf);
+                let (rnf_mn, rnf_mx) = simd::rms_norm_film_row_with_minmax(
+                    tier,
+                    &x,
+                    &gamma,
+                    &fg,
+                    &fb,
+                    RMS_NORM_EPS,
+                    &mut fused_rnf,
+                );
+                assert_eq!(
+                    fused_rnf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_rnf.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "rms_norm_film_row_with_minmax FP32 bits mismatch tier={tier:?} d={d}"
+                );
+
+                let mut ref_sw = vec![0.0f32; d];
+                let mut fused_sw = vec![0.0f32; d];
+                simd::swiglu_into(tier, &gate_up, &mut ref_sw);
+                let (sw_mn, sw_mx) = simd::swiglu_row_with_minmax(tier, &gate_up, &mut fused_sw);
+                assert_eq!(
+                    fused_sw.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    ref_sw.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "swiglu_row_with_minmax FP32 bits mismatch tier={tier:?} d={d}"
+                );
+
+                for (name, row_f32, mn, mx) in [
+                    ("rms_norm", &fused_rn[..], rn_mn, rn_mx),
+                    ("rms_norm_film", &fused_rnf[..], rnf_mn, rnf_mx),
+                    ("swiglu", &fused_sw[..], sw_mn, sw_mx),
+                ] {
+                    let k_pad4 = d.div_ceil(4) * 4;
+                    let mut u7_ref = vec![0u8; k_pad4];
+                    let mut sc_ref = [0.0f32; 1];
+                    let mut mn_ref = [0.0f32; 1];
+                    v4_vnni::quantize_activations_u7(
+                        VnniBackend::Scalar,
+                        1,
+                        d,
+                        row_f32,
+                        &mut u7_ref,
+                        &mut sc_ref,
+                        &mut mn_ref,
+                    );
+                    for &b in &backends {
+                        let mut u7_f = vec![0u8; k_pad4];
+                        let mut sc_f = 0.0f32;
+                        let mut mn_f = 0.0f32;
+                        v4_vnni::quantize_row_u7_with_extrema(
+                            b, d, k_pad4, row_f32, mn, mx, &mut u7_f, &mut sc_f, &mut mn_f,
+                        );
+                        assert_eq!(u7_f, u7_ref, "fused {name} {tier:?}/{b:?} d={d} u7 mismatch");
+                        assert_eq!(sc_f.to_bits(), sc_ref[0].to_bits());
+                        assert_eq!(mn_f.to_bits(), mn_ref[0].to_bits());
+                    }
+                }
+            }
+        }
+
+        // 3. avx512::gemm_packed64 n == 1 GEMV fast path parity across 1x128 + 64 + <64 tails.
+        for &d_in in &[16usize, 63, 192] {
+            for &d_out in &[16usize, 64, 80, 128, 144, 192, 256, 320] {
+                let x: Vec<f32> = (0..d_in).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let w: Vec<f32> = (0..d_in * d_out).map(|_| rng.next_f32() - 0.5).collect();
+                let b: Vec<f32> = (0..d_out).map(|_| rng.next_f32() * 0.2 - 0.1).collect();
+                let wp = simd::pack_matrix_o64(&w, d_in, d_out);
+
+                let mut out_ref = vec![0.0f32; d_out];
+                simd::gemm_packed64(
+                    SimdTier::Scalar,
+                    1,
+                    d_in,
+                    d_out,
+                    &x,
+                    wp.as_slice(),
+                    &b,
+                    &mut out_ref,
+                );
+                for &tier in &tiers {
+                    if tier == SimdTier::Scalar {
+                        continue;
+                    }
+                    let mut out_t = vec![0.0f32; d_out];
+                    simd::gemm_packed64(
+                        tier,
+                        1,
+                        d_in,
+                        d_out,
+                        &x,
+                        wp.as_slice(),
+                        &b,
+                        &mut out_t,
+                    );
+                    let max_err = out_t
+                        .iter()
+                        .zip(out_ref.iter())
+                        .map(|(&a, &b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_err < 1e-5,
+                        "gemm_packed64 n=1 {tier:?} K={d_in} O={d_out} max_err={max_err}"
+                    );
+                }
+            }
+        }
+
+        // 4. Full CpuV4VnniNet bit-exact to_bits() across all backends (+/-FiLM, +/-Smolgen, odd N).
+        let mut cfg_no_film = V4Config::student_96x2();
+        cfg_no_film.goal_dim = 0;
+        let configs = [
+            ("film_static", make_v4_net_with_active_film(V4Config::student_96x2(), 1201)),
+            ("nofilm_static", CpuV4Net::deterministic_init(cfg_no_film, 1202).expect("init")),
+            (
+                "film_smolgen",
+                make_v4_net_with_active_smolgen(V4Config::student_96x2().with_smolgen(true), 1203),
+            ),
+        ];
+        for (label, fp32) in &configs {
+            let cfg = *fp32.config();
+            let vnni_base = CpuV4VnniNet::from_cpu_v4(fp32.clone());
+            let vnni_ref = vnni_base.clone().with_backend(VnniBackend::Scalar);
+            for &(n_ent, n_act) in &[(1usize, 1usize), (5, 3), (7, 6)] {
+                let (ent, mask, pairs, goal, acts, ai, ti) =
+                    make_v4_inputs(&cfg, n_ent, n_act, 1250 + n_ent as u64);
+                let mut sc_ref = CpuV4VnniScratch::for_config(&cfg, n_ent, n_act, 2);
+                vnni_ref.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_ref);
+                let v_ref = vnni_ref.forward_value(&mut sc_ref);
+                let hl_ref = sc_ref.hl_logits().to_vec();
+                let tok_ref = sc_ref.active_tokens().to_vec();
+                let (p_ref, q_ref) = vnni_ref.forward_policy_q(&acts, &ai, &ti, &mut sc_ref);
+                let (p_ref, q_ref) = (p_ref.to_vec(), q_ref.to_vec());
+
+                for &b in &backends {
+                    if b == VnniBackend::Scalar {
+                        continue;
+                    }
+                    let vnni_b = vnni_base.clone().with_backend(b);
+                    let mut sc_b = CpuV4VnniScratch::for_config(&cfg, n_ent, n_act, 2);
+                    vnni_b.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_b);
+                    let v_b = vnni_b.forward_value(&mut sc_b);
+                    let hl_b = sc_b.hl_logits().to_vec();
+                    let tok_b = sc_b.active_tokens().to_vec();
+                    let (p_b, q_b) = vnni_b.forward_policy_q(&acts, &ai, &ti, &mut sc_b);
+
+                    assert_eq!(
+                        v_b.value_unit.to_bits(),
+                        v_ref.value_unit.to_bits(),
+                        "Wave12 {label} {b:?} N={n_ent} value_unit bits mismatch"
+                    );
+                    for i in 0..v_ref.aux_probs_len as usize {
+                        assert_eq!(v_b.aux_probs[i].to_bits(), v_ref.aux_probs[i].to_bits());
+                    }
+                    for i in 0..v_ref.aux_scalars_len as usize {
+                        assert_eq!(v_b.aux_scalars[i].to_bits(), v_ref.aux_scalars[i].to_bits());
+                    }
+                    assert_eq!(
+                        hl_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        hl_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "Wave12 {label} {b:?} N={n_ent} hl_logits bits mismatch"
+                    );
+                    assert_eq!(
+                        tok_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        tok_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "Wave12 {label} {b:?} N={n_ent} tokens bits mismatch"
+                    );
+                    assert_eq!(
+                        p_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        p_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "Wave12 {label} {b:?} N={n_ent} policy bits mismatch"
+                    );
+                    assert_eq!(
+                        q_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        q_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "Wave12 {label} {b:?} N={n_ent} sibling_q bits mismatch"
+                    );
+                }
+            }
+        }
+    }
 }

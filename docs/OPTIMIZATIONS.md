@@ -198,3 +198,22 @@ Measured across 2 runs with `RUSTFLAGS="-C target-cpu=native" cargo test --relea
 | **`32`** | `2961.8` / `3012.5` | `725.1` / `751.6` | `358.0` / `342.4` (`1.42×`) | **`133.4`** / **`133.5`** (`2.06×`) |
 | **`48`** | `4912.4` / `4948.8` | `1100.1` / `1124.8` | `543.4` / `579.9` (`1.59×`) | **`207.3`** / **`223.8`** (`2.49×`) |
 | **`64`** | `6028.4` / `5904.7` | `1540.2` / `1486.4` | `775.2` / `719.9` (`1.75×`) | **`292.0`** / **`287.9`** (`3.34×`) |
+
+
+---
+
+## 8. Wave 12 — L1-Fused Norm/SwiGLU→u7 Quantization & VNNI/GEMV Microkernels
+
+Implemented on top of Wave 11 (`14f22b8`) with bit-exact parity (`Scalar == AVX2 == AVX-VNNI == AVX512-VNNI`, `wave12_w8_u7_edge_shapes_bit_exact`) and zero steady-state allocations (`v4_zero_alloc`):
+- **L1-fused row extrema + immediate u7 packing** (`simd.rs`, `v4_vnni.rs`): `rms_norm_row_with_minmax`, `rms_norm_film_row_with_minmax`, and `swiglu_row_with_minmax` (dispatched by `fp32_tier`) emit one L1-hot FP32 row + `(min, max)` directly into `quantize_row_u7_with_extrema` before `qkv`, `gate_up`, and `down`.
+- **VNNI GEMM tiling & tail UB fix** (`v4_vnni.rs`): `avx512_vnni::gemm_w8u7_impl` adds 2× K-group unroll with deferred epilogue scale loads plus `2×64` / `4×32` remainders; `avx_vnni` upgraded to `6×16` register tiling; fixed `v_hi > 0` pointer-offset guard in both YMM tails. Software prefetch (`_mm_prefetch`) and `avx2_u7` `5×16` / 2× K-unroll were A/B tested and dropped after regressing on Zen 5.
+- **FP32 AVX-512 `n == 1` GEMV fast path** (`simd.rs::avx512::gemm_packed64`): `1×128` two-panel accumulator path (8 ZMMs, shared broadcast) for `film_proj`/`val_fc1`/`val_fc2`.
+
+Same-load A/B release comparison (`v4_wave6_simd_bench`, `-C target-cpu=native`, best-of-3, `192×3`, `A=16`, µs):
+
+| `N` | Wave 11 VNNI (same load) | **Wave 12 VNNI** | Delta | **Wave 12 AVX-512 FP32** | **Wave 12 AVX2** |
+|---:|---:|---:|---:|---:|---:|
+| **`16`** | `81.7` | **`72.9`** | **`1.12×`** | `199.4` | `378.2` |
+| **`32`** | `159.7` | **`146.7`** | **`1.09×`** | `376.3` | `756.9` |
+| **`48`** | `251.4` | **`225.6`** | **`1.11×`** | `562.5` | `1178.0` |
+| **`64`** | `340.6` | **`316.4`** | **`1.08×`** | `779.7` | `1551.9` |
