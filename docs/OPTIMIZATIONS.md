@@ -570,3 +570,36 @@ Release Zen-5 interleaved A/B incremental benchmark (`RUSTFLAGS="-C target-cpu=n
 | **`96×2` `N=16`** | `33.36 / 29.73 / 27.60` | `11.56 /` **`8.76`** `/ 10.56` | **`1.32×`** | **`1.10×`** (`8.76` vs `9.60 µs`) |
 | **`96×2` `N=32`** | `36.89 / 30.55 / 29.23` | `48.94 /` **`37.32`** `/ 45.25` | **`1.31×`**–**`1.33×`** | **`1.04×`** (`37.32` vs `38.80 µs`) |
 | **`96×2` `N=64`** | `87.54 / 82.69 / 71.44` | `46.44 /` **`36.50 / 35.98`** | **`1.27×`** (`k=2` **`1.29×`**) | **`1.10×`** (`36.50` vs `40.01 µs`) |
+
+---
+
+## 24. Wave 27B — Fused CubeCL `#[cube]` CUDA Optimizer (`V4FusedAdamW`: Per-Param GradNorm Clip + AdamW + Optional EMA)
+
+Implemented a zero-new-dependency fused optimizer in `crates/cortex-nn/src/v4_optim_cuda.rs` (exported via `lib.rs` under `#[cfg(feature = "burn-backend")]` with automatic `TypeId::of::<B::InnerBackend>()` dispatch to CubeCL `#[cube]` CUDA kernels under `#[cfg(feature = "gpu-cuda")]` and an exact generic Burn fallback for `NdArray`/`Wgpu`):
+
+- **Drop-In API (`V4FusedAdamW`, `V4FusedAdamWConfig`, `GradProvider`)**:
+  - Preserves exact per-parameter `u64` step counters (`ParamId -> u64`, skips `None` gradients without advancing `step` or mutating `p`/`m`/`v`), decoupled AdamW (`p = p * (1 - lr * wd) - (lr / bc1) * m / (sqrt(v / bc2) + eps)`), per-param L2 gradient clipping (`clip_scale = min(1.0, max_norm / sqrt(norm_sq + 1e-12))`), and optional fused Polyak EMA (`eff_decay = decay.min((1 + step) / (10 + step))`, matching `V4GpuEma::update` on both present and missing gradients).
+  - Accepts `loss.backward()` (`B::Gradients`) directly via `step()` (zero `GradientsParams` roundtrip) or any external gradient container via `GradProvider` + `step_with()`.
+  - Exposes `state_snapshot`, single-`Transaction` `export_checkpoint` / `load_checkpoint` (portable across fresh `ParamId`s), `sync_ema_from`, `update_ema_into`, `ema_v4_model`, `ema_weights_flat(_into)`, and `to_cpu_v4_ema`.
+- **Zero-Host-Sync 128-Bit CubeCL `#[cube]` Kernels (`burn-fusion` `OperationIr::Custom`)**:
+  - **Small/medium tensors (`<= 4096` elems, ~half of `V4Model` params)**: single 256-thread CTA (`CubeDim::new_2d(32, 8)`) computes per-param squared L2 norm via warp `plane_sum` + 8-float `SharedMemory`, derives `clip_scale` on-device, and updates `(p, m, v[, ema])` in one launch with L1-resident gradient reuse and zero intermediate buffers.
+  - **Large tensors (`> 4096` elems)**: when clipping is active, Stage-1 coalesced `Vector<f32, 4>` reduction writes at most `K <= 32` block partials (`<= 128 B`), and Stage-2 (`fused_adamw_large[_ema]_kernel`) reduces those `<= 32` partials in one warp `plane_sum` at CTA entry (eliminating any Stage-2 reduction kernel and all host syncs) before streaming `(p, g, m, v[, ema])` once in 128-bit `Vector<f32, 4>` (`Vector<f32, 2>` / scalar fallback for tail lengths like `len = 2, 3, 63`).
+  - Step-1 `#[comptime] init_mv` skips zero-buffer allocations/reads for `m`/`v`; on step 1 with EMA, passing `p_in` as `ema_in` matches `V4GpuEma::new(init)` + `update` with zero extra copies.
+- **Verification**:
+  - `v4_optim_ndarray_parity_and_checkpoint_roundtrip` (`burn-ndarray`) and `v4_optim_cuda_scalar_tails_and_edge_cases` (`gpu-cuda`): `< 1e-6` vs CPU FP64/FP32 scalar reference across `len = 1, 2, 3, 63, 256, 4096, 4097, 5003, 16384` × active/inactive/disabled clipping × zero gradients × missing-grad frozen param preservation × checkpoint reload onto fresh `ParamId`s.
+  - `v4_optim_cuda_full_v4_model_10step_parity_and_convergence` (`tactical_192x3`, static & Smolgen): 10 consecutive steps converge (`0.1987 -> 0.0303` static, `0.2094 -> 0.0297` Smolgen) with **`w_max_err = 2.24e-8`** and **`ema_max_err = 1.19e-7`** vs unfused reference / `V4GpuEma::update` (strictly `< 1e-6`).
+
+Synchronized (`AdCuda::sync` pre/post) RTX 5070 Ti release benchmarks (`tactical_192x3, B=512, A=16`, 2 independent runs, median ms/step):
+
+| Benchmark (`192×3`, `B=512, A=16`) | (A) `fwd+bwd` (r1 / r2) | (B) Unfused `AdamW+Clip+EMA` (r1 / r2) | **(C) Fused `V4FusedAdamW`** (r1 / r2) | Gain (`B -> C`) |
+|---|---:|---:|---:|---:|
+| **Isolated `static` (41 params)** | — | `6.181 / 7.006 ms` | **`0.748 / 0.704 ms`** (min `0.645 ms`) | **`8.27× / 9.95×`** (`-5.43 / -6.30 ms`) |
+| **Isolated `smolgen` (48 params)** | — | `8.882 / 7.541 ms` | **`1.026 / 0.756 ms`** (min `0.676 ms`) | **`8.66× / 9.97×`** (`-7.86 / -6.78 ms`) |
+| **Full `static_fp32 N=16`** | `16.80 / 15.50 ms` | `22.50 / 21.50 ms` | **`17.72 / 15.98 ms`** | **`+21.3% / +25.7%` (`1.27× / 1.35×`)** |
+| **Full `static_fp32 N=32`** | `22.60 / 20.36 ms` | `29.26 / 26.44 ms` | **`22.75 / 21.27 ms`** | **`+22.3% / +19.6%` (`1.29× / 1.24×`)** |
+| **Full `static_fp32 N=64`** | `42.98 / 44.17 ms` | `48.69 / 49.54 ms` | **`44.67 / 43.48 ms`** | **`+8.2% / +12.2%` (`1.09× / 1.14×`)** |
+| **Full `smolgen_fp32 N=16`** | `16.57 / 16.68 ms` | `22.69 / 23.75 ms` | **`16.91 / 16.90 ms`** (`30,296 s/s`) | **`+25.5% / +28.8%` (`1.34× / 1.41×`)** |
+| **Full `smolgen_fp32 N=32`** | `21.45 / 20.76 ms` | `26.57 / 27.08 ms` | **`21.52 / 21.72 ms`** (`23,573 s/s`) | **`+19.0% / +19.8%` (`1.23× / 1.25×`)** |
+| **Full `smolgen_fp32 N=64`** | `39.26 / 39.90 ms` | `46.18 / 47.06 ms` | **`40.38 / 40.39 ms`** (`12,676 s/s`) | **`+12.6% / +14.2%` (`1.14× / 1.17×`)** |
+
+- **Separate-process peak VRAM delta (`smolgen_fp32, B=512, A=16`)**: `N=16` **`+1,069 -> +965 MiB` (`-104 MiB`)**; `N=64` `+2,624 -> +2,943 MiB` (`+319 MiB` CubeCL pool high-water mark).
