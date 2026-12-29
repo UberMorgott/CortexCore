@@ -1073,3 +1073,131 @@ fn cpu_v4_w4_native_zero_heap_allocations() {
         );
     }
 }
+
+#[test]
+fn cpu_v4_w4_l0_delta_incremental_zero_heap_allocations() {
+    for &(cfg_name, cfg) in &[
+        ("192x3_static", V4Config::tactical_192x3()),
+        ("192x3_smolgen", V4Config::tactical_192x3().with_smolgen(true)),
+        ("96x2_smolgen", V4Config::student_96x2().with_smolgen(true)),
+    ] {
+        let fp32 = CpuV4Net::deterministic_init(cfg, 29_001).expect("init v4");
+        let net = cortex_nn::CpuV4W4Net::from_v4_net(&fp32);
+
+        let n = 32usize;
+        let a = 16usize;
+        let mut rng = SplitMix64::new(29_002);
+        let mut entities: Vec<f32> = (0..n * cfg.entity_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let mut mask = vec![1.0f32; n];
+        mask[n - 1] = 0.0;
+        let pair_codes: Vec<u32> = (0..n * n).map(|k| (k % 2304) as u32).collect();
+        let goal: Vec<f32> = (0..cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+        let actions: Vec<f32> = (0..a * cfg.action_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let actor_idx: Vec<i16> = (0..a).map(|i| (i % (n - 1)) as i16).collect();
+        let target_idx: Vec<i16> = (0..a).map(|i| ((i + 3) % (n - 1)) as i16).collect();
+        let mut sigs: Vec<u64> = (0..n as u64).collect();
+
+        let mut scratch = CpuV4W4Scratch::for_config(&cfg, n, a, 4);
+        let mut delta: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n);
+        let mut out_pol = vec![0.0f32; a];
+        let mut out_q = vec![0.0f32; a];
+
+        // Warmup once
+        net.forward_trunk_incremental(
+            &entities,
+            &mask,
+            &pair_codes,
+            &goal,
+            1,
+            &sigs,
+            &mut delta,
+            &mut scratch,
+        );
+        let _ = net.forward_value(&mut scratch);
+        net.forward_policy_q_into(
+            &actions,
+            &actor_idx,
+            &target_idx,
+            &mut scratch,
+            &mut out_pol,
+            &mut out_q,
+        );
+        let _ = net.eval_value_incremental(
+            &entities,
+            &mask,
+            &pair_codes,
+            &goal,
+            1,
+            &sigs,
+            &mut delta,
+            &mut scratch,
+        );
+
+        ALLOC_COUNT.with(|count| count.set(Some(0)));
+
+        let mut sink = 0.0f32;
+        for iter in 0..8u64 {
+            let goal_hash = if iter == 4 { 2 } else { 1 };
+            match iter % 4 {
+                0 => {}
+                1 => {
+                    sigs[3] = sigs[3].wrapping_add(1);
+                    entities[3 * cfg.entity_dim] += 0.01;
+                }
+                2 => {
+                    sigs[0] = sigs[0].wrapping_add(1);
+                    sigs[7] = sigs[7].wrapping_add(1);
+                    entities[0] -= 0.01;
+                    entities[7 * cfg.entity_dim] += 0.01;
+                }
+                _ => {
+                    for s in &mut sigs {
+                        *s = s.wrapping_add(10);
+                    }
+                }
+            }
+
+            net.forward_trunk_incremental(
+                &entities,
+                &mask,
+                &pair_codes,
+                &goal,
+                goal_hash,
+                &sigs,
+                &mut delta,
+                &mut scratch,
+            );
+            let vw = net.forward_value(&mut scratch);
+            net.forward_policy_q_into(
+                &actions,
+                &actor_idx,
+                &target_idx,
+                &mut scratch,
+                &mut out_pol,
+                &mut out_q,
+            );
+            let vwo = net.eval_value_incremental(
+                &entities,
+                &mask,
+                &pair_codes,
+                &goal,
+                goal_hash,
+                &sigs,
+                &mut delta,
+                &mut scratch,
+            );
+            sink += vw.value_unit + vwo.value_unit + out_pol[a - 1] + out_q[a - 1];
+        }
+
+        let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+        assert!(sink.is_finite());
+        assert_eq!(
+            allocs, 0,
+            "expected 0 heap allocations in CpuV4W4Net Layer0DeltaCache incremental hot path ({cfg_name}), observed {allocs}"
+        );
+    }
+}
