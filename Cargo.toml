@@ -16,7 +16,9 @@ license = "MIT"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rayon = "1"
-burn = { version = "0.21.0", default-features = false, features = ["std", "autodiff", "fusion", "autotune"] }
+burn-core = { version = "0.21.0", default-features = false, features = ["std"] }
+burn-nn = { version = "0.21.0", default-features = false, features = ["std"] }
+burn-autodiff = { version = "0.21.0", default-features = false, features = ["std"] }
 burn-ndarray = "0.21.0"
 burn-wgpu = "0.21.0"
 burn-cuda = "0.21.0"

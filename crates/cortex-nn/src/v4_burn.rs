@@ -7,11 +7,12 @@
 use std::io;
 use std::path::Path;
 
-use burn::module::{Initializer, Module, Param};
-use burn::nn::{Linear, LinearConfig};
-use burn::tensor::activation::{log_softmax, silu, softmax};
-use burn::tensor::backend::Backend;
-use burn::tensor::{Int, Tensor, TensorData, Transaction};
+use burn_core as burn;
+use burn_core::module::{Initializer, Module, Param};
+use burn_core::tensor::activation::{log_softmax, silu, softmax};
+use burn_core::tensor::backend::Backend;
+use burn_core::tensor::{Int, Tensor, TensorData, Transaction};
+use burn_nn::{Linear, LinearConfig};
 
 use crate::v4_config::{
     CbinFormat, PAIR_BUCKETS_TACTICAL, PairBiasSpec, RMS_NORM_EPS, V4Config, load_cbin_v4,

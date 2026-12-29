@@ -4,11 +4,12 @@
 use std::io;
 use std::path::Path;
 
-use burn::module::{Initializer, Module, Param};
-use burn::nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
-use burn::tensor::activation::{gelu, log_softmax, softmax};
-use burn::tensor::backend::Backend;
-use burn::tensor::{Tensor, TensorData};
+use burn_core as burn;
+use burn_core::module::{Initializer, Module, Param};
+use burn_core::tensor::activation::{gelu, log_softmax, softmax};
+use burn_core::tensor::backend::Backend;
+use burn_core::tensor::{Tensor, TensorData};
+use burn_nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
 
 use crate::config::{LAYER_NORM_EPS, ModelConfig, load_cbin, save_cbin};
 use crate::cpu_net::CpuNet;
