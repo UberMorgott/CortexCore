@@ -466,3 +466,30 @@ Release Zen-5 VNNI `W8/u7` benchmark (`RUSTFLAGS="-C target-cpu=native"`, `wave2
 | **`512` (base)** | `1,572,287` (`0.0%`) | `1,661,004 / 944,844 B` | `1,867,272 B` | `73.91/76.80` \| `146.96/178.41` \| `316.87/349.22` | `42.62/51.84` \| `93.45/182.36` \| `372.28/213.22` |
 | **`384`** | **`1,351,103`** (**`-14.1%`**) | **`1,436,748 / 820,428 B`** | `1,639,944 B` | **`65.44/67.29`** (`1.13–1.14×`) \| **`130.02/144.16`** (`1.13–1.24×`) \| **`283.89/313.38`** (`1.11–1.12×`) | **`38.22/46.76`** (`1.11×`) \| **`82.63/165.45`** (`1.10–1.13×`) \| **`331.48/192.02`** (`1.11–1.12×`) |
 | **`256`** | **`1,129,919`** (**`-28.1%`**) | **`1,212,492 / 696,012 B`** | `1,412,616 B` | **`56.88/64.91`** (`1.18–1.30×`) \| **`113.16/128.22`** (`1.30–1.39×`) \| **`249.78/285.72`** (`1.22–1.27×`) | **`32.60/38.65`** (`1.31–1.34×`) \| **`70.97/133.96`** (`1.32–1.36×`) \| **`309.04/168.27`** (`1.20–1.27×`) |
+
+---
+
+## 20. Wave 26A — Native `W4Group32` Direct Nibble-VNNI Microkernel (`cortex-nn`)
+
+Implemented native 4-bit `W4Group32` direct nibble-unpacking inference in `crates/cortex-nn/src/v4_w4_vnni.rs` (zero edits to existing `PackedI8Matrix`, `v4_vnni.rs`, `v4_burn.rs`, or `.cbin` v5 format):
+- **Layout (`PackedW4Group32Matrix`)**: `[O/16, n_groups, 4 (pairs of 4-K blocks), 16, 4]` 64-byte-aligned nibbles (`256 B` = 4× ZMM loads per 32-element group, packing `kg = 2*p` in low nibble and `kg = 2*p + 1` in high nibble), `[O/16, n_groups, 16]` 32-byte-aligned IEEE-754 `f16` per-group scales (`vcvtph2ps` 1 inst/group), and pre-summed `total_w_sum_scaled[o] = sum_g (scale[g, o] * sum_{k in g} q[k, o])` so activation-min correction is a single epilogue FMA.
+- **Algebraic nibble-bias & operand-swap tricks**: encodes `nib = (q + 8) in 0..=15` and initializes each group's `i32` accumulator to `-8 * sum_{k in g} u7[k]` (computed via `vpsadbw` into an uninitialized `< 4 KB` `MaybeUninit<[i32; 768]>` stack buffer — zero `memset`, zero `__chkstk`). Because both `nib in 0..=15` and `u7 in 0..=127` are non-negative, AVX-512 VNNI swaps `_mm512_dpbusd_epi32(acc, w_nib, x_u7)` so LLVM folds every X broadcast into hardware `{1to16}` embedded memory operands (`vpdpbusd offset(xp){1to16}, %zmm_w, %zmm_acc`), and AVX2 accumulates an entire 32-element group in `i16` (`8 * 2 * 127 * 15 = 30,480 <= 32,767`, zero overflow!) before a single `vpmaddwd`.
+- **A/B microkernel selection (Zen 5)**: pure-register `6×32` (`12 FP32 + 12 INT32 = 24 ZMM` accumulators, 0 spills, `1×64` fast path) beat stack-accumulated `8×32` by `+6%` on batched `M=128` GEMMs (`0.86–0.88×` vs `0.82×` of W8/u7).
+- **Resident RAM**:
+  - `192×3`: native W4 = **`1,171,080 B`** (`1.12 MiB`; quantized matrices = **`935,552 B`** = `913.6 KiB`, fits **100% inside Zen 5's 1 MiB L2**) vs W8 expanded = **`1,867,272 B`** (**`1.59×` smaller total / `1.73×` smaller matrices**).
+  - `96×2`: native W4 = **`270,472 B`** (`264.1 KiB`; matrices = **`182,912 B`** = `178.6 KiB`) vs W8 = **`401,928 B`** (**`1.49×` smaller total / `1.75×` smaller matrices**).
+- **Accuracy vs FP32 (16 states, `192×3`)**:
+  - Standard init: native W4 `val_mae=0.00166`, `pol_cos=0.97807`, `q_spearman=0.97537` vs W4->W8 expanded `val_mae=0.00141`, `pol_cos=0.97650`, `q_spearman=0.97592`.
+  - Multi-scale feature groups (`30×`, `enc_proj` + `act_proj`): native W4 beats W4->W8 on all 4 metrics — `val_mae=0.00328` vs `0.00410` (`-20.0%`), `pol_cos=0.97046` vs `0.96966`, `q_spearman=0.91526` vs `0.91360`, `tok_mae=0.19809` vs `0.22069` (`-10.2%`).
+- **Verification**: `v4_w4_native_simd_parity_and_cbin_v5_roundtrip` (`Scalar` vs `Avx2` vs `AvxVnni` vs `Avx512Vnni` `< 1e-5`, bit-exact `load_cbin_v5_w4_native` vs `from_v4_net`), `v4_w4_native_accuracy_vs_w4_expanded_and_ram`, and `cpu_v4_w4_native_zero_heap_allocations` (**0 heap allocations** in `--release`).
+
+Release Zen-5 interleaved A/B benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave26a_w4_native_bench`, `Avx512Vnni`, `6×32` native W4 vs `6×64` W8/u7, best of 2 interleaved runs under live background load):
+
+| Model / `N` | 1T full (`trunk+val+pol`, W8 / W4) | 1T `eval_value_only` (W8 / W4) | 1T `eval_batch` (W8 / W4 µs/s) | 16T `eval_batch` (W8 / W4 µs/s) |
+|---|---:|---:|---:|---:|
+| **`192×3` `N=16`** (`B=8`) | `76.90 / 86.27 µs` (`0.89×`) | `49.91 / 51.55 µs` (`0.97×`) | `45.81 / 53.27 µs` (`0.86×`) | `5.91 / 6.94 µs` (`144.0k/s`, `0.85×`) |
+| **`192×3` `N=32`** (`B=4`) | `147.66 / 168.38 µs` (`0.88×`) | `101.69 / 110.25 µs` (`0.92×`) | `93.46 / 107.19 µs` (`0.87×`) | `13.47 / 15.28 µs` (`65.4k/s`, `0.88×`) |
+| **`192×3` `N=64`** (`B=2`) | `304.96 / 340.74 µs` (`0.90×`) | `213.90 / 245.09 µs` (`0.87×`) | `201.50 / 229.09 µs` (`0.88×`) | `50.81 / 57.26 µs` (`17.5k/s`, `0.89×`) |
+| **`96×2` `N=16`** (`B=8`) | `21.06 / 23.66 µs` (`0.89×`) | `10.71 / 12.27 µs` (`0.87×`) | `17.21 / 19.90 µs` (`0.86×`) | `1.37 / 1.70 µs` (`587.4k/s`, `0.81×`) |
+| **`96×2` `N=32`** (`B=4`) | `37.75 / 42.57 µs` (`0.89×`) | `40.50 / 48.59 µs` (`0.83×`) | `44.30 / 50.90 µs` (`0.87×`) | `4.86 / 5.19 µs` (`192.5k/s`, `0.94×`) |
+| **`96×2` `N=64`** (`B=2`) | **`98.67 / 95.59 µs` (`1.03×`)** | `44.34 / 52.62 µs` (`0.84×`) | `43.89 / 49.11 µs` (`0.89×`) | **`7.94 / 7.33 µs` (`136.5k/s`, `1.08×`)** |
