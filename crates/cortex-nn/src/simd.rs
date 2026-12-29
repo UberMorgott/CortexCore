@@ -1440,8 +1440,9 @@ pub(crate) mod avx512 {
         }
     }
 
-    /// 4x64 register-blocked AVX-512 GEMM over contiguous `[O/64, K, 64]` weight panels
-    /// (16 ZMM accumulators, zero spills, +64 sequential weight stride eliminating 4KB misses).
+    /// 6x64 register-blocked AVX-512 GEMM over contiguous `[O/64, K, 64]` weight panels
+    /// (24 ZMM accumulators + 4 weight + 1 broadcast = 29 ZMMs, zero spills, +64 sequential
+    /// weight stride, with 4x64 / 2x64 / 1x64 row tails and n==1 1x128 GEMV fast path).
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,fma")]
     pub(crate) unsafe fn gemm_packed64(
@@ -1505,13 +1506,110 @@ pub(crate) mod avx512 {
             while col + 64 <= d_out {
                 let panel_ptr = w_packed.as_ptr().add(panel * panel_elems);
                 let bp = b.as_ptr().add(col);
+
+                let mut row = 0usize;
+                while row + 6 <= n {
+                    let b0 = _mm512_loadu_ps(bp);
+                    let b1 = _mm512_loadu_ps(bp.add(16));
+                    let b2 = _mm512_loadu_ps(bp.add(32));
+                    let b3 = _mm512_loadu_ps(bp.add(48));
+                    let (mut c00, mut c01, mut c02, mut c03) = (b0, b1, b2, b3);
+                    let (mut c10, mut c11, mut c12, mut c13) = (b0, b1, b2, b3);
+                    let (mut c20, mut c21, mut c22, mut c23) = (b0, b1, b2, b3);
+                    let (mut c30, mut c31, mut c32, mut c33) = (b0, b1, b2, b3);
+                    let (mut c40, mut c41, mut c42, mut c43) = (b0, b1, b2, b3);
+                    let (mut c50, mut c51, mut c52, mut c53) = (b0, b1, b2, b3);
+
+                    let x0p = inputs.as_ptr().add(row * d_in);
+                    let x1p = x0p.add(d_in);
+                    let x2p = x1p.add(d_in);
+                    let x3p = x2p.add(d_in);
+                    let x4p = x3p.add(d_in);
+                    let x5p = x4p.add(d_in);
+                    let mut wp = panel_ptr;
+
+                    for i in 0..d_in {
+                        let w0 = _mm512_loadu_ps(wp);
+                        let w1 = _mm512_loadu_ps(wp.add(16));
+                        let w2 = _mm512_loadu_ps(wp.add(32));
+                        let w3 = _mm512_loadu_ps(wp.add(48));
+
+                        let x0 = _mm512_set1_ps(*x0p.add(i));
+                        c00 = _mm512_fmadd_ps(x0, w0, c00);
+                        c01 = _mm512_fmadd_ps(x0, w1, c01);
+                        c02 = _mm512_fmadd_ps(x0, w2, c02);
+                        c03 = _mm512_fmadd_ps(x0, w3, c03);
+
+                        let x1 = _mm512_set1_ps(*x1p.add(i));
+                        c10 = _mm512_fmadd_ps(x1, w0, c10);
+                        c11 = _mm512_fmadd_ps(x1, w1, c11);
+                        c12 = _mm512_fmadd_ps(x1, w2, c12);
+                        c13 = _mm512_fmadd_ps(x1, w3, c13);
+
+                        let x2 = _mm512_set1_ps(*x2p.add(i));
+                        c20 = _mm512_fmadd_ps(x2, w0, c20);
+                        c21 = _mm512_fmadd_ps(x2, w1, c21);
+                        c22 = _mm512_fmadd_ps(x2, w2, c22);
+                        c23 = _mm512_fmadd_ps(x2, w3, c23);
+
+                        let x3 = _mm512_set1_ps(*x3p.add(i));
+                        c30 = _mm512_fmadd_ps(x3, w0, c30);
+                        c31 = _mm512_fmadd_ps(x3, w1, c31);
+                        c32 = _mm512_fmadd_ps(x3, w2, c32);
+                        c33 = _mm512_fmadd_ps(x3, w3, c33);
+
+                        let x4 = _mm512_set1_ps(*x4p.add(i));
+                        c40 = _mm512_fmadd_ps(x4, w0, c40);
+                        c41 = _mm512_fmadd_ps(x4, w1, c41);
+                        c42 = _mm512_fmadd_ps(x4, w2, c42);
+                        c43 = _mm512_fmadd_ps(x4, w3, c43);
+
+                        let x5 = _mm512_set1_ps(*x5p.add(i));
+                        c50 = _mm512_fmadd_ps(x5, w0, c50);
+                        c51 = _mm512_fmadd_ps(x5, w1, c51);
+                        c52 = _mm512_fmadd_ps(x5, w2, c52);
+                        c53 = _mm512_fmadd_ps(x5, w3, c53);
+
+                        wp = wp.add(64);
+                    }
+
+                    let o0 = out.as_mut_ptr().add(row * d_out + col);
+                    _mm512_storeu_ps(o0, c00);
+                    _mm512_storeu_ps(o0.add(16), c01);
+                    _mm512_storeu_ps(o0.add(32), c02);
+                    _mm512_storeu_ps(o0.add(48), c03);
+                    let o1 = o0.add(d_out);
+                    _mm512_storeu_ps(o1, c10);
+                    _mm512_storeu_ps(o1.add(16), c11);
+                    _mm512_storeu_ps(o1.add(32), c12);
+                    _mm512_storeu_ps(o1.add(48), c13);
+                    let o2 = o1.add(d_out);
+                    _mm512_storeu_ps(o2, c20);
+                    _mm512_storeu_ps(o2.add(16), c21);
+                    _mm512_storeu_ps(o2.add(32), c22);
+                    _mm512_storeu_ps(o2.add(48), c23);
+                    let o3 = o2.add(d_out);
+                    _mm512_storeu_ps(o3, c30);
+                    _mm512_storeu_ps(o3.add(16), c31);
+                    _mm512_storeu_ps(o3.add(32), c32);
+                    _mm512_storeu_ps(o3.add(48), c33);
+                    let o4 = o3.add(d_out);
+                    _mm512_storeu_ps(o4, c40);
+                    _mm512_storeu_ps(o4.add(16), c41);
+                    _mm512_storeu_ps(o4.add(32), c42);
+                    _mm512_storeu_ps(o4.add(48), c43);
+                    let o5 = o4.add(d_out);
+                    _mm512_storeu_ps(o5, c50);
+                    _mm512_storeu_ps(o5.add(16), c51);
+                    _mm512_storeu_ps(o5.add(32), c52);
+                    _mm512_storeu_ps(o5.add(48), c53);
+                    row += 6;
+                }
                 let b0 = _mm512_loadu_ps(bp);
                 let b1 = _mm512_loadu_ps(bp.add(16));
                 let b2 = _mm512_loadu_ps(bp.add(32));
                 let b3 = _mm512_loadu_ps(bp.add(48));
-
-                let mut row = 0usize;
-                while row + 4 <= n {
+                if row + 4 <= n {
                     let (mut c00, mut c01, mut c02, mut c03) = (b0, b1, b2, b3);
                     let (mut c10, mut c11, mut c12, mut c13) = (b0, b1, b2, b3);
                     let (mut c20, mut c21, mut c22, mut c23) = (b0, b1, b2, b3);
@@ -1577,6 +1675,41 @@ pub(crate) mod avx512 {
                     _mm512_storeu_ps(o3.add(32), c32);
                     _mm512_storeu_ps(o3.add(48), c33);
                     row += 4;
+                }
+                if row + 2 <= n {
+                    let (mut c00, mut c01, mut c02, mut c03) = (b0, b1, b2, b3);
+                    let (mut c10, mut c11, mut c12, mut c13) = (b0, b1, b2, b3);
+                    let x0p = inputs.as_ptr().add(row * d_in);
+                    let x1p = x0p.add(d_in);
+                    let mut wp = panel_ptr;
+                    for i in 0..d_in {
+                        let x0 = _mm512_set1_ps(*x0p.add(i));
+                        let x1 = _mm512_set1_ps(*x1p.add(i));
+                        let w0 = _mm512_loadu_ps(wp);
+                        c00 = _mm512_fmadd_ps(x0, w0, c00);
+                        c10 = _mm512_fmadd_ps(x1, w0, c10);
+                        let w1 = _mm512_loadu_ps(wp.add(16));
+                        c01 = _mm512_fmadd_ps(x0, w1, c01);
+                        c11 = _mm512_fmadd_ps(x1, w1, c11);
+                        let w2 = _mm512_loadu_ps(wp.add(32));
+                        c02 = _mm512_fmadd_ps(x0, w2, c02);
+                        c12 = _mm512_fmadd_ps(x1, w2, c12);
+                        let w3 = _mm512_loadu_ps(wp.add(48));
+                        c03 = _mm512_fmadd_ps(x0, w3, c03);
+                        c13 = _mm512_fmadd_ps(x1, w3, c13);
+                        wp = wp.add(64);
+                    }
+                    let o0 = out.as_mut_ptr().add(row * d_out + col);
+                    _mm512_storeu_ps(o0, c00);
+                    _mm512_storeu_ps(o0.add(16), c01);
+                    _mm512_storeu_ps(o0.add(32), c02);
+                    _mm512_storeu_ps(o0.add(48), c03);
+                    let o1 = o0.add(d_out);
+                    _mm512_storeu_ps(o1, c10);
+                    _mm512_storeu_ps(o1.add(16), c11);
+                    _mm512_storeu_ps(o1.add(32), c12);
+                    _mm512_storeu_ps(o1.add(48), c13);
+                    row += 2;
                 }
                 while row < n {
                     let (mut c0, mut c1, mut c2, mut c3) = (b0, b1, b2, b3);
@@ -2005,6 +2138,65 @@ pub(crate) mod avx512 {
 
     #[inline]
     #[target_feature(enable = "avx512f,fma")]
+    unsafe fn silu_zmm_x2(x0: __m512, x1: __m512) -> (__m512, __m512) {
+        let one = _mm512_set1_ps(1.0);
+        let zero = _mm512_setzero_ps();
+        let abs_mask = _mm512_set1_epi32(0x7fff_ffffu32 as i32);
+        let floor = _mm512_set1_ps(-88.0);
+        let log2e = _mm512_set1_ps(core::f32::consts::LOG2_E);
+        let ln2_hi = _mm512_set1_ps(-0.693145751953125);
+        let ln2_lo = _mm512_set1_ps(-1.428606765330187e-6);
+        let c5 = _mm512_set1_ps(1.0 / 120.0);
+        let c4 = _mm512_set1_ps(1.0 / 24.0);
+        let c3 = _mm512_set1_ps(1.0 / 6.0);
+        let c2 = _mm512_set1_ps(0.5);
+
+        let ax0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x0), abs_mask));
+        let ax1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x1), abs_mask));
+        let z0 = _mm512_sub_ps(zero, ax0);
+        let z1 = _mm512_sub_ps(zero, ax1);
+
+        let keep0 = _mm512_cmp_ps_mask::<_CMP_NLT_UQ>(z0, floor);
+        let keep1 = _mm512_cmp_ps_mask::<_CMP_NLT_UQ>(z1, floor);
+        let zc0 = _mm512_mask_blend_ps(keep0, floor, z0);
+        let zc1 = _mm512_mask_blend_ps(keep1, floor, z1);
+
+        let k0 = _mm512_roundscale_ps::<0x08>(_mm512_mul_ps(zc0, log2e));
+        let k1 = _mm512_roundscale_ps::<0x08>(_mm512_mul_ps(zc1, log2e));
+        let r0 = _mm512_fmadd_ps(k0, ln2_lo, _mm512_fmadd_ps(k0, ln2_hi, zc0));
+        let r1 = _mm512_fmadd_ps(k1, ln2_lo, _mm512_fmadd_ps(k1, ln2_hi, zc1));
+
+        let mut e0 = _mm512_fmadd_ps(c5, r0, c4);
+        let mut e1 = _mm512_fmadd_ps(c5, r1, c4);
+        e0 = _mm512_fmadd_ps(e0, r0, c3);
+        e1 = _mm512_fmadd_ps(e1, r1, c3);
+        e0 = _mm512_fmadd_ps(e0, r0, c2);
+        e1 = _mm512_fmadd_ps(e1, r1, c2);
+        e0 = _mm512_fmadd_ps(e0, r0, one);
+        e1 = _mm512_fmadd_ps(e1, r1, one);
+        e0 = _mm512_fmadd_ps(e0, r0, one);
+        e1 = _mm512_fmadd_ps(e1, r1, one);
+        let exp0 = _mm512_maskz_mov_ps(keep0, _mm512_scalef_ps(e0, k0));
+        let exp1 = _mm512_maskz_mov_ps(keep1, _mm512_scalef_ps(e1, k1));
+
+        let neg0 = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(x0, zero);
+        let neg1 = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(x1, zero);
+        let num0 = _mm512_mask_blend_ps(neg0, one, exp0);
+        let num1 = _mm512_mask_blend_ps(neg1, one, exp1);
+        let den0 = _mm512_add_ps(one, exp0);
+        let den1 = _mm512_add_ps(one, exp1);
+        let rp0 = _mm512_rcp14_ps(den0);
+        let rp1 = _mm512_rcp14_ps(den1);
+        let inv0 = _mm512_fmadd_ps(rp0, _mm512_fnmadd_ps(den0, rp0, one), rp0);
+        let inv1 = _mm512_fmadd_ps(rp1, _mm512_fnmadd_ps(den1, rp1, one), rp1);
+        (
+            _mm512_mul_ps(_mm512_mul_ps(x0, num0), inv0),
+            _mm512_mul_ps(_mm512_mul_ps(x1, num1), inv1),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
     unsafe fn silu_zmm(x: __m512) -> __m512 {
         let one = _mm512_set1_ps(1.0);
         let abs_mask = _mm512_set1_epi32(0x7fff_ffffu32 as i32);
@@ -2036,6 +2228,35 @@ pub(crate) mod avx512 {
         }
     }
 
+    /// 4x unrolled sum-of-squares breaking Zen-5's 4-cycle FMA chain (shared by all AVX-512
+    /// RMSNorm entrypoints so `*_into` and `*_row_with_minmax` stay bit-for-bit identical).
+    #[inline]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn sum_sq_zmm(xp: *const f32, d: usize) -> f32 {
+        unsafe {
+            let z = _mm512_setzero_ps();
+            let (mut sq0, mut sq1, mut sq2, mut sq3) = (z, z, z, z);
+            let mut off = 0usize;
+            while off + 64 <= d {
+                let v0 = _mm512_loadu_ps(xp.add(off));
+                let v1 = _mm512_loadu_ps(xp.add(off + 16));
+                let v2 = _mm512_loadu_ps(xp.add(off + 32));
+                let v3 = _mm512_loadu_ps(xp.add(off + 48));
+                sq0 = _mm512_fmadd_ps(v0, v0, sq0);
+                sq1 = _mm512_fmadd_ps(v1, v1, sq1);
+                sq2 = _mm512_fmadd_ps(v2, v2, sq2);
+                sq3 = _mm512_fmadd_ps(v3, v3, sq3);
+                off += 64;
+            }
+            while off < d {
+                let v = _mm512_loadu_ps(xp.add(off));
+                sq0 = _mm512_fmadd_ps(v, v, sq0);
+                off += 16;
+            }
+            _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(sq0, sq1), _mm512_add_ps(sq2, sq3)))
+        }
+    }
+
     #[target_feature(enable = "avx512f,fma")]
     pub(crate) unsafe fn swiglu_into(gate_up: &[f32], out: &mut [f32]) {
         let d_ff = out.len();
@@ -2043,10 +2264,20 @@ pub(crate) mod avx512 {
             let gp = gate_up.as_ptr();
             let up = gp.add(d_ff);
             let op = out.as_mut_ptr();
-            for off in (0..d_ff).step_by(16) {
+            let mut off = 0usize;
+            while off + 64 <= d_ff {
+                let (g0, g1) = silu_zmm_x2(_mm512_loadu_ps(gp.add(off)), _mm512_loadu_ps(gp.add(off + 16)));
+                let (g2, g3) = silu_zmm_x2(_mm512_loadu_ps(gp.add(off + 32)), _mm512_loadu_ps(gp.add(off + 48)));
+                _mm512_storeu_ps(op.add(off), _mm512_mul_ps(g0, _mm512_loadu_ps(up.add(off))));
+                _mm512_storeu_ps(op.add(off + 16), _mm512_mul_ps(g1, _mm512_loadu_ps(up.add(off + 16))));
+                _mm512_storeu_ps(op.add(off + 32), _mm512_mul_ps(g2, _mm512_loadu_ps(up.add(off + 32))));
+                _mm512_storeu_ps(op.add(off + 48), _mm512_mul_ps(g3, _mm512_loadu_ps(up.add(off + 48))));
+                off += 64;
+            }
+            while off < d_ff {
                 let g = silu_zmm(_mm512_loadu_ps(gp.add(off)));
-                let u = _mm512_loadu_ps(up.add(off));
-                _mm512_storeu_ps(op.add(off), _mm512_mul_ps(g, u));
+                _mm512_storeu_ps(op.add(off), _mm512_mul_ps(g, _mm512_loadu_ps(up.add(off))));
+                off += 16;
             }
         }
     }
@@ -2056,20 +2287,24 @@ pub(crate) mod avx512 {
         let d = x.len();
         unsafe {
             let xp = x.as_ptr();
-            let mut sq = _mm512_setzero_ps();
-            for off in (0..d).step_by(16) {
-                let v = _mm512_loadu_ps(xp.add(off));
-                sq = _mm512_fmadd_ps(v, v, sq);
-            }
-            let inv_rms = _mm512_set1_ps(1.0 / (_mm512_reduce_add_ps(sq) / d as f32 + eps).sqrt());
+            let inv_rms = _mm512_set1_ps(1.0 / (sum_sq_zmm(xp, d) / d as f32 + eps).sqrt());
             let gp = gamma.as_ptr();
             let op = out.as_mut_ptr();
-            for off in (0..d).step_by(16) {
+            let mut off = 0usize;
+            while off + 64 <= d {
+                _mm512_storeu_ps(op.add(off), _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), inv_rms), _mm512_loadu_ps(gp.add(off))));
+                _mm512_storeu_ps(op.add(off + 16), _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off + 16)), inv_rms), _mm512_loadu_ps(gp.add(off + 16))));
+                _mm512_storeu_ps(op.add(off + 32), _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off + 32)), inv_rms), _mm512_loadu_ps(gp.add(off + 32))));
+                _mm512_storeu_ps(op.add(off + 48), _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off + 48)), inv_rms), _mm512_loadu_ps(gp.add(off + 48))));
+                off += 64;
+            }
+            while off < d {
                 let v = _mm512_mul_ps(
                     _mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), inv_rms),
                     _mm512_loadu_ps(gp.add(off)),
                 );
                 _mm512_storeu_ps(op.add(off), v);
+                off += 16;
             }
         }
     }
@@ -2079,12 +2314,7 @@ pub(crate) mod avx512 {
         let d = buf.len();
         unsafe {
             let bp = buf.as_mut_ptr();
-            let mut sq = _mm512_setzero_ps();
-            for off in (0..d).step_by(16) {
-                let v = _mm512_loadu_ps(bp.add(off));
-                sq = _mm512_fmadd_ps(v, v, sq);
-            }
-            let inv_rms = _mm512_set1_ps(1.0 / (_mm512_reduce_add_ps(sq) / d as f32 + eps).sqrt());
+            let inv_rms = _mm512_set1_ps(1.0 / (sum_sq_zmm(bp, d) / d as f32 + eps).sqrt());
             let gp = gamma.as_ptr();
             for off in (0..d).step_by(16) {
                 let v = _mm512_mul_ps(
@@ -2108,12 +2338,7 @@ pub(crate) mod avx512 {
         let d = x.len();
         unsafe {
             let xp = x.as_ptr();
-            let mut sq = _mm512_setzero_ps();
-            for off in (0..d).step_by(16) {
-                let v = _mm512_loadu_ps(xp.add(off));
-                sq = _mm512_fmadd_ps(v, v, sq);
-            }
-            let inv_rms = _mm512_set1_ps(1.0 / (_mm512_reduce_add_ps(sq) / d as f32 + eps).sqrt());
+            let inv_rms = _mm512_set1_ps(1.0 / (sum_sq_zmm(xp, d) / d as f32 + eps).sqrt());
             let gp = gamma.as_ptr();
             let fgp = film_g.as_ptr();
             let fbp = film_b.as_ptr();
@@ -2144,31 +2369,53 @@ pub(crate) mod avx512 {
         }
         unsafe {
             let xp = x.as_ptr();
-            let mut sq = _mm512_setzero_ps();
-            for off in (0..d).step_by(16) {
-                let v = _mm512_loadu_ps(xp.add(off));
-                sq = _mm512_fmadd_ps(v, v, sq);
-            }
-            let inv_rms = _mm512_set1_ps(1.0 / (_mm512_reduce_add_ps(sq) / d as f32 + eps).sqrt());
+            let inv_rms = _mm512_set1_ps(1.0 / (sum_sq_zmm(xp, d) / d as f32 + eps).sqrt());
             let gp = gamma.as_ptr();
             let op = out.as_mut_ptr();
-            let mut vmin = _mm512_set1_ps(f32::INFINITY);
-            let mut vmax = _mm512_set1_ps(f32::NEG_INFINITY);
-            let mut nan_mask: __mmask16 = 0;
-            for off in (0..d).step_by(16) {
-                let v = _mm512_mul_ps(
-                    _mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), inv_rms),
-                    _mm512_loadu_ps(gp.add(off)),
-                );
-                _mm512_storeu_ps(op.add(off), v);
-                vmin = _mm512_min_ps(vmin, v);
-                vmax = _mm512_max_ps(vmax, v);
-                nan_mask |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+            let inf = _mm512_set1_ps(f32::INFINITY);
+            let ninf = _mm512_set1_ps(f32::NEG_INFINITY);
+            let (mut vmin0, mut vmax0, mut nan0) = (inf, ninf, 0u16);
+            let (mut vmin1, mut vmax1, mut nan1) = (inf, ninf, 0u16);
+            let (mut vmin2, mut vmax2, mut nan2) = (inf, ninf, 0u16);
+            let (mut vmin3, mut vmax3, mut nan3) = (inf, ninf, 0u16);
+            let mut off = 0usize;
+            while off + 64 <= d {
+                let v0 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), inv_rms), _mm512_loadu_ps(gp.add(off)));
+                let v1 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off + 16)), inv_rms), _mm512_loadu_ps(gp.add(off + 16)));
+                let v2 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off + 32)), inv_rms), _mm512_loadu_ps(gp.add(off + 32)));
+                let v3 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off + 48)), inv_rms), _mm512_loadu_ps(gp.add(off + 48)));
+                _mm512_storeu_ps(op.add(off), v0);
+                _mm512_storeu_ps(op.add(off + 16), v1);
+                _mm512_storeu_ps(op.add(off + 32), v2);
+                _mm512_storeu_ps(op.add(off + 48), v3);
+                vmin0 = _mm512_min_ps(vmin0, v0);
+                vmax0 = _mm512_max_ps(vmax0, v0);
+                nan0 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v0, v0);
+                vmin1 = _mm512_min_ps(vmin1, v1);
+                vmax1 = _mm512_max_ps(vmax1, v1);
+                nan1 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v1, v1);
+                vmin2 = _mm512_min_ps(vmin2, v2);
+                vmax2 = _mm512_max_ps(vmax2, v2);
+                nan2 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v2, v2);
+                vmin3 = _mm512_min_ps(vmin3, v3);
+                vmax3 = _mm512_max_ps(vmax3, v3);
+                nan3 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v3, v3);
+                off += 64;
             }
-            if nan_mask != 0 {
+            while off < d {
+                let v = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), inv_rms), _mm512_loadu_ps(gp.add(off)));
+                _mm512_storeu_ps(op.add(off), v);
+                vmin0 = _mm512_min_ps(vmin0, v);
+                vmax0 = _mm512_max_ps(vmax0, v);
+                nan0 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+                off += 16;
+            }
+            if (nan0 | nan1 | nan2 | nan3) != 0 {
                 return (f32::NAN, f32::NAN);
             }
-            (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
+            vmin0 = _mm512_min_ps(_mm512_min_ps(vmin0, vmin1), _mm512_min_ps(vmin2, vmin3));
+            vmax0 = _mm512_max_ps(_mm512_max_ps(vmax0, vmax1), _mm512_max_ps(vmax2, vmax3));
+            (_mm512_reduce_min_ps(vmin0), _mm512_reduce_max_ps(vmax0))
         }
     }
 
@@ -2187,21 +2434,47 @@ pub(crate) mod avx512 {
         }
         unsafe {
             let xp = x.as_ptr();
-            let mut sq = _mm512_setzero_ps();
-            for off in (0..d).step_by(16) {
-                let v = _mm512_loadu_ps(xp.add(off));
-                sq = _mm512_fmadd_ps(v, v, sq);
-            }
-            let inv_rms = _mm512_set1_ps(1.0 / (_mm512_reduce_add_ps(sq) / d as f32 + eps).sqrt());
+            let inv_rms = _mm512_set1_ps(1.0 / (sum_sq_zmm(xp, d) / d as f32 + eps).sqrt());
             let gp = gamma.as_ptr();
             let fgp = film_g.as_ptr();
             let fbp = film_b.as_ptr();
             let op = out.as_mut_ptr();
             let one = _mm512_set1_ps(1.0);
-            let mut vmin = _mm512_set1_ps(f32::INFINITY);
-            let mut vmax = _mm512_set1_ps(f32::NEG_INFINITY);
-            let mut nan_mask: __mmask16 = 0;
-            for off in (0..d).step_by(16) {
+            let inf = _mm512_set1_ps(f32::INFINITY);
+            let ninf = _mm512_set1_ps(f32::NEG_INFINITY);
+            let (mut vmin0, mut vmax0, mut nan0) = (inf, ninf, 0u16);
+            let (mut vmin1, mut vmax1, mut nan1) = (inf, ninf, 0u16);
+            let (mut vmin2, mut vmax2, mut nan2) = (inf, ninf, 0u16);
+            let (mut vmin3, mut vmax3, mut nan3) = (inf, ninf, 0u16);
+            let mut off = 0usize;
+            while off + 64 <= d {
+                let n0 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), inv_rms), _mm512_loadu_ps(gp.add(off)));
+                let n1 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off + 16)), inv_rms), _mm512_loadu_ps(gp.add(off + 16)));
+                let n2 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off + 32)), inv_rms), _mm512_loadu_ps(gp.add(off + 32)));
+                let n3 = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xp.add(off + 48)), inv_rms), _mm512_loadu_ps(gp.add(off + 48)));
+                let v0 = _mm512_fmadd_ps(_mm512_add_ps(one, _mm512_loadu_ps(fgp.add(off))), n0, _mm512_loadu_ps(fbp.add(off)));
+                let v1 = _mm512_fmadd_ps(_mm512_add_ps(one, _mm512_loadu_ps(fgp.add(off + 16))), n1, _mm512_loadu_ps(fbp.add(off + 16)));
+                let v2 = _mm512_fmadd_ps(_mm512_add_ps(one, _mm512_loadu_ps(fgp.add(off + 32))), n2, _mm512_loadu_ps(fbp.add(off + 32)));
+                let v3 = _mm512_fmadd_ps(_mm512_add_ps(one, _mm512_loadu_ps(fgp.add(off + 48))), n3, _mm512_loadu_ps(fbp.add(off + 48)));
+                _mm512_storeu_ps(op.add(off), v0);
+                _mm512_storeu_ps(op.add(off + 16), v1);
+                _mm512_storeu_ps(op.add(off + 32), v2);
+                _mm512_storeu_ps(op.add(off + 48), v3);
+                vmin0 = _mm512_min_ps(vmin0, v0);
+                vmax0 = _mm512_max_ps(vmax0, v0);
+                nan0 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v0, v0);
+                vmin1 = _mm512_min_ps(vmin1, v1);
+                vmax1 = _mm512_max_ps(vmax1, v1);
+                nan1 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v1, v1);
+                vmin2 = _mm512_min_ps(vmin2, v2);
+                vmax2 = _mm512_max_ps(vmax2, v2);
+                nan2 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v2, v2);
+                vmin3 = _mm512_min_ps(vmin3, v3);
+                vmax3 = _mm512_max_ps(vmax3, v3);
+                nan3 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v3, v3);
+                off += 64;
+            }
+            while off < d {
                 let norm = _mm512_mul_ps(
                     _mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), inv_rms),
                     _mm512_loadu_ps(gp.add(off)),
@@ -2209,14 +2482,17 @@ pub(crate) mod avx512 {
                 let scale = _mm512_add_ps(one, _mm512_loadu_ps(fgp.add(off)));
                 let v = _mm512_fmadd_ps(scale, norm, _mm512_loadu_ps(fbp.add(off)));
                 _mm512_storeu_ps(op.add(off), v);
-                vmin = _mm512_min_ps(vmin, v);
-                vmax = _mm512_max_ps(vmax, v);
-                nan_mask |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+                vmin0 = _mm512_min_ps(vmin0, v);
+                vmax0 = _mm512_max_ps(vmax0, v);
+                nan0 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+                off += 16;
             }
-            if nan_mask != 0 {
+            if (nan0 | nan1 | nan2 | nan3) != 0 {
                 return (f32::NAN, f32::NAN);
             }
-            (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
+            vmin0 = _mm512_min_ps(_mm512_min_ps(vmin0, vmin1), _mm512_min_ps(vmin2, vmin3));
+            vmax0 = _mm512_max_ps(_mm512_max_ps(vmax0, vmax1), _mm512_max_ps(vmax2, vmax3));
+            (_mm512_reduce_min_ps(vmin0), _mm512_reduce_max_ps(vmax0))
         }
     }
 
@@ -2230,22 +2506,52 @@ pub(crate) mod avx512 {
             let gp = gate_up.as_ptr();
             let up = gp.add(d_ff);
             let op = out.as_mut_ptr();
-            let mut vmin = _mm512_set1_ps(f32::INFINITY);
-            let mut vmax = _mm512_set1_ps(f32::NEG_INFINITY);
-            let mut nan_mask: __mmask16 = 0;
-            for off in (0..d_ff).step_by(16) {
-                let g = silu_zmm(_mm512_loadu_ps(gp.add(off)));
-                let u = _mm512_loadu_ps(up.add(off));
-                let v = _mm512_mul_ps(g, u);
-                _mm512_storeu_ps(op.add(off), v);
-                vmin = _mm512_min_ps(vmin, v);
-                vmax = _mm512_max_ps(vmax, v);
-                nan_mask |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+            let inf = _mm512_set1_ps(f32::INFINITY);
+            let ninf = _mm512_set1_ps(f32::NEG_INFINITY);
+            let (mut vmin0, mut vmax0, mut nan0) = (inf, ninf, 0u16);
+            let (mut vmin1, mut vmax1, mut nan1) = (inf, ninf, 0u16);
+            let (mut vmin2, mut vmax2, mut nan2) = (inf, ninf, 0u16);
+            let (mut vmin3, mut vmax3, mut nan3) = (inf, ninf, 0u16);
+            let mut off = 0usize;
+            while off + 64 <= d_ff {
+                let (g0, g1) = silu_zmm_x2(_mm512_loadu_ps(gp.add(off)), _mm512_loadu_ps(gp.add(off + 16)));
+                let (g2, g3) = silu_zmm_x2(_mm512_loadu_ps(gp.add(off + 32)), _mm512_loadu_ps(gp.add(off + 48)));
+                let v0 = _mm512_mul_ps(g0, _mm512_loadu_ps(up.add(off)));
+                let v1 = _mm512_mul_ps(g1, _mm512_loadu_ps(up.add(off + 16)));
+                let v2 = _mm512_mul_ps(g2, _mm512_loadu_ps(up.add(off + 32)));
+                let v3 = _mm512_mul_ps(g3, _mm512_loadu_ps(up.add(off + 48)));
+                _mm512_storeu_ps(op.add(off), v0);
+                _mm512_storeu_ps(op.add(off + 16), v1);
+                _mm512_storeu_ps(op.add(off + 32), v2);
+                _mm512_storeu_ps(op.add(off + 48), v3);
+                vmin0 = _mm512_min_ps(vmin0, v0);
+                vmax0 = _mm512_max_ps(vmax0, v0);
+                nan0 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v0, v0);
+                vmin1 = _mm512_min_ps(vmin1, v1);
+                vmax1 = _mm512_max_ps(vmax1, v1);
+                nan1 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v1, v1);
+                vmin2 = _mm512_min_ps(vmin2, v2);
+                vmax2 = _mm512_max_ps(vmax2, v2);
+                nan2 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v2, v2);
+                vmin3 = _mm512_min_ps(vmin3, v3);
+                vmax3 = _mm512_max_ps(vmax3, v3);
+                nan3 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v3, v3);
+                off += 64;
             }
-            if nan_mask != 0 {
+            while off < d_ff {
+                let v = _mm512_mul_ps(silu_zmm(_mm512_loadu_ps(gp.add(off))), _mm512_loadu_ps(up.add(off)));
+                _mm512_storeu_ps(op.add(off), v);
+                vmin0 = _mm512_min_ps(vmin0, v);
+                vmax0 = _mm512_max_ps(vmax0, v);
+                nan0 |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+                off += 16;
+            }
+            if (nan0 | nan1 | nan2 | nan3) != 0 {
                 return (f32::NAN, f32::NAN);
             }
-            (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
+            vmin0 = _mm512_min_ps(_mm512_min_ps(vmin0, vmin1), _mm512_min_ps(vmin2, vmin3));
+            vmax0 = _mm512_max_ps(_mm512_max_ps(vmax0, vmax1), _mm512_max_ps(vmax2, vmax3));
+            (_mm512_reduce_min_ps(vmin0), _mm512_reduce_max_ps(vmax0))
         }
     }
 
@@ -2364,38 +2670,439 @@ pub(crate) mod avx512 {
         }
         unsafe {
             let p = pair_row.add(jb);
-            let mut tmp1 = [0.0f32; 16];
-            if BIAS_MODE == BIAS_STATIC {
-                if valid == 16 {
-                    for k in 0..16 {
-                        let code = (*p.add(k) as usize).min(max_code);
-                        *tmp1.get_unchecked_mut(k) = *lut1.add(code);
+            if max_code <= i32::MAX as usize {
+                let vmax = _mm512_set1_epi32(max_code as i32);
+                let (clamped, kmask) = if valid == 16 {
+                    let codes = _mm512_loadu_si512(p.cast::<__m512i>());
+                    (_mm512_min_epu32(codes, vmax), 0xFFFFu16)
+                } else {
+                    let m: __mmask16 = (1u16 << valid) - 1;
+                    let codes = _mm512_maskz_loadu_epi32(m, p.cast::<i32>());
+                    (_mm512_min_epu32(codes, vmax), m)
+                };
+                if BIAS_MODE == BIAS_STATIC {
+                    if valid == 16 {
+                        _mm512_i32gather_ps::<4>(clamped, lut1)
+                    } else {
+                        _mm512_mask_i32gather_ps::<4>(_mm512_setzero_ps(), kmask, clamped, lut1)
                     }
                 } else {
-                    for k in 0..valid {
-                        let code = (*p.add(k) as usize).min(max_code);
-                        *tmp1.get_unchecked_mut(k) = *lut1.add(code);
-                    }
+                    let (b1, b2) = if valid == 16 {
+                        (
+                            _mm512_i32gather_ps::<4>(clamped, lut1),
+                            _mm512_i32gather_ps::<4>(clamped, lut2),
+                        )
+                    } else {
+                        let z = _mm512_setzero_ps();
+                        (
+                            _mm512_mask_i32gather_ps::<4>(z, kmask, clamped, lut1),
+                            _mm512_mask_i32gather_ps::<4>(z, kmask, clamped, lut2),
+                        )
+                    };
+                    _mm512_fmadd_ps(_mm512_set1_ps(g1), b1, _mm512_mul_ps(_mm512_set1_ps(g2), b2))
                 }
-                _mm512_loadu_ps(tmp1.as_ptr())
             } else {
-                let mut tmp2 = [0.0f32; 16];
-                if valid == 16 {
-                    for k in 0..16 {
+                let mut tmp1 = [0.0f32; 16];
+                if BIAS_MODE == BIAS_STATIC {
+                    for k in 0..valid {
                         let code = (*p.add(k) as usize).min(max_code);
                         *tmp1.get_unchecked_mut(k) = *lut1.add(code);
-                        *tmp2.get_unchecked_mut(k) = *lut2.add(code);
                     }
+                    _mm512_loadu_ps(tmp1.as_ptr())
                 } else {
+                    let mut tmp2 = [0.0f32; 16];
                     for k in 0..valid {
                         let code = (*p.add(k) as usize).min(max_code);
                         *tmp1.get_unchecked_mut(k) = *lut1.add(code);
                         *tmp2.get_unchecked_mut(k) = *lut2.add(code);
                     }
+                    let b1 = _mm512_loadu_ps(tmp1.as_ptr());
+                    let b2 = _mm512_loadu_ps(tmp2.as_ptr());
+                    _mm512_fmadd_ps(_mm512_set1_ps(g1), b1, _mm512_mul_ps(_mm512_set1_ps(g2), b2))
                 }
-                let b1 = _mm512_loadu_ps(tmp1.as_ptr());
-                let b2 = _mm512_loadu_ps(tmp2.as_ptr());
-                _mm512_fmadd_ps(_mm512_set1_ps(g1), b1, _mm512_mul_ps(_mm512_set1_ps(g2), b2))
+            }
+        }
+    }
+
+    /// Register-resident 4-query tiled AVX-512 attention core for `n_k <= 64` (`N_CHUNKS in 1..=4`):
+    /// computes Q@K^T, max, exp_neg, sum, and normalization in ZMM registers, storing normalized `P`
+    /// to `probs_ptr` ONCE before `P@V` (eliminating 2 full scratch round-trips).
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn attend_head_core_reg<const BIAS_MODE: u8, const N_CHUNKS: usize>(
+        n_q: usize,
+        n_k: usize,
+        hd: usize,
+        q_base: *const f32,
+        q_stride: usize,
+        out_base: *mut f32,
+        out_stride: usize,
+        kt_ptr: *const f32,
+        vh_ptr: *const f32,
+        mask_bias: *const f32,
+        probs_ptr: *mut f32,
+        pair_codes: *const u32,
+        lut1: *const f32,
+        lut2: *const f32,
+        max_code: usize,
+        g1: f32,
+        g2: f32,
+    ) {
+        let n_pad = N_CHUNKS * 16;
+        let tail_valid = n_k - (N_CHUNKS - 1) * 16;
+        let tail_mask: __mmask16 = if tail_valid < 16 { (1u16 << tail_valid) - 1 } else { 0xFFFF };
+        let v_scale = _mm512_set1_ps(1.0f32 / (hd as f32).sqrt());
+        let v_neg_inf = _mm512_set1_ps(f32::NEG_INFINITY);
+
+        unsafe {
+            let p0_ptr = probs_ptr;
+            let p1_ptr = probs_ptr.add(n_pad);
+            let p2_ptr = probs_ptr.add(2 * n_pad);
+            let p3_ptr = probs_ptr.add(3 * n_pad);
+
+            let mut i = 0usize;
+            while i + 4 <= n_q {
+                let q0 = q_base.add(i * q_stride);
+                let q1 = q_base.add((i + 1) * q_stride);
+                let q2 = q_base.add((i + 2) * q_stride);
+                let q3 = q_base.add((i + 3) * q_stride);
+
+                let z = _mm512_setzero_ps();
+                let mut s0 = [z; N_CHUNKS];
+                let mut s1 = [z; N_CHUNKS];
+                let mut s2 = [z; N_CHUNKS];
+                let mut s3 = [z; N_CHUNKS];
+
+                if N_CHUNKS == 1 {
+                    let (mut s0a, mut s1a, mut s2a, mut s3a) = (z, z, z, z);
+                    let (mut s0b, mut s1b, mut s2b, mut s3b) = (z, z, z, z);
+                    let mut c = 0usize;
+                    while c + 2 <= hd {
+                        let kv0 = _mm512_loadu_ps(kt_ptr.add(c * n_pad));
+                        let kv1 = _mm512_loadu_ps(kt_ptr.add((c + 1) * n_pad));
+                        s0a = _mm512_fmadd_ps(_mm512_set1_ps(*q0.add(c)), kv0, s0a);
+                        s1a = _mm512_fmadd_ps(_mm512_set1_ps(*q1.add(c)), kv0, s1a);
+                        s2a = _mm512_fmadd_ps(_mm512_set1_ps(*q2.add(c)), kv0, s2a);
+                        s3a = _mm512_fmadd_ps(_mm512_set1_ps(*q3.add(c)), kv0, s3a);
+                        s0b = _mm512_fmadd_ps(_mm512_set1_ps(*q0.add(c + 1)), kv1, s0b);
+                        s1b = _mm512_fmadd_ps(_mm512_set1_ps(*q1.add(c + 1)), kv1, s1b);
+                        s2b = _mm512_fmadd_ps(_mm512_set1_ps(*q2.add(c + 1)), kv1, s2b);
+                        s3b = _mm512_fmadd_ps(_mm512_set1_ps(*q3.add(c + 1)), kv1, s3b);
+                        c += 2;
+                    }
+                    if c < hd {
+                        let kv = _mm512_loadu_ps(kt_ptr.add(c * n_pad));
+                        s0a = _mm512_fmadd_ps(_mm512_set1_ps(*q0.add(c)), kv, s0a);
+                        s1a = _mm512_fmadd_ps(_mm512_set1_ps(*q1.add(c)), kv, s1a);
+                        s2a = _mm512_fmadd_ps(_mm512_set1_ps(*q2.add(c)), kv, s2a);
+                        s3a = _mm512_fmadd_ps(_mm512_set1_ps(*q3.add(c)), kv, s3a);
+                    }
+                    let mut v0 = _mm512_add_ps(s0a, s0b);
+                    let mut v1 = _mm512_add_ps(s1a, s1b);
+                    let mut v2 = _mm512_add_ps(s2a, s2b);
+                    let mut v3 = _mm512_add_ps(s3a, s3b);
+                    let mb = _mm512_loadu_ps(mask_bias);
+                    if BIAS_MODE == BIAS_NONE {
+                        v0 = _mm512_fmadd_ps(v0, v_scale, mb);
+                        v1 = _mm512_fmadd_ps(v1, v_scale, mb);
+                        v2 = _mm512_fmadd_ps(v2, v_scale, mb);
+                        v3 = _mm512_fmadd_ps(v3, v_scale, mb);
+                    } else {
+                        let b0 = load_bias_16::<BIAS_MODE>(pair_codes.add(i * n_k), 0, tail_valid, lut1, lut2, max_code, g1, g2);
+                        let b1 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 1) * n_k), 0, tail_valid, lut1, lut2, max_code, g1, g2);
+                        let b2 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 2) * n_k), 0, tail_valid, lut1, lut2, max_code, g1, g2);
+                        let b3 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 3) * n_k), 0, tail_valid, lut1, lut2, max_code, g1, g2);
+                        v0 = _mm512_add_ps(_mm512_fmadd_ps(v0, v_scale, b0), mb);
+                        v1 = _mm512_add_ps(_mm512_fmadd_ps(v1, v_scale, b1), mb);
+                        v2 = _mm512_add_ps(_mm512_fmadd_ps(v2, v_scale, b2), mb);
+                        v3 = _mm512_add_ps(_mm512_fmadd_ps(v3, v_scale, b3), mb);
+                    }
+                    if tail_valid < 16 {
+                        v0 = _mm512_mask_blend_ps(tail_mask, v_neg_inf, v0);
+                        v1 = _mm512_mask_blend_ps(tail_mask, v_neg_inf, v1);
+                        v2 = _mm512_mask_blend_ps(tail_mask, v_neg_inf, v2);
+                        v3 = _mm512_mask_blend_ps(tail_mask, v_neg_inf, v3);
+                    }
+                    let vm0 = _mm512_set1_ps(_mm512_reduce_max_ps(v0));
+                    let vm1 = _mm512_set1_ps(_mm512_reduce_max_ps(v1));
+                    let vm2 = _mm512_set1_ps(_mm512_reduce_max_ps(v2));
+                    let vm3 = _mm512_set1_ps(_mm512_reduce_max_ps(v3));
+                    let mut e0 = exp_neg_zmm(_mm512_sub_ps(v0, vm0));
+                    let mut e1 = exp_neg_zmm(_mm512_sub_ps(v1, vm1));
+                    let mut e2 = exp_neg_zmm(_mm512_sub_ps(v2, vm2));
+                    let mut e3 = exp_neg_zmm(_mm512_sub_ps(v3, vm3));
+                    if tail_valid < 16 {
+                        e0 = _mm512_maskz_mov_ps(tail_mask, e0);
+                        e1 = _mm512_maskz_mov_ps(tail_mask, e1);
+                        e2 = _mm512_maskz_mov_ps(tail_mask, e2);
+                        e3 = _mm512_maskz_mov_ps(tail_mask, e3);
+                    }
+                    let sum0 = _mm512_reduce_add_ps(e0);
+                    let sum1 = _mm512_reduce_add_ps(e1);
+                    let sum2 = _mm512_reduce_add_ps(e2);
+                    let sum3 = _mm512_reduce_add_ps(e3);
+                    let inv0 = _mm512_set1_ps(1.0 / if sum0 < 1e-20 { 1e-20 } else { sum0 });
+                    let inv1 = _mm512_set1_ps(1.0 / if sum1 < 1e-20 { 1e-20 } else { sum1 });
+                    let inv2 = _mm512_set1_ps(1.0 / if sum2 < 1e-20 { 1e-20 } else { sum2 });
+                    let inv3 = _mm512_set1_ps(1.0 / if sum3 < 1e-20 { 1e-20 } else { sum3 });
+                    _mm512_storeu_ps(p0_ptr, _mm512_mul_ps(e0, inv0));
+                    _mm512_storeu_ps(p1_ptr, _mm512_mul_ps(e1, inv1));
+                    _mm512_storeu_ps(p2_ptr, _mm512_mul_ps(e2, inv2));
+                    _mm512_storeu_ps(p3_ptr, _mm512_mul_ps(e3, inv3));
+                } else {
+                    for c in 0..hd {
+                        let qv0 = _mm512_set1_ps(*q0.add(c));
+                        let qv1 = _mm512_set1_ps(*q1.add(c));
+                        let qv2 = _mm512_set1_ps(*q2.add(c));
+                        let qv3 = _mm512_set1_ps(*q3.add(c));
+                        let kt_row = kt_ptr.add(c * n_pad);
+                        for ch in 0..N_CHUNKS {
+                            let kv = _mm512_loadu_ps(kt_row.add(ch * 16));
+                            s0[ch] = _mm512_fmadd_ps(qv0, kv, s0[ch]);
+                            s1[ch] = _mm512_fmadd_ps(qv1, kv, s1[ch]);
+                            s2[ch] = _mm512_fmadd_ps(qv2, kv, s2[ch]);
+                            s3[ch] = _mm512_fmadd_ps(qv3, kv, s3[ch]);
+                        }
+                    }
+
+                    // Scale + pair bias + mask bias + tail mask, all in registers.
+                    for ch in 0..N_CHUNKS {
+                        let jb = ch * 16;
+                        let valid = if ch + 1 == N_CHUNKS { tail_valid } else { 16 };
+                        let mb = _mm512_loadu_ps(mask_bias.add(jb));
+                        if BIAS_MODE == BIAS_NONE {
+                            s0[ch] = _mm512_fmadd_ps(s0[ch], v_scale, mb);
+                            s1[ch] = _mm512_fmadd_ps(s1[ch], v_scale, mb);
+                            s2[ch] = _mm512_fmadd_ps(s2[ch], v_scale, mb);
+                            s3[ch] = _mm512_fmadd_ps(s3[ch], v_scale, mb);
+                        } else {
+                            let b0 = load_bias_16::<BIAS_MODE>(pair_codes.add(i * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
+                            let b1 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 1) * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
+                            let b2 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 2) * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
+                            let b3 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 3) * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
+                            s0[ch] = _mm512_add_ps(_mm512_fmadd_ps(s0[ch], v_scale, b0), mb);
+                            s1[ch] = _mm512_add_ps(_mm512_fmadd_ps(s1[ch], v_scale, b1), mb);
+                            s2[ch] = _mm512_add_ps(_mm512_fmadd_ps(s2[ch], v_scale, b2), mb);
+                            s3[ch] = _mm512_add_ps(_mm512_fmadd_ps(s3[ch], v_scale, b3), mb);
+                        }
+                        if ch + 1 == N_CHUNKS && tail_valid < 16 {
+                            s0[ch] = _mm512_mask_blend_ps(tail_mask, v_neg_inf, s0[ch]);
+                            s1[ch] = _mm512_mask_blend_ps(tail_mask, v_neg_inf, s1[ch]);
+                            s2[ch] = _mm512_mask_blend_ps(tail_mask, v_neg_inf, s2[ch]);
+                            s3[ch] = _mm512_mask_blend_ps(tail_mask, v_neg_inf, s3[ch]);
+                        }
+                    }
+
+                    // In-register softmax per row (2..4 independent exp_neg_zmm per row, 0 spills).
+                    macro_rules! softmax_row_store {
+                        ($srow:ident, $pptr:ident) => {{
+                            let mut mx = $srow[0];
+                            for ch in 1..N_CHUNKS {
+                                mx = _mm512_max_ps(mx, $srow[ch]);
+                            }
+                            let vm = _mm512_set1_ps(_mm512_reduce_max_ps(mx));
+                            let mut vsum = z;
+                            for ch in 0..N_CHUNKS {
+                                let mut ev = exp_neg_zmm(_mm512_sub_ps($srow[ch], vm));
+                                if ch + 1 == N_CHUNKS && tail_valid < 16 {
+                                    ev = _mm512_maskz_mov_ps(tail_mask, ev);
+                                }
+                                $srow[ch] = ev;
+                                vsum = _mm512_add_ps(vsum, ev);
+                            }
+                            let sum = _mm512_reduce_add_ps(vsum);
+                            let inv = _mm512_set1_ps(1.0 / if sum < 1e-20 { 1e-20 } else { sum });
+                            for ch in 0..N_CHUNKS {
+                                _mm512_storeu_ps($pptr.add(ch * 16), _mm512_mul_ps($srow[ch], inv));
+                            }
+                        }};
+                    }
+                    softmax_row_store!(s0, p0_ptr);
+                    softmax_row_store!(s1, p1_ptr);
+                    softmax_row_store!(s2, p2_ptr);
+                    softmax_row_store!(s3, p3_ptr);
+                }
+
+                let out0 = out_base.add(i * out_stride);
+                let out1 = out_base.add((i + 1) * out_stride);
+                let out2 = out_base.add((i + 2) * out_stride);
+                let out3 = out_base.add((i + 3) * out_stride);
+
+                if hd == 32 {
+                    let mut o0l = _mm512_setzero_ps();
+                    let mut o0h = _mm512_setzero_ps();
+                    let mut o1l = _mm512_setzero_ps();
+                    let mut o1h = _mm512_setzero_ps();
+                    let mut o2l = _mm512_setzero_ps();
+                    let mut o2h = _mm512_setzero_ps();
+                    let mut o3l = _mm512_setzero_ps();
+                    let mut o3h = _mm512_setzero_ps();
+                    for j in 0..n_k {
+                        let vp = vh_ptr.add(j * 32);
+                        let vl = _mm512_loadu_ps(vp);
+                        let vh = _mm512_loadu_ps(vp.add(16));
+                        let w0 = _mm512_set1_ps(*p0_ptr.add(j));
+                        let w1 = _mm512_set1_ps(*p1_ptr.add(j));
+                        let w2 = _mm512_set1_ps(*p2_ptr.add(j));
+                        let w3 = _mm512_set1_ps(*p3_ptr.add(j));
+                        o0l = _mm512_fmadd_ps(w0, vl, o0l);
+                        o0h = _mm512_fmadd_ps(w0, vh, o0h);
+                        o1l = _mm512_fmadd_ps(w1, vl, o1l);
+                        o1h = _mm512_fmadd_ps(w1, vh, o1h);
+                        o2l = _mm512_fmadd_ps(w2, vl, o2l);
+                        o2h = _mm512_fmadd_ps(w2, vh, o2h);
+                        o3l = _mm512_fmadd_ps(w3, vl, o3l);
+                        o3h = _mm512_fmadd_ps(w3, vh, o3h);
+                    }
+                    _mm512_storeu_ps(out0, o0l);
+                    _mm512_storeu_ps(out0.add(16), o0h);
+                    _mm512_storeu_ps(out1, o1l);
+                    _mm512_storeu_ps(out1.add(16), o1h);
+                    _mm512_storeu_ps(out2, o2l);
+                    _mm512_storeu_ps(out2.add(16), o2h);
+                    _mm512_storeu_ps(out3, o3l);
+                    _mm512_storeu_ps(out3.add(16), o3h);
+                } else {
+                    let mut c = 0usize;
+                    while c + 16 <= hd {
+                        let mut o0 = _mm512_setzero_ps();
+                        let mut o1 = _mm512_setzero_ps();
+                        let mut o2 = _mm512_setzero_ps();
+                        let mut o3 = _mm512_setzero_ps();
+                        for j in 0..n_k {
+                            let v = _mm512_loadu_ps(vh_ptr.add(j * hd + c));
+                            o0 = _mm512_fmadd_ps(_mm512_set1_ps(*p0_ptr.add(j)), v, o0);
+                            o1 = _mm512_fmadd_ps(_mm512_set1_ps(*p1_ptr.add(j)), v, o1);
+                            o2 = _mm512_fmadd_ps(_mm512_set1_ps(*p2_ptr.add(j)), v, o2);
+                            o3 = _mm512_fmadd_ps(_mm512_set1_ps(*p3_ptr.add(j)), v, o3);
+                        }
+                        _mm512_storeu_ps(out0.add(c), o0);
+                        _mm512_storeu_ps(out1.add(c), o1);
+                        _mm512_storeu_ps(out2.add(c), o2);
+                        _mm512_storeu_ps(out3.add(c), o3);
+                        c += 16;
+                    }
+                    while c < hd {
+                        let (mut o0, mut o1, mut o2, mut o3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for j in 0..n_k {
+                            let v = *vh_ptr.add(j * hd + c);
+                            o0 += *p0_ptr.add(j) * v;
+                            o1 += *p1_ptr.add(j) * v;
+                            o2 += *p2_ptr.add(j) * v;
+                            o3 += *p3_ptr.add(j) * v;
+                        }
+                        *out0.add(c) = o0;
+                        *out1.add(c) = o1;
+                        *out2.add(c) = o2;
+                        *out3.add(c) = o3;
+                        c += 1;
+                    }
+                }
+                i += 4;
+            }
+
+            // 1-query tail (also register-resident)
+            while i < n_q {
+                let q0 = q_base.add(i * q_stride);
+                let z = _mm512_setzero_ps();
+                let mut s = [z; N_CHUNKS];
+                if N_CHUNKS == 1 {
+                    let (mut sa, mut sb) = (z, z);
+                    let mut c = 0usize;
+                    while c + 2 <= hd {
+                        sa = _mm512_fmadd_ps(_mm512_set1_ps(*q0.add(c)), _mm512_loadu_ps(kt_ptr.add(c * n_pad)), sa);
+                        sb = _mm512_fmadd_ps(_mm512_set1_ps(*q0.add(c + 1)), _mm512_loadu_ps(kt_ptr.add((c + 1) * n_pad)), sb);
+                        c += 2;
+                    }
+                    if c < hd {
+                        sa = _mm512_fmadd_ps(_mm512_set1_ps(*q0.add(c)), _mm512_loadu_ps(kt_ptr.add(c * n_pad)), sa);
+                    }
+                    s[0] = _mm512_add_ps(sa, sb);
+                } else {
+                    for c in 0..hd {
+                        let qv = _mm512_set1_ps(*q0.add(c));
+                        let kt_row = kt_ptr.add(c * n_pad);
+                        for ch in 0..N_CHUNKS {
+                            s[ch] = _mm512_fmadd_ps(qv, _mm512_loadu_ps(kt_row.add(ch * 16)), s[ch]);
+                        }
+                    }
+                }
+                for ch in 0..N_CHUNKS {
+                    let jb = ch * 16;
+                    let valid = if ch + 1 == N_CHUNKS { tail_valid } else { 16 };
+                    let mb = _mm512_loadu_ps(mask_bias.add(jb));
+                    if BIAS_MODE == BIAS_NONE {
+                        s[ch] = _mm512_fmadd_ps(s[ch], v_scale, mb);
+                    } else {
+                        let b = load_bias_16::<BIAS_MODE>(
+                            pair_codes.add(i * n_k),
+                            jb,
+                            valid,
+                            lut1,
+                            lut2,
+                            max_code,
+                            g1,
+                            g2,
+                        );
+                        s[ch] = _mm512_add_ps(_mm512_fmadd_ps(s[ch], v_scale, b), mb);
+                    }
+                    if ch + 1 == N_CHUNKS && tail_valid < 16 {
+                        s[ch] = _mm512_mask_blend_ps(tail_mask, v_neg_inf, s[ch]);
+                    }
+                }
+                let mut mx = s[0];
+                for ch in 1..N_CHUNKS {
+                    mx = _mm512_max_ps(mx, s[ch]);
+                }
+                let vm = _mm512_set1_ps(_mm512_reduce_max_ps(mx));
+                let mut vsum = z;
+                for ch in 0..N_CHUNKS {
+                    let mut ev = exp_neg_zmm(_mm512_sub_ps(s[ch], vm));
+                    if ch + 1 == N_CHUNKS && tail_valid < 16 {
+                        ev = _mm512_maskz_mov_ps(tail_mask, ev);
+                    }
+                    s[ch] = ev;
+                    vsum = _mm512_add_ps(vsum, ev);
+                }
+                let sum = _mm512_reduce_add_ps(vsum);
+                let inv = _mm512_set1_ps(1.0 / if sum < 1e-20 { 1e-20 } else { sum });
+                for ch in 0..N_CHUNKS {
+                    _mm512_storeu_ps(p0_ptr.add(ch * 16), _mm512_mul_ps(s[ch], inv));
+                }
+
+                let out0 = out_base.add(i * out_stride);
+                if hd == 32 {
+                    let mut o0l = _mm512_setzero_ps();
+                    let mut o0h = _mm512_setzero_ps();
+                    for j in 0..n_k {
+                        let vp = vh_ptr.add(j * 32);
+                        let w0 = _mm512_set1_ps(*p0_ptr.add(j));
+                        o0l = _mm512_fmadd_ps(w0, _mm512_loadu_ps(vp), o0l);
+                        o0h = _mm512_fmadd_ps(w0, _mm512_loadu_ps(vp.add(16)), o0h);
+                    }
+                    _mm512_storeu_ps(out0, o0l);
+                    _mm512_storeu_ps(out0.add(16), o0h);
+                } else {
+                    let mut c = 0usize;
+                    while c + 16 <= hd {
+                        let mut o0 = _mm512_setzero_ps();
+                        for j in 0..n_k {
+                            let w0 = _mm512_set1_ps(*p0_ptr.add(j));
+                            o0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(vh_ptr.add(j * hd + c)), o0);
+                        }
+                        _mm512_storeu_ps(out0.add(c), o0);
+                        c += 16;
+                    }
+                    while c < hd {
+                        let mut o0 = 0.0f32;
+                        for j in 0..n_k {
+                            o0 += *p0_ptr.add(j) * *vh_ptr.add(j * hd + c);
+                        }
+                        *out0.add(c) = o0;
+                        c += 1;
+                    }
+                }
+                i += 1;
             }
         }
     }
@@ -2422,6 +3129,31 @@ pub(crate) mod avx512 {
         g1: f32,
         g2: f32,
     ) {
+        if n_k <= 64 {
+            let n_chunks = n_k.div_ceil(16);
+            unsafe {
+                match n_chunks {
+                    1 => attend_head_core_reg::<BIAS_MODE, 1>(
+                        n_q, n_k, hd, q_base, q_stride, out_base, out_stride, kt_ptr, vh_ptr,
+                        mask_bias, probs_ptr, pair_codes, lut1, lut2, max_code, g1, g2,
+                    ),
+                    2 => attend_head_core_reg::<BIAS_MODE, 2>(
+                        n_q, n_k, hd, q_base, q_stride, out_base, out_stride, kt_ptr, vh_ptr,
+                        mask_bias, probs_ptr, pair_codes, lut1, lut2, max_code, g1, g2,
+                    ),
+                    3 => attend_head_core_reg::<BIAS_MODE, 3>(
+                        n_q, n_k, hd, q_base, q_stride, out_base, out_stride, kt_ptr, vh_ptr,
+                        mask_bias, probs_ptr, pair_codes, lut1, lut2, max_code, g1, g2,
+                    ),
+                    4 => attend_head_core_reg::<BIAS_MODE, 4>(
+                        n_q, n_k, hd, q_base, q_stride, out_base, out_stride, kt_ptr, vh_ptr,
+                        mask_bias, probs_ptr, pair_codes, lut1, lut2, max_code, g1, g2,
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+            return;
+        }
         let n_pad = n_k.div_ceil(16) * 16;
         let v_scale = _mm512_set1_ps(1.0f32 / (hd as f32).sqrt());
         let v_neg_inf = _mm512_set1_ps(f32::NEG_INFINITY);
@@ -3704,6 +4436,30 @@ pub(crate) mod avx2 {
         }
     }
 
+    /// 2x unrolled sum-of-squares breaking FMA latency chains (shared by all AVX2 RMSNorm
+    /// entrypoints so `*_into` and `*_row_with_minmax` stay bit-for-bit identical).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn sum_sq_ymm(xp: *const f32, d: usize) -> f32 {
+        unsafe {
+            let (mut sq0, mut sq1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+            let mut off = 0usize;
+            while off + 16 <= d {
+                let v0 = _mm256_loadu_ps(xp.add(off));
+                let v1 = _mm256_loadu_ps(xp.add(off + 8));
+                sq0 = _mm256_fmadd_ps(v0, v0, sq0);
+                sq1 = _mm256_fmadd_ps(v1, v1, sq1);
+                off += 16;
+            }
+            while off < d {
+                let v = _mm256_loadu_ps(xp.add(off));
+                sq0 = _mm256_fmadd_ps(v, v, sq0);
+                off += 8;
+            }
+            hsum256(_mm256_add_ps(sq0, sq1))
+        }
+    }
+
     #[target_feature(enable = "avx2,fma")]
     pub(crate) unsafe fn swiglu_into(gate_up: &[f32], out: &mut [f32]) {
         let d_ff = out.len();
@@ -3711,10 +4467,18 @@ pub(crate) mod avx2 {
             let gp = gate_up.as_ptr();
             let up = gp.add(d_ff);
             let op = out.as_mut_ptr();
-            for off in (0..d_ff).step_by(8) {
+            let mut off = 0usize;
+            while off + 16 <= d_ff {
+                let g0 = silu_ymm(_mm256_loadu_ps(gp.add(off)));
+                let g1 = silu_ymm(_mm256_loadu_ps(gp.add(off + 8)));
+                _mm256_storeu_ps(op.add(off), _mm256_mul_ps(g0, _mm256_loadu_ps(up.add(off))));
+                _mm256_storeu_ps(op.add(off + 8), _mm256_mul_ps(g1, _mm256_loadu_ps(up.add(off + 8))));
+                off += 16;
+            }
+            while off < d_ff {
                 let g = silu_ymm(_mm256_loadu_ps(gp.add(off)));
-                let u = _mm256_loadu_ps(up.add(off));
-                _mm256_storeu_ps(op.add(off), _mm256_mul_ps(g, u));
+                _mm256_storeu_ps(op.add(off), _mm256_mul_ps(g, _mm256_loadu_ps(up.add(off))));
+                off += 8;
             }
         }
     }
@@ -3724,12 +4488,7 @@ pub(crate) mod avx2 {
         let d = x.len();
         unsafe {
             let xp = x.as_ptr();
-            let mut sq = _mm256_setzero_ps();
-            for off in (0..d).step_by(8) {
-                let v = _mm256_loadu_ps(xp.add(off));
-                sq = _mm256_fmadd_ps(v, v, sq);
-            }
-            let inv_rms = _mm256_set1_ps(1.0 / (hsum256(sq) / d as f32 + eps).sqrt());
+            let inv_rms = _mm256_set1_ps(1.0 / (sum_sq_ymm(xp, d) / d as f32 + eps).sqrt());
             let gp = gamma.as_ptr();
             let op = out.as_mut_ptr();
             for off in (0..d).step_by(8) {
@@ -3747,12 +4506,7 @@ pub(crate) mod avx2 {
         let d = buf.len();
         unsafe {
             let bp = buf.as_mut_ptr();
-            let mut sq = _mm256_setzero_ps();
-            for off in (0..d).step_by(8) {
-                let v = _mm256_loadu_ps(bp.add(off));
-                sq = _mm256_fmadd_ps(v, v, sq);
-            }
-            let inv_rms = _mm256_set1_ps(1.0 / (hsum256(sq) / d as f32 + eps).sqrt());
+            let inv_rms = _mm256_set1_ps(1.0 / (sum_sq_ymm(bp, d) / d as f32 + eps).sqrt());
             let gp = gamma.as_ptr();
             for off in (0..d).step_by(8) {
                 let v = _mm256_mul_ps(
@@ -3776,12 +4530,7 @@ pub(crate) mod avx2 {
         let d = x.len();
         unsafe {
             let xp = x.as_ptr();
-            let mut sq = _mm256_setzero_ps();
-            for off in (0..d).step_by(8) {
-                let v = _mm256_loadu_ps(xp.add(off));
-                sq = _mm256_fmadd_ps(v, v, sq);
-            }
-            let inv_rms = _mm256_set1_ps(1.0 / (hsum256(sq) / d as f32 + eps).sqrt());
+            let inv_rms = _mm256_set1_ps(1.0 / (sum_sq_ymm(xp, d) / d as f32 + eps).sqrt());
             let gp = gamma.as_ptr();
             let fgp = film_g.as_ptr();
             let fbp = film_b.as_ptr();
@@ -3812,31 +4561,39 @@ pub(crate) mod avx2 {
         }
         unsafe {
             let xp = x.as_ptr();
-            let mut sq = _mm256_setzero_ps();
-            for off in (0..d).step_by(8) {
-                let v = _mm256_loadu_ps(xp.add(off));
-                sq = _mm256_fmadd_ps(v, v, sq);
-            }
-            let inv_rms = _mm256_set1_ps(1.0 / (hsum256(sq) / d as f32 + eps).sqrt());
+            let inv_rms = _mm256_set1_ps(1.0 / (sum_sq_ymm(xp, d) / d as f32 + eps).sqrt());
             let gp = gamma.as_ptr();
             let op = out.as_mut_ptr();
-            let mut vmin = _mm256_set1_ps(f32::INFINITY);
-            let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
-            let mut nan_mask = _mm256_setzero_ps();
-            for off in (0..d).step_by(8) {
-                let v = _mm256_mul_ps(
-                    _mm256_mul_ps(_mm256_loadu_ps(xp.add(off)), inv_rms),
-                    _mm256_loadu_ps(gp.add(off)),
-                );
-                _mm256_storeu_ps(op.add(off), v);
-                vmin = _mm256_min_ps(vmin, v);
-                vmax = _mm256_max_ps(vmax, v);
-                nan_mask = _mm256_or_ps(nan_mask, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+            let inf = _mm256_set1_ps(f32::INFINITY);
+            let ninf = _mm256_set1_ps(f32::NEG_INFINITY);
+            let (mut vmin0, mut vmax0, mut nan0) = (inf, ninf, _mm256_setzero_ps());
+            let (mut vmin1, mut vmax1, mut nan1) = (inf, ninf, _mm256_setzero_ps());
+            let mut off = 0usize;
+            while off + 16 <= d {
+                let v0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xp.add(off)), inv_rms), _mm256_loadu_ps(gp.add(off)));
+                let v1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xp.add(off + 8)), inv_rms), _mm256_loadu_ps(gp.add(off + 8)));
+                _mm256_storeu_ps(op.add(off), v0);
+                _mm256_storeu_ps(op.add(off + 8), v1);
+                vmin0 = _mm256_min_ps(vmin0, v0);
+                vmax0 = _mm256_max_ps(vmax0, v0);
+                nan0 = _mm256_or_ps(nan0, _mm256_cmp_ps::<_CMP_UNORD_Q>(v0, v0));
+                vmin1 = _mm256_min_ps(vmin1, v1);
+                vmax1 = _mm256_max_ps(vmax1, v1);
+                nan1 = _mm256_or_ps(nan1, _mm256_cmp_ps::<_CMP_UNORD_Q>(v1, v1));
+                off += 16;
             }
-            if _mm256_movemask_ps(nan_mask) != 0 {
+            while off < d {
+                let v = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xp.add(off)), inv_rms), _mm256_loadu_ps(gp.add(off)));
+                _mm256_storeu_ps(op.add(off), v);
+                vmin0 = _mm256_min_ps(vmin0, v);
+                vmax0 = _mm256_max_ps(vmax0, v);
+                nan0 = _mm256_or_ps(nan0, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+                off += 8;
+            }
+            if _mm256_movemask_ps(_mm256_or_ps(nan0, nan1)) != 0 {
                 return (f32::NAN, f32::NAN);
             }
-            (hmin256(vmin), hmax256(vmax))
+            (hmin256(_mm256_min_ps(vmin0, vmin1)), hmax256(_mm256_max_ps(vmax0, vmax1)))
         }
     }
 
@@ -3855,21 +4612,33 @@ pub(crate) mod avx2 {
         }
         unsafe {
             let xp = x.as_ptr();
-            let mut sq = _mm256_setzero_ps();
-            for off in (0..d).step_by(8) {
-                let v = _mm256_loadu_ps(xp.add(off));
-                sq = _mm256_fmadd_ps(v, v, sq);
-            }
-            let inv_rms = _mm256_set1_ps(1.0 / (hsum256(sq) / d as f32 + eps).sqrt());
+            let inv_rms = _mm256_set1_ps(1.0 / (sum_sq_ymm(xp, d) / d as f32 + eps).sqrt());
             let gp = gamma.as_ptr();
             let fgp = film_g.as_ptr();
             let fbp = film_b.as_ptr();
             let op = out.as_mut_ptr();
             let one = _mm256_set1_ps(1.0);
-            let mut vmin = _mm256_set1_ps(f32::INFINITY);
-            let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
-            let mut nan_mask = _mm256_setzero_ps();
-            for off in (0..d).step_by(8) {
+            let inf = _mm256_set1_ps(f32::INFINITY);
+            let ninf = _mm256_set1_ps(f32::NEG_INFINITY);
+            let (mut vmin0, mut vmax0, mut nan0) = (inf, ninf, _mm256_setzero_ps());
+            let (mut vmin1, mut vmax1, mut nan1) = (inf, ninf, _mm256_setzero_ps());
+            let mut off = 0usize;
+            while off + 16 <= d {
+                let n0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xp.add(off)), inv_rms), _mm256_loadu_ps(gp.add(off)));
+                let n1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xp.add(off + 8)), inv_rms), _mm256_loadu_ps(gp.add(off + 8)));
+                let v0 = _mm256_fmadd_ps(_mm256_add_ps(one, _mm256_loadu_ps(fgp.add(off))), n0, _mm256_loadu_ps(fbp.add(off)));
+                let v1 = _mm256_fmadd_ps(_mm256_add_ps(one, _mm256_loadu_ps(fgp.add(off + 8))), n1, _mm256_loadu_ps(fbp.add(off + 8)));
+                _mm256_storeu_ps(op.add(off), v0);
+                _mm256_storeu_ps(op.add(off + 8), v1);
+                vmin0 = _mm256_min_ps(vmin0, v0);
+                vmax0 = _mm256_max_ps(vmax0, v0);
+                nan0 = _mm256_or_ps(nan0, _mm256_cmp_ps::<_CMP_UNORD_Q>(v0, v0));
+                vmin1 = _mm256_min_ps(vmin1, v1);
+                vmax1 = _mm256_max_ps(vmax1, v1);
+                nan1 = _mm256_or_ps(nan1, _mm256_cmp_ps::<_CMP_UNORD_Q>(v1, v1));
+                off += 16;
+            }
+            while off < d {
                 let norm = _mm256_mul_ps(
                     _mm256_mul_ps(_mm256_loadu_ps(xp.add(off)), inv_rms),
                     _mm256_loadu_ps(gp.add(off)),
@@ -3877,14 +4646,15 @@ pub(crate) mod avx2 {
                 let scale = _mm256_add_ps(one, _mm256_loadu_ps(fgp.add(off)));
                 let v = _mm256_fmadd_ps(scale, norm, _mm256_loadu_ps(fbp.add(off)));
                 _mm256_storeu_ps(op.add(off), v);
-                vmin = _mm256_min_ps(vmin, v);
-                vmax = _mm256_max_ps(vmax, v);
-                nan_mask = _mm256_or_ps(nan_mask, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+                vmin0 = _mm256_min_ps(vmin0, v);
+                vmax0 = _mm256_max_ps(vmax0, v);
+                nan0 = _mm256_or_ps(nan0, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+                off += 8;
             }
-            if _mm256_movemask_ps(nan_mask) != 0 {
+            if _mm256_movemask_ps(_mm256_or_ps(nan0, nan1)) != 0 {
                 return (f32::NAN, f32::NAN);
             }
-            (hmin256(vmin), hmax256(vmax))
+            (hmin256(_mm256_min_ps(vmin0, vmin1)), hmax256(_mm256_max_ps(vmax0, vmax1)))
         }
     }
 
@@ -3898,22 +4668,38 @@ pub(crate) mod avx2 {
             let gp = gate_up.as_ptr();
             let up = gp.add(d_ff);
             let op = out.as_mut_ptr();
-            let mut vmin = _mm256_set1_ps(f32::INFINITY);
-            let mut vmax = _mm256_set1_ps(f32::NEG_INFINITY);
-            let mut nan_mask = _mm256_setzero_ps();
-            for off in (0..d_ff).step_by(8) {
-                let g = silu_ymm(_mm256_loadu_ps(gp.add(off)));
-                let u = _mm256_loadu_ps(up.add(off));
-                let v = _mm256_mul_ps(g, u);
-                _mm256_storeu_ps(op.add(off), v);
-                vmin = _mm256_min_ps(vmin, v);
-                vmax = _mm256_max_ps(vmax, v);
-                nan_mask = _mm256_or_ps(nan_mask, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+            let inf = _mm256_set1_ps(f32::INFINITY);
+            let ninf = _mm256_set1_ps(f32::NEG_INFINITY);
+            let (mut vmin0, mut vmax0, mut nan0) = (inf, ninf, _mm256_setzero_ps());
+            let (mut vmin1, mut vmax1, mut nan1) = (inf, ninf, _mm256_setzero_ps());
+            let mut off = 0usize;
+            while off + 16 <= d_ff {
+                let g0 = silu_ymm(_mm256_loadu_ps(gp.add(off)));
+                let g1 = silu_ymm(_mm256_loadu_ps(gp.add(off + 8)));
+                let v0 = _mm256_mul_ps(g0, _mm256_loadu_ps(up.add(off)));
+                let v1 = _mm256_mul_ps(g1, _mm256_loadu_ps(up.add(off + 8)));
+                _mm256_storeu_ps(op.add(off), v0);
+                _mm256_storeu_ps(op.add(off + 8), v1);
+                vmin0 = _mm256_min_ps(vmin0, v0);
+                vmax0 = _mm256_max_ps(vmax0, v0);
+                nan0 = _mm256_or_ps(nan0, _mm256_cmp_ps::<_CMP_UNORD_Q>(v0, v0));
+                vmin1 = _mm256_min_ps(vmin1, v1);
+                vmax1 = _mm256_max_ps(vmax1, v1);
+                nan1 = _mm256_or_ps(nan1, _mm256_cmp_ps::<_CMP_UNORD_Q>(v1, v1));
+                off += 16;
             }
-            if _mm256_movemask_ps(nan_mask) != 0 {
+            while off < d_ff {
+                let v = _mm256_mul_ps(silu_ymm(_mm256_loadu_ps(gp.add(off))), _mm256_loadu_ps(up.add(off)));
+                _mm256_storeu_ps(op.add(off), v);
+                vmin0 = _mm256_min_ps(vmin0, v);
+                vmax0 = _mm256_max_ps(vmax0, v);
+                nan0 = _mm256_or_ps(nan0, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+                off += 8;
+            }
+            if _mm256_movemask_ps(_mm256_or_ps(nan0, nan1)) != 0 {
                 return (f32::NAN, f32::NAN);
             }
-            (hmin256(vmin), hmax256(vmax))
+            (hmin256(_mm256_min_ps(vmin0, vmin1)), hmax256(_mm256_max_ps(vmax0, vmax1)))
         }
     }
 

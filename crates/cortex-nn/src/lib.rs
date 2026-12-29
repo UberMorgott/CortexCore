@@ -5596,4 +5596,192 @@ mod tests {
         let device = CudaDevice::default();
         assert_wave15b_smolgen_parity::<B>(&device, 1e-3, "CUDA");
     }
+
+    #[test]
+    fn wave16_cpu_microkernel_edge_parity() {
+        let tiers = v4_supported_tiers();
+        let backends = wave8_supported_vnni_backends();
+        let mut rng = SplitMix64::new(0x16_ED6E);
+
+        // 1. Register-resident softmax + AVX-512 gather attention across N_CHUNKS boundaries (1..=65)
+        //    and out-of-range pair_codes clamping (including > lut_entries and u32::MAX).
+        let n_heads = 4usize;
+        let hd = 32usize;
+        let d = n_heads * hd;
+        let lut_entries = 64usize;
+        let lut1: Vec<f32> = (0..n_heads * lut_entries).map(|_| rng.next_f32() * 0.4 - 0.2).collect();
+        let lut2: Vec<f32> = (0..n_heads * lut_entries).map(|_| rng.next_f32() * 0.4 - 0.2).collect();
+        let g1s: Vec<f32> = (0..n_heads).map(|_| rng.next_f32() * 0.6 + 0.2).collect();
+        let g2s: Vec<f32> = (0..n_heads).map(|_| rng.next_f32() * 0.6 - 0.3).collect();
+
+        for &n in &[1usize, 5, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65] {
+            let n_pad = n.div_ceil(16) * 16;
+            let qkv: Vec<f32> = (0..n * 3 * d).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let mut pairs: Vec<u32> = (0..n * n)
+                .map(|_| (rng.next_u64() % (lut_entries as u64 + 10)) as u32)
+                .collect();
+            if !pairs.is_empty() {
+                pairs[0] = u32::MAX; // unsigned clamp test for _mm512_min_epu32
+            }
+            let mut mask_bias = vec![0.0f32; n_pad];
+            for j in n..n_pad {
+                mask_bias[j] = -1e9;
+            }
+            if n > 2 {
+                mask_bias[n - 1] = -1e9;
+            }
+            let mut kt = vec![0.0f32; hd * n_pad];
+            let mut vh = vec![0.0f32; n * hd];
+            let mut probs = vec![0.0f32; 4 * n_pad];
+
+            for &smol in &[false, true] {
+                let l2 = if smol {
+                    Some((&lut2[..], &g1s[..], &g2s[..]))
+                } else {
+                    None
+                };
+                let mut ref_ctx = vec![0.0f32; n * d];
+                simd::self_attend_v4(
+                    SimdTier::Scalar,
+                    n,
+                    n_heads,
+                    hd,
+                    &qkv,
+                    &pairs,
+                    &lut1,
+                    l2,
+                    lut_entries,
+                    &mask_bias,
+                    &mut kt,
+                    &mut vh,
+                    &mut probs,
+                    &mut ref_ctx,
+                );
+                for &tier in &tiers {
+                    if tier == SimdTier::Scalar {
+                        continue;
+                    }
+                    let mut got = vec![0.0f32; n * d];
+                    simd::self_attend_v4(
+                        tier,
+                        n,
+                        n_heads,
+                        hd,
+                        &qkv,
+                        &pairs,
+                        &lut1,
+                        l2,
+                        lut_entries,
+                        &mask_bias,
+                        &mut kt,
+                        &mut vh,
+                        &mut probs,
+                        &mut got,
+                    );
+                    let err = ref_ctx
+                        .iter()
+                        .zip(got.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        err < 1e-5,
+                        "wave16 self_attend_v4 {tier:?} smol={smol} n={n} err={err}"
+                    );
+                }
+            }
+        }
+
+        // 2. 6x64 FP32 packed GEMM and 6x64 VNNI W8/u7 GEMM across all mod-6 row tails (n = 1..=13)
+        //    and non-64-aligned output dims (d_out = 64, 80, 128, 192).
+        for &d_in in &[16usize, 63, 192] {
+            for &d_out in &[64usize, 80, 128, 192] {
+                let w: Vec<f32> = (0..d_in * d_out).map(|_| rng.next_f32() - 0.5).collect();
+                let b: Vec<f32> = (0..d_out).map(|_| rng.next_f32() * 0.2 - 0.1).collect();
+                let wp = simd::pack_matrix_o64(&w, d_in, d_out);
+                let wq = v4_vnni::PackedI8Matrix::from_f32(&w, d_in, d_out);
+
+                for n in 1usize..=13 {
+                    let x: Vec<f32> = (0..n * d_in).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                    let mut ref_fp = vec![0.0f32; n * d_out];
+                    simd::gemm_packed64(
+                        SimdTier::Scalar,
+                        n,
+                        d_in,
+                        d_out,
+                        &x,
+                        wp.as_slice(),
+                        &b,
+                        &mut ref_fp,
+                    );
+                    for &tier in &tiers {
+                        if tier == SimdTier::Scalar {
+                            continue;
+                        }
+                        let mut got = vec![0.0f32; n * d_out];
+                        simd::gemm_packed64(
+                            tier,
+                            n,
+                            d_in,
+                            d_out,
+                            &x,
+                            wp.as_slice(),
+                            &b,
+                            &mut got,
+                        );
+                        let err = ref_fp
+                            .iter()
+                            .zip(got.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            err < 1e-4,
+                            "wave16 gemm_packed64 {tier:?} n={n} k={d_in} o={d_out} err={err}"
+                        );
+                    }
+
+                    let k_pad4 = d_in.div_ceil(4) * 4;
+                    let mut u7_ref = vec![0u8; n * k_pad4];
+                    let mut sc_ref = vec![0.0f32; n];
+                    let mut mn_ref = vec![0.0f32; n];
+                    v4_vnni::quantize_activations_u7(
+                        VnniBackend::Scalar,
+                        n,
+                        d_in,
+                        &x,
+                        &mut u7_ref,
+                        &mut sc_ref,
+                        &mut mn_ref,
+                    );
+                    let mut out_ref = vec![0.0f32; n * d_out];
+                    v4_vnni::gemm_w8u7(
+                        VnniBackend::Scalar,
+                        n,
+                        &wq,
+                        &u7_ref,
+                        &sc_ref,
+                        &mn_ref,
+                        Some(&b),
+                        &mut out_ref,
+                    );
+                    for &bk in &backends {
+                        if bk == VnniBackend::Scalar {
+                            continue;
+                        }
+                        let mut u7 = vec![0u8; n * k_pad4];
+                        let mut sc = vec![0.0f32; n];
+                        let mut mn = vec![0.0f32; n];
+                        v4_vnni::quantize_activations_u7(bk, n, d_in, &x, &mut u7, &mut sc, &mut mn);
+                        assert_eq!(u7, u7_ref, "wave16 quant_u7 {bk:?} n={n} k={d_in}");
+                        let mut out_b = vec![0.0f32; n * d_out];
+                        v4_vnni::gemm_w8u7(bk, n, &wq, &u7, &sc, &mn, Some(&b), &mut out_b);
+                        assert_eq!(
+                            out_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            out_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "wave16 gemm_w8u7 bit-exact {bk:?} n={n} k={d_in} o={d_out}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

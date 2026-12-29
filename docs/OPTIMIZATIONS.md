@@ -295,3 +295,34 @@ Synchronized (`B::sync` before/after, grads consumed) RTX 5070 Ti CUDA 13.4 rele
 | **`N=32` full step** (`86%` bg load) | `149.04 ms` (`3435 s/s`) | **`150.69 ms`** (`3398 s/s`, **`+1.1%`** vs static) | `154.60–170.46 ms` (Wave 13 idle: `153.96–184.49 ms`, `+273%` vs static `41.24 ms`) | `11857 MiB` vs `11889 MiB` (`+1.65 ms` over static) |
 | **`N=64` full step** (clean process, `71–97%` bg) | `202.91 ms` (`2523 s/s`, `11472 MiB`) | **`202.89 ms`** (`2523 s/s`, **`1.00×`** of static) | **`1710.12 ms`** under `8.43 GiB` free VRAM (WDDM spill, **`8.43×`** slower) | **`11597 MiB` (`+125 MiB` vs static, ZERO WDDM spill)** |
 | **`N=64` full step** (`wave13_cuda_v4_benchmark`, `86%` bg) | `242.72 ms` (`11441 MiB`) | **`230.13 ms`** (`2225 s/s`, **`12180 MiB`**, `3816 MiB` free) | **`15947 MiB`** (`49 MiB` free — **`+3.77 GiB`** over Wave 15B; evicts bg app / spills WDDM) | **Saves `3.77 GiB` VRAM** at `N=64`; eliminates WDDM thrash |
+
+---
+
+## 13. Wave 16 — Zen-5 AVX-512 Register-Resident Softmax, Gather PairBias, 4× Unrolled Elementwise & `6×64` GEMMs
+
+Driven by the `5f8d9d5` stage profile (`N=64` VNNI `305 µs`: `self_attend_v4` `26.6%`, `W8/u7` GEMMs `49–59%`, `swiglu+u7` `8.9%`, `norm+u7` `5.4%`), every microkernel sub-optimization was A/B benchmarked on AMD Ryzen 7 9800X3D (`RUSTFLAGS="-C target-cpu=native"`), keeping only measured wins:
+- **Kept — Register-resident Softmax (`n_k <= 64`) + Hardware AVX-512 Gather PairBias** (`simd.rs::avx512`):
+  - `attend_head_core_reg<BIAS_MODE, N_CHUNKS>` (`N_CHUNKS in 1..=4`) computes `Q@K^T`, bias/mask, row max, `exp_neg_zmm` (preserving exact `< -88.0 -> 0.0` underflow & `NaN`), sum, and pre-`P@V` normalization in ZMM registers, storing normalized `P` once (eliminates 2 full scratch round-trips; also accelerates `attend_shared_kv_batch`).
+  - `load_bias_16` uses `_mm512_min_epu32` unsigned clamp + `_mm512_i32gather_ps` / `_mm512_mask_i32gather_ps` (+ FMA for Smolgen, zero stack bounce).
+  - Isolated paired A/B (`192×3`, 6 heads × 32, min(med) of 15 rounds): static `N=16/32/48/64` `1.92/6.57/13.22/23.61 ->` **`1.79/5.91/11.40/19.88 µs`** (`-6.8%` to `-15.8%`, `-22.7%` med at `N=64`); Smolgen `2.59/9.18/19.36/34.28 ->` **`2.22/7.18/14.34/26.53 µs`** (`-14.3%` to `-25.9%`).
+- **Dropped — `16×16` AVX-512 `pack_kt_vh` transpose**: A/B regressed slightly vs zero-spill `8×8` AVX2 transpose (`1.83/5.94/11.46/19.87` vs `1.79/5.91/11.40/19.88 µs` static) due to ZMM register pressure; kept clean `8×8` transpose.
+- **Kept — 4× Unrolled `swiglu` (`silu_zmm_x2` × 2), `rms_norm[_film]`, and `u7` Quantization** (`simd.rs`, `v4_vnni.rs`):
+  - `swiglu_row_with_minmax` & `swiglu_into` (`d_ff=512`, `N=64`): `7.24 (7.72) ->` **`5.94 (6.18) µs`** (`-18.0%` min, `-19.9%` med, 100% bit-identical to `swiglu_into`).
+  - Shared 4× `sum_sq_zmm` + 4× scale/minmax across all 5 AVX-512 `rms_norm*` entrypoints (and 2× `sum_sq_ymm`/minmax for AVX2): `1.67 (1.68) ->` **`1.39 (1.44) µs`** (`-16.8%`, 100% bit-exact between `*_into` and `*_row_with_minmax`).
+  - 4× unrolled `avx512_vnni::quantize_row_u7_known_scale` + 4× min/max scan in `quantize_activations_u7` (`d=512`, `N=64`): `1.25 (1.31) ->` **`1.04 (1.12) µs`** (`-16.8%`, 100% bit-exact across all `VnniBackend`s).
+- **Kept — `6×64` AVX-512 VNNI & FP32 Packed GEMMs** (`v4_vnni.rs`, `simd.rs`):
+  - `6×64` (`24` ZMM accumulators + `4` weight + `1` broadcast = `29` ZMMs, `0` spills, `33%` fewer weight loads) + `4×64`/`2×64`/`1×64` row tails:
+    - FP32 `gemm_packed64` (`4` trunk shapes): wins across all `N=16/32/48/64/128` (`-3.3%` to `-6.4%` 1T; `34.24 -> 28.45 µs/layer` **`-16.9%`** at 16T `N=64`; note `2×64` tail was essential to prevent `N=32`/`128` mod-6 regression).
+    - VNNI `gemm_w8u7_impl` (`x`-outer K1, 29 ZMMs): beats `4×64_K2` on `N=16/32/48/64` 1T (`-1%` to `-3%`) and 16T `N=64` (`7.11 -> 6.93 µs/layer` clean; `10.20 -> 8.65 µs/layer` under bg load), 100% bit-exact.
+- **Verification**: `$env:RUSTFLAGS="-D warnings"; cargo test --workspace --all-targets` (0 warnings, all tests incl. new `wave16_cpu_microkernel_edge_parity` + 6 `v4_zero_alloc` = `0` allocs) and `cargo test -p cortex-nn --features burn-ndarray` (30 + 6 pass).
+
+Release end-to-end benchmarks (`RUSTFLAGS="-C target-cpu=native"`, AMD Ryzen 7 9800X3D Zen-5, `192×3, A=16`, best of 3 runs for `v4_wave6_simd_bench` and best of 3 runs for `v4_wave15_batch_bench`):
+
+| Benchmark (`192×3`) | `5f8d9d5` Baseline (idle / same-load) | **Wave 16** | Speedup vs idle / same-load |
+|---|---:|---:|---:|
+| **`v4_wave6_simd_bench` `N=16` VNNI / FP32** | `67.5 / 196.2 µs` (`78.4 / 208.9`) | **`64.4 / 181.2 µs`** | **`-4.6% / -7.6%`** (`-17.9% / -13.3%`) |
+| **`v4_wave6_simd_bench` `N=32` VNNI / FP32** | `144.5 / 363.5 µs` (`166.8 / 399.4`) | **`127.6 / 348.3 µs`** | **`-11.7% / -4.2%`** (`-23.5% / -12.8%`) |
+| **`v4_wave6_simd_bench` `N=48` VNNI / FP32** | `224.8 / 561.8 µs` (`279.5 / 620.8`) | **`209.6 / 510.8 µs`** | **`-6.8% / -9.1%`** (`-25.0% / -17.7%`) |
+| **`v4_wave6_simd_bench` `N=64` VNNI / FP32** | `308.7 / 779.1 µs` (`327.8 / 818.3`) | **`280.0 / 702.2 µs`** | **`-9.3% / -9.9%`** (`-14.6% / -14.2%`) |
+| **`v4_wave15_batch_bench` `N=16` VNNI single / best batch** | `62.5 / 56.2 µs` (`64.6 / 61.0`) | **`57.6 / 54.4 µs`** (`B=8`: `60.25`) | **`-7.8% / -3.2%`** (`-10.8% / -10.8%`) |
+| **`v4_wave15_batch_bench` `N=32` VNNI single / best batch** | `131.1 / 121.0 µs` (`163.1 / 134.8`) | **`133.7 / 122.2 µs`** (`B=4`: `123.79`) | same-load **`-18.1% / -9.3%`** |
