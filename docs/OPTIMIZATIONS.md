@@ -449,3 +449,20 @@ Release Zen-5 interleaved A/B benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4
 | **`96×2` VNNI `N=32`** | `33.11 -> 30.02 / 29.74` (**`1.10–1.11×`**); `34.75 -> 31.35 / 31.14` (**`1.11–1.12×`**) | `21.16 -> 18.51 / 17.88` (**`1.14–1.18×`**); `45.06 -> 38.04 / 42.58` (**`1.18×`**) |
 | **`96×2` VNNI `N=64`** | `77.49 -> 74.41 / 75.17` (`1.04×`); `178.28 -> 163.14 / 155.48` (`1.15×`) | `46.05 -> 39.11 / 41.03` (**`1.18×`**); `55.32 -> 46.27 / 44.41` (**`1.20–1.25×`**) |
 | **`96×2` FP32 `N=16 / 32 / 64`** | `35.63 -> 32.15 / 32.25` (`1.11×`); `72.07 -> 64.03 / 63.62` (`1.13×`); `153.09 -> 138.72` (`1.10×`) | `26.85 -> 22.05 / 22.23` (**`1.22×`**); `59.26 -> 52.69 / 45.97` (**`1.29×`**); `95.46 -> 80.03 / 80.65` (**`1.19×`**) |
+
+---
+
+## 19. Wave 25A — Post-Training Structured First-Order Taylor Pruning (`|w * grad|`)
+
+Implemented structured SwiGLU FFN channel pruning across `crates/cortex-nn/src/v4_prune.rs` (zero Burn dependency) and `crates/cortex-train/src/prune.rs`:
+- **`cortex-nn::v4_prune`**: `compact_v4_ffn_weights` (rebuilds `V4Config` with uniform `16 <= M <= d_ff`, `M % 16 == 0`, compacts `gate_up[:, j]`, `gate_up[:, d_ff + j]`, and `down[j, :]` per layer, copies all untouched tensors byte-for-byte; zero `.cbin` format change) and `mask_v4_ffn_weights` (in-place zeroing of pruned channels for exact compact-vs-masked parity tests).
+- **`cortex-train::prune`**: `TaylorPruneConfig`, `TaylorPruneReport`, and `TaylorChannelAccumulator` (exact FP64 `Σ |w * grad|` accumulation via `accumulate_layer` and single-`Transaction` Burn autodiff `accumulate_v4_model_grads`, atomic finiteness validation, deterministic `O(d_ff)` `select_nth_unstable_by` `(score desc, channel_idx asc)` top-`M` selection sorted ascending, and `prune_flat_weights`).
+- **Verification**: `M == F` bit-exact identity, compact-vs-masked FP32 parity `< 1e-5` across static/Smolgen/±FiLM/`eval_batch`, `.cbin` v4 + v5 (`W8` bit-exact & `W4Group32`) round-trips, Burn `Autodiff<NdArray>` `512 -> 384` end-to-end parity `< 1e-5`, and rejection of non-finite/unsorted/duplicate/unaligned inputs.
+
+Release Zen-5 VNNI `W8/u7` benchmark (`RUSTFLAGS="-C target-cpu=native"`, `wave25a_taylor_prune_bench`, 2 interleaved min-of-15 runs, `tactical_192x3`, `A=16`):
+
+| `d_ff` | Params (Δ%) | `.cbin` v5 `W8` / `W4G32` | Resident RAM | Single `N=16 / 32 / 64` µs/s (r1 / r2) | `eval_batch` `N=16×8 / 32×4 / 64×2` µs/s (r1 / r2) |
+|---|---:|---:|---:|---:|---:|
+| **`512` (base)** | `1,572,287` (`0.0%`) | `1,661,004 / 944,844 B` | `1,867,272 B` | `73.91/76.80` \| `146.96/178.41` \| `316.87/349.22` | `42.62/51.84` \| `93.45/182.36` \| `372.28/213.22` |
+| **`384`** | **`1,351,103`** (**`-14.1%`**) | **`1,436,748 / 820,428 B`** | `1,639,944 B` | **`65.44/67.29`** (`1.13–1.14×`) \| **`130.02/144.16`** (`1.13–1.24×`) \| **`283.89/313.38`** (`1.11–1.12×`) | **`38.22/46.76`** (`1.11×`) \| **`82.63/165.45`** (`1.10–1.13×`) \| **`331.48/192.02`** (`1.11–1.12×`) |
+| **`256`** | **`1,129,919`** (**`-28.1%`**) | **`1,212,492 / 696,012 B`** | `1,412,616 B` | **`56.88/64.91`** (`1.18–1.30×`) \| **`113.16/128.22`** (`1.30–1.39×`) \| **`249.78/285.72`** (`1.22–1.27×`) | **`32.60/38.65`** (`1.31–1.34×`) \| **`70.97/133.96`** (`1.32–1.36×`) \| **`309.04/168.27`** (`1.20–1.27×`) |

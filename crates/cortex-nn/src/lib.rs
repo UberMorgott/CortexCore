@@ -12,6 +12,7 @@ pub mod math;
 pub mod simd;
 pub mod v4_config;
 pub mod v4_cpu;
+pub mod v4_prune;
 pub mod v4_vnni;
 
 #[cfg(feature = "burn-backend")]
@@ -54,6 +55,7 @@ pub use v4_cpu::{
     CpuV4BatchScratch, CpuV4Net, CpuV4Scratch, CpuV4Value, DEFAULT_FP32_BATCH_CHUNK_TOKENS,
     V4StateRef,
 };
+pub use v4_prune::{compact_v4_ffn_weights, mask_v4_ffn_weights};
 pub use v4_vnni::{
     CpuV4VnniBatchScratch, CpuV4VnniNet, CpuV4VnniScratch, DEFAULT_VNNI_BATCH_CHUNK_TOKENS,
     VnniBackend, active_vnni_backend, has_avx2_u7, has_avx512_vnni, has_avx_vnni,

@@ -5,6 +5,7 @@ pub mod distill;
 pub mod gating;
 pub mod infer_server;
 pub mod pipeline;
+pub mod prune;
 pub mod replay;
 pub mod weights;
 
@@ -30,6 +31,7 @@ pub use pipeline::{
     deterministic_iter_seed, effective_lr_cosine_with_rewarm, ingest_batch_drain,
     keep_fast_step_hash, run_iteration_consuming, run_overlapped_iteration,
 };
+pub use prune::{TaylorChannelAccumulator, TaylorPruneConfig, TaylorPruneReport};
 pub use replay::{
     ReplayBatch, ReplayRing, ReplayScratch, SiblingPair, SiblingPairBatch, SiblingPairReplay,
     Transition, compute_td_lambda_targets, rest_filter_prior_weight,
