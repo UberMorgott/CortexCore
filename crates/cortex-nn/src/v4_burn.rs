@@ -10,8 +10,8 @@ use std::path::Path;
 use burn_core as burn;
 use burn_core::module::{Initializer, Module, Param};
 use burn_core::tensor::activation::{log_softmax, silu, softmax};
-use burn_core::tensor::backend::Backend;
-use burn_core::tensor::{Int, Tensor, TensorData, Transaction};
+use burn_core::tensor::backend::{Backend, DTypeUsage};
+use burn_core::tensor::{DType, Element, FloatDType, Int, Tensor, TensorData, Transaction};
 use burn_nn::{Linear, LinearConfig};
 
 use crate::v4_config::{
@@ -77,18 +77,110 @@ fn choose_linear_groups(m: usize) -> usize {
 }
 
 #[inline]
+fn bf16_amp_supported<B: Backend>(device: &B::Device) -> bool {
+    B::FloatElem::dtype() == DType::F32
+        && B::dtype_usage(device, DType::BF16).contains(DTypeUsage::Accelerated)
+}
+
+#[inline]
+fn dtype_to_float_dtype(dt: DType) -> FloatDType {
+    match dt {
+        DType::F64 => FloatDType::F64,
+        DType::F32 => FloatDType::F32,
+        DType::Flex32 => FloatDType::Flex32,
+        DType::F16 => FloatDType::F16,
+        DType::BF16 => FloatDType::BF16,
+        _ => FloatDType::F32,
+    }
+}
+
+#[inline]
+fn backend_float_dtype<B: Backend>() -> DType {
+    B::FloatElem::dtype()
+}
+
+/// Ensures `x` matches `B::FloatElem`'s dtype (zero-cost no-op when matching).
+/// Guards `V4Model<Cuda<bf16, i32>>` against Burn 0.21's global `DeviceSettingsRegistry`
+/// locking `CudaDevice(0)` to `F32` when `Cuda<f32>` runs earlier in the same process.
+#[inline]
+fn ensure_backend_dtype<B: Backend, const D: usize>(x: Tensor<B, D>) -> Tensor<B, D> {
+    let target = B::FloatElem::dtype();
+    if x.dtype() == target {
+        x
+    } else {
+        x.cast(dtype_to_float_dtype(target))
+    }
+}
+
+/// Initializes a `Linear<B>`, eagerly materializing its `Param`s (preventing lazy RNG
+/// divergence on `.clone()`) and matching `B::FloatElem`'s dtype even in mixed-dtype processes.
+fn init_linear<B: Backend>(cfg: LinearConfig, device: &B::Device) -> Linear<B> {
+    let mut lin = cfg.init(device);
+    let target = B::FloatElem::dtype();
+    let w = lin.weight.val();
+    let w = if w.dtype() == target {
+        w
+    } else {
+        let req = w.is_require_grad();
+        w.set_require_grad(false)
+            .cast(dtype_to_float_dtype(target))
+            .set_require_grad(req)
+    };
+    lin.weight = Param::initialized(lin.weight.id, w);
+    if let Some(b) = lin.bias.take() {
+        let bv = b.val();
+        let bv = if bv.dtype() == target {
+            bv
+        } else {
+            let req = bv.is_require_grad();
+            bv.set_require_grad(false)
+                .cast(dtype_to_float_dtype(target))
+                .set_require_grad(req)
+        };
+        lin.bias = Some(Param::initialized(b.id, bv));
+    }
+    lin
+}
+
+/// Softmax in FP32 when input is lower precision (e.g. pure `Cuda<bf16, i32>` inference),
+/// zero-cost no-op when already `DType::F32`.
+#[inline]
+fn softmax_f32<B: Backend, const D: usize>(x: Tensor<B, D>, dim: usize) -> Tensor<B, D> {
+    let orig_dt = x.dtype();
+    if orig_dt == DType::F32 {
+        softmax(x, dim)
+    } else {
+        softmax(x.cast(FloatDType::F32), dim).cast(dtype_to_float_dtype(orig_dt))
+    }
+}
+
+#[inline]
 pub(crate) fn linear_forward_3d<B: Backend>(
     lin: &Linear<B>,
     x: Tensor<B, 3>,
     qat: bool,
+    use_bf16: bool,
 ) -> Tensor<B, 3> {
+    let use_bf16 = use_bf16 && !qat;
     let [b, seq, d_in] = x.dims();
     let [_, d_out] = lin.weight.val().dims();
     let m = b * seq;
     let g = choose_linear_groups(m);
     if g >= 2 {
         let xg = x.reshape([g, m / g, d_in]);
-        let out = if !qat {
+        let out = if use_bf16 {
+            let x_bf = if xg.dtype() == DType::BF16 {
+                xg
+            } else {
+                xg.cast(FloatDType::BF16)
+            };
+            let w_bf = lin.weight.val().cast(FloatDType::BF16).unsqueeze::<3>();
+            let o = x_bf.matmul(w_bf).cast(FloatDType::F32);
+            match &lin.bias {
+                Some(bias) => o + bias.val().unsqueeze::<2>().unsqueeze::<3>(),
+                None => o,
+            }
+        } else if !qat {
             lin.forward(xg)
         } else {
             let x_q = fake_quant_act_u7(xg);
@@ -101,24 +193,42 @@ pub(crate) fn linear_forward_3d<B: Backend>(
         };
         out.reshape([b, seq, d_out])
     } else {
-        linear_forward_2d(lin, x.reshape([m, d_in]), qat).reshape([b, seq, d_out])
+        linear_forward_2d(lin, x.reshape([m, d_in]), qat, use_bf16).reshape([b, seq, d_out])
     }
 }
 
 /// Slices a packed `[d_in, K * part_dim]` weight matrix (and optional bias) into `K` `[d_in, part_dim]`
 /// projections instead of slicing `[B, seq, K * part_dim]` activations, avoiding Burn's `zeros +
 /// slice_assign` activation-slice backward buffers while keeping `lin.weight` as a single `Param`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn linear_split_3d<B: Backend, const K: usize>(
     lin: &Linear<B>,
     x: Tensor<B, 3>,
     qat: bool,
+    use_bf16: bool,
     part_dim: usize,
 ) -> [Tensor<B, 3>; K] {
+    linear_split_3d_impl(lin, x, qat, use_bf16, false, part_dim)
+}
+
+#[inline]
+fn linear_split_3d_impl<B: Backend, const K: usize>(
+    lin: &Linear<B>,
+    x: Tensor<B, 3>,
+    qat: bool,
+    use_bf16: bool,
+    out_bf16: bool,
+    part_dim: usize,
+) -> [Tensor<B, 3>; K] {
+    let use_bf16 = use_bf16 && !qat;
+    let keep_bf16 = use_bf16 && out_bf16 && lin.bias.is_none();
     let [b, seq, d_in] = x.dims();
     let m = b * seq;
     let g = choose_linear_groups(m);
-    let w = if qat {
+    let w = if use_bf16 {
+        lin.weight.val().cast(FloatDType::BF16)
+    } else if qat {
         fake_quant_weight_i8(lin.weight.val())
     } else {
         lin.weight.val()
@@ -126,7 +236,17 @@ pub(crate) fn linear_split_3d<B: Backend, const K: usize>(
     let bias_val = lin.bias.as_ref().map(|bi| bi.val());
     if g >= 2 {
         let xg = x.reshape([g, m / g, d_in]);
-        let xq = if qat { fake_quant_act_u7(xg) } else { xg };
+        let xq = if use_bf16 {
+            if xg.dtype() == DType::BF16 {
+                xg
+            } else {
+                xg.cast(FloatDType::BF16)
+            }
+        } else if qat {
+            fake_quant_act_u7(xg)
+        } else {
+            xg
+        };
         core::array::from_fn(|p| {
             let start = p * part_dim;
             let wp = w
@@ -134,6 +254,11 @@ pub(crate) fn linear_split_3d<B: Backend, const K: usize>(
                 .slice([0..d_in, start..(start + part_dim)])
                 .unsqueeze::<3>();
             let o = xq.clone().matmul(wp);
+            let o = if use_bf16 && !keep_bf16 {
+                o.cast(FloatDType::F32)
+            } else {
+                o
+            };
             let o = match &bias_val {
                 Some(bv) => {
                     o + bv
@@ -147,11 +272,26 @@ pub(crate) fn linear_split_3d<B: Backend, const K: usize>(
         })
     } else {
         let x2 = x.reshape([m, d_in]);
-        let xq = if qat { fake_quant_act_u7(x2) } else { x2 };
+        let xq = if use_bf16 {
+            if x2.dtype() == DType::BF16 {
+                x2
+            } else {
+                x2.cast(FloatDType::BF16)
+            }
+        } else if qat {
+            fake_quant_act_u7(x2)
+        } else {
+            x2
+        };
         core::array::from_fn(|p| {
             let start = p * part_dim;
             let wp = w.clone().slice([0..d_in, start..(start + part_dim)]);
             let o = xq.clone().matmul(wp);
+            let o = if use_bf16 && !keep_bf16 {
+                o.cast(FloatDType::F32)
+            } else {
+                o
+            };
             let o = match &bias_val {
                 Some(bv) => o + bv.clone().slice([start..(start + part_dim)]).unsqueeze::<2>(),
                 None => o,
@@ -162,28 +302,60 @@ pub(crate) fn linear_split_3d<B: Backend, const K: usize>(
 }
 
 /// Projects one shared `[B, seq, d_in]` tensor through `K` linear layers, reusing a single
-/// grouped/2D reshape and (when `qat == true`) a single `fake_quant_act_u7` pass.
+/// grouped/2D reshape and (when `qat == true` or `use_bf16 == true`) a single input transform.
+#[cfg(test)]
 #[inline]
 pub(crate) fn linear_multi_3d<B: Backend, const K: usize>(
     lins: [&Linear<B>; K],
     x: Tensor<B, 3>,
     qat: bool,
+    use_bf16: bool,
 ) -> [Tensor<B, 3>; K] {
+    linear_multi_3d_impl(lins, x, qat, use_bf16, false)
+}
+
+#[inline]
+fn linear_multi_3d_impl<B: Backend, const K: usize>(
+    lins: [&Linear<B>; K],
+    x: Tensor<B, 3>,
+    qat: bool,
+    use_bf16: bool,
+    out_bf16_if_biasless: bool,
+) -> [Tensor<B, 3>; K] {
+    let use_bf16 = use_bf16 && !qat;
     let [b, seq, d_in] = x.dims();
     let m = b * seq;
     let g = choose_linear_groups(m);
     if g >= 2 {
         let xg = x.reshape([g, m / g, d_in]);
-        let xq = if qat { fake_quant_act_u7(xg) } else { xg };
+        let xq = if use_bf16 {
+            if xg.dtype() == DType::BF16 {
+                xg
+            } else {
+                xg.cast(FloatDType::BF16)
+            }
+        } else if qat {
+            fake_quant_act_u7(xg)
+        } else {
+            xg
+        };
         core::array::from_fn(|i| {
             let lin = lins[i];
-            let w = if qat {
+            let w = if use_bf16 {
+                lin.weight.val().cast(FloatDType::BF16)
+            } else if qat {
                 fake_quant_weight_i8(lin.weight.val())
             } else {
                 lin.weight.val()
             };
             let [_, d_out] = w.dims();
             let o = xq.clone().matmul(w.unsqueeze::<3>());
+            let keep_bf16 = use_bf16 && out_bf16_if_biasless && lin.bias.is_none();
+            let o = if use_bf16 && !keep_bf16 {
+                o.cast(FloatDType::F32)
+            } else {
+                o
+            };
             let o = match &lin.bias {
                 Some(bias) => o + bias.val().unsqueeze::<2>().unsqueeze::<3>(),
                 None => o,
@@ -192,16 +364,34 @@ pub(crate) fn linear_multi_3d<B: Backend, const K: usize>(
         })
     } else {
         let x2 = x.reshape([m, d_in]);
-        let xq = if qat { fake_quant_act_u7(x2) } else { x2 };
+        let xq = if use_bf16 {
+            if x2.dtype() == DType::BF16 {
+                x2
+            } else {
+                x2.cast(FloatDType::BF16)
+            }
+        } else if qat {
+            fake_quant_act_u7(x2)
+        } else {
+            x2
+        };
         core::array::from_fn(|i| {
             let lin = lins[i];
-            let w = if qat {
+            let w = if use_bf16 {
+                lin.weight.val().cast(FloatDType::BF16)
+            } else if qat {
                 fake_quant_weight_i8(lin.weight.val())
             } else {
                 lin.weight.val()
             };
             let [_, d_out] = w.dims();
             let o = xq.clone().matmul(w);
+            let keep_bf16 = use_bf16 && out_bf16_if_biasless && lin.bias.is_none();
+            let o = if use_bf16 && !keep_bf16 {
+                o.cast(FloatDType::F32)
+            } else {
+                o
+            };
             let o = match &lin.bias {
                 Some(bias) => o + bias.val().unsqueeze::<2>(),
                 None => o,
@@ -231,7 +421,25 @@ pub(crate) fn linear_forward_3d_legacy<B: Backend>(
 }
 
 #[inline]
-fn linear_forward_2d<B: Backend>(lin: &Linear<B>, x: Tensor<B, 2>, qat: bool) -> Tensor<B, 2> {
+fn linear_forward_2d<B: Backend>(
+    lin: &Linear<B>,
+    x: Tensor<B, 2>,
+    qat: bool,
+    use_bf16: bool,
+) -> Tensor<B, 2> {
+    if use_bf16 && !qat {
+        let x_bf = if x.dtype() == DType::BF16 {
+            x
+        } else {
+            x.cast(FloatDType::BF16)
+        };
+        let w_bf = lin.weight.val().cast(FloatDType::BF16);
+        let out = x_bf.matmul(w_bf).cast(FloatDType::F32);
+        return match &lin.bias {
+            Some(b) => out + b.val().unsqueeze(),
+            None => out,
+        };
+    }
     if !qat {
         return lin.forward(x);
     }
@@ -245,6 +453,8 @@ fn linear_forward_2d<B: Backend>(lin: &Linear<B>, x: Tensor<B, 2>, qat: bool) ->
 }
 
 /// Explicit FP32 Pre-RMSNorm (`x * rsqrt(mean(x^2) + eps) * gamma`) matching `CpuV4Net`.
+/// Automatically promotes non-FP32 inputs (e.g. pure `Cuda<bf16, i32>` inference) to FP32
+/// internally and casts back to the original float dtype (zero-cost no-op when already FP32).
 #[derive(Module, Debug)]
 pub struct V4RmsNorm<B: Backend> {
     pub gamma: Param<Tensor<B, 1>>,
@@ -255,16 +465,25 @@ pub struct V4RmsNorm<B: Backend> {
 impl<B: Backend> V4RmsNorm<B> {
     pub fn new(d_model: usize, device: &B::Device) -> Self {
         Self {
-            gamma: Param::from_tensor(Tensor::ones([d_model], device)),
+            gamma: Param::from_tensor(Tensor::ones([d_model], (device, backend_float_dtype::<B>()))),
             eps: RMS_NORM_EPS,
         }
     }
 
     pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let [_, _, d] = x.dims();
-        let ms = (x.clone() * x.clone()).mean_dim(2);
-        let inv_rms = (ms + self.eps).sqrt().recip();
-        x * inv_rms * self.gamma.val().reshape([1, 1, d])
+        let orig_dt = x.dtype();
+        if orig_dt == DType::F32 {
+            let ms = (x.clone() * x.clone()).mean_dim(2);
+            let inv_rms = (ms + self.eps).sqrt().recip();
+            x * inv_rms * self.gamma.val().reshape([1, 1, d])
+        } else {
+            let x_f32 = x.cast(FloatDType::F32);
+            let ms = (x_f32.clone() * x_f32.clone()).mean_dim(2);
+            let inv_rms = (ms + self.eps).sqrt().recip();
+            let gamma_f32 = self.gamma.val().cast(FloatDType::F32).reshape([1, 1, d]);
+            (x_f32 * inv_rms * gamma_f32).cast(dtype_to_float_dtype(orig_dt))
+        }
     }
 }
 
@@ -280,6 +499,12 @@ pub struct V4TransformerBlock<B: Backend> {
     pub down: Linear<B>,
     /// Optional zero-initialized Smolgen projection `Linear(d_model -> 2 * n_heads)` on `h_0`.
     pub smolgen_proj: Option<Linear<B>>,
+    /// When `true`, enables dynamic-dtype BF16 AMP on accelerated FP32 backends (auto-disabled
+    /// when `qat == true` or BF16 MMA is unavailable). Defaults to `false`.
+    #[module(skip)]
+    pub amp_bf16: bool,
+    #[module(skip)]
+    amp_bf16_supported: bool,
 }
 
 impl<B: Backend> V4TransformerBlock<B> {
@@ -297,21 +522,36 @@ impl<B: Backend> V4TransformerBlock<B> {
         };
         Self {
             norm1: V4RmsNorm::new(d_model, device),
-            qkv: LinearConfig::new(d_model, 3 * d_model)
-                .with_bias(false)
-                .init(device),
-            o_proj: LinearConfig::new(d_model, d_model)
-                .with_bias(false)
-                .init(device),
+            qkv: init_linear(LinearConfig::new(d_model, 3 * d_model).with_bias(false), device),
+            o_proj: init_linear(LinearConfig::new(d_model, d_model).with_bias(false), device),
             norm2: V4RmsNorm::new(d_model, device),
-            gate_up: LinearConfig::new(d_model, 2 * d_ff)
-                .with_bias(false)
-                .init(device),
-            down: LinearConfig::new(d_ff, d_model)
-                .with_bias(false)
-                .init(device),
+            gate_up: init_linear(LinearConfig::new(d_model, 2 * d_ff).with_bias(false), device),
+            down: init_linear(LinearConfig::new(d_ff, d_model).with_bias(false), device),
             smolgen_proj,
+            amp_bf16: false,
+            amp_bf16_supported: bf16_amp_supported::<B>(device),
         }
+    }
+
+    #[inline]
+    pub fn with_amp_bf16(mut self, enabled: bool) -> Self {
+        self.amp_bf16 = enabled;
+        self
+    }
+
+    #[inline]
+    pub fn set_amp_bf16(&mut self, enabled: bool) {
+        self.amp_bf16 = enabled;
+    }
+
+    #[inline]
+    pub const fn is_amp_bf16(&self) -> bool {
+        self.amp_bf16
+    }
+
+    #[inline]
+    pub const fn amp_bf16_active(&self) -> bool {
+        self.amp_bf16 && self.amp_bf16_supported
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -371,7 +611,7 @@ impl<B: Backend> V4TransformerBlock<B> {
             _ => pair_bias,
         };
 
-        self.forward_with_eff_pair_bias_qat(
+        self.forward_with_eff_pair_bias_opts(
             x,
             n_heads,
             d_ff,
@@ -379,11 +619,13 @@ impl<B: Backend> V4TransformerBlock<B> {
             pad_penalty,
             film_layer,
             qat,
+            self.amp_bf16_active() && !qat,
         )
     }
 
     /// Computes factorized Smolgen `[B, H, N, N]` pair bias from pre-layer `h0: [B, D]`,
     /// untracked `indicator: [B, N*N, pb]`, and per-layer basis weights `w1_l, w2_l: [1, H, pb]`.
+    #[cfg(test)]
     pub(crate) fn smolgen_pair_bias_factorized(
         &self,
         h0: Tensor<B, 2>,
@@ -393,6 +635,20 @@ impl<B: Backend> V4TransformerBlock<B> {
         w1_l: Tensor<B, 3>,
         w2_l: Tensor<B, 3>,
     ) -> Tensor<B, 4> {
+        self.smolgen_pair_bias_factorized_opts(h0, n, n_heads, indicator, w1_l, w2_l, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn smolgen_pair_bias_factorized_opts(
+        &self,
+        h0: Tensor<B, 2>,
+        n: usize,
+        n_heads: usize,
+        indicator: &Tensor<B, 3>,
+        w1_l: Tensor<B, 3>,
+        w2_l: Tensor<B, 3>,
+        use_bf16_gemm: bool,
+    ) -> Tensor<B, 4> {
         let [b, _] = h0.dims();
         let [_, _, pb] = indicator.dims();
         let sg = self
@@ -401,6 +657,7 @@ impl<B: Backend> V4TransformerBlock<B> {
             .expect("smolgen_proj must exist for factorized Smolgen forward");
 
         // Algebraic identity: g1 * (I @ W1_l) + g2 * (I @ W2_l) == I @ (g1 * W1_l + g2 * W2_l).
+        // smolgen_proj & gate math stay FP32.
         let ab = sg.forward(h0);
         let alpha = ab
             .clone()
@@ -415,16 +672,43 @@ impl<B: Backend> V4TransformerBlock<B> {
 
         if n == 1 {
             // Avoid singleton-row (M=1 / backward K=1) 3D matmul in Burn 0.21 / CubeCL.
-            (w_eff * indicator.clone())
+            let ind = if indicator.dtype() != w_eff.dtype() {
+                indicator.clone().cast(dtype_to_float_dtype(w_eff.dtype()))
+            } else {
+                indicator.clone()
+            };
+            (w_eff * ind)
                 .sum_dim(2)
                 .reshape([b, n_heads, 1, 1])
         } else if n_heads == 1 {
             // Avoid singleton-col (N=1) 3D matmul.
-            (indicator.clone() * w_eff)
+            let ind = if indicator.dtype() != w_eff.dtype() {
+                indicator.clone().cast(dtype_to_float_dtype(w_eff.dtype()))
+            } else {
+                indicator.clone()
+            };
+            (ind * w_eff)
                 .sum_dim(2)
                 .reshape([b, 1, n, n])
         } else if pb == 1 {
-            (w_eff * indicator.clone().swap_dims(1, 2)).reshape([b, n_heads, n, n])
+            let ind = if indicator.dtype() != w_eff.dtype() {
+                indicator.clone().cast(dtype_to_float_dtype(w_eff.dtype()))
+            } else {
+                indicator.clone()
+            };
+            (w_eff * ind.swap_dims(1, 2)).reshape([b, n_heads, n, n])
+        } else if use_bf16_gemm {
+            let ind_bf = if indicator.dtype() == DType::BF16 {
+                indicator.clone()
+            } else {
+                indicator.clone().cast(FloatDType::BF16)
+            };
+            let w_bf = w_eff.swap_dims(1, 2).cast(FloatDType::BF16);
+            ind_bf
+                .matmul(w_bf)
+                .cast(FloatDType::F32)
+                .swap_dims(1, 2)
+                .reshape([b, n_heads, n, n])
         } else {
             // Unpadded [B, N*N, pb] @ [B, pb, H] avoids per-layer h_pad zeros + slice_assign
             // backward overhead (measured 2.31x faster at N=32 and 1.44x faster at N=64 on RTX 5070 Ti).
@@ -451,13 +735,21 @@ impl<B: Backend> V4TransformerBlock<B> {
         pad_penalty: Tensor<B, 4>,
         film_layer: Option<Tensor<B, 2>>,
         qat: bool,
+        use_bf16: bool,
     ) -> Tensor<B, 3> {
         let [b, n, d] = x.dims();
         let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
-        let eff_pair_bias =
-            self.smolgen_pair_bias_factorized(h0, n, n_heads, indicator, w1_l, w2_l);
+        let eff_pair_bias = self.smolgen_pair_bias_factorized_opts(
+            h0,
+            n,
+            n_heads,
+            indicator,
+            w1_l,
+            w2_l,
+            use_bf16 && !qat,
+        );
 
-        self.forward_with_eff_pair_bias_qat(
+        self.forward_with_eff_pair_bias_opts(
             x,
             n_heads,
             d_ff,
@@ -465,11 +757,12 @@ impl<B: Backend> V4TransformerBlock<B> {
             pad_penalty,
             film_layer,
             qat,
+            use_bf16,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_with_eff_pair_bias_qat(
+    fn forward_with_eff_pair_bias_opts(
         &self,
         x: Tensor<B, 3>,
         n_heads: usize,
@@ -478,7 +771,10 @@ impl<B: Backend> V4TransformerBlock<B> {
         pad_penalty: Tensor<B, 4>,
         film_layer: Option<Tensor<B, 2>>,
         qat: bool,
+        use_bf16: bool,
     ) -> Tensor<B, 3> {
+        let use_bf16 = use_bf16 && !qat;
+
         let [b, n, d] = x.dims();
         let head_dim = d / n_heads;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
@@ -491,7 +787,8 @@ impl<B: Backend> V4TransformerBlock<B> {
             h = (fg + 1.0) * h + fb;
         }
 
-        let [q_raw, k_raw, v_raw] = linear_split_3d::<B, 3>(&self.qkv, h, qat, d);
+        let [q_raw, k_raw, v_raw] =
+            linear_split_3d_impl::<B, 3>(&self.qkv, h, qat, use_bf16, use_bf16, d);
         let bh = b * n_heads;
         let q = q_raw
             .reshape([b, n, n_heads, head_dim])
@@ -507,15 +804,27 @@ impl<B: Backend> V4TransformerBlock<B> {
             .swap_dims(1, 2)
             .reshape([bh, n, head_dim]);
 
-        // Explicit FP32 attention (never flash_attention — Burn 0.21 drops attn_bias in flash).
-        let scores = q.matmul(k_t).reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
-        let attn = softmax(scores, 3).reshape([bh, n, n]);
-        let ctx = attn
-            .matmul(v)
-            .reshape([b, n_heads, n, head_dim])
-            .swap_dims(1, 2)
-            .reshape([b, n, d]);
-        let x = x + linear_forward_3d(&self.o_proj, ctx, qat);
+        // Explicit attention (never flash_attention — Burn 0.21 drops attn_bias in flash).
+        // scores + pair_bias + pad_penalty -> softmax always executes in FP32.
+        let ctx = if use_bf16 {
+            let qk_f32 = q.matmul(k_t).cast(FloatDType::F32);
+            let scores = qk_f32.reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
+            let attn_bf16 = softmax(scores, 3).reshape([bh, n, n]).cast(FloatDType::BF16);
+            attn_bf16
+                .matmul(v)
+                .reshape([b, n_heads, n, head_dim])
+                .swap_dims(1, 2)
+                .reshape([b, n, d])
+        } else {
+            let scores =
+                q.matmul(k_t).reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
+            let attn = softmax_f32(scores, 3).reshape([bh, n, n]);
+            attn.matmul(v)
+                .reshape([b, n_heads, n, head_dim])
+                .swap_dims(1, 2)
+                .reshape([b, n, d])
+        };
+        let x = x + linear_forward_3d(&self.o_proj, ctx, qat, use_bf16);
 
         // 2. Pre-RMSNorm + optional Goal-FiLM -> SwiGLU FFN
         let mut h2 = self.norm2.forward(x.clone());
@@ -524,8 +833,9 @@ impl<B: Backend> V4TransformerBlock<B> {
             let fb = fl.slice([0..b, 3 * d..4 * d]).reshape([b, 1, d]);
             h2 = (fg + 1.0) * h2 + fb;
         }
-        let [gate, up] = linear_split_3d::<B, 2>(&self.gate_up, h2, qat, d_ff);
-        let ffn = linear_forward_3d(&self.down, silu(gate) * up, qat);
+        let [gate, up] =
+            linear_split_3d_impl::<B, 2>(&self.gate_up, h2, qat, use_bf16, use_bf16, d_ff);
+        let ffn = linear_forward_3d(&self.down, silu(gate) * up, qat, use_bf16);
         x + ffn
     }
 
@@ -625,6 +935,12 @@ pub struct V4Model<B: Backend> {
     /// quantized by `CpuV4VnniNet`. Defaults to `false`.
     #[module(skip)]
     pub qat: bool,
+    /// When `true`, enables dynamic-dtype BF16 AMP on accelerated FP32 backends (auto-disabled
+    /// when `qat == true` or BF16 MMA is unavailable, e.g. `NdArray`). Defaults to `false`.
+    #[module(skip)]
+    pub amp_bf16: bool,
+    #[module(skip)]
+    amp_bf16_supported: bool,
 
     pub enc_linear: Linear<B>,
     pub film_proj: Option<Linear<B>>,
@@ -672,12 +988,12 @@ impl<B: Backend> V4Model<B> {
 
         let pair_table = Param::from_tensor(Tensor::zeros(
             [config.n_layers, config.n_heads, config.pair_buckets],
-            device,
+            (device, backend_float_dtype::<B>()),
         ));
         let pair_table_dyn = if config.has_smolgen {
             Some(Param::from_tensor(Tensor::zeros(
                 [config.n_layers, config.n_heads, config.pair_buckets],
-                device,
+                (device, backend_float_dtype::<B>()),
             )))
         } else {
             None
@@ -694,26 +1010,29 @@ impl<B: Backend> V4Model<B> {
         Self {
             config,
             qat: false,
-            enc_linear: LinearConfig::new(config.entity_dim, d)
-                .with_bias(false)
-                .init(device),
+            amp_bf16: false,
+            amp_bf16_supported: bf16_amp_supported::<B>(device),
+            enc_linear: init_linear(
+                LinearConfig::new(config.entity_dim, d).with_bias(false),
+                device,
+            ),
             film_proj,
             pair_table,
             pair_table_dyn,
             tactical_pair_lut,
             layers,
             final_norm: V4RmsNorm::new(d, device),
-            val_fc1: LinearConfig::new(d, d).init(device),
-            val_fc2: LinearConfig::new(d, config.val_out_dim()).init(device),
-            act_proj: LinearConfig::new(config.action_dim, d_pol).init(device),
-            actor_proj: LinearConfig::new(d, d_pol).with_bias(false).init(device),
-            target_proj: LinearConfig::new(d, d_pol).with_bias(false).init(device),
-            pol_k: LinearConfig::new(d, d_pol).with_bias(false).init(device),
-            pol_v: LinearConfig::new(d, d_pol).with_bias(false).init(device),
-            pol_o: LinearConfig::new(d_pol, d_pol).init(device),
-            pol_fc1: LinearConfig::new(d_pol, d_pol).init(device),
-            pol_fc2: LinearConfig::new(d_pol, 2).init(device),
-            survival_head: LinearConfig::new(d, 3).init(device),
+            val_fc1: init_linear(LinearConfig::new(d, d), device),
+            val_fc2: init_linear(LinearConfig::new(d, config.val_out_dim()), device),
+            act_proj: init_linear(LinearConfig::new(config.action_dim, d_pol), device),
+            actor_proj: init_linear(LinearConfig::new(d, d_pol).with_bias(false), device),
+            target_proj: init_linear(LinearConfig::new(d, d_pol).with_bias(false), device),
+            pol_k: init_linear(LinearConfig::new(d, d_pol).with_bias(false), device),
+            pol_v: init_linear(LinearConfig::new(d, d_pol).with_bias(false), device),
+            pol_o: init_linear(LinearConfig::new(d_pol, d_pol), device),
+            pol_fc1: init_linear(LinearConfig::new(d_pol, d_pol), device),
+            pol_fc2: init_linear(LinearConfig::new(d_pol, 2), device),
+            survival_head: init_linear(LinearConfig::new(d, 3), device),
         }
     }
 
@@ -734,6 +1053,35 @@ impl<B: Backend> V4Model<B> {
     #[inline]
     pub const fn is_qat(&self) -> bool {
         self.qat
+    }
+
+    /// Enables or disables dynamic-dtype BF16 AMP in builder style (propagates to all blocks).
+    #[inline]
+    pub fn with_amp_bf16(mut self, enabled: bool) -> Self {
+        self.set_amp_bf16(enabled);
+        self
+    }
+
+    /// Enables or disables dynamic-dtype BF16 AMP in-place (propagates to all blocks).
+    #[inline]
+    pub fn set_amp_bf16(&mut self, enabled: bool) {
+        self.amp_bf16 = enabled;
+        for layer in &mut self.layers {
+            layer.set_amp_bf16(enabled);
+        }
+    }
+
+    /// Returns whether `amp_bf16` is requested on this model.
+    #[inline]
+    pub const fn is_amp_bf16(&self) -> bool {
+        self.amp_bf16
+    }
+
+    /// Returns whether BF16 AMP casting is actually active (`amp_bf16 && !qat` on an FP32 backend
+    /// whose device supports hardware-accelerated BF16 MMA).
+    #[inline]
+    pub const fn amp_bf16_active(&self) -> bool {
+        self.amp_bf16 && !self.qat && self.amp_bf16_supported
     }
 
     /// Computes `[n_layers, B, n_heads, N, N]` additive 2D pair-bias tensor(s) purely on-device
@@ -769,7 +1117,7 @@ impl<B: Backend> V4Model<B> {
         } else {
             let c = flat_codes.clamp(0, (pb - 1) as i32);
             let r_pb = Tensor::<B, 1, Int>::arange(0..pb as i64, &device).reshape([1, pb]);
-            c.reshape([bnn, 1]).equal(r_pb).float()
+            ensure_backend_dtype(c.reshape([bnn, 1]).equal(r_pb).float())
         }
     }
 
@@ -793,8 +1141,21 @@ impl<B: Backend> V4Model<B> {
             Some(_) => 1,
             None => choose_split_k_groups(b, bnn),
         };
+        let use_bf16_pb = self.amp_bf16_active();
         let split_k_matmul = |ind: Tensor<B, 2>, w_pad: Tensor<B, 2>, pad_cols: usize| {
-            if g >= 2 {
+            if use_bf16_pb {
+                let ind_bf = ind.cast(FloatDType::BF16);
+                let w_bf = w_pad.cast(FloatDType::BF16);
+                if g >= 2 {
+                    ind_bf
+                        .reshape([g, bnn / g, pb])
+                        .matmul(w_bf.unsqueeze::<3>())
+                        .cast(FloatDType::F32)
+                        .reshape([bnn, pad_cols])
+                } else {
+                    ind_bf.matmul(w_bf).cast(FloatDType::F32)
+                }
+            } else if g >= 2 {
                 ind.reshape([g, bnn / g, pb])
                     .matmul(w_pad.unsqueeze::<3>())
                     .reshape([bnn, pad_cols])
@@ -810,7 +1171,10 @@ impl<B: Backend> V4Model<B> {
             let cols = 2 * lh;
             let pad_cols = cols.div_ceil(16) * 16;
             let combined = if pad_cols > cols {
-                let zeros = Tensor::<B, 2>::zeros([pb, pad_cols - cols], &device);
+                let zeros = Tensor::<B, 2>::zeros(
+                    [pb, pad_cols - cols],
+                    (&device, backend_float_dtype::<B>()),
+                );
                 Tensor::cat(vec![pt1_t, pt2_t, zeros], 1)
             } else {
                 Tensor::cat(vec![pt1_t, pt2_t], 1)
@@ -831,7 +1195,10 @@ impl<B: Backend> V4Model<B> {
             // Right-pad L*H to a multiple of 16 (e.g. 18 -> 32) so Blackwell MMA/TMA tiles stay 16-aligned.
             let pad_lh = lh.div_ceil(16) * 16;
             let out_flat = if pad_lh > lh {
-                let zeros = Tensor::<B, 2>::zeros([pb, pad_lh - lh], &device);
+                let zeros = Tensor::<B, 2>::zeros(
+                    [pb, pad_lh - lh],
+                    (&device, backend_float_dtype::<B>()),
+                );
                 let pt_padded = Tensor::cat(vec![pt1_t, zeros], 1);
                 split_k_matmul(indicator, pt_padded, pad_lh).slice([0..bnn, 0..lh])
             } else {
@@ -851,6 +1218,9 @@ impl<B: Backend> V4Model<B> {
         pair_codes: Tensor<B, 3, Int>,
         goal: Option<Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
+        let entities = ensure_backend_dtype(entities);
+        let entity_mask = ensure_backend_dtype(entity_mask);
+        let goal = goal.map(ensure_backend_dtype);
         if let Some(ref pt_dyn) = self.pair_table_dyn {
             return self.forward_trunk_smolgen_factorized(
                 entities,
@@ -887,17 +1257,24 @@ impl<B: Backend> V4Model<B> {
         let d_ff = self.config.d_ff;
         let pb = self.config.pair_buckets;
 
+        let use_bf16 = self.amp_bf16_active();
+
         let indicator = self
             .build_pair_indicator(pair_codes)
             .reshape([b, n * n, pb]);
+        let indicator = if use_bf16 {
+            indicator.cast(FloatDType::BF16)
+        } else {
+            indicator
+        };
         let pt1 = self.pair_table.val();
         let pt2 = pair_table_dyn.val();
 
-        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat);
+        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
         let pad_penalty = ((entity_mask.neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
 
         let all_film = match (&self.film_proj, goal) {
-            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat)),
+            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
             _ => None,
         };
 
@@ -918,6 +1295,7 @@ impl<B: Backend> V4Model<B> {
                 pad_penalty.clone(),
                 film_l,
                 self.qat,
+                use_bf16,
             );
         }
 
@@ -936,12 +1314,13 @@ impl<B: Backend> V4Model<B> {
         let d = self.config.d_model;
         let n_heads = self.config.n_heads;
         let d_ff = self.config.d_ff;
+        let use_bf16 = self.amp_bf16_active();
 
-        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat);
+        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
         let pad_penalty = ((entity_mask.neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
 
         let all_film = match (&self.film_proj, goal) {
-            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat)),
+            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
             _ => None,
         };
 
@@ -959,15 +1338,32 @@ impl<B: Backend> V4Model<B> {
                 let start = l_idx * 4 * d;
                 f.clone().slice([0..b, start..(start + 4 * d)])
             });
-            x = layer.forward_with_qat(
+            let eff_pair_bias = match (&layer.smolgen_proj, pb_dyn_l) {
+                (Some(sg), Some(pb_dyn)) => {
+                    let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
+                    let ab = sg.forward(h0);
+                    let alpha = ab
+                        .clone()
+                        .slice([0..b, 0..n_heads])
+                        .reshape([b, n_heads, 1, 1]);
+                    let beta = ab
+                        .slice([0..b, n_heads..2 * n_heads])
+                        .reshape([b, n_heads, 1, 1]);
+                    let g1 = alpha.tanh() * 0.5 + 1.0;
+                    let g2 = beta.tanh() * 0.5;
+                    pb_l * g1 + pb_dyn * g2
+                }
+                _ => pb_l,
+            };
+            x = layer.forward_with_eff_pair_bias_opts(
                 x,
                 n_heads,
                 d_ff,
-                pb_l,
-                pb_dyn_l,
+                eff_pair_bias,
                 pad_penalty.clone(),
                 film_l,
                 self.qat,
+                use_bf16,
             );
         }
 
@@ -978,14 +1374,19 @@ impl<B: Backend> V4Model<B> {
     /// for `[alive_end, hp_frac_end, died_within_2_turns]`).
     /// Excluded from `.cbin` checkpoints (0 bytes) and CPU inference (0 ms).
     pub fn forward_survival(&self, tokens: Tensor<B, 3>) -> Tensor<B, 3> {
-        linear_forward_3d(&self.survival_head, tokens, false)
+        linear_forward_3d(&self.survival_head, tokens, false, false)
     }
 
     /// Evaluates Value + Multi-Task head from GlobalSummary token `H[:, 0, :]`.
     pub fn forward_value(&self, tokens: &Tensor<B, 3>) -> V4ValueOutput<B> {
         let [b, _, d] = tokens.dims();
         let h0 = tokens.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
-        let h = silu(linear_forward_2d(&self.val_fc1, h0, self.qat));
+        let h = silu(linear_forward_2d(
+            &self.val_fc1,
+            h0,
+            self.qat,
+            self.amp_bf16_active(),
+        ));
         let raw = self.val_fc2.forward(h);
 
         let hl_bins = self.config.hl_bins;
@@ -1028,29 +1429,38 @@ impl<B: Backend> V4Model<B> {
         let pol_head_dim = self.config.pol_head_dim();
         let device = tokens.device();
 
+        let use_bf16 = self.amp_bf16_active();
+
         // Untracked [B, A, N] 0/1 masks map both `< 0` and `>= N` to zero (matching CpuV4Net)
         // and replace CubeCL's slow `select_assign` backward with batched GEMM.
+        let actions = ensure_backend_dtype(actions);
+        let entity_mask_b = ensure_backend_dtype(entity_mask.clone());
         let n_range = Tensor::<B, 1, Int>::arange(0..n as i64, &device).reshape([1, 1, n]);
-        let actor_oh = actor_idx.reshape([b, a, 1]).equal(n_range.clone()).float();
-        let target_oh = target_idx.reshape([b, a, 1]).equal(n_range).float();
+        let actor_oh = ensure_backend_dtype(
+            actor_idx.reshape([b, a, 1]).equal(n_range.clone()).float(),
+        );
+        let target_oh = ensure_backend_dtype(target_idx.reshape([b, a, 1]).equal(n_range).float());
 
-        let [actor_e, target_e, pol_k_raw, pol_v_raw] = linear_multi_3d(
+        let [actor_e, target_e, pol_k_raw, pol_v_raw] = linear_multi_3d_impl(
             [&self.actor_proj, &self.target_proj, &self.pol_k, &self.pol_v],
             tokens.clone(),
             self.qat,
+            use_bf16,
+            use_bf16,
         );
-        let g_actor = actor_oh.matmul(actor_e);
-        let g_target = target_oh.matmul(target_e);
+        let (g_actor, g_target) = if use_bf16 {
+            (
+                actor_oh.cast(FloatDType::BF16).matmul(actor_e).cast(FloatDType::F32),
+                target_oh.cast(FloatDType::BF16).matmul(target_e).cast(FloatDType::F32),
+            )
+        } else {
+            (actor_oh.matmul(actor_e), target_oh.matmul(target_e))
+        };
 
-        let q_a = linear_forward_3d(&self.act_proj, actions, self.qat) + g_actor + g_target;
+        let q_a = linear_forward_3d(&self.act_proj, actions, self.qat, use_bf16) + g_actor + g_target;
 
         // Contiguous [B*H, seq, head_dim] cross-attention avoids HighlyPermuted layouts in CubeCL.
         let bh = b * n_pol_heads;
-        let q_h = q_a
-            .clone()
-            .reshape([b, a, n_pol_heads, pol_head_dim])
-            .swap_dims(1, 2)
-            .reshape([bh, a, pol_head_dim]);
         let k_t = pol_k_raw
             .reshape([b, n, n_pol_heads, pol_head_dim])
             .swap_dims(1, 2)
@@ -1062,19 +1472,40 @@ impl<B: Backend> V4Model<B> {
             .reshape([bh, n, pol_head_dim]);
 
         let scale = 1.0f32 / (pol_head_dim as f32).sqrt();
-        let pad_penalty = ((entity_mask.clone().neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
+        let pad_penalty = ((entity_mask_b.neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
 
-        let scores = q_h.matmul(k_t).reshape([b, n_pol_heads, a, n]) * scale + pad_penalty;
-        let attn = softmax(scores, 3).reshape([bh, a, n]);
-        let ctx = attn
-            .matmul(v)
-            .reshape([b, n_pol_heads, a, pol_head_dim])
-            .swap_dims(1, 2)
-            .reshape([b, a, d_pol]);
+        let ctx = if use_bf16 {
+            let q_h = q_a
+                .clone()
+                .cast(FloatDType::BF16)
+                .reshape([b, a, n_pol_heads, pol_head_dim])
+                .swap_dims(1, 2)
+                .reshape([bh, a, pol_head_dim]);
+            let scores =
+                q_h.matmul(k_t).cast(FloatDType::F32).reshape([b, n_pol_heads, a, n]) * scale
+                    + pad_penalty;
+            let attn = softmax(scores, 3).reshape([bh, a, n]).cast(FloatDType::BF16);
+            attn.matmul(v)
+                .reshape([b, n_pol_heads, a, pol_head_dim])
+                .swap_dims(1, 2)
+                .reshape([b, a, d_pol])
+        } else {
+            let q_h = q_a
+                .clone()
+                .reshape([b, a, n_pol_heads, pol_head_dim])
+                .swap_dims(1, 2)
+                .reshape([bh, a, pol_head_dim]);
+            let scores = q_h.matmul(k_t).reshape([b, n_pol_heads, a, n]) * scale + pad_penalty;
+            let attn = softmax_f32(scores, 3).reshape([bh, a, n]);
+            attn.matmul(v)
+                .reshape([b, n_pol_heads, a, pol_head_dim])
+                .swap_dims(1, 2)
+                .reshape([b, a, d_pol])
+        };
 
-        let res = q_a + linear_forward_3d(&self.pol_o, ctx, self.qat);
-        let h = silu(linear_forward_3d(&self.pol_fc1, res, self.qat));
-        let out = linear_forward_3d(&self.pol_fc2, h, false);
+        let res = q_a + linear_forward_3d(&self.pol_o, ctx, self.qat, use_bf16);
+        let h = silu(linear_forward_3d(&self.pol_fc1, res, self.qat, use_bf16));
+        let out = linear_forward_3d(&self.pol_fc2, h, false, false);
 
         let policy_logits = out.clone().slice([0..b, 0..a, 0..1]).reshape([b, a]);
         let sibling_q = out.slice([0..b, 0..a, 1..2]).reshape([b, a]);
@@ -1129,7 +1560,7 @@ impl<B: Backend> V4Model<B> {
         let mut x = linear_forward_3d_legacy(&self.enc_linear, entities, self.qat);
         let pad_penalty = ((entity_mask.clone().neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
         let all_film = match (&self.film_proj, goal) {
-            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat)),
+            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
             _ => None,
         };
 
@@ -1303,6 +1734,7 @@ impl<B: Backend> V4Model<B> {
             .as_ref()
             .map(|fp| load_linear(fp, flat, &mut cursor, device));
         let pair_table = load_param(&self.pair_table, flat, &mut cursor, device);
+        let amp_supported = bf16_amp_supported::<B>(device);
         let mut layers: Vec<V4TransformerBlock<B>> = self
             .layers
             .iter()
@@ -1316,6 +1748,8 @@ impl<B: Backend> V4Model<B> {
                 smolgen_proj: l.smolgen_proj.as_ref().map(|sg| {
                     zero_init_linear_preserve_id(sg, device)
                 }),
+                amp_bf16: l.amp_bf16,
+                amp_bf16_supported: amp_supported,
             })
             .collect();
         let final_norm = load_rmsnorm(&self.final_norm, flat, &mut cursor, device);
@@ -1338,7 +1772,8 @@ impl<B: Backend> V4Model<B> {
                 let req = old.is_require_grad();
                 Some(Param::initialized(
                     ptd.id,
-                    Tensor::zeros(old.dims(), device).set_require_grad(req),
+                    Tensor::zeros(old.dims(), (device, backend_float_dtype::<B>()))
+                        .set_require_grad(req),
                 ))
             }
         } else {
@@ -1362,6 +1797,8 @@ impl<B: Backend> V4Model<B> {
         Ok(Self {
             config: self.config,
             qat: self.qat,
+            amp_bf16: self.amp_bf16,
+            amp_bf16_supported: amp_supported,
             enc_linear,
             film_proj,
             pair_table,
@@ -1384,6 +1821,25 @@ impl<B: Backend> V4Model<B> {
             pol_fc2,
             survival_head: self.survival_head.clone(),
         })
+    }
+
+    /// Builds a fresh `V4Model<B2>` on `dst_device` and transfers canonical weights via a single
+    /// batched `Transaction` export (e.g. exporting an FP32 training model to pure `Cuda<bf16, i32>`
+    /// inference for GPU Reanalyse).
+    pub fn to_backend_model<B2: Backend>(&self, dst_device: &B2::Device) -> V4Model<B2> {
+        let flat = self.flatten_weights();
+        V4Model::<B2>::new(self.config, dst_device)
+            .load_weights_from_flat(&flat, dst_device)
+            .expect("matching v4 config")
+    }
+
+    /// Exports this model's weights into a pure `Cuda<bf16, i32>` inference model on `device`.
+    #[cfg(feature = "gpu-cuda")]
+    pub fn cast_to_bf16_inference(
+        &self,
+        device: &burn_cuda::CudaDevice,
+    ) -> V4Model<burn_cuda::Cuda<burn_core::tensor::bf16, i32>> {
+        self.to_backend_model(device)
     }
 
     /// Exports this Burn `V4Model` directly into a ready-to-run SIMD `CpuV4Net` (baking the 2D pair-bias LUT).
@@ -1540,6 +1996,11 @@ impl<B: Backend> V4GpuEma<B> {
         self.model.set_qat(qat);
     }
 
+    #[inline]
+    pub fn set_amp_bf16(&mut self, enabled: bool) {
+        self.model.set_amp_bf16(enabled);
+    }
+
     pub fn to_cpu_v4(&self) -> CpuV4Net {
         self.model.to_cpu_v4()
     }
@@ -1680,7 +2141,7 @@ fn build_tactical_pair_lut<B: Backend>(device: &B::Device) -> Tensor<B, 2> {
     }
     Tensor::from_data(
         TensorData::new(data, [PairBiasSpec::JOINT_COUNT, PAIR_BUCKETS_TACTICAL]),
-        device,
+        (device, backend_float_dtype::<B>()),
     )
 }
 
@@ -1688,11 +2149,19 @@ fn zero_init_linear<B: Backend>(d_in: usize, d_out: usize, device: &B::Device) -
     let mut lin = LinearConfig::new(d_in, d_out)
         .with_initializer(Initializer::Zeros)
         .init(device);
+    let w_old = lin.weight.val();
+    lin.weight = Param::initialized(
+        lin.weight.id,
+        Tensor::zeros(w_old.dims(), (device, backend_float_dtype::<B>()))
+            .set_require_grad(w_old.is_require_grad()),
+    );
     if let Some(bias) = lin.bias.take() {
-        lin.bias = Some(bias.map(|b| {
-            let req = b.is_require_grad();
-            Tensor::zeros(b.dims(), device).set_require_grad(req)
-        }));
+        let b_old = bias.val();
+        lin.bias = Some(Param::initialized(
+            bias.id,
+            Tensor::zeros(b_old.dims(), (device, backend_float_dtype::<B>()))
+                .set_require_grad(b_old.is_require_grad()),
+        ));
     }
     lin
 }
@@ -1702,13 +2171,15 @@ fn zero_init_linear_preserve_id<B: Backend>(lin: &Linear<B>, device: &B::Device)
     let w_old = lin.weight.val();
     out.weight = Param::initialized(
         lin.weight.id,
-        Tensor::zeros(w_old.dims(), device).set_require_grad(w_old.is_require_grad()),
+        Tensor::zeros(w_old.dims(), (device, backend_float_dtype::<B>()))
+            .set_require_grad(w_old.is_require_grad()),
     );
     if let Some(ref b) = lin.bias {
         let b_old = b.val();
         out.bias = Some(Param::initialized(
             b.id,
-            Tensor::zeros(b_old.dims(), device).set_require_grad(b_old.is_require_grad()),
+            Tensor::zeros(b_old.dims(), (device, backend_float_dtype::<B>()))
+                .set_require_grad(b_old.is_require_grad()),
         ));
     }
     out
@@ -1732,8 +2203,11 @@ fn load_param<B: Backend, const D: usize>(
     let count: usize = dims.iter().product();
     let slice = &flat[*cursor..*cursor + count];
     *cursor += count;
-    let tensor = Tensor::<B, D>::from_data(TensorData::new(slice.to_vec(), dims), device)
-        .set_require_grad(req_grad);
+    let tensor = Tensor::<B, D>::from_data(
+        TensorData::new(slice.to_vec(), dims),
+        (device, backend_float_dtype::<B>()),
+    )
+    .set_require_grad(req_grad);
     Param::initialized(param.id, tensor)
 }
 

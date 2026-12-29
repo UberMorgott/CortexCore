@@ -486,3 +486,39 @@ Release Zen-5 benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave25b_moe_ben
 | **`N=64` (1T)** | `275.45 / 144.84` | **`248.18 / 130.40`** (**`1.11× / 1.11×`**) | `91.26 / 47.98` | **`92.97 / 47.83`** (`0.98× /` **`1.00×`**) |
 | **`B=8×N=16` (`M=128`)** | `326.78 / 268.75` | **`273.99 / 223.71`** (**`1.19× / 1.20×`**) | `99.01 / 140.71` | **`92.53 / 115.71`** (**`1.07× / 1.22×`**) |
 | **`B=8×N=32` (`M=256`)** | `692.20 / 550.93` | **`554.15`** / `848.81` (**`1.25×`** clean) | `196.82 / 251.53` | `224.78` / **`206.90`** (**`1.22×`** r2) |
+
+---
+
+## 21. Wave 23B — Blackwell Dynamic-DType `BF16` AMP on `Autodiff<Cuda<f32>>` + Pure `Cuda<bf16, i32>` Inference
+
+Implemented zero-new-dependency dynamic-dtype `BF16` AMP training on `Autodiff<Cuda<f32>>` and pure `Cuda<bf16, i32>` GPU Reanalyse inference in `crates/cortex-nn/src/v4_burn.rs`, keeping `V4Config`, `.cbin` v4/v5/v6 formats, `V4Model<B>` generic signature, and `Cargo.toml` 100% untouched:
+- **Dynamic-DType `amp_bf16` (`V4Model` & `V4TransformerBlock`)**: added `#[module(skip)] pub amp_bf16: bool` (default `false`) with `with_amp_bf16` / `set_amp_bf16` propagation and cached hardware capability guard (`B::FloatElem::dtype() == DType::F32 && !self.qat && B::dtype_usage(device, DType::BF16).contains(DTypeUsage::Accelerated)`), keeping `NdArray`, QAT, and pure `Cuda<bf16>` 100% unaffected with zero per-step device queries.
+- **A/B-Selected Fast Path**: A/B benchmarking on RTX 5070 Ti (`sm_120`) showed shared-`x` BF16 casting (`linear_split_3d` / `linear_multi_3d`) + BF16 linear GEMMs + BF16 attention (`Q@K^T` → FP32 `scores + pair_bias + pad_penalty → softmax` → BF16 `attn@V`) + BF16 pair-bias/Smolgen `indicator@w_eff` + biasless BF16 `gate_up → silu(gate)*up → down` decisively beat linear-only and per-matmul-cast variants on both throughput (`16.16 ms` vs `22.58 ms` at `B=512, N=32`) and VRAM (`-1251 MiB` vs `-259 MiB` at `N=64`) at identical precision (`hl_err ~ 4.4–5.4e-3`, `pol_err ~ 2.8–4.8e-3`).
+- **FP32 Precision Invariants**: `val_fc2`, `pol_fc2`, `survival_head`, `smolgen_proj`, `film_proj`, `V4RmsNorm`, FiLM, attention `scores + pair_bias + pad_penalty → softmax`, `hl_gauss`, `masked_t2_kl_loss`, master `Param` weights, `AdamW`, `V4GpuEma`, and `flatten_weights_into` all stay FP32.
+- **Pure `Cuda<bf16, i32>` Inference (`V4Model::to_backend_model` / `cast_to_bf16_inference`)**: `V4RmsNorm::forward` and `softmax_f32` promote non-FP32 inputs to `FloatDType::F32` internally and cast back (zero-cost no-op when already `DType::F32`). Explicit `(device, B::FloatElem::dtype())` tensor creation + eager `init_linear` materialization also eliminates Burn 0.21's global `DeviceSettingsRegistry` `F32` lock when `Cuda<bf16>` runs inside an FP32 training process and prevents lazy `Param::uninitialized` RNG divergence on `.clone()`.
+- **Verification**: NdArray fallback & QAT override bit-exact (`0.0` diff); CUDA AMP-BF16 forward parity (`hl_err <= 3.17e-3`, `val_err <= 2.10e-4`, `pol_err <= 2.96e-3`, `surv <= 9.96e-3`), finite non-zero FP32 grads on all layers, and 10-step FP32-master AdamW convergence (`0.3270 → 0.0111` static, `0.4544 → 0.0132` Smolgen, `ema_steps=10`); pure `Cuda<bf16>` parity (`hl_err <= 3.90e-3`, `val_err <= 3.24e-4`, `w_rt_err = 4.88e-4`).
+
+Synced RTX 5070 Ti (`sm_120`) release benchmarks (`v4_wave23b_bf16_bench`, subprocess-isolated peak VRAM delta, 2 independent runs, `tactical_192x3`, `A=32`):
+
+| Training (`Autodiff<Cuda<f32>>`) | FP32(TF32) (r1 / r2) | **AMP-BF16** (r1 / r2) | Speedup (clean) | dVRAM FP32 → AMP-BF16 | `hl` / `pol` err |
+|---|---:|---:|---:|---:|---:|
+| **`static B=512 N=16`** | `12.18 ms` (r1) | `13.12 ms` (r1) | `0.93×` (launch-bound) | `995 → 798 MiB` (**`-197 MiB`**) | `4.40e-3 / 2.78e-3` |
+| **`static B=512 N=32`** | `21.07 ms` (r2) | **`17.07 / 16.14 ms`** | **`1.31×`** (`31.7k s/s`) | `2851 → 2211 MiB` (**`-640 MiB, -22%`**) | `5.12e-3 / 4.53e-3` |
+| **`static B=512 N=64`** | `47.02 / 46.88 ms` | **`36.67 / 36.36 ms`** | **`1.28× / 1.29×`** | `4389 → 3244 / 3122 MiB` (**`-1145..-1265 MiB, -29%`**) | `4.79e-3 / 4.70e-3` |
+| **`static B=1024 N=32`** | `40.02 / 40.03 ms` | **`30.12 ms`** (r1) | **`1.33×`** (`34.0k s/s`) | `4135 → 3239 MiB` (**`-896 MiB, -22%`**) | `5.44e-3 / 3.75e-3` |
+| **`static B=2048 N=16`** | `38.11 / 40.49 ms` | **`26.71 / 28.69 ms`** | **`1.43× / 1.41×`** (**`76.7k s/s`**) | `4132 → 3261 MiB` (**`-871 MiB, -21%`**) | `4.80e-3 / 3.51e-3` |
+| **`smolgen B=512 N=16`** | `13.29 / 14.38 ms` | `14.84 / 16.61 ms` | `0.90×` (launch-bound) | `997 → 857 / 763 MiB` (**`-140..-260 MiB`**) | `4.40e-3 / 2.78e-3` |
+| **`smolgen B=512 N=64`** | `43.74 / 56.85 ms` | **`33.64 / 42.93 ms`** | **`1.30× / 1.32×`** | `4372 → 3362 MiB` (**`-1010..-1032 MiB, -23%`**) | `4.79e-3 / 4.83e-3` |
+| **`smolgen B=1024 N=32`** | `38.83 / 50.22 ms` | **`28.16 / 36.08 ms`** | **`1.38× / 1.39×`** (`36.4k s/s`) | `4133 → 3107 MiB` (**`-1026..-1042 MiB, -25%`**) | `5.37e-3 / 3.69e-3` |
+| **`smolgen B=2048 N=16`** | `38.26 / 49.17 ms` | **`27.50 / 35.77 ms`** | **`1.39× / 1.37×`** (**`74.5k s/s`**) | `4133 → 3174 MiB` (**`-959..-951 MiB, -23%`**) | `4.80e-3 / 3.51e-3` |
+
+| Pure Inference (`Cuda<f32>` vs `Cuda<bf16>`) | `Cuda<f32>` (r1 / r2) | **`Cuda<bf16>`** (r1 / r2) | Speedup (r1 / r2) | Peak Throughput | dVRAM F32 → BF16 |
+|---|---:|---:|---:|---:|---:|
+| **`static B=512 N=32`** | `7.28 / 13.56 ms` | `9.26 /` **`4.81 ms`** | `0.79× /` **`1.51×` (clean)** | **`106.5k s/s`** | `1607 → 702 MiB` (`-56%`) |
+| **`static B=1024 N=32`** | `16.38 / 13.67 ms` | `16.21 /` **`7.26 ms`** | `1.01× /` **`1.88×`** | **`141.1k s/s`** | `1825 → 1571 MiB` (`-14%`) |
+| **`static B=512 N=64`** | `16.32 / 16.56 ms` | **`9.17 / 9.41 ms`** | **`1.78× / 1.76×`** | **`55.8k s/s`** | `1827 → 1561 MiB` (`-15%`) |
+| **`static B=1024 N=64`** | `36.17 / 33.89 ms` | **`18.02 / 18.07 ms`** | **`2.01× / 1.88×`** | **`56.8k s/s`** | `6076 → 1962 / 1827 MiB` (**`-4.1 GiB, -68%`**) |
+| **`smolgen B=512 N=32`** | `7.43 / 7.45 ms` | `8.00 /` **`4.61 ms`** | `0.93× /` **`1.62×`** | **`111.0k s/s`** | `1571 → 467 MiB` (`-70%`) |
+| **`smolgen B=1024 N=32`** | `13.87 / 13.88 ms` | **`7.84 / 7.30 ms`** | **`1.77× / 1.90×`** | **`140.3k s/s`** | `1827 → 1574 MiB` (`-14%`) |
+| **`smolgen B=512 N=64`** | `16.69 / 16.09 ms` | **`8.92 / 9.30 ms`** | **`1.87× / 1.73×`** | **`57.4k s/s`** | `4591 → 1490 MiB` (**`-3.1 GiB, -68%`**) |
+| **`smolgen B=1024 N=64`** | `49.43 / 35.29 ms` | **`26.37 / 17.81 ms`** | **`1.88× / 1.98×`** | **`57.5k s/s`** | `5989 → 1405 MiB` (**`-4.6 GiB, -77%`**) |
