@@ -383,3 +383,18 @@ Release end-to-end benchmarks (`RUSTFLAGS="-C target-cpu=native"`, AMD Ryzen 7 9
 | **`v4_wave15_batch_bench` `N=32`** single / `B=4` / `B=16` (VNNI) | `136.86 / 131.05 / 133.88 µs/s` | **`121.03 / 118.00 / 117.46 µs/s`** | **`-11.6% / -10.0% / -12.3%`** |
 | **`v4_wave19_policy_bench` `N=16 / 32 / 64`** VNNI cold (warm) | `8.24 (4.25) / 15.60 (5.22) / 22.08 (5.80) µs` | **`6.75 (3.43) / 10.77 (3.84) / 18.28 (4.88) µs`** | **`-18.1%..31.0%`** cold (**`-15.9%..26.4%`** warm) |
 | **`InferServer` `workers=4 / 8 / 16`** (0 allocs/call) | `2223.0 / 643.9 / 712.3 k req/s` | **`3411.6 / 689.0 / 789.4 k req/s`** | **`1.53× / 1.07× / 1.11×`** |
+
+---
+
+## 16. Wave 23A — Zero-Alloc Dual-Net `CascadeEvaluator<E, D, T>` (`cortex-search`)
+
+Implemented Stockfish Dual-NNUE / Cascade MCTS leaf batch evaluation in `crates/cortex-search/src/{evaluators.rs, lib.rs}` with **0 steady-state heap allocations** (`search_zero_alloc.rs`, verified for both flat `Copy` and `Vec`-backed `Env`/`Goal` types plus 2-deep nested cascades):
+- **API**: `CascadeConfig`, `CascadeStats`, `CascadeStatsSnapshot`, and `CascadeEvaluator<E, D, T>` implementing `Evaluator<E>` (both `eval_states_batch` and `eval_states_shared_goal`, plus configurable `use_teacher_priors` on `prior_actions` and `promote_single_state` on scalar `eval_state`).
+- **Mechanism**: evaluates leaf batches with fast `draft`, skips `teacher` completely on terminal states and `k == 0` (and skips `draft` on non-terminal leaves when `k >= n_non_term` / `promote_frac == 1.0`), selects exact deterministic top-`k` + within-`margin` candidates (bounded by `max_promote_frac`) in `O(N)` via `select_nth_unstable_by` (`(priority desc, orig_idx asc)`), gathers promoted states/goals via `Clone::clone_from` into re-entrancy-safe TLS scratch pools (no `RefCell` borrow held across nested calls), invokes `teacher` in **1 dense batch call**, and scatters teacher `EvalScore`s back in place. Cache-line-isolated `CascadeStats` (`#[repr(align(64))]`, `Relaxed` atomics) tracks `total_leaves`, `draft_evals`, `teacher_evals`, `terminal_fast_paths`, and `teacher_fraction`.
+
+Release Zen-5 benchmark (`RUSTFLAGS="-C target-cpu=native"`, `wave23a_cascade_v4_bench`, 2 runs, AVX-512 VNNI `W8/u7`, `B=32`, `student_96x2` `295,007` params -> `tactical_192x3` `1,572,287` params):
+
+| Config (`B=32`, µs/batch, r1 / r2) | Pure `192×3` teacher | Pure `96×2` draft | **Cascade `25%` (`k=8`)** | **Cascade `12.5%` (`k=4`)** |
+|---|---:|---:|---:|---:|
+| **`N=16`** | `2145.1 / 1992.1` (`67.0 / 62.3 µs/leaf`) | `531.9 / 532.5` (`16.6 µs/leaf`) | **`1076.3 / 1031.2`** (**`1.99× / 1.93×`**) | **`860.3 / 775.7`** (**`2.49× / 2.57×`**) |
+| **`N=32`** | `4401.1 / 6307.8` (`137.5 / 197.1 µs/leaf`) | `1115.1 / 1617.8` (`34.8 / 50.6 µs/leaf`) | **`2199.0 / 3108.2`** (**`2.00× / 2.03×`**) | **`1653.4 / 2163.9`** (**`2.66× / 2.92×`**) |
