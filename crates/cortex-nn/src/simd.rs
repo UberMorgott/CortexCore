@@ -632,6 +632,7 @@ pub(crate) fn self_attend_v4(
 /// - `kt_buf.len() >= head_dim * n_pad16`
 /// - `vh_buf.len() >= n_keys * head_dim`
 /// - `probs_buf.len() >= 4 * n_pad16`
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn attend_shared_kv_batch(
@@ -755,6 +756,206 @@ pub(crate) fn attend_shared_kv_batch(
             q_batch,
             k,
             v,
+            &mask_bias[..n_keys],
+            probs_buf,
+            ctx_batch,
+        );
+    }
+}
+
+/// Padded key-column stride used by `pack_kv_all_heads` / `attend_shared_kv_prepacked` for `tier`.
+#[inline]
+pub(crate) const fn kv_kt_pad(tier: SimdTier, n_keys: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match tier {
+            SimdTier::Avx512 => n_keys.div_ceil(16) * 16,
+            SimdTier::Avx2 => n_keys.div_ceil(8) * 8,
+            SimdTier::Scalar => n_keys,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        n_keys
+    }
+}
+
+/// Prepacks all heads' `K` -> `kt_all` (`[num_heads, head_dim, kv_kt_pad(tier, n_keys)]`),
+/// `V` -> `vh_all` (`[num_heads, n_keys, head_dim]`), and `entity_mask` -> `mask_bias_out`
+/// (`[n_keys.div_ceil(16) * 16]`) once per cached trunk slot.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn pack_kv_all_heads(
+    tier: SimdTier,
+    n_keys: usize,
+    num_heads: usize,
+    head_dim: usize,
+    k: &[f32],
+    k_stride: usize,
+    v: &[f32],
+    v_stride: usize,
+    entity_mask: &[f32],
+    mask_bias_out: &mut [f32],
+    kt_all: &mut [f32],
+    vh_all: &mut [f32],
+) {
+    if n_keys == 0 {
+        return;
+    }
+    let d_model = num_heads * head_dim;
+    let n_pad16 = n_keys.div_ceil(16) * 16;
+    let n_pad = kv_kt_pad(tier, n_keys);
+    assert!(
+        k_stride >= d_model && v_stride >= d_model,
+        "pack_kv_all_heads: stride smaller than d_model"
+    );
+    assert!(
+        k.len() >= (n_keys - 1) * k_stride + d_model
+            && v.len() >= (n_keys - 1) * v_stride + d_model,
+        "pack_kv_all_heads: k/v buffers too short"
+    );
+    assert!(
+        entity_mask.len() >= n_keys && mask_bias_out.len() >= n_pad16,
+        "pack_kv_all_heads: mask buffers too short"
+    );
+    assert!(
+        kt_all.len() >= d_model * n_pad && vh_all.len() >= n_keys * d_model,
+        "pack_kv_all_heads: kt_all/vh_all buffers too short"
+    );
+
+    for j in 0..n_keys {
+        mask_bias_out[j] = (1.0 - entity_mask[j]) * (-1e9f32);
+    }
+    mask_bias_out[n_keys..n_pad16].fill(-1e9f32);
+
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe {
+            avx512::pack_kv_all_heads(
+                n_keys, num_heads, head_dim, k, k_stride, v, v_stride, kt_all, vh_all,
+            )
+        },
+        SimdTier::Avx2 => unsafe {
+            avx2::pack_kv_all_heads(
+                n_keys, num_heads, head_dim, k, k_stride, v, v_stride, kt_all, vh_all,
+            )
+        },
+        SimdTier::Scalar => scalar::pack_kv_all_heads(
+            n_keys, num_heads, head_dim, k, k_stride, v, v_stride, kt_all, vh_all,
+        ),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::pack_kv_all_heads(
+            n_keys, num_heads, head_dim, k, k_stride, v, v_stride, kt_all, vh_all,
+        );
+    }
+}
+
+/// Batched multi-head cross-attention over prepacked `(kt_all, vh_all, mask_bias)` produced by
+/// `pack_kv_all_heads` for the same `tier` and `n_keys`. Skips `pack_kt_vh` and mask setup.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn attend_shared_kv_prepacked(
+    tier: SimdTier,
+    n_queries: usize,
+    n_keys: usize,
+    num_heads: usize,
+    head_dim: usize,
+    q_batch: &[f32],
+    kt_all: &[f32],
+    vh_all: &[f32],
+    mask_bias: &[f32],
+    probs_buf: &mut [f32],
+    ctx_batch: &mut [f32],
+) {
+    let d_model = num_heads * head_dim;
+    if n_queries == 0 {
+        return;
+    }
+    assert!(
+        ctx_batch.len() >= n_queries * d_model,
+        "attend_shared_kv_prepacked: ctx_batch buffer too short"
+    );
+    if n_keys == 0 {
+        ctx_batch[..n_queries * d_model].fill(0.0);
+        return;
+    }
+    let n_pad16 = n_keys.div_ceil(16) * 16;
+    let n_pad = kv_kt_pad(tier, n_keys);
+    assert!(
+        q_batch.len() >= n_queries * d_model,
+        "attend_shared_kv_prepacked: q_batch buffer too short"
+    );
+    assert!(
+        kt_all.len() >= d_model * n_pad && vh_all.len() >= n_keys * d_model,
+        "attend_shared_kv_prepacked: kt_all/vh_all buffers too short"
+    );
+    assert!(
+        mask_bias.len() >= n_pad16,
+        "attend_shared_kv_prepacked: mask_bias buffer too short"
+    );
+    assert!(
+        probs_buf.len() >= 4 * n_pad16,
+        "attend_shared_kv_prepacked: probs_buf buffer too short"
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe {
+            avx512::attend_shared_kv_prepacked(
+                n_queries,
+                n_keys,
+                num_heads,
+                head_dim,
+                q_batch,
+                kt_all,
+                vh_all,
+                &mask_bias[..n_pad16],
+                probs_buf,
+                ctx_batch,
+            )
+        },
+        SimdTier::Avx2 => unsafe {
+            avx2::attend_shared_kv_prepacked(
+                n_queries,
+                n_keys,
+                num_heads,
+                head_dim,
+                q_batch,
+                kt_all,
+                vh_all,
+                &mask_bias[..n_pad],
+                probs_buf,
+                ctx_batch,
+            )
+        },
+        SimdTier::Scalar => scalar::attend_shared_kv_prepacked(
+            n_queries,
+            n_keys,
+            num_heads,
+            head_dim,
+            q_batch,
+            kt_all,
+            vh_all,
+            &mask_bias[..n_keys],
+            probs_buf,
+            ctx_batch,
+        ),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::attend_shared_kv_prepacked(
+            n_queries,
+            n_keys,
+            num_heads,
+            head_dim,
+            q_batch,
+            kt_all,
+            vh_all,
             &mask_bias[..n_keys],
             probs_buf,
             ctx_batch,
@@ -3566,6 +3767,7 @@ pub(crate) mod avx512 {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,fma")]
     pub(crate) unsafe fn attend_shared_kv_batch(
@@ -3608,6 +3810,84 @@ pub(crate) mod avx512 {
                     d_model,
                     kt_buf.as_ptr(),
                     vh_buf.as_ptr(),
+                    mask_bias.as_ptr(),
+                    probs_buf.as_mut_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    0,
+                    1.0,
+                    0.0,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn pack_kv_all_heads(
+        n_keys: usize,
+        num_heads: usize,
+        head_dim: usize,
+        k: &[f32],
+        k_stride: usize,
+        v: &[f32],
+        v_stride: usize,
+        kt_all: &mut [f32],
+        vh_all: &mut [f32],
+    ) {
+        let n_pad = n_keys.div_ceil(16) * 16;
+        let kt_head = head_dim * n_pad;
+        let vh_head = n_keys * head_dim;
+        unsafe {
+            for head in 0..num_heads {
+                let h_off = head * head_dim;
+                pack_kt_vh(
+                    n_keys,
+                    head_dim,
+                    k.as_ptr().add(h_off),
+                    k_stride,
+                    v.as_ptr().add(h_off),
+                    v_stride,
+                    n_pad,
+                    kt_all.as_mut_ptr().add(head * kt_head),
+                    vh_all.as_mut_ptr().add(head * vh_head),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn attend_shared_kv_prepacked(
+        n_queries: usize,
+        n_keys: usize,
+        num_heads: usize,
+        head_dim: usize,
+        q_batch: &[f32],
+        kt_all: &[f32],
+        vh_all: &[f32],
+        mask_bias: &[f32],
+        probs_buf: &mut [f32],
+        ctx_batch: &mut [f32],
+    ) {
+        let d_model = num_heads * head_dim;
+        let n_pad = n_keys.div_ceil(16) * 16;
+        let kt_head = head_dim * n_pad;
+        let vh_head = n_keys * head_dim;
+        unsafe {
+            for head in 0..num_heads {
+                let h_off = head * head_dim;
+                attend_head_core::<BIAS_NONE>(
+                    n_queries,
+                    n_keys,
+                    head_dim,
+                    q_batch.as_ptr().add(h_off),
+                    d_model,
+                    ctx_batch.as_mut_ptr().add(h_off),
+                    d_model,
+                    kt_all.as_ptr().add(head * kt_head),
+                    vh_all.as_ptr().add(head * vh_head),
                     mask_bias.as_ptr(),
                     probs_buf.as_mut_ptr(),
                     core::ptr::null(),
@@ -5303,6 +5583,7 @@ pub(crate) mod avx2 {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma")]
     pub(crate) unsafe fn attend_shared_kv_batch(
@@ -5345,6 +5626,84 @@ pub(crate) mod avx2 {
                     d_model,
                     kt_buf.as_ptr(),
                     vh_buf.as_ptr(),
+                    mask_bias.as_ptr(),
+                    probs_buf.as_mut_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    0,
+                    1.0,
+                    0.0,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn pack_kv_all_heads(
+        n_keys: usize,
+        num_heads: usize,
+        head_dim: usize,
+        k: &[f32],
+        k_stride: usize,
+        v: &[f32],
+        v_stride: usize,
+        kt_all: &mut [f32],
+        vh_all: &mut [f32],
+    ) {
+        let n_pad = n_keys.div_ceil(8) * 8;
+        let kt_head = head_dim * n_pad;
+        let vh_head = n_keys * head_dim;
+        unsafe {
+            for head in 0..num_heads {
+                let h_off = head * head_dim;
+                pack_kt_vh(
+                    n_keys,
+                    head_dim,
+                    k.as_ptr().add(h_off),
+                    k_stride,
+                    v.as_ptr().add(h_off),
+                    v_stride,
+                    n_pad,
+                    kt_all.as_mut_ptr().add(head * kt_head),
+                    vh_all.as_mut_ptr().add(head * vh_head),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn attend_shared_kv_prepacked(
+        n_queries: usize,
+        n_keys: usize,
+        num_heads: usize,
+        head_dim: usize,
+        q_batch: &[f32],
+        kt_all: &[f32],
+        vh_all: &[f32],
+        mask_bias: &[f32],
+        probs_buf: &mut [f32],
+        ctx_batch: &mut [f32],
+    ) {
+        let d_model = num_heads * head_dim;
+        let n_pad = n_keys.div_ceil(8) * 8;
+        let kt_head = head_dim * n_pad;
+        let vh_head = n_keys * head_dim;
+        unsafe {
+            for head in 0..num_heads {
+                let h_off = head * head_dim;
+                attend_head_core::<BIAS_NONE>(
+                    n_queries,
+                    n_keys,
+                    head_dim,
+                    q_batch.as_ptr().add(h_off),
+                    d_model,
+                    ctx_batch.as_mut_ptr().add(h_off),
+                    d_model,
+                    kt_all.as_ptr().add(head * kt_head),
+                    vh_all.as_ptr().add(head * vh_head),
                     mask_bias.as_ptr(),
                     probs_buf.as_mut_ptr(),
                     core::ptr::null(),
@@ -5781,6 +6140,7 @@ pub(crate) mod scalar {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend_shared_kv_batch(
         n_queries: usize,
@@ -5823,6 +6183,85 @@ pub(crate) mod scalar {
                 for (j, &w_raw) in scores.iter().enumerate() {
                     let w = w_raw * inv_sum;
                     let vh = &v[j * d_model + h_off..j * d_model + h_off + head_dim];
+                    axpy_f32(w, vh, ch);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pack_kv_all_heads(
+        n_keys: usize,
+        num_heads: usize,
+        head_dim: usize,
+        k: &[f32],
+        k_stride: usize,
+        v: &[f32],
+        v_stride: usize,
+        kt_all: &mut [f32],
+        vh_all: &mut [f32],
+    ) {
+        let head_elems = n_keys * head_dim;
+        for head in 0..num_heads {
+            let h_off = head * head_dim;
+            let kh_dst = &mut kt_all[head * head_elems..(head + 1) * head_elems];
+            let vh_dst = &mut vh_all[head * head_elems..(head + 1) * head_elems];
+            for j in 0..n_keys {
+                let k_off = j * k_stride + h_off;
+                let v_off = j * v_stride + h_off;
+                kh_dst[j * head_dim..(j + 1) * head_dim]
+                    .copy_from_slice(&k[k_off..k_off + head_dim]);
+                vh_dst[j * head_dim..(j + 1) * head_dim]
+                    .copy_from_slice(&v[v_off..v_off + head_dim]);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attend_shared_kv_prepacked(
+        n_queries: usize,
+        n_keys: usize,
+        num_heads: usize,
+        head_dim: usize,
+        q_batch: &[f32],
+        kt_all: &[f32],
+        vh_all: &[f32],
+        mask_bias: &[f32],
+        probs_buf: &mut [f32],
+        ctx_batch: &mut [f32],
+    ) {
+        let d_model = num_heads * head_dim;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let scores = &mut probs_buf[..n_keys];
+        let head_elems = n_keys * head_dim;
+
+        for head in 0..num_heads {
+            let h_off = head * head_dim;
+            let kh_all = &kt_all[head * head_elems..(head + 1) * head_elems];
+            let vh_head = &vh_all[head * head_elems..(head + 1) * head_elems];
+            for q_idx in 0..n_queries {
+                let qh = &q_batch[q_idx * d_model + h_off..q_idx * d_model + h_off + head_dim];
+                let mut max_s = f32::NEG_INFINITY;
+                for j in 0..n_keys {
+                    let kh = &kh_all[j * head_dim..(j + 1) * head_dim];
+                    let s = dot_f32(qh, kh) * scale + mask_bias[j];
+                    scores[j] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_exp = 0.0f32;
+                for s in scores.iter_mut() {
+                    let w = (*s - max_s).exp();
+                    *s = w;
+                    sum_exp += w;
+                }
+                let inv_sum = 1.0 / if sum_exp < 1e-20 { 1e-20 } else { sum_exp };
+                let ch = &mut ctx_batch[q_idx * d_model + h_off..q_idx * d_model + h_off + head_dim];
+                ch.fill(0.0);
+                for (j, &w_raw) in scores.iter().enumerate() {
+                    let w = w_raw * inv_sum;
+                    let vh = &vh_head[j * head_dim..(j + 1) * head_dim];
                     axpy_f32(w, vh, ch);
                 }
             }

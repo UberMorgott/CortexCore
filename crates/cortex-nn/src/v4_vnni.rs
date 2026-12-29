@@ -274,6 +274,95 @@ impl PackedI8Matrix {
         }
     }
 
+    fn from_concat4_f32(
+        s0: &[f32],
+        s1: &[f32],
+        s2: &[f32],
+        s3: &[f32],
+        d_in: usize,
+        d_out_part: usize,
+    ) -> Self {
+        let mut mat = Self::alloc(d_in, 4 * d_out_part);
+        mat.update_concat4_from_f32(s0, s1, s2, s3, d_out_part);
+        mat
+    }
+
+    fn update_concat4_from_f32(
+        &mut self,
+        s0: &[f32],
+        s1: &[f32],
+        s2: &[f32],
+        s3: &[f32],
+        d_out_part: usize,
+    ) {
+        debug_assert_eq!(d_out_part % 16, 0);
+        debug_assert_eq!(self.d_out, 4 * d_out_part);
+        let d_in = self.d_in;
+        let k_groups = self.k_pad4 / 4;
+        let dst_w = self.weights.as_mut_slice();
+        dst_w.fill(0);
+        let scales = self.w_scale.as_mut_slice();
+        scales.fill(0.0);
+        let sums_scaled = self.w_sum_scaled.as_mut_slice();
+        sums_scaled.fill(0.0);
+
+        for (part_idx, src) in [s0, s1, s2, s3].iter().enumerate() {
+            debug_assert_eq!(src.len(), d_in * d_out_part);
+            let o_base = part_idx * d_out_part;
+            for ol in 0..d_out_part {
+                let mut max_abs = 0.0f32;
+                for k in 0..d_in {
+                    let a = src[k * d_out_part + ol].abs();
+                    if a > max_abs {
+                        max_abs = a;
+                    }
+                }
+                let (scale, inv_scale) = if max_abs > 1e-12 {
+                    (max_abs / 127.0, 127.0 / max_abs)
+                } else {
+                    (0.0, 0.0)
+                };
+                let o = o_base + ol;
+                scales[o] = scale;
+
+                let ob = o / 16;
+                let lane = o % 16;
+                let block_base = ob * k_groups * 64;
+                let mut col_sum = 0i32;
+
+                for k in 0..d_in {
+                    let q = (src[k * d_out_part + ol] * inv_scale)
+                        .round_ties_even()
+                        .clamp(-127.0, 127.0) as i8;
+                    col_sum += q as i32;
+                    dst_w[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] = q;
+                }
+                sums_scaled[o] = (col_sum as f32) * scale;
+            }
+        }
+    }
+
+    fn concat4(m0: &Self, m1: &Self, m2: &Self, m3: &Self) -> Self {
+        let d_in = m0.d_in;
+        let d_part = m0.d_out;
+        debug_assert_eq!(d_part % 16, 0);
+        let mut out = Self::alloc(d_in, 4 * d_part);
+        let part_w_len = m0.o_pad16 * m0.k_pad4;
+        let dst_w = out.weights.as_mut_slice();
+        let dst_s = out.w_scale.as_mut_slice();
+        let dst_c = out.w_sum_scaled.as_mut_slice();
+        for (i, m) in [m0, m1, m2, m3].iter().enumerate() {
+            debug_assert_eq!(m.d_in, d_in);
+            debug_assert_eq!(m.d_out, d_part);
+            dst_w[i * part_w_len..(i + 1) * part_w_len]
+                .copy_from_slice(&m.weights.as_slice()[..part_w_len]);
+            dst_s[i * d_part..(i + 1) * d_part].copy_from_slice(&m.w_scale.as_slice()[..d_part]);
+            dst_c[i * d_part..(i + 1) * d_part]
+                .copy_from_slice(&m.w_sum_scaled.as_slice()[..d_part]);
+        }
+        out
+    }
+
     /// Resident heap bytes held by this packed matrix (weights + scales + zp-correction).
     #[inline]
     fn resident_bytes(&self) -> usize {
@@ -283,14 +372,18 @@ impl PackedI8Matrix {
 
     /// Writes `d_out` `f32` scales followed by `[d_out, d_in]` column-major `i8` weights.
     fn write_w8<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        self.write_w8_cols(w, 0, self.d_out)
+    }
+
+    fn write_w8_cols<W: Write>(&self, w: &mut W, o_start: usize, o_len: usize) -> io::Result<()> {
         let scales = self.w_scale.as_slice();
-        for &s in &scales[..self.d_out] {
+        for &s in &scales[o_start..o_start + o_len] {
             w.write_all(&s.to_le_bytes())?;
         }
         let k_groups = self.k_pad4 / 4;
         let w_bytes = self.weights.as_slice();
         let mut col = vec![0u8; self.d_in];
-        for o in 0..self.d_out {
+        for o in o_start..o_start + o_len {
             let block_base = (o / 16) * k_groups * 64;
             let lane = o % 16;
             for (k, dst) in col.iter_mut().enumerate() {
@@ -396,19 +489,28 @@ impl PackedI8Matrix {
 
     /// Writes `W4Group32` from an already-packed `W8` matrix by dequantizing one channel at a time.
     fn write_w4_group32_from_packed<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        self.write_w4_group32_cols_from_packed(w, 0, self.d_out)
+    }
+
+    fn write_w4_group32_cols_from_packed<W: Write>(
+        &self,
+        w: &mut W,
+        o_start: usize,
+        o_len: usize,
+    ) -> io::Result<()> {
         let d_in = self.d_in;
-        let d_out = self.d_out;
         let k_groups = self.k_pad4 / 4;
         let n_groups = d_in.div_ceil(32);
         let packed_col_bytes = d_in.div_ceil(2);
         let w_bytes = self.weights.as_slice();
         let w_scales = self.w_scale.as_slice();
 
-        let mut scales_h = vec![0u16; d_out * n_groups];
-        let mut packed = vec![0u8; d_out * packed_col_bytes];
+        let mut scales_h = vec![0u16; o_len * n_groups];
+        let mut packed = vec![0u8; o_len * packed_col_bytes];
         let mut col_f32 = vec![0.0f32; d_in];
 
-        for o in 0..d_out {
+        for ol in 0..o_len {
+            let o = o_start + ol;
             let ws = w_scales[o];
             let block_base = (o / 16) * k_groups * 64;
             let lane = o % 16;
@@ -416,8 +518,8 @@ impl PackedI8Matrix {
                 *dst = (w_bytes[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] as f32) * ws;
             }
 
-            let s_row = &mut scales_h[o * n_groups..(o + 1) * n_groups];
-            let p_row = &mut packed[o * packed_col_bytes..(o + 1) * packed_col_bytes];
+            let s_row = &mut scales_h[ol * n_groups..(ol + 1) * n_groups];
+            let p_row = &mut packed[ol * packed_col_bytes..(ol + 1) * packed_col_bytes];
             for g in 0..n_groups {
                 let k0 = g * 32;
                 let k1 = (k0 + 32).min(d_in);
@@ -2837,6 +2939,35 @@ impl CpuV4VnniScratch {
     }
 
     #[inline]
+    pub fn active_kv_cached(&self) -> bool {
+        self.v4.active_kv_cached()
+    }
+
+    /// Inserts precomputed final normalized trunk tokens `h_normed[..n_entities * d_model]`
+    /// and `entity_mask[..n_entities]` into the keyed ring-buffer `TrunkCache` slot and sets
+    /// `active_slot` (`0` heap allocations when `n_entities <= max_entities`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_keyed_trunk_slot(
+        &mut self,
+        net_ptr: usize,
+        state_hash: u64,
+        goal_hash: u64,
+        n_entities: usize,
+        h_normed: &[f32],
+        entity_mask: &[f32],
+    ) -> usize {
+        self.ensure_vnni_capacity(n_entities, self.v4.d_model.div_ceil(4) * 4);
+        self.v4.insert_keyed_trunk_slot(
+            net_ptr,
+            state_hash,
+            goal_hash,
+            n_entities,
+            h_normed,
+            entity_mask,
+        )
+    }
+
+    #[inline]
     fn ensure_vnni_capacity(&mut self, n_rows: usize, k_pad4: usize) {
         let needed = n_rows * k_pad4.max(self.max_k_pad4);
         if self.act_u7.len() < needed {
@@ -2873,10 +3004,8 @@ pub struct CpuV4VnniNet {
     val_out_pad: usize,
 
     act_proj: PackedI8Linear,
-    actor_proj: PackedI8Matrix,
-    target_proj: PackedI8Matrix,
-    pol_k: PackedI8Matrix,
-    pol_v: PackedI8Matrix,
+    /// Concatenated `[d_model, 4 * d_pol]` W8 matrix for `[pol_k | pol_v | actor_proj | target_proj]`.
+    pol_kvat: PackedI8Matrix,
     pol_o: PackedI8Linear,
     pol_fc1: PackedI8Linear,
     pol_fc2_w0: AlignedBuf,
@@ -2991,10 +3120,16 @@ impl CpuV4VnniNet {
             val_fc2_b_pad,
             val_out_pad,
             act_proj: q_lin(layout.act_proj),
-            actor_proj: q_mat(layout.actor_proj),
-            target_proj: q_mat(layout.target_proj),
-            pol_k: q_mat(layout.pol_k),
-            pol_v: q_mat(layout.pol_v),
+            pol_kvat: PackedI8Matrix::from_concat4_f32(
+                &flat[layout.pol_k.w_off..layout.pol_k.w_off + config.d_model * config.d_pol],
+                &flat[layout.pol_v.w_off..layout.pol_v.w_off + config.d_model * config.d_pol],
+                &flat[layout.actor_proj.w_off
+                    ..layout.actor_proj.w_off + config.d_model * config.d_pol],
+                &flat[layout.target_proj.w_off
+                    ..layout.target_proj.w_off + config.d_model * config.d_pol],
+                config.d_model,
+                config.d_pol,
+            ),
             pol_o: q_lin(layout.pol_o),
             pol_fc1: q_lin(layout.pol_fc1),
             pol_fc2_w0,
@@ -3130,12 +3265,19 @@ impl CpuV4VnniNet {
             write_q(&mut w, &layer.down)?;
             q_count += 4;
         }
+        let write_q_cols =
+            |w: &mut BufWriter<File>, mat: &PackedI8Matrix, o_start: usize, o_len: usize| {
+                match format {
+                    CbinFormat::W8 => mat.write_w8_cols(w, o_start, o_len),
+                    CbinFormat::W4Group32 => mat.write_w4_group32_cols_from_packed(w, o_start, o_len),
+                }
+            };
         write_q(&mut w, &self.val_fc1.w)?;
         write_q(&mut w, &self.act_proj.w)?;
-        write_q(&mut w, &self.actor_proj)?;
-        write_q(&mut w, &self.target_proj)?;
-        write_q(&mut w, &self.pol_k)?;
-        write_q(&mut w, &self.pol_v)?;
+        write_q_cols(&mut w, &self.pol_kvat, 2 * d_pol, d_pol)?;
+        write_q_cols(&mut w, &self.pol_kvat, 3 * d_pol, d_pol)?;
+        write_q_cols(&mut w, &self.pol_kvat, 0, d_pol)?;
+        write_q_cols(&mut w, &self.pol_kvat, d_pol, d_pol)?;
         write_q(&mut w, &self.pol_o.w)?;
         write_q(&mut w, &self.pol_fc1.w)?;
         q_count += 8;
@@ -3221,10 +3363,15 @@ impl CpuV4VnniNet {
             &mut self.val_fc2_b_pad,
         );
         upd_lin(&mut self.act_proj, layout.act_proj);
-        upd_mat(&mut self.actor_proj, layout.actor_proj);
-        upd_mat(&mut self.target_proj, layout.target_proj);
-        upd_mat(&mut self.pol_k, layout.pol_k);
-        upd_mat(&mut self.pol_v, layout.pol_v);
+        self.pol_kvat.update_concat4_from_f32(
+            &weights[layout.pol_k.w_off..layout.pol_k.w_off + self.config.d_model * self.config.d_pol],
+            &weights[layout.pol_v.w_off..layout.pol_v.w_off + self.config.d_model * self.config.d_pol],
+            &weights[layout.actor_proj.w_off
+                ..layout.actor_proj.w_off + self.config.d_model * self.config.d_pol],
+            &weights[layout.target_proj.w_off
+                ..layout.target_proj.w_off + self.config.d_model * self.config.d_pol],
+            self.config.d_pol,
+        );
         upd_lin(&mut self.pol_o, layout.pol_o);
         upd_lin(&mut self.pol_fc1, layout.pol_fc1);
         self.pol_fc2_b = PackedV4Weights::pack_pol_fc2(
@@ -3288,10 +3435,7 @@ impl CpuV4VnniNet {
         total += self.val_fc1.resident_bytes()
             + (self.val_fc2_w_pad.as_slice().len() + self.val_fc2_b_pad.as_slice().len()) * 4;
         total += self.act_proj.resident_bytes()
-            + self.actor_proj.resident_bytes()
-            + self.target_proj.resident_bytes()
-            + self.pol_k.resident_bytes()
-            + self.pol_v.resident_bytes()
+            + self.pol_kvat.resident_bytes()
             + self.pol_o.resident_bytes()
             + self.pol_fc1.resident_bytes()
             + (self.pol_fc2_w0.as_slice().len() + self.pol_fc2_w1.as_slice().len() + 2) * 4;
@@ -3301,6 +3445,30 @@ impl CpuV4VnniNet {
     #[inline]
     fn net_ptr(&self) -> usize {
         self as *const Self as usize
+    }
+
+    /// Seeds a keyed `TrunkCache` slot in `scratch` from precomputed final normalized trunk
+    /// tokens (e.g. `CpuV4VnniBatchScratch::state_tokens(i)`), setting `active_slot` so
+    /// subsequent `forward_value`, `forward_policy_q_into`, and `forward_trunk_cached` hits work
+    /// with 0 allocs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_keyed_trunk_slot(
+        &self,
+        scratch: &mut CpuV4VnniScratch,
+        state_hash: u64,
+        goal_hash: u64,
+        n_entities: usize,
+        h_normed: &[f32],
+        entity_mask: &[f32],
+    ) -> usize {
+        scratch.insert_keyed_trunk_slot(
+            self.net_ptr(),
+            state_hash,
+            goal_hash,
+            n_entities,
+            h_normed,
+            entity_mask,
+        )
     }
 
     /// Evaluates the `W8 / u7` Transformer trunk into the ring-buffered `TrunkCache`.
@@ -4294,24 +4462,32 @@ impl CpuV4VnniNet {
         }
     }
 
-    /// Lazily populates entity `K, V, Actor, Target` projections in `W8/u7` (quantizing `H` ONCE).
+    /// Lazily populates prepacked entity `K_t, V_h, mask_bias` and `Actor, Target` projections
+    /// in `W8/u7` (quantizing `H` ONCE).
     fn ensure_policy_kv(&self, scratch: &mut CpuV4VnniScratch) {
         let d = self.config.d_model;
         let d_pol = self.config.d_pol;
+        let n_pol_heads = self.config.n_pol_heads;
+        let pol_head_dim = self.config.pol_head_dim();
+        let tier = self.fp32_tier;
         let active = scratch.v4.active_slot;
         debug_assert!(
             scratch.v4.slots[active].valid,
             "forward_trunk must run before forward_policy_q"
         );
-        if scratch.v4.slots[active].kv_valid {
+        if scratch.v4.slots[active].kv_valid && scratch.v4.slots[active].kv_tier == tier {
             return;
         }
         let n = scratch.v4.slots[active].n_entities;
         scratch.ensure_vnni_capacity(n, d.div_ceil(4) * 4);
+        scratch.v4.ensure_trunk_capacity(n);
 
         let backend = self.backend;
         let slot = &mut scratch.v4.slots[active];
+        slot.ensure_entities(n, d, d_pol);
         let h = &slot.h[..n * d];
+        let kvat_stride = 4 * d_pol;
+        let pol_kvat = &mut scratch.v4.pol_kvat_tmp[..n * kvat_stride];
 
         quantize_activations_u7(
             backend,
@@ -4325,43 +4501,35 @@ impl CpuV4VnniNet {
         gemm_w8u7(
             backend,
             n,
-            &self.pol_k,
+            &self.pol_kvat,
             &scratch.act_u7,
             &scratch.act_scales,
             &scratch.act_mins,
             None,
-            &mut slot.pol_k[..n * d_pol],
+            pol_kvat,
         );
-        gemm_w8u7(
-            backend,
+        simd::pack_kv_all_heads(
+            tier,
             n,
-            &self.pol_v,
-            &scratch.act_u7,
-            &scratch.act_scales,
-            &scratch.act_mins,
-            None,
-            &mut slot.pol_v[..n * d_pol],
+            n_pol_heads,
+            pol_head_dim,
+            pol_kvat,
+            kvat_stride,
+            &pol_kvat[d_pol..],
+            kvat_stride,
+            &slot.entity_mask[..n],
+            &mut slot.pol_mask_bias,
+            &mut slot.pol_kt,
+            &mut slot.pol_vh,
         );
-        gemm_w8u7(
-            backend,
-            n,
-            &self.actor_proj,
-            &scratch.act_u7,
-            &scratch.act_scales,
-            &scratch.act_mins,
-            None,
-            &mut slot.pol_actor[..n * d_pol],
-        );
-        gemm_w8u7(
-            backend,
-            n,
-            &self.target_proj,
-            &scratch.act_u7,
-            &scratch.act_scales,
-            &scratch.act_mins,
-            None,
-            &mut slot.pol_target[..n * d_pol],
-        );
+        for i in 0..n {
+            let src_a = i * kvat_stride + 2 * d_pol;
+            let src_t = src_a + d_pol;
+            let dst = i * d_pol;
+            slot.pol_actor[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_a..src_a + d_pol]);
+            slot.pol_target[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_t..src_t + d_pol]);
+        }
+        slot.kv_tier = tier;
         slot.kv_valid = true;
     }
 
@@ -4415,9 +4583,6 @@ impl CpuV4VnniNet {
 
         let slot = &v4.slots[v4.active_slot];
         let n_ent = slot.n_entities;
-        let mask = &slot.entity_mask[..n_ent];
-        let pol_k = &slot.pol_k[..n_ent * d_pol];
-        let pol_v = &slot.pol_v[..n_ent * d_pol];
         let pol_actor = &slot.pol_actor[..n_ent * d_pol];
         let pol_target = &slot.pol_target[..n_ent * d_pol];
 
@@ -4436,20 +4601,17 @@ impl CpuV4VnniNet {
             }
         }
 
-        // Batched FP32 multi-head Cross-Attention over shared entity K/V
-        simd::attend_shared_kv_batch(
+        // Batched FP32 multi-head Cross-Attention over prepacked per-head entity K_t / V_h
+        simd::attend_shared_kv_prepacked(
             tier,
             n_act,
             n_ent,
             n_pol_heads,
             pol_head_dim,
             &v4.q_act[..n_act * d_pol],
-            pol_k,
-            pol_v,
-            mask,
-            &mut v4.attn_mask_bias,
-            &mut v4.attn_kt,
-            &mut v4.attn_vh,
+            &slot.pol_kt,
+            &slot.pol_vh,
+            &slot.pol_mask_bias,
             &mut v4.attn_probs,
             &mut v4.pol_ctx[..n_act * d_pol],
         );
@@ -4875,6 +5037,7 @@ pub fn load_cbin_v5_vnni(
     let target_proj = read_mat(&mut r, d, d_pol)?;
     let pol_k = read_mat(&mut r, d, d_pol)?;
     let pol_v = read_mat(&mut r, d, d_pol)?;
+    let pol_kvat = PackedI8Matrix::concat4(&pol_k, &pol_v, &actor_proj, &target_proj);
     let pol_o = PackedI8Linear {
         w: read_mat(&mut r, d_pol, d_pol)?,
         b: pol_o_b,
@@ -4906,10 +5069,7 @@ pub fn load_cbin_v5_vnni(
         val_fc2_b_pad,
         val_out_pad,
         act_proj,
-        actor_proj,
-        target_proj,
-        pol_k,
-        pol_v,
+        pol_kvat,
         pol_o,
         pol_fc1,
         pol_fc2_w0,

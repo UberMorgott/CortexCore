@@ -5784,4 +5784,336 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn v4_wave19_prepacked_kv_and_seed_keyed_trunk_slot() {
+        let tiers = v4_supported_tiers();
+        let backends = wave8_supported_vnni_backends();
+        let mut rng = SplitMix64::new(0x19_C0DE);
+
+        // 1. Direct kernel parity: pack_kv_all_heads + attend_shared_kv_prepacked == attend_shared_kv_batch
+        let num_heads = 4usize;
+        let head_dim = 32usize;
+        let d_pol = num_heads * head_dim;
+        for &n_k in &[1usize, 7, 16, 23, 32, 64, 71] {
+            let n_q = 13usize;
+            let n_pad16 = n_k.div_ceil(16) * 16;
+            let q: Vec<f32> = (0..n_q * d_pol).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let k: Vec<f32> = (0..n_k * d_pol).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let v: Vec<f32> = (0..n_k * d_pol).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let mut mask = vec![1.0f32; n_k];
+            if n_k > 2 {
+                mask[n_k - 1] = 0.0;
+            }
+            let mut mask_bias_ref = vec![-1e9f32; n_pad16];
+            let mut kt_tmp = vec![0.0f32; head_dim * n_pad16];
+            let mut vh_tmp = vec![0.0f32; n_k * head_dim];
+            let mut probs = vec![0.0f32; 4 * n_pad16];
+            let mut ctx_scalar = vec![0.0f32; n_q * d_pol];
+            simd::attend_shared_kv_batch(
+                SimdTier::Scalar,
+                n_q,
+                n_k,
+                num_heads,
+                head_dim,
+                &q,
+                &k,
+                &v,
+                &mask,
+                &mut mask_bias_ref,
+                &mut kt_tmp,
+                &mut vh_tmp,
+                &mut probs,
+                &mut ctx_scalar,
+            );
+
+            for &tier in &tiers {
+                let mut ctx_batch = vec![0.0f32; n_q * d_pol];
+                simd::attend_shared_kv_batch(
+                    tier,
+                    n_q,
+                    n_k,
+                    num_heads,
+                    head_dim,
+                    &q,
+                    &k,
+                    &v,
+                    &mask,
+                    &mut mask_bias_ref,
+                    &mut kt_tmp,
+                    &mut vh_tmp,
+                    &mut probs,
+                    &mut ctx_batch,
+                );
+
+                let mut mask_bias_pre = vec![-1e9f32; n_pad16];
+                let mut kt_all = vec![0.0f32; d_pol * n_pad16];
+                let mut vh_all = vec![0.0f32; n_k * d_pol];
+                simd::pack_kv_all_heads(
+                    tier,
+                    n_k,
+                    num_heads,
+                    head_dim,
+                    &k,
+                    d_pol,
+                    &v,
+                    d_pol,
+                    &mask,
+                    &mut mask_bias_pre,
+                    &mut kt_all,
+                    &mut vh_all,
+                );
+                let mut ctx_pre = vec![0.0f32; n_q * d_pol];
+                simd::attend_shared_kv_prepacked(
+                    tier,
+                    n_q,
+                    n_k,
+                    num_heads,
+                    head_dim,
+                    &q,
+                    &kt_all,
+                    &vh_all,
+                    &mask_bias_pre,
+                    &mut probs,
+                    &mut ctx_pre,
+                );
+
+                // Bit-exact against same-tier attend_shared_kv_batch
+                assert_eq!(
+                    ctx_pre.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ctx_batch.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "prepacked vs batch mismatch for tier={tier:?} n_k={n_k}"
+                );
+                let max_err = ctx_pre
+                    .iter()
+                    .zip(ctx_scalar.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err < 1e-4,
+                    "prepacked vs scalar err={max_err} for tier={tier:?} n_k={n_k}"
+                );
+            }
+        }
+
+        // 2. End-to-end forward_trunk_batch -> seed_keyed_trunk_slot -> forward_value + forward_policy_q_into
+        //    matches single-state forward_trunk_cached + forward_value + forward_policy_q_into
+        let cfg = V4Config::tactical_192x3().with_smolgen(true);
+        let net_fp32 = make_v4_net_with_active_film(cfg, 202619);
+        let net_vnni_base = CpuV4VnniNet::from_cpu_v4(net_fp32.clone());
+
+        let ns = [12usize, 23, 32, 41];
+        let n_act = 16usize;
+        let samples: Vec<_> = ns
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| make_v4_inputs(&cfg, n, n_act, 19_000 + i as u64))
+            .collect();
+        let refs: Vec<V4StateRef<'_>> = samples
+            .iter()
+            .map(|(ent, mask, pairs, goal, _, _, _)| V4StateRef {
+                entities_flat: ent,
+                entity_mask: mask,
+                pair_codes: pairs,
+                goal,
+            })
+            .collect();
+
+        // FP32 batch -> seed_keyed_trunk_slot parity + cache hit + repeated warm policy parity
+        let mut batch_fp = CpuV4BatchScratch::for_net(&net_fp32, refs.len(), 48);
+        net_fp32.forward_trunk_batch(&refs, &mut batch_fp);
+
+        let mut sc_seeded = CpuV4Scratch::for_config(&cfg, 48, n_act, 8);
+        let mut sc_single = CpuV4Scratch::for_config(&cfg, 48, n_act, 8);
+        let mut pol_seed = vec![0.0f32; n_act];
+        let mut q_seed = vec![0.0f32; n_act];
+        let mut pol_warm = vec![0.0f32; n_act];
+        let mut q_warm = vec![0.0f32; n_act];
+        let mut pol_ref = vec![0.0f32; n_act];
+        let mut q_ref = vec![0.0f32; n_act];
+
+        for (i, (ent, mask, pairs, goal, acts, ai, ti)) in samples.iter().enumerate() {
+            let sh = 0xAA00 + i as u64;
+            let gh = 0xBB00 + i as u64;
+            let h_tok = batch_fp.state_tokens(i);
+            let slot_idx = net_fp32.seed_keyed_trunk_slot(&mut sc_seeded, sh, gh, mask.len(), h_tok, mask);
+            assert!(!sc_seeded.active_kv_cached());
+            let v_seed = net_fp32.forward_value(&mut sc_seeded);
+            net_fp32.forward_policy_q_into(acts, ai, ti, &mut sc_seeded, &mut pol_seed, &mut q_seed);
+            assert!(sc_seeded.active_kv_cached());
+
+            // Subsequent forward_trunk_cached hits seeded slot & preserves prepacked K_t/V_h!
+            let hit = net_fp32.forward_trunk_cached(sh, gh, ent, mask, pairs, goal, &mut sc_seeded);
+            assert!(hit, "seeded slot {i} should hit forward_trunk_cached");
+            assert!(sc_seeded.active_kv_cached());
+            net_fp32.forward_policy_q_into(acts, ai, ti, &mut sc_seeded, &mut pol_warm, &mut q_warm);
+            assert_eq!(pol_seed, pol_warm, "warm FP32 policy must match cold policy");
+            assert_eq!(q_seed, q_warm, "warm FP32 Q must match cold Q");
+
+            // Re-seeding same key updates the exact same slot in-place
+            let slot_idx2 = net_fp32.seed_keyed_trunk_slot(&mut sc_seeded, sh, gh, mask.len(), h_tok, mask);
+            assert_eq!(slot_idx2, slot_idx, "re-seeding existing key must reuse slot");
+
+            // Compare against single-state forward_trunk_cached
+            let miss = net_fp32.forward_trunk_cached(sh, gh, ent, mask, pairs, goal, &mut sc_single);
+            assert!(!miss);
+            let v_ref = net_fp32.forward_value(&mut sc_single);
+            net_fp32.forward_policy_q_into(acts, ai, ti, &mut sc_single, &mut pol_ref, &mut q_ref);
+
+            assert!(
+                (v_seed.value_unit - v_ref.value_unit).abs() < 1e-5,
+                "FP32 seeded value diff={}",
+                (v_seed.value_unit - v_ref.value_unit).abs()
+            );
+            for a in 0..n_act {
+                assert!(
+                    (pol_seed[a] - pol_ref[a]).abs() < 1e-5,
+                    "FP32 seeded pol[{a}] diff={}",
+                    (pol_seed[a] - pol_ref[a]).abs()
+                );
+                assert!(
+                    (q_seed[a] - q_ref[a]).abs() < 1e-5,
+                    "FP32 seeded q[{a}] diff={}",
+                    (q_seed[a] - q_ref[a]).abs()
+                );
+            }
+        }
+
+        // VNNI: bit-exact across batch->seed vs single-state AND bit-exact across all VnniBackends!
+        let mut ref_vnni_results: Option<Vec<(u32, Vec<u32>, Vec<u32>)>> = None;
+        for &bk in &backends {
+            let net_vnni = net_vnni_base.clone().with_backend(bk);
+            let mut batch_vn = CpuV4VnniBatchScratch::for_net(&net_vnni, refs.len(), 48);
+            net_vnni.forward_trunk_batch(&refs, &mut batch_vn);
+
+            let mut sc_v_seed = CpuV4VnniScratch::for_config(&cfg, 48, n_act, 8);
+            let mut sc_v_single = CpuV4VnniScratch::for_config(&cfg, 48, n_act, 8);
+            let mut cur_results = Vec::with_capacity(samples.len());
+
+            for (i, (ent, mask, pairs, goal, acts, ai, ti)) in samples.iter().enumerate() {
+                let sh = 0xCC00 + i as u64;
+                let gh = 0xDD00 + i as u64;
+                let h_tok = batch_vn.state_tokens(i);
+                let _ = net_vnni.seed_keyed_trunk_slot(&mut sc_v_seed, sh, gh, mask.len(), h_tok, mask);
+                assert!(!sc_v_seed.active_kv_cached());
+                let v_seed = net_vnni.forward_value(&mut sc_v_seed);
+                net_vnni.forward_policy_q_into(acts, ai, ti, &mut sc_v_seed, &mut pol_seed, &mut q_seed);
+                assert!(sc_v_seed.active_kv_cached());
+
+                let hit = net_vnni.forward_trunk_cached(sh, gh, ent, mask, pairs, goal, &mut sc_v_seed);
+                assert!(hit, "VNNI seeded slot {i} should hit forward_trunk_cached");
+                assert!(sc_v_seed.active_kv_cached());
+                net_vnni.forward_policy_q_into(acts, ai, ti, &mut sc_v_seed, &mut pol_warm, &mut q_warm);
+                assert_eq!(pol_seed, pol_warm);
+                assert_eq!(q_seed, q_warm);
+
+                let miss = net_vnni.forward_trunk_cached(sh, gh, ent, mask, pairs, goal, &mut sc_v_single);
+                assert!(!miss);
+                let v_ref = net_vnni.forward_value(&mut sc_v_single);
+                net_vnni.forward_policy_q_into(acts, ai, ti, &mut sc_v_single, &mut pol_ref, &mut q_ref);
+
+                assert_eq!(
+                    v_seed.value_unit.to_bits(),
+                    v_ref.value_unit.to_bits(),
+                    "VNNI {bk:?} seeded value must be bit-exact vs single"
+                );
+                assert_eq!(
+                    pol_seed.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    pol_ref.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "VNNI {bk:?} seeded policy must be bit-exact vs single"
+                );
+                assert_eq!(
+                    q_seed.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    q_ref.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "VNNI {bk:?} seeded Q must be bit-exact vs single"
+                );
+                cur_results.push((
+                    v_seed.value_unit.to_bits(),
+                    pol_seed.iter().map(|x| x.to_bits()).collect(),
+                    q_seed.iter().map(|x| x.to_bits()).collect(),
+                ));
+            }
+            if let Some(ref expected) = ref_vnni_results {
+                assert_eq!(
+                    &cur_results, expected,
+                    "VNNI backend {bk:?} must be bit-exact against Scalar"
+                );
+            } else {
+                ref_vnni_results = Some(cur_results);
+            }
+        }
+    }
+
+    #[ignore = "Run on idle CPU: cargo test -p cortex-nn --release -- --ignored v4_wave19_policy_bench --nocapture"]
+    #[test]
+    fn v4_wave19_policy_bench() {
+        use std::time::Instant;
+
+        let cfg = V4Config::tactical_192x3();
+        let net_fp32 = make_v4_net_with_active_film(cfg, 202619);
+        let net_vnni = CpuV4VnniNet::from_cpu_v4(net_fp32.clone());
+        let n_act = 16usize;
+
+        for &n_ent in &[16usize, 32, 64] {
+            let (ent, mask, pairs, goal, acts, ai, ti) =
+                make_v4_inputs(&cfg, n_ent, n_act, 19_500 + n_ent as u64);
+            let mut out_p = vec![0.0f32; n_act];
+            let mut out_q = vec![0.0f32; n_act];
+            let iters = 2000usize;
+
+            // FP32 cold (ensure_policy_kv + policy head) & warm (prepacked K_t/V_h hit)
+            let mut sc_fp = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+            net_fp32.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_fp);
+            for _ in 0..20 {
+                sc_fp.slots[0].kv_valid = false;
+                net_fp32.forward_policy_q_into(&acts, &ai, &ti, &mut sc_fp, &mut out_p, &mut out_q);
+            }
+            let t0 = Instant::now();
+            let mut sink = 0.0f32;
+            for _ in 0..iters {
+                sc_fp.slots[0].kv_valid = false;
+                net_fp32.forward_policy_q_into(&acts, &ai, &ti, &mut sc_fp, &mut out_p, &mut out_q);
+                sink += out_p[0] + out_q[0];
+            }
+            let fp_cold_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                net_fp32.forward_policy_q_into(&acts, &ai, &ti, &mut sc_fp, &mut out_p, &mut out_q);
+                sink += out_p[0] + out_q[0];
+            }
+            let fp_warm_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            // VNNI cold & warm
+            let mut sc_vn = CpuV4VnniScratch::for_config(&cfg, n_ent, n_act, 2);
+            net_vnni.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_vn);
+            for _ in 0..20 {
+                sc_vn.v4.slots[0].kv_valid = false;
+                net_vnni.forward_policy_q_into(&acts, &ai, &ti, &mut sc_vn, &mut out_p, &mut out_q);
+            }
+            let t2 = Instant::now();
+            for _ in 0..iters {
+                sc_vn.v4.slots[0].kv_valid = false;
+                net_vnni.forward_policy_q_into(&acts, &ai, &ti, &mut sc_vn, &mut out_p, &mut out_q);
+                sink += out_p[0] + out_q[0];
+            }
+            let vn_cold_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t3 = Instant::now();
+            for _ in 0..iters {
+                net_vnni.forward_policy_q_into(&acts, &ai, &ti, &mut sc_vn, &mut out_p, &mut out_q);
+                sink += out_p[0] + out_q[0];
+            }
+            let vn_warm_us = t3.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            assert!(sink.is_finite());
+            eprintln!(
+                "[v4_wave19_policy_bench N={n_ent:2} A={n_act}] FP32({:?}) cold={fp_cold_us:6.2} us warm={fp_warm_us:5.2} us (kv_setup={:5.2} us) | VNNI({:?}) cold={vn_cold_us:6.2} us warm={vn_warm_us:5.2} us (kv_setup={:5.2} us)",
+                net_fp32.tier(),
+                fp_cold_us - fp_warm_us,
+                net_vnni.backend(),
+                vn_cold_us - vn_warm_us,
+            );
+        }
+    }
 }
