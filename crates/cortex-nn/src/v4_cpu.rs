@@ -8,6 +8,7 @@ use std::path::Path;
 use cortex_env::SplitMix64;
 
 use crate::config::LinearSlice;
+use crate::layer0_delta_cache::Layer0DeltaCache;
 use crate::math::{hl_gauss_expectation, sigmoid_f32};
 use crate::simd::{self, AlignedBuf, SimdTier};
 use crate::v4_config::{
@@ -1985,6 +1986,599 @@ impl CpuV4Net {
             out_raw,
         );
         decode_v4_value(&self.config, out_raw)
+    }
+
+    /// Evaluates the Transformer trunk into slot 0 using an NNUE-style [`Layer0DeltaCache`].
+    ///
+    /// When `(net_ptr, goal_hash, n_entities)` match and `k < n` entities changed signature,
+    /// skips `film_proj` and recomputes `enc_w`, Layer-0 `norm1(±FiLM)`, and Layer-0 `qkv_w`
+    /// ONLY on the `k` dirty entity rows while running Layer-0 self-attention and Layers `1..L-1`
+    /// identically (**0 steady-state heap allocations**).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_trunk_incremental<Sig: Copy + Eq>(
+        &self,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        goal_hash: u64,
+        entity_sigs: &[Sig],
+        delta: &mut Layer0DeltaCache<Sig>,
+        scratch: &mut CpuV4Scratch,
+    ) {
+        let n = entity_mask.len();
+        let d = self.config.d_model;
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * self.config.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
+        assert_eq!(entity_sigs.len(), n);
+
+        scratch.ensure_trunk_capacity(n);
+        scratch.slots[0].ensure_entities(n, d, self.config.d_pol);
+
+        let has_film = self.prepare_layer0_incremental(
+            entities_flat,
+            goal,
+            goal_hash,
+            n,
+            entity_sigs,
+            delta,
+            scratch,
+        );
+        self.run_trunk_from_l0::<false>(
+            n,
+            has_film,
+            entity_mask,
+            pair_codes,
+            &delta.film,
+            &delta.h0_enc[..n * d],
+            &delta.qkv0[..n * 3 * d],
+            scratch,
+        );
+
+        let h_buf = &mut scratch.slots[0].h[..n * d];
+        simd::rms_norm_batch_inplace(
+            self.tier,
+            n,
+            d,
+            h_buf,
+            self.packed.final_norm.as_slice(),
+            RMS_NORM_EPS,
+        );
+
+        let slot = &mut scratch.slots[0];
+        slot.entity_mask[..n].copy_from_slice(entity_mask);
+        slot.n_entities = n;
+        slot.kv_valid = false;
+        let key = &mut scratch.slot_keys[0];
+        key.valid = true;
+        key.keyed = false;
+        key.net_ptr = self.net_ptr();
+        key.state_hash = 0;
+        key.goal_hash = 0;
+        scratch.active_slot = 0;
+    }
+
+    /// Evaluates value + multi-task outputs using BOTH the NNUE-style [`Layer0DeltaCache`]
+    /// (skipping `enc_w`, `film_proj`, Layer-0 `norm1`, and Layer-0 `qkv_w` on clean entities)
+    /// AND final-layer `GlobalSummary` (`H[0]`) pruning (**0 steady-state heap allocations**).
+    ///
+    /// Invalidates slot 0 of `scratch` so subsequent `forward_policy_q` or `forward_trunk_cached`
+    /// calls cannot observe partial non-zero tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_value_incremental<Sig: Copy + Eq>(
+        &self,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        goal_hash: u64,
+        entity_sigs: &[Sig],
+        delta: &mut Layer0DeltaCache<Sig>,
+        scratch: &mut CpuV4Scratch,
+    ) -> CpuV4Value {
+        let n = entity_mask.len();
+        let d = self.config.d_model;
+        let tier = self.tier;
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * self.config.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
+        assert_eq!(entity_sigs.len(), n);
+
+        scratch.ensure_trunk_capacity(n);
+        scratch.slots[0].ensure_entities(n, d, self.config.d_pol);
+        scratch.slot_keys[0].valid = false;
+        scratch.slot_keys[0].keyed = false;
+        scratch.slots[0].kv_valid = false;
+
+        let has_film = self.prepare_layer0_incremental(
+            entities_flat,
+            goal,
+            goal_hash,
+            n,
+            entity_sigs,
+            delta,
+            scratch,
+        );
+        self.run_trunk_from_l0::<true>(
+            n,
+            has_film,
+            entity_mask,
+            pair_codes,
+            &delta.film,
+            &delta.h0_enc[..n * d],
+            &delta.qkv0[..n * 3 * d],
+            scratch,
+        );
+
+        let h0 = &scratch.slots[0].h[..d];
+        simd::rms_norm_into(
+            tier,
+            h0,
+            self.packed.final_norm.as_slice(),
+            RMS_NORM_EPS,
+            &mut scratch.normed[..d],
+        );
+        let val_h = &mut scratch.val_h[..d];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            d,
+            &scratch.normed[..d],
+            self.packed.val_fc1.w.as_slice(),
+            self.packed.val_fc1.b.as_slice(),
+            val_h,
+        );
+        simd::silu_inplace(tier, val_h);
+        let val_out_pad = self.packed.val_out_pad;
+        let out_raw = &mut scratch.val_out_pad[..val_out_pad];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            val_out_pad,
+            val_h,
+            self.packed.val_fc2_w_pad.as_slice(),
+            self.packed.val_fc2_b_pad.as_slice(),
+            out_raw,
+        );
+        decode_v4_value(&self.config, out_raw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_layer0_incremental<Sig: Copy + Eq>(
+        &self,
+        entities_flat: &[f32],
+        goal: &[f32],
+        goal_hash: u64,
+        n: usize,
+        entity_sigs: &[Sig],
+        delta: &mut Layer0DeltaCache<Sig>,
+        scratch: &mut CpuV4Scratch,
+    ) -> bool {
+        let cfg = &self.config;
+        let d = cfg.d_model;
+        let ed = cfg.entity_dim;
+        let qkv_stride = 3 * d;
+        let film_dim = if cfg.goal_dim > 0 {
+            cfg.film_out_dim()
+        } else {
+            0
+        };
+        let tier = self.tier;
+        let zero_b = self.packed.zero_bias.as_slice();
+        let layer0 = &self.packed.layers[0];
+        let n1_g = layer0.norm1.as_slice();
+
+        assert_eq!(delta.d_model, d, "Layer0DeltaCache d_model mismatch");
+        assert_eq!(delta.entity_dim, ed, "Layer0DeltaCache entity_dim mismatch");
+        assert_eq!(delta.film_dim, film_dim, "Layer0DeltaCache film_dim mismatch");
+        if self.packed.film_proj.is_some() {
+            assert_eq!(goal.len(), cfg.goal_dim);
+        }
+
+        let has_film = self.packed.film_proj.is_some();
+        let hit = delta.prepare_dirty_rows(self.net_ptr(), goal_hash, n, entity_sigs);
+
+        if hit {
+            let k = delta.dirty_idx.len();
+            if k == 0 {
+                return has_film;
+            }
+            if k == 1 {
+                let row = delta.dirty_idx[0];
+                let ent_row = &entities_flat[row * ed..(row + 1) * ed];
+                let h0_row = &mut delta.h0_enc[row * d..(row + 1) * d];
+                simd::gemm_packed64(
+                    tier,
+                    1,
+                    ed,
+                    d,
+                    ent_row,
+                    self.packed.enc_w.as_slice(),
+                    zero_b,
+                    h0_row,
+                );
+                if has_film {
+                    let fg = &delta.film[..d];
+                    let fb = &delta.film[d..2 * d];
+                    simd::rms_norm_film_batch_into(
+                        tier,
+                        1,
+                        d,
+                        h0_row,
+                        n1_g,
+                        fg,
+                        fb,
+                        RMS_NORM_EPS,
+                        &mut scratch.normed[..d],
+                    );
+                } else {
+                    simd::rms_norm_batch_into(
+                        tier,
+                        1,
+                        d,
+                        h0_row,
+                        n1_g,
+                        RMS_NORM_EPS,
+                        &mut scratch.normed[..d],
+                    );
+                }
+                simd::gemm_packed64(
+                    tier,
+                    1,
+                    d,
+                    qkv_stride,
+                    &scratch.normed[..d],
+                    layer0.qkv_w.as_slice(),
+                    zero_b,
+                    &mut delta.qkv0[row * qkv_stride..(row + 1) * qkv_stride],
+                );
+                return has_film;
+            }
+
+            for (idx, &row) in delta.dirty_idx.iter().enumerate() {
+                delta.dirty_ent[idx * ed..(idx + 1) * ed]
+                    .copy_from_slice(&entities_flat[row * ed..(row + 1) * ed]);
+            }
+            simd::gemm_packed64(
+                tier,
+                k,
+                ed,
+                d,
+                &delta.dirty_ent[..k * ed],
+                self.packed.enc_w.as_slice(),
+                zero_b,
+                &mut delta.dirty_h0[..k * d],
+            );
+            for (idx, &row) in delta.dirty_idx.iter().enumerate() {
+                delta.h0_enc[row * d..(row + 1) * d]
+                    .copy_from_slice(&delta.dirty_h0[idx * d..(idx + 1) * d]);
+            }
+            if has_film {
+                let fg = &delta.film[..d];
+                let fb = &delta.film[d..2 * d];
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    k,
+                    d,
+                    &delta.dirty_h0[..k * d],
+                    n1_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    &mut scratch.normed[..k * d],
+                );
+            } else {
+                simd::rms_norm_batch_into(
+                    tier,
+                    k,
+                    d,
+                    &delta.dirty_h0[..k * d],
+                    n1_g,
+                    RMS_NORM_EPS,
+                    &mut scratch.normed[..k * d],
+                );
+            }
+            simd::gemm_packed64(
+                tier,
+                k,
+                d,
+                qkv_stride,
+                &scratch.normed[..k * d],
+                layer0.qkv_w.as_slice(),
+                zero_b,
+                &mut delta.dirty_qkv0[..k * qkv_stride],
+            );
+            for (idx, &row) in delta.dirty_idx.iter().enumerate() {
+                delta.qkv0[row * qkv_stride..(row + 1) * qkv_stride]
+                    .copy_from_slice(&delta.dirty_qkv0[idx * qkv_stride..(idx + 1) * qkv_stride]);
+            }
+            return has_film;
+        }
+
+        if let Some(ref film_lin) = self.packed.film_proj {
+            simd::gemm_packed64(
+                tier,
+                1,
+                cfg.goal_dim,
+                film_dim,
+                goal,
+                film_lin.w.as_slice(),
+                film_lin.b.as_slice(),
+                &mut delta.film[..film_dim],
+            );
+        }
+        simd::gemm_packed64(
+            tier,
+            n,
+            ed,
+            d,
+            entities_flat,
+            self.packed.enc_w.as_slice(),
+            zero_b,
+            &mut delta.h0_enc[..n * d],
+        );
+        if has_film {
+            let fg = &delta.film[..d];
+            let fb = &delta.film[d..2 * d];
+            simd::rms_norm_film_batch_into(
+                tier,
+                n,
+                d,
+                &delta.h0_enc[..n * d],
+                n1_g,
+                fg,
+                fb,
+                RMS_NORM_EPS,
+                &mut scratch.normed[..n * d],
+            );
+        } else {
+            simd::rms_norm_batch_into(
+                tier,
+                n,
+                d,
+                &delta.h0_enc[..n * d],
+                n1_g,
+                RMS_NORM_EPS,
+                &mut scratch.normed[..n * d],
+            );
+        }
+        simd::gemm_packed64(
+            tier,
+            n,
+            d,
+            qkv_stride,
+            &scratch.normed[..n * d],
+            layer0.qkv_w.as_slice(),
+            zero_b,
+            &mut delta.qkv0[..n * qkv_stride],
+        );
+        has_film
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_trunk_from_l0<const VALUE_ONLY: bool>(
+        &self,
+        n: usize,
+        has_film: bool,
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        film: &[f32],
+        h0_enc: &[f32],
+        qkv0: &[f32],
+        scratch: &mut CpuV4Scratch,
+    ) {
+        let d = self.config.d_model;
+        let d_ff = self.config.d_ff;
+        let n_heads = self.config.n_heads;
+        let head_dim = self.config.head_dim();
+        let lut_entries = self.config.pair_lut_entries();
+        let tier = self.tier;
+        let zero_b = self.packed.zero_bias.as_slice();
+        let qkv_stride = 3 * d;
+        let lut1_total = self.config.baked_pair_lut_single_len();
+        let last_layer = self.packed.layers.len() - 1;
+
+        let h_copy_len = if VALUE_ONLY && last_layer == 0 {
+            d
+        } else {
+            n * d
+        };
+        let h_buf = &mut scratch.slots[0].h[..n * d];
+        h_buf[..h_copy_len].copy_from_slice(&h0_enc[..h_copy_len]);
+
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            scratch.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
+        }
+        scratch.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        for (l_idx, layer) in self.packed.layers.iter().enumerate() {
+            let film_base = l_idx * 4 * d;
+
+            let has_smolgen = if let Some(ref sg) = layer.smolgen {
+                let h0 = &h_buf[..d];
+                let wt = sg.w_t.as_slice();
+                let sb = sg.b.as_slice();
+                for head in 0..n_heads {
+                    let (d0, d1) = simd::dot2_f32(
+                        tier,
+                        h0,
+                        &wt[head * d..(head + 1) * d],
+                        &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                    );
+                    let alpha = d0 + sb[head];
+                    let beta = d1 + sb[n_heads + head];
+                    scratch.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                    scratch.smolgen_g2[head] = 0.5 * beta.tanh();
+                }
+                true
+            } else {
+                false
+            };
+
+            let qkv_slice: &[f32] = if l_idx == 0 {
+                qkv0
+            } else {
+                let n1_g = layer.norm1.as_slice();
+                if has_film {
+                    let fg = &film[film_base..film_base + d];
+                    let fb = &film[film_base + d..film_base + 2 * d];
+                    simd::rms_norm_film_batch_into(
+                        tier,
+                        n,
+                        d,
+                        h_buf,
+                        n1_g,
+                        fg,
+                        fb,
+                        RMS_NORM_EPS,
+                        &mut scratch.normed[..n * d],
+                    );
+                } else {
+                    simd::rms_norm_batch_into(
+                        tier,
+                        n,
+                        d,
+                        h_buf,
+                        n1_g,
+                        RMS_NORM_EPS,
+                        &mut scratch.normed[..n * d],
+                    );
+                }
+                simd::gemm_packed64(
+                    tier,
+                    n,
+                    d,
+                    qkv_stride,
+                    &scratch.normed[..n * d],
+                    layer.qkv_w.as_slice(),
+                    zero_b,
+                    &mut scratch.qkv[..n * qkv_stride],
+                );
+                &scratch.qkv[..n * qkv_stride]
+            };
+
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &self.baked_pair_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut_layer2 = if has_smolgen {
+                Some((
+                    &self.baked_pair_lut
+                        [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len],
+                    &scratch.smolgen_g1[..n_heads],
+                    &scratch.smolgen_g2[..n_heads],
+                ))
+            } else {
+                None
+            };
+
+            let m_out = if VALUE_ONLY && l_idx == last_layer {
+                simd::self_attend_v4_query0(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    qkv_slice,
+                    &pair_codes[..n],
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &scratch.attn_mask_bias[..n_pad16],
+                    &mut scratch.attn_probs,
+                    &mut scratch.attn_ctx[..d],
+                );
+                1
+            } else {
+                simd::self_attend_v4(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    qkv_slice,
+                    pair_codes,
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &scratch.attn_mask_bias[..n_pad16],
+                    &mut scratch.attn_kt,
+                    &mut scratch.attn_vh,
+                    &mut scratch.attn_probs,
+                    &mut scratch.attn_ctx[..n * d],
+                );
+                n
+            };
+
+            simd::gemm_packed64(
+                tier,
+                m_out,
+                d,
+                d,
+                &scratch.attn_ctx[..m_out * d],
+                layer.o_w.as_slice(),
+                zero_b,
+                &mut scratch.attn_out[..m_out * d],
+            );
+            simd::add_inplace(tier, &mut h_buf[..m_out * d], &scratch.attn_out[..m_out * d]);
+
+            let n2_g = layer.norm2.as_slice();
+            if has_film {
+                let fg = &film[film_base + 2 * d..film_base + 3 * d];
+                let fb = &film[film_base + 3 * d..film_base + 4 * d];
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    m_out,
+                    d,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    &mut scratch.normed[..m_out * d],
+                );
+            } else {
+                simd::rms_norm_batch_into(
+                    tier,
+                    m_out,
+                    d,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    RMS_NORM_EPS,
+                    &mut scratch.normed[..m_out * d],
+                );
+            }
+
+            simd::gemm_packed64(
+                tier,
+                m_out,
+                d,
+                2 * d_ff,
+                &scratch.normed[..m_out * d],
+                layer.gate_up_w.as_slice(),
+                zero_b,
+                &mut scratch.gate_up[..m_out * 2 * d_ff],
+            );
+            simd::swiglu_batch_into(
+                tier,
+                m_out,
+                d_ff,
+                &scratch.gate_up[..m_out * 2 * d_ff],
+                &mut scratch.swiglu[..m_out * d_ff],
+            );
+            simd::gemm_packed64(
+                tier,
+                m_out,
+                d_ff,
+                d,
+                &scratch.swiglu[..m_out * d_ff],
+                layer.down_w.as_slice(),
+                zero_b,
+                &mut scratch.ffn_out[..m_out * d],
+            );
+            simd::add_inplace(tier, &mut h_buf[..m_out * d], &scratch.ffn_out[..m_out * d]);
+        }
     }
 
     /// Evaluates the Transformer trunk across `inputs.len()` independent states (supporting

@@ -7,8 +7,8 @@ use std::cell::Cell;
 use cortex_env::SplitMix64;
 use cortex_nn::{
     CbinFormat, CpuV4BatchScratch, CpuV4Net, CpuV4Scratch, CpuV4Value, CpuV4VnniBatchScratch,
-    CpuV4VnniNet, CpuV4VnniScratch, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS, PairBiasSpec, V4Config,
-    V4StateRef, load_cbin_v5_vnni,
+    CpuV4VnniNet, CpuV4VnniScratch, Layer0DeltaCache, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS,
+    PairBiasSpec, V4Config, V4StateRef, load_cbin_v5_vnni,
 };
 
 struct CountingAlloc;
@@ -730,4 +730,168 @@ fn cortex_nn_eval_tensors_zero_heap_allocations() {
         allocs, 0,
         "expected 0 heap allocations in cortex_nn_eval_tensors hot path, observed {allocs}"
     );
+}
+
+#[test]
+fn cpu_v4_and_vnni_l0_delta_incremental_zero_heap_allocations() {
+    for &(cfg_name, cfg) in &[
+        ("192x3_static", V4Config::tactical_192x3()),
+        ("192x3_smolgen", V4Config::tactical_192x3().with_smolgen(true)),
+        ("96x2_smolgen", V4Config::student_96x2().with_smolgen(true)),
+    ] {
+        let net_fp32 = CpuV4Net::deterministic_init(cfg, 25_001).expect("init v4");
+        let net_vnni = CpuV4VnniNet::from_cpu_v4(net_fp32.clone());
+
+        let n = 32usize;
+        let a = 16usize;
+        let mut rng = SplitMix64::new(25_002);
+        let mut entities: Vec<f32> = (0..n * cfg.entity_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let mut mask = vec![1.0f32; n];
+        mask[n - 1] = 0.0;
+        let pair_codes: Vec<u32> = (0..n * n).map(|k| (k % 2304) as u32).collect();
+        let goal: Vec<f32> = (0..cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+        let actions: Vec<f32> = (0..a * cfg.action_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let actor_idx: Vec<i16> = (0..a).map(|i| (i % (n - 1)) as i16).collect();
+        let target_idx: Vec<i16> = (0..a).map(|i| ((i + 3) % (n - 1)) as i16).collect();
+        let mut sigs: Vec<u64> = (0..n as u64).collect();
+
+        let mut sc_fp = CpuV4Scratch::for_config(&cfg, n, a, 4);
+        let mut sc_vn = CpuV4VnniScratch::for_config(&cfg, n, a, 4);
+        let mut delta_fp: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n);
+        let mut delta_vn: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n);
+        let mut out_pol = vec![0.0f32; a];
+        let mut out_q = vec![0.0f32; a];
+
+        // Warmup once
+        net_fp32.forward_trunk_incremental(
+            &entities,
+            &mask,
+            &pair_codes,
+            &goal,
+            1,
+            &sigs,
+            &mut delta_fp,
+            &mut sc_fp,
+        );
+        let _ = net_fp32.forward_value(&mut sc_fp);
+        net_fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+        let _ = net_fp32.eval_value_incremental(
+            &entities,
+            &mask,
+            &pair_codes,
+            &goal,
+            1,
+            &sigs,
+            &mut delta_fp,
+            &mut sc_fp,
+        );
+
+        net_vnni.forward_trunk_incremental(
+            &entities,
+            &mask,
+            &pair_codes,
+            &goal,
+            1,
+            &sigs,
+            &mut delta_vn,
+            &mut sc_vn,
+        );
+        let _ = net_vnni.forward_value(&mut sc_vn);
+        net_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+        let _ = net_vnni.eval_value_incremental(
+            &entities,
+            &mask,
+            &pair_codes,
+            &goal,
+            1,
+            &sigs,
+            &mut delta_vn,
+            &mut sc_vn,
+        );
+
+        ALLOC_COUNT.with(|count| count.set(Some(0)));
+
+        let mut sink = 0.0f32;
+        for iter in 0..8u64 {
+            // Exercise 0-dirty, 1-dirty, 2-dirty, token-0-dirty, goal-change, and full-dirty.
+            let goal_hash = if iter == 4 { 2 } else { 1 };
+            match iter % 4 {
+                0 => {}
+                1 => {
+                    sigs[3] = sigs[3].wrapping_add(1);
+                    entities[3 * cfg.entity_dim] += 0.01;
+                }
+                2 => {
+                    sigs[0] = sigs[0].wrapping_add(1);
+                    sigs[7] = sigs[7].wrapping_add(1);
+                    entities[0] -= 0.01;
+                    entities[7 * cfg.entity_dim] += 0.01;
+                }
+                _ => {
+                    for s in &mut sigs {
+                        *s = s.wrapping_add(10);
+                    }
+                }
+            }
+
+            net_fp32.forward_trunk_incremental(
+                &entities,
+                &mask,
+                &pair_codes,
+                &goal,
+                goal_hash,
+                &sigs,
+                &mut delta_fp,
+                &mut sc_fp,
+            );
+            let vf = net_fp32.forward_value(&mut sc_fp);
+            net_fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+            let vfo = net_fp32.eval_value_incremental(
+                &entities,
+                &mask,
+                &pair_codes,
+                &goal,
+                goal_hash,
+                &sigs,
+                &mut delta_fp,
+                &mut sc_fp,
+            );
+            sink += vf.value_unit + vfo.value_unit + out_pol[0] + out_q[0];
+
+            net_vnni.forward_trunk_incremental(
+                &entities,
+                &mask,
+                &pair_codes,
+                &goal,
+                goal_hash,
+                &sigs,
+                &mut delta_vn,
+                &mut sc_vn,
+            );
+            let vv = net_vnni.forward_value(&mut sc_vn);
+            net_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+            let vvo = net_vnni.eval_value_incremental(
+                &entities,
+                &mask,
+                &pair_codes,
+                &goal,
+                goal_hash,
+                &sigs,
+                &mut delta_vn,
+                &mut sc_vn,
+            );
+            sink += vv.value_unit + vvo.value_unit + out_pol[a - 1] + out_q[a - 1];
+        }
+
+        let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+        assert!(sink.is_finite());
+        assert_eq!(
+            allocs, 0,
+            "expected 0 heap allocations in Layer0DeltaCache incremental hot path ({cfg_name}), observed {allocs}"
+        );
+    }
 }

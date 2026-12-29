@@ -6,6 +6,7 @@ pub mod config;
 pub mod cpu_net;
 pub mod dirty_pair_cache;
 pub mod ffi;
+pub mod layer0_delta_cache;
 pub mod legacy;
 pub mod math;
 pub mod simd;
@@ -26,6 +27,7 @@ pub use config::{
 };
 pub use cpu_net::{CpuNet, CpuScratch, CpuValueDecoded};
 pub use dirty_pair_cache::{DirtyPairCache, DirtyPairCacheStats};
+pub use layer0_delta_cache::{Layer0DeltaCache, Layer0DeltaCacheStats};
 pub use ffi::{
     CORTEX_NN_ERR_ARGS, CORTEX_NN_ERR_IO, CORTEX_NN_ERR_NULL, CORTEX_NN_ERR_PANIC,
     CORTEX_NN_ERR_SCHEMA, CORTEX_NN_OK, CortexNnHandle, cortex_nn_eval_tensors, cortex_nn_free,
@@ -7346,6 +7348,719 @@ mod tests {
             eprintln!(
                 "[v4_wave22_16t_bench 192x3 16T N={n_ent:2} B={b_sz}] VNNI eval_batch: {best_us:.2} us/state ({states_per_s:.0} states/s)"
             );
+        }
+    }
+
+    #[test]
+    fn wave25c_l0_delta_cache_parity_fp32_and_vnni() {
+        let tiers = v4_supported_tiers();
+        let vnni_backends = wave8_supported_vnni_backends();
+
+        let mut cfg_l1_film = V4Config::student_96x2();
+        cfg_l1_film.n_layers = 1;
+        let mut cfg_l1_nofilm = cfg_l1_film;
+        cfg_l1_nofilm.goal_dim = 0;
+
+        let cases: Vec<(&str, CpuV4Net)> = vec![
+            ("L1_static_film", make_v4_net_with_active_film(cfg_l1_film, 25_101)),
+            (
+                "L1_smolgen_film",
+                make_v4_net_with_active_smolgen(cfg_l1_film.with_smolgen(true), 25_102),
+            ),
+            (
+                "L1_static_nofilm",
+                CpuV4Net::deterministic_init(cfg_l1_nofilm, 25_103).expect("init L1 nofilm"),
+            ),
+            (
+                "L1_smolgen_nofilm",
+                make_v4_net_with_active_smolgen(cfg_l1_nofilm.with_smolgen(true), 25_104),
+            ),
+            (
+                "L2_96_static_film",
+                make_v4_net_with_active_film(V4Config::student_96x2(), 25_105),
+            ),
+            (
+                "L2_128_smolgen_film",
+                make_v4_net_with_active_smolgen(V4Config::student_128x2().with_smolgen(true), 25_106),
+            ),
+            (
+                "L3_192_static_film",
+                make_v4_net_with_active_film(V4Config::tactical_192x3(), 25_107),
+            ),
+            (
+                "L3_192_smolgen_film",
+                make_v4_net_with_active_smolgen(
+                    V4Config::tactical_192x3().with_smolgen(true),
+                    25_108,
+                ),
+            ),
+        ];
+
+        // Build a deterministic transition sequence covering:
+        // 0: cold, 1: 0-dirty, 2: 1-dirty, 3: 2-dirty, 4: token-0-dirty (Smolgen!),
+        // 5: goal-change, 6: n_entities-change, 7: full-dirty, 8: post-invalidate.
+        for (label, base_fp32) in &cases {
+            let cfg = *base_fp32.config();
+            let n0 = 16usize;
+            let a = 8usize;
+            let (mut ent, mask, mut pairs, mut goal, acts, ai, ti) =
+                make_v4_inputs(&cfg, n0, a, 25_200);
+            let mut rng = SplitMix64::new(25_300);
+
+            struct Step {
+                tag: &'static str,
+                ent: Vec<f32>,
+                mask: Vec<f32>,
+                pairs: Vec<u32>,
+                goal: Vec<f32>,
+                goal_hash: u64,
+                sigs: Vec<u64>,
+                invalidate_before: bool,
+                expect_hit: bool,
+                expect_dirty: usize,
+            }
+
+            let mut sigs: Vec<u64> = (0..n0 as u64).map(|i| 100 + i).collect();
+            let mut steps = Vec::new();
+            let mut push_step = |tag: &'static str,
+                                 ent: &[f32],
+                                 mask: &[f32],
+                                 pairs: &[u32],
+                                 goal: &[f32],
+                                 goal_hash: u64,
+                                 sigs: &[u64],
+                                 invalidate_before: bool,
+                                 expect_hit: bool,
+                                 expect_dirty: usize| {
+                steps.push(Step {
+                    tag,
+                    ent: ent.to_vec(),
+                    mask: mask.to_vec(),
+                    pairs: pairs.to_vec(),
+                    goal: goal.to_vec(),
+                    goal_hash,
+                    sigs: sigs.to_vec(),
+                    invalidate_before,
+                    expect_hit,
+                    expect_dirty,
+                });
+            };
+
+            let mutate_row = |ent: &mut [f32], sigs: &mut [u64], row: usize, rng: &mut SplitMix64| {
+                let ed = cfg.entity_dim;
+                for v in &mut ent[row * ed..(row + 1) * ed] {
+                    *v = rng.next_f32() * 2.0 - 1.0;
+                }
+                sigs[row] = sigs[row].wrapping_add(1000 + row as u64);
+            };
+
+            // Step 0: cold
+            push_step("cold", &ent, &mask, &pairs, &goal, 1, &sigs, false, false, 0);
+            // Step 1: 0-dirty (same entities & goal, mutated pair_codes to ensure attention runs fresh)
+            pairs[3] = (pairs[3] + 17) % (cfg.pair_lut_entries() as u32);
+            push_step("0-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 0);
+            // Step 2: 1-dirty
+            mutate_row(&mut ent, &mut sigs, 5, &mut rng);
+            push_step("1-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 1);
+            // Step 3: 2-dirty
+            mutate_row(&mut ent, &mut sigs, 2, &mut rng);
+            mutate_row(&mut ent, &mut sigs, 11, &mut rng);
+            push_step("2-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 2);
+            // Step 4: token-0-dirty (Smolgen reads H0[0]!)
+            mutate_row(&mut ent, &mut sigs, 0, &mut rng);
+            push_step("tok0-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 1);
+            // Step 5: goal-change
+            for g in &mut goal {
+                *g = rng.next_f32() * 2.0 - 1.0;
+            }
+            push_step("goal-change", &ent, &mask, &pairs, &goal, 2, &sigs, false, false, 0);
+            // Step 6: n_entities-change (16 -> 11)
+            let n1 = 11usize;
+            let (mut ent1, mask1, pairs1, _, _, _, _) = make_v4_inputs(&cfg, n1, a, 25_400);
+            let mut sigs1: Vec<u64> = (0..n1 as u64).map(|i| 500 + i).collect();
+            push_step("n-change", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, false, false, 0);
+            // Step 7: full-dirty (all n1 rows changed -> full recompute)
+            for r in 0..n1 {
+                mutate_row(&mut ent1, &mut sigs1, r, &mut rng);
+            }
+            push_step("full-dirty", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, false, false, 0);
+            // Step 8: 1-dirty after full-dirty, then invalidate -> full recompute
+            mutate_row(&mut ent1, &mut sigs1, 0, &mut rng);
+            push_step("post-full-1dirty", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, false, true, 1);
+            push_step("post-invalidate", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, true, false, 0);
+
+            // 1. FP32 parity across all supported SimdTiers
+            for &tier in &tiers {
+                let net = base_fp32.clone().with_tier(tier);
+                let mut sc_ref = CpuV4Scratch::for_config(&cfg, n0, a, 2);
+                let mut sc_inc = CpuV4Scratch::for_config(&cfg, n0, a, 2);
+                let mut delta_trunk: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+                let mut delta_val: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+                let mut delta_shared: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+
+                let mut exp_hits = 0u64;
+                let mut exp_full = 0u64;
+                for st in &steps {
+                    if st.invalidate_before {
+                        delta_trunk.invalidate();
+                        delta_val.invalidate();
+                        delta_shared.invalidate();
+                    }
+                    if st.expect_hit {
+                        exp_hits += 1;
+                    } else {
+                        exp_full += 1;
+                    }
+
+                    net.forward_trunk(&st.ent, &st.mask, &st.pairs, &st.goal, &mut sc_ref);
+                    let ref_toks = sc_ref.active_tokens().to_vec();
+                    let ref_v = net.forward_value(&mut sc_ref);
+                    let (ref_p, ref_q) = net.forward_policy_q(&acts, &ai, &ti, &mut sc_ref);
+                    let ref_p = ref_p.to_vec();
+                    let ref_q = ref_q.to_vec();
+
+                    net.forward_trunk_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_trunk,
+                        &mut sc_inc,
+                    );
+                    assert_eq!(delta_trunk.stats().hits, exp_hits, "{label} {tier:?} {}", st.tag);
+                    assert_eq!(
+                        delta_trunk.stats().full_recomputes,
+                        exp_full,
+                        "{label} {tier:?} {}",
+                        st.tag
+                    );
+                    if st.expect_hit {
+                        assert_eq!(delta_trunk.dirty_indices().len(), st.expect_dirty);
+                    }
+                    let inc_toks = sc_inc.active_tokens();
+                    assert_eq!(inc_toks.len(), ref_toks.len());
+                    let max_tok_diff = inc_toks
+                        .iter()
+                        .zip(ref_toks.iter())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_tok_diff < 1e-5,
+                        "FP32 trunk token diff {label} {tier:?} {}: {max_tok_diff}",
+                        st.tag
+                    );
+                    let inc_v = net.forward_value(&mut sc_inc);
+                    assert!(
+                        (inc_v.value_unit - ref_v.value_unit).abs() < 1e-5,
+                        "FP32 forward_value diff {label} {tier:?} {}: {} vs {}",
+                        st.tag,
+                        inc_v.value_unit,
+                        ref_v.value_unit
+                    );
+                    let (inc_p, inc_q) = net.forward_policy_q(&acts, &ai, &ti, &mut sc_inc);
+                    for i in 0..a {
+                        assert!((inc_p[i] - ref_p[i]).abs() < 1e-5);
+                        assert!((inc_q[i] - ref_q[i]).abs() < 1e-5);
+                    }
+
+                    // eval_value_incremental vs eval_value_only
+                    let ref_vo = net.eval_value_only(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        &mut sc_ref,
+                    );
+                    let inc_vo = net.eval_value_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_val,
+                        &mut sc_inc,
+                    );
+                    assert!(
+                        (inc_vo.value_unit - ref_vo.value_unit).abs() < 1e-5,
+                        "FP32 eval_value_incremental diff {label} {tier:?} {}: {} vs {}",
+                        st.tag,
+                        inc_vo.value_unit,
+                        ref_vo.value_unit
+                    );
+                    for i in 0..cfg.aux_probs {
+                        assert!((inc_vo.aux_probs[i] - ref_vo.aux_probs[i]).abs() < 1e-5);
+                    }
+                    for i in 0..cfg.aux_scalars {
+                        assert!((inc_vo.aux_scalars[i] - ref_vo.aux_scalars[i]).abs() < 1e-5);
+                    }
+
+                    // Interleaved eval_value_incremental -> forward_trunk_incremental sharing one cache (critical for L=1!)
+                    let shared_vo = net.eval_value_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_shared,
+                        &mut sc_inc,
+                    );
+                    assert!((shared_vo.value_unit - ref_vo.value_unit).abs() < 1e-5);
+                    net.forward_trunk_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_shared,
+                        &mut sc_inc,
+                    );
+                    let shared_v = net.forward_value(&mut sc_inc);
+                    assert!((shared_v.value_unit - ref_v.value_unit).abs() < 1e-5);
+                }
+            }
+
+            // 2. VNNI 0-ULP bit-exact parity across ALL supported VnniBackends!
+            let vnni_base = CpuV4VnniNet::from_cpu_v4(base_fp32.clone());
+            let vnni_scalar = vnni_base.clone().with_backend(VnniBackend::Scalar);
+            let mut sc_sref = CpuV4VnniScratch::for_config(&cfg, n0, a, 2);
+            let mut ref_scalar_toks = Vec::with_capacity(steps.len());
+            let mut ref_scalar_val = Vec::with_capacity(steps.len());
+            let mut ref_scalar_vo = Vec::with_capacity(steps.len());
+            for st in &steps {
+                vnni_scalar.forward_trunk(&st.ent, &st.mask, &st.pairs, &st.goal, &mut sc_sref);
+                ref_scalar_toks.push(sc_sref.active_tokens().to_vec());
+                ref_scalar_val.push(vnni_scalar.forward_value(&mut sc_sref));
+                ref_scalar_vo.push(vnni_scalar.eval_value_only(
+                    &st.ent,
+                    &st.mask,
+                    &st.pairs,
+                    &st.goal,
+                    &mut sc_sref,
+                ));
+            }
+
+            for &backend in &vnni_backends {
+                let vnni = vnni_base.clone().with_backend(backend);
+                let mut sc_vinc = CpuV4VnniScratch::for_config(&cfg, n0, a, 2);
+                let mut delta_trunk: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+                let mut delta_val: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+                let mut delta_shared: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+
+                for (si, st) in steps.iter().enumerate() {
+                    if st.invalidate_before {
+                        delta_trunk.invalidate();
+                        delta_val.invalidate();
+                        delta_shared.invalidate();
+                    }
+                    vnni.forward_trunk_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_trunk,
+                        &mut sc_vinc,
+                    );
+                    let got_toks = sc_vinc.active_tokens();
+                    assert_eq!(got_toks.len(), ref_scalar_toks[si].len());
+                    for (k, (&a_f, &b_f)) in
+                        got_toks.iter().zip(ref_scalar_toks[si].iter()).enumerate()
+                    {
+                        assert_eq!(
+                            a_f.to_bits(),
+                            b_f.to_bits(),
+                            "VNNI trunk incremental not 0-ULP bit-exact {label} {backend:?} {} idx={k}: {a_f} vs {b_f}",
+                            st.tag
+                        );
+                    }
+                    let got_v = vnni.forward_value(&mut sc_vinc);
+                    assert_eq!(
+                        got_v.value_unit.to_bits(),
+                        ref_scalar_val[si].value_unit.to_bits(),
+                        "VNNI forward_value incremental not 0-ULP bit-exact {label} {backend:?} {}",
+                        st.tag
+                    );
+
+                    let got_vo = vnni.eval_value_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_val,
+                        &mut sc_vinc,
+                    );
+                    assert_eq!(
+                        got_vo.value_unit.to_bits(),
+                        ref_scalar_vo[si].value_unit.to_bits(),
+                        "VNNI eval_value_incremental not 0-ULP bit-exact {label} {backend:?} {}",
+                        st.tag
+                    );
+                    for i in 0..cfg.aux_probs {
+                        assert_eq!(
+                            got_vo.aux_probs[i].to_bits(),
+                            ref_scalar_vo[si].aux_probs[i].to_bits()
+                        );
+                    }
+                    for i in 0..cfg.aux_scalars {
+                        assert_eq!(
+                            got_vo.aux_scalars[i].to_bits(),
+                            ref_scalar_vo[si].aux_scalars[i].to_bits()
+                        );
+                    }
+
+                    // Interleaved shared cache parity (0 ULP even on L=1!)
+                    let shared_vo = vnni.eval_value_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_shared,
+                        &mut sc_vinc,
+                    );
+                    assert_eq!(
+                        shared_vo.value_unit.to_bits(),
+                        ref_scalar_vo[si].value_unit.to_bits()
+                    );
+                    vnni.forward_trunk_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_shared,
+                        &mut sc_vinc,
+                    );
+                    let shared_v = vnni.forward_value(&mut sc_vinc);
+                    assert_eq!(
+                        shared_v.value_unit.to_bits(),
+                        ref_scalar_val[si].value_unit.to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[ignore = "Run on idle CPU: RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn v4_wave25c_l0_delta_bench -- --ignored --nocapture"]
+    #[test]
+    fn v4_wave25c_l0_delta_bench() {
+        use std::hint::black_box;
+
+        let models = [
+            ("192x3", V4Config::tactical_192x3()),
+            ("96x2", V4Config::student_96x2()),
+        ];
+
+        for &(m_name, cfg) in &models {
+            let net_fp32 = make_v4_net_with_active_film(cfg, 202625);
+            let net_vnni = CpuV4VnniNet::from_cpu_v4(net_fp32.clone());
+            let ed = cfg.entity_dim;
+
+            for &n_ent in &[16usize, 32, 64] {
+                let (ent_a, mask, pairs, goal, _, _, _) =
+                    make_v4_inputs(&cfg, n_ent, 4, 25_900 + n_ent as u64);
+                let mut ent_b = ent_a.clone();
+                for j in 0..ed {
+                    ent_b[ed + j] = -ent_a[ed + j] * 0.75 + 0.1;
+                    ent_b[2 * ed + j] = -ent_a[2 * ed + j] * 0.75 - 0.1;
+                }
+                let sigs_a: Vec<u64> = (0..n_ent as u64).collect();
+                let mut sigs_b1 = sigs_a.clone();
+                sigs_b1[1] = 1_000_001;
+                let mut sigs_b2 = sigs_a.clone();
+                sigs_b2[1] = 1_000_001;
+                sigs_b2[2] = 1_000_002;
+
+                let iters = match (m_name, n_ent) {
+                    ("96x2", 16) => 1200usize,
+                    ("96x2", 32) => 600,
+                    ("96x2", _) => 300,
+                    (_, 16) => 400,
+                    (_, 32) => 200,
+                    _ => 100,
+                };
+                let rounds = 15usize;
+
+                fn bench_interleaved_3(
+                    iters: usize,
+                    rounds: usize,
+                    mut f0: impl FnMut(usize) -> f32,
+                    mut f1: impl FnMut(usize) -> f32,
+                    mut f2: impl FnMut(usize) -> f32,
+                ) -> (f64, f64, f64) {
+                    use std::hint::black_box;
+                    use std::time::Instant;
+                    let mut sink = 0.0f32;
+                    for i in 0..16 {
+                        sink += f0(i) + f1(i) + f2(i);
+                    }
+                    let _ = black_box(sink);
+                    let mut best = [f64::INFINITY; 3];
+                    for _ in 0..rounds {
+                        let t0 = Instant::now();
+                        let mut s0 = 0.0f32;
+                        for i in 0..iters {
+                            s0 += f0(i);
+                        }
+                        let u0 = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                        let _ = black_box(s0);
+
+                        let t1 = Instant::now();
+                        let mut s1 = 0.0f32;
+                        for i in 0..iters {
+                            s1 += f1(i);
+                        }
+                        let u1 = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                        let _ = black_box(s1);
+
+                        let t2 = Instant::now();
+                        let mut s2 = 0.0f32;
+                        for i in 0..iters {
+                            s2 += f2(i);
+                        }
+                        let u2 = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                        let _ = black_box(s2);
+
+                        best[0] = best[0].min(u0);
+                        best[1] = best[1].min(u1);
+                        best[2] = best[2].min(u2);
+                    }
+                    (best[0], best[1], best[2])
+                }
+
+                // VNNI interleaved A/B benchmarks (separate caches so k1 & k2 stay warmed across rounds!)
+                let mut sc_v0 = CpuV4VnniScratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_v1 = CpuV4VnniScratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_v2 = CpuV4VnniScratch::for_config(&cfg, n_ent, 4, 2);
+                let mut delta_v1: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+                let mut delta_v2: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+
+                let (vnni_trunk_full, vnni_trunk_k1, vnni_trunk_k2) = bench_interleaved_3(
+                    iters,
+                    rounds,
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_vnni.forward_trunk(black_box(e), &mask, &pairs, &goal, &mut sc_v0);
+                        sc_v0.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_vnni.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut delta_v1,
+                            &mut sc_v1,
+                        );
+                        sc_v1.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_vnni.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut delta_v2,
+                            &mut sc_v2,
+                        );
+                        sc_v2.active_tokens()[0]
+                    },
+                );
+
+                delta_v1.invalidate();
+                delta_v2.invalidate();
+                let (vnni_val_full, vnni_val_k1, vnni_val_k2) = bench_interleaved_3(
+                    iters,
+                    rounds,
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_vnni
+                            .eval_value_only(black_box(e), &mask, &pairs, &goal, &mut sc_v0)
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_vnni
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut delta_v1,
+                                &mut sc_v1,
+                            )
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_vnni
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut delta_v2,
+                                &mut sc_v2,
+                            )
+                            .value_unit
+                    },
+                );
+
+                // FP32 interleaved A/B benchmarks
+                let mut sc_f0 = CpuV4Scratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_f1 = CpuV4Scratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_f2 = CpuV4Scratch::for_config(&cfg, n_ent, 4, 2);
+                let mut delta_f1: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+                let mut delta_f2: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+
+                let (fp32_trunk_full, fp32_trunk_k1, fp32_trunk_k2) = bench_interleaved_3(
+                    iters,
+                    rounds,
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_fp32.forward_trunk(black_box(e), &mask, &pairs, &goal, &mut sc_f0);
+                        sc_f0.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_fp32.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut delta_f1,
+                            &mut sc_f1,
+                        );
+                        sc_f1.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_fp32.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut delta_f2,
+                            &mut sc_f2,
+                        );
+                        sc_f2.active_tokens()[0]
+                    },
+                );
+
+                delta_f1.invalidate();
+                delta_f2.invalidate();
+                let (fp32_val_full, fp32_val_k1, fp32_val_k2) = bench_interleaved_3(
+                    iters,
+                    rounds,
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_fp32
+                            .eval_value_only(black_box(e), &mask, &pairs, &goal, &mut sc_f0)
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_fp32
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut delta_f1,
+                                &mut sc_f1,
+                            )
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_fp32
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut delta_f2,
+                                &mut sc_f2,
+                            )
+                            .value_unit
+                    },
+                );
+
+                eprintln!(
+                    "[wave25c {m_name:5} N={n_ent:2} VNNI] trunk: full={vnni_trunk_full:6.2}us k1={vnni_trunk_k1:6.2}us ({:.2}x) k2={vnni_trunk_k2:6.2}us ({:.2}x) | val: full={vnni_val_full:6.2}us k1={vnni_val_k1:6.2}us ({:.2}x) k2={vnni_val_k2:6.2}us ({:.2}x)",
+                    vnni_trunk_full / vnni_trunk_k1,
+                    vnni_trunk_full / vnni_trunk_k2,
+                    vnni_val_full / vnni_val_k1,
+                    vnni_val_full / vnni_val_k2,
+                );
+                eprintln!(
+                    "[wave25c {m_name:5} N={n_ent:2} FP32] trunk: full={fp32_trunk_full:6.2}us k1={fp32_trunk_k1:6.2}us ({:.2}x) k2={fp32_trunk_k2:6.2}us ({:.2}x) | val: full={fp32_val_full:6.2}us k1={fp32_val_k1:6.2}us ({:.2}x) k2={fp32_val_k2:6.2}us ({:.2}x)",
+                    fp32_trunk_full / fp32_trunk_k1,
+                    fp32_trunk_full / fp32_trunk_k2,
+                    fp32_val_full / fp32_val_k1,
+                    fp32_val_full / fp32_val_k2,
+                );
+            }
         }
     }
 }

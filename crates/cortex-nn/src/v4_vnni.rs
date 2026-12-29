@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+use crate::layer0_delta_cache::Layer0DeltaCache;
 use crate::simd::{self, AlignedBuf, SimdTier};
 use crate::v4_config::{
     CbinFormat, PairBiasSpec, RMS_NORM_EPS, V4Config, V4WeightLayout, f16_to_f32, f32_to_f16,
@@ -5479,6 +5480,742 @@ impl CpuV4VnniNet {
             out_raw,
         );
         decode_v4_value(&self.config, out_raw)
+    }
+
+    /// Evaluates the `W8/u7` Transformer trunk into slot 0 using an NNUE-style [`Layer0DeltaCache`].
+    ///
+    /// When `(net_ptr, goal_hash, n_entities)` match and `k < n` entities changed signature,
+    /// skips `film_proj` and recomputes `enc_proj`, Layer-0 `norm1(±FiLM)->u7`, and Layer-0 `qkv`
+    /// ONLY on the `k` dirty entity rows while running Layer-0 self-attention and Layers `1..L-1`
+    /// identically — **100% bit-exact (0 ULP)** with `forward_trunk` across all `VnniBackend`s
+    /// and **0 steady-state heap allocations**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_trunk_incremental<Sig: Copy + Eq>(
+        &self,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        goal_hash: u64,
+        entity_sigs: &[Sig],
+        delta: &mut Layer0DeltaCache<Sig>,
+        scratch: &mut CpuV4VnniScratch,
+    ) {
+        let cfg = &self.config;
+        let n = entity_mask.len();
+        let d = cfg.d_model;
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * cfg.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
+        assert_eq!(entity_sigs.len(), n);
+
+        let max_k = d.max(cfg.d_ff).max(cfg.entity_dim).max(cfg.goal_dim);
+        scratch.ensure_vnni_capacity(n, max_k.div_ceil(4) * 4);
+        scratch.v4.ensure_trunk_capacity(n);
+        scratch.v4.slots[0].ensure_entities(n, d, cfg.d_pol);
+
+        let has_film = self.prepare_layer0_incremental(
+            entities_flat,
+            goal,
+            goal_hash,
+            n,
+            entity_sigs,
+            delta,
+            scratch,
+        );
+        self.run_trunk_from_l0::<false>(
+            n,
+            has_film,
+            entity_mask,
+            pair_codes,
+            &delta.film,
+            &delta.h0_enc[..n * d],
+            &delta.qkv0[..n * 3 * d],
+            scratch,
+        );
+
+        let v4 = &mut scratch.v4;
+        let h_buf = &mut v4.slots[0].h[..n * d];
+        simd::rms_norm_batch_inplace(
+            self.fp32_tier,
+            n,
+            d,
+            h_buf,
+            self.final_norm.as_slice(),
+            RMS_NORM_EPS,
+        );
+
+        let slot = &mut v4.slots[0];
+        slot.entity_mask[..n].copy_from_slice(entity_mask);
+        slot.n_entities = n;
+        slot.kv_valid = false;
+        let key = &mut v4.slot_keys[0];
+        key.valid = true;
+        key.keyed = false;
+        key.net_ptr = self.net_ptr();
+        key.state_hash = 0;
+        key.goal_hash = 0;
+        v4.active_slot = 0;
+    }
+
+    /// Evaluates `W8/u7` value + multi-task outputs using BOTH the NNUE-style [`Layer0DeltaCache`]
+    /// (skipping `enc_proj`, `film_proj`, Layer-0 `norm1->u7`, and Layer-0 `qkv` on clean entities)
+    /// AND final-layer `GlobalSummary` (`H[0]`) pruning.
+    ///
+    /// **100% bit-exact (0 ULP)** with `eval_value_only` across all `VnniBackend`s with the same
+    /// `fp32_tier`, and **0 steady-state heap allocations**. Invalidates slot 0 of `scratch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_value_incremental<Sig: Copy + Eq>(
+        &self,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        goal_hash: u64,
+        entity_sigs: &[Sig],
+        delta: &mut Layer0DeltaCache<Sig>,
+        scratch: &mut CpuV4VnniScratch,
+    ) -> CpuV4Value {
+        let cfg = &self.config;
+        let n = entity_mask.len();
+        let d = cfg.d_model;
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * cfg.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
+        assert_eq!(entity_sigs.len(), n);
+
+        let max_k = d.max(cfg.d_ff).max(cfg.entity_dim).max(cfg.goal_dim);
+        scratch.ensure_vnni_capacity(n, max_k.div_ceil(4) * 4);
+        scratch.v4.ensure_trunk_capacity(n);
+        scratch.v4.slots[0].ensure_entities(n, d, cfg.d_pol);
+        scratch.v4.slot_keys[0].valid = false;
+        scratch.v4.slot_keys[0].keyed = false;
+        scratch.v4.slots[0].kv_valid = false;
+
+        let has_film = self.prepare_layer0_incremental(
+            entities_flat,
+            goal,
+            goal_hash,
+            n,
+            entity_sigs,
+            delta,
+            scratch,
+        );
+        self.run_trunk_from_l0::<true>(
+            n,
+            has_film,
+            entity_mask,
+            pair_codes,
+            &delta.film,
+            &delta.h0_enc[..n * d],
+            &delta.qkv0[..n * 3 * d],
+            scratch,
+        );
+
+        let v4 = &mut scratch.v4;
+        let act_u7 = &mut scratch.act_u7;
+        let act_scales = &mut scratch.act_scales;
+        let act_mins = &mut scratch.act_mins;
+        let d_pad4 = self.val_fc1.w.k_pad4;
+        rms_norm_batch_u7(
+            tier,
+            backend,
+            1,
+            d,
+            d_pad4,
+            &v4.slots[0].h[..d],
+            self.final_norm.as_slice(),
+            RMS_NORM_EPS,
+            &mut v4.normed[..d],
+            &mut act_u7[..d_pad4],
+            &mut act_scales[..1],
+            &mut act_mins[..1],
+        );
+        let val_h = &mut v4.val_h[..d];
+        gemm_w8u7(
+            backend,
+            1,
+            &self.val_fc1.w,
+            act_u7,
+            act_scales,
+            act_mins,
+            Some(self.val_fc1.b.as_slice()),
+            val_h,
+        );
+        simd::silu_inplace(tier, val_h);
+        let val_out_pad = self.val_out_pad;
+        let out_raw = &mut v4.val_out_pad[..val_out_pad];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            val_out_pad,
+            val_h,
+            self.val_fc2_w_pad.as_slice(),
+            self.val_fc2_b_pad.as_slice(),
+            out_raw,
+        );
+        decode_v4_value(&self.config, out_raw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_layer0_incremental<Sig: Copy + Eq>(
+        &self,
+        entities_flat: &[f32],
+        goal: &[f32],
+        goal_hash: u64,
+        n: usize,
+        entity_sigs: &[Sig],
+        delta: &mut Layer0DeltaCache<Sig>,
+        scratch: &mut CpuV4VnniScratch,
+    ) -> bool {
+        let cfg = &self.config;
+        let d = cfg.d_model;
+        let ed = cfg.entity_dim;
+        let qkv_stride = 3 * d;
+        let film_dim = if cfg.goal_dim > 0 {
+            cfg.film_out_dim()
+        } else {
+            0
+        };
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        let layer0 = &self.layers[0];
+        let n1_g = layer0.norm1.as_slice();
+        let d_pad4 = layer0.qkv.k_pad4;
+
+        assert_eq!(delta.d_model, d, "Layer0DeltaCache d_model mismatch");
+        assert_eq!(delta.entity_dim, ed, "Layer0DeltaCache entity_dim mismatch");
+        assert_eq!(delta.film_dim, film_dim, "Layer0DeltaCache film_dim mismatch");
+        if self.film_proj.is_some() {
+            assert_eq!(goal.len(), cfg.goal_dim);
+        }
+
+        let has_film = self.film_proj.is_some();
+        let hit = delta.prepare_dirty_rows(self.net_ptr(), goal_hash, n, entity_sigs);
+
+        let act_u7 = &mut scratch.act_u7;
+        let act_scales = &mut scratch.act_scales;
+        let act_mins = &mut scratch.act_mins;
+        let row_buf = &mut scratch.v4.normed[..d];
+
+        if hit {
+            let k = delta.dirty_idx.len();
+            if k == 0 {
+                return has_film;
+            }
+            if k == 1 {
+                let row = delta.dirty_idx[0];
+                let ent_row = &entities_flat[row * ed..(row + 1) * ed];
+                let h0_row = &mut delta.h0_enc[row * d..(row + 1) * d];
+                quantize_activations_u7(backend, 1, ed, ent_row, act_u7, act_scales, act_mins);
+                gemm_w8u7(
+                    backend,
+                    1,
+                    &self.enc_proj,
+                    act_u7,
+                    act_scales,
+                    act_mins,
+                    None,
+                    h0_row,
+                );
+                if has_film {
+                    let fg = &delta.film[..d];
+                    let fb = &delta.film[d..2 * d];
+                    rms_norm_film_batch_u7(
+                        tier,
+                        backend,
+                        1,
+                        d,
+                        d_pad4,
+                        h0_row,
+                        n1_g,
+                        fg,
+                        fb,
+                        RMS_NORM_EPS,
+                        row_buf,
+                        &mut act_u7[..d_pad4],
+                        &mut act_scales[..1],
+                        &mut act_mins[..1],
+                    );
+                } else {
+                    rms_norm_batch_u7(
+                        tier,
+                        backend,
+                        1,
+                        d,
+                        d_pad4,
+                        h0_row,
+                        n1_g,
+                        RMS_NORM_EPS,
+                        row_buf,
+                        &mut act_u7[..d_pad4],
+                        &mut act_scales[..1],
+                        &mut act_mins[..1],
+                    );
+                }
+                gemm_w8u7(
+                    backend,
+                    1,
+                    &layer0.qkv,
+                    act_u7,
+                    act_scales,
+                    act_mins,
+                    None,
+                    &mut delta.qkv0[row * qkv_stride..(row + 1) * qkv_stride],
+                );
+                return has_film;
+            }
+
+            for (idx, &row) in delta.dirty_idx.iter().enumerate() {
+                delta.dirty_ent[idx * ed..(idx + 1) * ed]
+                    .copy_from_slice(&entities_flat[row * ed..(row + 1) * ed]);
+            }
+            quantize_activations_u7(
+                backend,
+                k,
+                ed,
+                &delta.dirty_ent[..k * ed],
+                act_u7,
+                act_scales,
+                act_mins,
+            );
+            gemm_w8u7(
+                backend,
+                k,
+                &self.enc_proj,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut delta.dirty_h0[..k * d],
+            );
+            for (idx, &row) in delta.dirty_idx.iter().enumerate() {
+                delta.h0_enc[row * d..(row + 1) * d]
+                    .copy_from_slice(&delta.dirty_h0[idx * d..(idx + 1) * d]);
+            }
+            if has_film {
+                let fg = &delta.film[..d];
+                let fb = &delta.film[d..2 * d];
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    k,
+                    d,
+                    d_pad4,
+                    &delta.dirty_h0[..k * d],
+                    n1_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..k * d_pad4],
+                    &mut act_scales[..k],
+                    &mut act_mins[..k],
+                );
+            } else {
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    k,
+                    d,
+                    d_pad4,
+                    &delta.dirty_h0[..k * d],
+                    n1_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..k * d_pad4],
+                    &mut act_scales[..k],
+                    &mut act_mins[..k],
+                );
+            }
+            gemm_w8u7(
+                backend,
+                k,
+                &layer0.qkv,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut delta.dirty_qkv0[..k * qkv_stride],
+            );
+            for (idx, &row) in delta.dirty_idx.iter().enumerate() {
+                delta.qkv0[row * qkv_stride..(row + 1) * qkv_stride]
+                    .copy_from_slice(&delta.dirty_qkv0[idx * qkv_stride..(idx + 1) * qkv_stride]);
+            }
+            return has_film;
+        }
+
+        if let Some(ref film_lin) = self.film_proj {
+            quantize_activations_u7(backend, 1, cfg.goal_dim, goal, act_u7, act_scales, act_mins);
+            gemm_w8u7(
+                backend,
+                1,
+                &film_lin.w,
+                act_u7,
+                act_scales,
+                act_mins,
+                Some(film_lin.b.as_slice()),
+                &mut delta.film[..film_dim],
+            );
+        }
+        quantize_activations_u7(backend, n, ed, entities_flat, act_u7, act_scales, act_mins);
+        gemm_w8u7(
+            backend,
+            n,
+            &self.enc_proj,
+            act_u7,
+            act_scales,
+            act_mins,
+            None,
+            &mut delta.h0_enc[..n * d],
+        );
+        if has_film {
+            let fg = &delta.film[..d];
+            let fb = &delta.film[d..2 * d];
+            rms_norm_film_batch_u7(
+                tier,
+                backend,
+                n,
+                d,
+                d_pad4,
+                &delta.h0_enc[..n * d],
+                n1_g,
+                fg,
+                fb,
+                RMS_NORM_EPS,
+                row_buf,
+                &mut act_u7[..n * d_pad4],
+                &mut act_scales[..n],
+                &mut act_mins[..n],
+            );
+        } else {
+            rms_norm_batch_u7(
+                tier,
+                backend,
+                n,
+                d,
+                d_pad4,
+                &delta.h0_enc[..n * d],
+                n1_g,
+                RMS_NORM_EPS,
+                row_buf,
+                &mut act_u7[..n * d_pad4],
+                &mut act_scales[..n],
+                &mut act_mins[..n],
+            );
+        }
+        gemm_w8u7(
+            backend,
+            n,
+            &layer0.qkv,
+            act_u7,
+            act_scales,
+            act_mins,
+            None,
+            &mut delta.qkv0[..n * qkv_stride],
+        );
+        has_film
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_trunk_from_l0<const VALUE_ONLY: bool>(
+        &self,
+        n: usize,
+        has_film: bool,
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        film: &[f32],
+        h0_enc: &[f32],
+        qkv0: &[f32],
+        scratch: &mut CpuV4VnniScratch,
+    ) {
+        let cfg = &self.config;
+        let d = cfg.d_model;
+        let d_ff = cfg.d_ff;
+        let n_heads = cfg.n_heads;
+        let head_dim = cfg.head_dim();
+        let lut_entries = cfg.pair_lut_entries();
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        let baked_lut = self.baked_pair_lut.as_slice();
+        let qkv_stride = 3 * d;
+        let lut1_total = cfg.baked_pair_lut_single_len();
+        let last_layer = self.layers.len() - 1;
+
+        let v4 = &mut scratch.v4;
+        let act_u7 = &mut scratch.act_u7;
+        let act_scales = &mut scratch.act_scales;
+        let act_mins = &mut scratch.act_mins;
+
+        let h_copy_len = if VALUE_ONLY && last_layer == 0 {
+            d
+        } else {
+            n * d
+        };
+        let h_buf = &mut v4.slots[0].h[..n * d];
+        h_buf[..h_copy_len].copy_from_slice(&h0_enc[..h_copy_len]);
+
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            v4.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
+        }
+        v4.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let film_base = l_idx * 4 * d;
+            let d_pad4 = layer.qkv.k_pad4;
+
+            let has_smolgen = if let Some(ref sg) = layer.smolgen {
+                let h0 = &h_buf[..d];
+                let wt = sg.w_t.as_slice();
+                let sb = sg.b.as_slice();
+                for head in 0..n_heads {
+                    let (d0, d1) = simd::dot2_f32(
+                        tier,
+                        h0,
+                        &wt[head * d..(head + 1) * d],
+                        &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                    );
+                    let alpha = d0 + sb[head];
+                    let beta = d1 + sb[n_heads + head];
+                    v4.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                    v4.smolgen_g2[head] = 0.5 * beta.tanh();
+                }
+                true
+            } else {
+                false
+            };
+
+            let qkv_slice: &[f32] = if l_idx == 0 {
+                qkv0
+            } else {
+                let n1_g = layer.norm1.as_slice();
+                let row_buf = &mut v4.normed[..d];
+                if has_film {
+                    let fg = &film[film_base..film_base + d];
+                    let fb = &film[film_base + d..film_base + 2 * d];
+                    rms_norm_film_batch_u7(
+                        tier,
+                        backend,
+                        n,
+                        d,
+                        d_pad4,
+                        h_buf,
+                        n1_g,
+                        fg,
+                        fb,
+                        RMS_NORM_EPS,
+                        row_buf,
+                        &mut act_u7[..n * d_pad4],
+                        &mut act_scales[..n],
+                        &mut act_mins[..n],
+                    );
+                } else {
+                    rms_norm_batch_u7(
+                        tier,
+                        backend,
+                        n,
+                        d,
+                        d_pad4,
+                        h_buf,
+                        n1_g,
+                        RMS_NORM_EPS,
+                        row_buf,
+                        &mut act_u7[..n * d_pad4],
+                        &mut act_scales[..n],
+                        &mut act_mins[..n],
+                    );
+                }
+
+                if VALUE_ONLY && l_idx == last_layer {
+                    let d_ob = d / 16;
+                    gemm_w8u7_ob_range(
+                        backend,
+                        n,
+                        &layer.qkv,
+                        d_ob,
+                        3 * d_ob,
+                        qkv_stride,
+                        act_u7,
+                        act_scales,
+                        act_mins,
+                        None,
+                        &mut v4.qkv[..n * qkv_stride],
+                    );
+                    gemm_w8u7_ob_range(
+                        backend,
+                        1,
+                        &layer.qkv,
+                        0,
+                        d_ob,
+                        qkv_stride,
+                        act_u7,
+                        act_scales,
+                        act_mins,
+                        None,
+                        &mut v4.qkv[..d],
+                    );
+                } else {
+                    gemm_w8u7(
+                        backend,
+                        n,
+                        &layer.qkv,
+                        act_u7,
+                        act_scales,
+                        act_mins,
+                        None,
+                        &mut v4.qkv[..n * qkv_stride],
+                    );
+                }
+                &v4.qkv[..n * qkv_stride]
+            };
+
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &baked_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut_layer2 = if has_smolgen {
+                Some((
+                    &baked_lut
+                        [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len],
+                    &v4.smolgen_g1[..n_heads],
+                    &v4.smolgen_g2[..n_heads],
+                ))
+            } else {
+                None
+            };
+
+            let m_out = if VALUE_ONLY && l_idx == last_layer {
+                simd::self_attend_v4_query0(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    qkv_slice,
+                    &pair_codes[..n],
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &v4.attn_mask_bias[..n_pad16],
+                    &mut v4.attn_probs,
+                    &mut v4.attn_ctx[..d],
+                );
+                1
+            } else {
+                simd::self_attend_v4(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    qkv_slice,
+                    pair_codes,
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &v4.attn_mask_bias[..n_pad16],
+                    &mut v4.attn_kt,
+                    &mut v4.attn_vh,
+                    &mut v4.attn_probs,
+                    &mut v4.attn_ctx[..n * d],
+                );
+                n
+            };
+
+            quantize_activations_u7(
+                backend,
+                m_out,
+                d,
+                &v4.attn_ctx[..m_out * d],
+                act_u7,
+                act_scales,
+                act_mins,
+            );
+            gemm_w8u7_add_residual(
+                backend,
+                m_out,
+                &layer.o_proj,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut h_buf[..m_out * d],
+            );
+
+            let n2_g = layer.norm2.as_slice();
+            let row_buf = &mut v4.normed[..d];
+            if has_film {
+                let fg = &film[film_base + 2 * d..film_base + 3 * d];
+                let fb = &film[film_base + 3 * d..film_base + 4 * d];
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    m_out,
+                    d,
+                    d_pad4,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..m_out * d_pad4],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
+                );
+            } else {
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    m_out,
+                    d,
+                    d_pad4,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..m_out * d_pad4],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
+                );
+            }
+
+            gemm_w8u7(
+                backend,
+                m_out,
+                &layer.gate_up,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut v4.gate_up[..m_out * 2 * d_ff],
+            );
+            let d_ff_pad4 = layer.down.k_pad4;
+            let swiglu_row = &mut v4.swiglu[..d_ff];
+            swiglu_batch_u7(
+                tier,
+                backend,
+                m_out,
+                d_ff,
+                d_ff_pad4,
+                &v4.gate_up[..m_out * 2 * d_ff],
+                swiglu_row,
+                &mut act_u7[..m_out * d_ff_pad4],
+                &mut act_scales[..m_out],
+                &mut act_mins[..m_out],
+            );
+            gemm_w8u7_add_residual(
+                backend,
+                m_out,
+                &layer.down,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut h_buf[..m_out * d],
+            );
+        }
     }
 
     /// Evaluates the `W8/u7` Transformer trunk across `inputs.len()` independent states (supporting

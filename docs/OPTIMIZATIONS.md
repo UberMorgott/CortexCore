@@ -427,3 +427,25 @@ Release Zen-5 benchmark (`RUSTFLAGS="-C target-cpu=native"`, `wave23a_cascade_v4
 |---|---:|---:|---:|---:|
 | **`N=16`** | `2145.1 / 1992.1` (`67.0 / 62.3 µs/leaf`) | `531.9 / 532.5` (`16.6 µs/leaf`) | **`1076.3 / 1031.2`** (**`1.99× / 1.93×`**) | **`860.3 / 775.7`** (**`2.49× / 2.57×`**) |
 | **`N=32`** | `4401.1 / 6307.8` (`137.5 / 197.1 µs/leaf`) | `1115.1 / 1617.8` (`34.8 / 50.6 µs/leaf`) | **`2199.0 / 3108.2`** (**`2.00× / 2.03×`**) | **`1653.4 / 2163.9`** (**`2.66× / 2.92×`**) |
+
+---
+
+## 18. Wave 25C — NNUE-Style Exact Layer-0 Entity + QKV Delta Cache (`cortex-nn`)
+
+Implemented zero-allocation NNUE-style incremental Layer-0 caching (`layer0_delta_cache.rs`, `v4_cpu.rs`, `v4_vnni.rs`) for game-tree / procedural-scene transitions where only `k = 1..2` of `N = 16..64` entities mutate while the goal/FiLM vector stays constant:
+- **API**: `Layer0DeltaCache<Sig: Copy + Eq>` (`new`, `invalidate`, `stats`, `reset_stats`, `dirty_indices`, `prepare_dirty_rows`), `Layer0DeltaCacheStats`, plus `forward_trunk_incremental` and `eval_value_incremental` on both `CpuV4Net` and `CpuV4VnniNet`.
+- **Mechanism**: keys cached post-`enc_w` embeddings (`h0_enc`), post-Layer-0 `qkv_w(norm1(±FiLM)(h0_enc))` (`qkv0`), and goal FiLM vector (`film`) by `(net_ptr, goal_hash, n_entities, entity_sigs[i])`. On hit (`k < n`), skips `film_proj` and recomputes `enc_w`, Layer-0 `norm1(±FiLM)`, and Layer-0 `qkv_w` ONLY on the `k` dirty rows (zero-gather/scatter direct path for `k == 1`; skip 100% for `k == 0`), passes `&delta.qkv0` and `&delta.film` directly into Layer-0 self-attention (zero 144 KB `qkv` copy; Layer-0 Smolgen reads up-to-date `h0_enc[..d]`), and on `eval_value_incremental` compounds directly with Wave 22's final-layer `H[0]` pruning.
+- **Verification**: `wave25c_l0_delta_cache_parity_fp32_and_vnni` verifies cold -> 0-dirty -> 1-dirty -> 2-dirty -> token-0-dirty (Smolgen) -> goal-change -> `n_entities`-change -> full-dirty -> `invalidate` + interleaved `eval_value_incremental`/`forward_trunk_incremental` across `L=1, 2, 3` × static/Smolgen × ±FiLM (`< 1e-5` FP32 across all `SimdTier`s, **0 ULP bit-exact** on `CpuV4VnniNet` across all 4 `VnniBackend`s); `cpu_v4_and_vnni_l0_delta_incremental_zero_heap_allocations` proves **0 heap allocations** in `--release`.
+
+Release Zen-5 interleaved A/B benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave25c_l0_delta_bench`, 2 runs × min-of-15 interleaved rounds, µs; intermittent bg CPU contention noted where r1/r2 diverge):
+
+| Model / Backend / `N` | `forward_trunk` full -> `k=1` / `k=2` (r1; r2) | `eval_value_only` full -> `k=1` / `k=2` (r1; r2) |
+|---|---|---|
+| **`192×3` VNNI `N=16`** | `90.79 -> 90.20 / 81.46`; `66.88 -> 66.37 / 62.05` (`1.08×`) | `56.33 -> 55.05 / 53.15`; `59.47 -> 50.55 / 56.41` (**`1.18×`**) |
+| **`192×3` VNNI `N=32`** | `136.18 -> 122.36 / 127.85` (**`1.11×`**); `133.43 -> 134.63 / 130.37` | `100.39 -> 91.41 / 96.10` (**`1.10×`**); `95.65 -> 88.65 / 88.50` (**`1.08×`**) |
+| **`192×3` VNNI `N=64`** | `441.44 -> 457.89 / 360.92`; `297.25 -> 330.05 / 305.06` | `250.51 -> 217.20 / 236.46` (**`1.15×`**); `398.98 -> 343.65 / 402.02` (**`1.16×`**) |
+| **`192×3` FP32 `N=16 / 32 / 64`** | `172.70 -> 159.79 / 160.36` (`1.08×`); `341.33 -> 314.11 / 316.97` (`1.09×`); `710.50 -> 665.26 / 661.07` (`1.07×`) | `143.02 -> 129.81 / 131.44` (`1.10×`); `269.46 -> 246.38` (`1.09×`); `570.39 -> 492.18 / 481.41` (**`1.16–1.18×`**) |
+| **`96×2` VNNI `N=16`** | `16.46 -> 14.88 / 14.81` (**`1.11×`**); `33.19 -> 22.34 / 28.00` | `11.51 -> 9.71 / 9.65` (**`1.19×`**); `10.59 -> 9.32 / 9.14` (**`1.14–1.16×`**) |
+| **`96×2` VNNI `N=32`** | `33.11 -> 30.02 / 29.74` (**`1.10–1.11×`**); `34.75 -> 31.35 / 31.14` (**`1.11–1.12×`**) | `21.16 -> 18.51 / 17.88` (**`1.14–1.18×`**); `45.06 -> 38.04 / 42.58` (**`1.18×`**) |
+| **`96×2` VNNI `N=64`** | `77.49 -> 74.41 / 75.17` (`1.04×`); `178.28 -> 163.14 / 155.48` (`1.15×`) | `46.05 -> 39.11 / 41.03` (**`1.18×`**); `55.32 -> 46.27 / 44.41` (**`1.20–1.25×`**) |
+| **`96×2` FP32 `N=16 / 32 / 64`** | `35.63 -> 32.15 / 32.25` (`1.11×`); `72.07 -> 64.03 / 63.62` (`1.13×`); `153.09 -> 138.72` (`1.10×`) | `26.85 -> 22.05 / 22.23` (**`1.22×`**); `59.26 -> 52.69 / 45.97` (**`1.29×`**); `95.46 -> 80.03 / 80.65` (**`1.19×`**) |
