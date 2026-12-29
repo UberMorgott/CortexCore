@@ -6,9 +6,9 @@ use std::cell::Cell;
 
 use cortex_env::SplitMix64;
 use cortex_nn::{
-    CbinFormat, CpuV4BatchScratch, CpuV4Net, CpuV4Scratch, CpuV4Value, CpuV4VnniBatchScratch,
-    CpuV4VnniNet, CpuV4VnniScratch, Layer0DeltaCache, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS,
-    PairBiasSpec, V4Config, V4StateRef, load_cbin_v5_vnni,
+    CbinFormat, CpuV4BatchScratch, CpuV4MoeFfn, CpuV4MoeScratch, CpuV4Net, CpuV4Scratch,
+    CpuV4Value, CpuV4VnniBatchScratch, CpuV4VnniNet, CpuV4VnniScratch, Layer0DeltaCache,
+    MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS, PairBiasSpec, V4Config, V4StateRef, load_cbin_v5_vnni,
 };
 
 struct CountingAlloc;
@@ -894,4 +894,54 @@ fn cpu_v4_and_vnni_l0_delta_incremental_zero_heap_allocations() {
             "expected 0 heap allocations in Layer0DeltaCache incremental hot path ({cfg_name}), observed {allocs}"
         );
     }
+}
+
+#[test]
+fn cpu_v4_moe_fp32_and_vnni_zero_heap_allocations_on_repeated_forward() {
+    let cfg = V4Config::tactical_192x3().with_moe(8, 2, 128, 128);
+    let fp32 = CpuV4MoeFfn::deterministic_init(&cfg, 2525).expect("init moe");
+    let vnni = fp32.to_vnni();
+
+    let max_t = 128usize;
+    let d = cfg.base.d_model;
+    let mut rng = SplitMix64::new(92525);
+    let x: Vec<f32> = (0..max_t * d).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+    let mut mask = vec![1.0f32; max_t];
+    mask[max_t - 1] = 0.0;
+    mask[max_t - 2] = 0.0;
+    mask[7] = 0.0;
+
+    let mut sc = CpuV4MoeScratch::for_config(&cfg, max_t);
+    let mut out = vec![0.0f32; max_t * d];
+    let mut counts = vec![0u64; cfg.num_routed_experts];
+
+    // Warm up once across full capacity before tracking allocations.
+    fp32.forward(&x, Some(&mask), &mut out, Some(&mut counts), &mut sc);
+    vnni.forward(&x, Some(&mask), &mut out, Some(&mut counts), &mut sc);
+
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
+
+    let mut sink = 0.0f32;
+    for &t in &[16usize, 32, 64, 128] {
+        let xt = &x[..t * d];
+        let mt = &mask[..t];
+        let ot = &mut out[..t * d];
+
+        fp32.forward(xt, Some(mt), ot, Some(&mut counts), &mut sc);
+        sink += ot[0] + ot[t * d - 1] + counts[0] as f32;
+        fp32.forward(xt, None, ot, None, &mut sc);
+        sink += ot[1];
+
+        vnni.forward(xt, Some(mt), ot, Some(&mut counts), &mut sc);
+        sink += ot[0] + ot[t * d - 1] + counts[1] as f32;
+        vnni.forward(xt, None, ot, None, &mut sc);
+        sink += ot[2];
+    }
+
+    let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+    assert!(sink.is_finite());
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations in CpuV4MoeFfn / CpuV4VnniMoeFfn hot path, observed {allocs}"
+    );
 }
