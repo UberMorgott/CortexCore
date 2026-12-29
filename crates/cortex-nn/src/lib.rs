@@ -29,6 +29,9 @@ pub(crate) mod v4_cuda_kernels;
 #[cfg(feature = "burn-backend")]
 pub mod v4_moe_burn;
 
+#[cfg(feature = "burn-backend")]
+pub mod v4_optim_cuda;
+
 pub use config::{
     CBIN_MAGIC, CBIN_VERSION, CbinDtype, CbinHeader, HL_VMAX, HL_VMIN, LAYER_NORM_EPS, ModelConfig,
     OutputSchema, WeightLayout, bf16_to_f32, f32_to_bf16, load_cbin, load_cbin_with_header,
@@ -94,6 +97,11 @@ pub use v4_burn::{
 
 #[cfg(feature = "burn-backend")]
 pub use v4_moe_burn::{V4MoeExpertBurn, V4MoeFfn};
+
+#[cfg(feature = "burn-backend")]
+pub use v4_optim_cuda::{
+    FusedAdamWCheckpoint, FusedParamStateSnapshot, GradProvider, V4FusedAdamW, V4FusedAdamWConfig,
+};
 
 #[cfg(test)]
 mod tests {
