@@ -6,8 +6,9 @@ use std::cell::Cell;
 
 use cortex_env::SplitMix64;
 use cortex_nn::{
-    CbinFormat, CpuV4Net, CpuV4Scratch, CpuV4VnniNet, CpuV4VnniScratch, PairBiasSpec, V4Config,
-    load_cbin_v5_vnni,
+    CbinFormat, CpuV4BatchScratch, CpuV4Net, CpuV4Scratch, CpuV4Value, CpuV4VnniBatchScratch,
+    CpuV4VnniNet, CpuV4VnniScratch, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS, PairBiasSpec, V4Config,
+    V4StateRef, load_cbin_v5_vnni,
 };
 
 struct CountingAlloc;
@@ -452,6 +453,96 @@ fn cpu_v4_students_zero_heap_allocations() {
         assert_eq!(
             allocs, 0,
             "expected 0 heap allocations for student {name}, observed {allocs}"
+        );
+    }
+}
+
+#[test]
+fn cpu_v4_and_vnni_batch_eval_zero_heap_allocations() {
+    for &has_smolgen in &[false, true] {
+        let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+        let net_fp32 = CpuV4Net::deterministic_init(cfg, 15_000 + has_smolgen as u64)
+            .expect("init v4 batch");
+        let net_vnni = CpuV4VnniNet::from_cpu_v4(net_fp32.clone());
+
+        // Mixed N_i including > max_batch=4 states (10 states) to prove internal chunking also does 0 allocs!
+        let ns = [12usize, 16, 24, 32, 16, 20, 32, 12, 28, 16];
+        let mut rng = SplitMix64::new(15_999 + has_smolgen as u64);
+        let owned: Vec<(Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>)> = ns
+            .iter()
+            .map(|&n| {
+                let ent = (0..n * cfg.entity_dim)
+                    .map(|_| rng.next_f32() * 2.0 - 1.0)
+                    .collect();
+                let mut mask = vec![1.0f32; n];
+                mask[n - 1] = 0.0;
+                let pairs = (0..n * n)
+                    .map(|k| {
+                        PairBiasSpec::pack_pair_code(
+                            (k % 16) as u8,
+                            ((k / 3) % 2) as u8,
+                            ((k / 5) % 2) as u8,
+                            ((k / 7) % 2) as u8,
+                            (k % 9) as u8,
+                            if k % 17 == 0 { 1 } else { 0 },
+                        )
+                    })
+                    .collect();
+                let goal = (0..cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+                (ent, mask, pairs, goal)
+            })
+            .collect();
+        let refs: Vec<V4StateRef<'_>> = owned
+            .iter()
+            .map(|(ent, mask, pairs, goal)| V4StateRef {
+                entities_flat: ent,
+                entity_mask: mask,
+                pair_codes: pairs,
+                goal,
+            })
+            .collect();
+
+        // Size scratch for max_batch=4, max_entities=32 -> eval_batch on 10 states chunks with 0 allocs;
+        // forward_trunk_batch on 4 states (<= max_batch) also does 0 allocs!
+        let mut sc_fp = CpuV4BatchScratch::for_net(&net_fp32, 4, 32);
+        let mut sc_vn = CpuV4VnniBatchScratch::for_net(&net_vnni, 4, 32);
+        let mut out = vec![
+            CpuV4Value {
+                value_unit: 0.0,
+                aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                aux_probs_len: 0,
+                aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                aux_scalars_len: 0,
+            };
+            refs.len()
+        ];
+
+        // Warmup once
+        net_fp32.eval_batch(&refs, &mut sc_fp, &mut out);
+        net_fp32.forward_trunk_batch(&refs[..4], &mut sc_fp);
+        net_vnni.eval_batch(&refs, &mut sc_vn, &mut out);
+        net_vnni.forward_trunk_batch(&refs[..4], &mut sc_vn);
+
+        ALLOC_COUNT.with(|count| count.set(Some(0)));
+
+        let mut sink = 0.0f32;
+        for _ in 0..4 {
+            net_fp32.eval_batch(&refs, &mut sc_fp, &mut out);
+            sink += out[0].value_unit + out[refs.len() - 1].value_unit;
+            net_fp32.forward_trunk_batch(&refs[..4], &mut sc_fp);
+            sink += sc_fp.state_tokens(3)[0];
+
+            net_vnni.eval_batch(&refs, &mut sc_vn, &mut out);
+            sink += out[0].value_unit + out[refs.len() - 1].value_unit;
+            net_vnni.forward_trunk_batch(&refs[..4], &mut sc_vn);
+            sink += sc_vn.state_tokens(3)[0];
+        }
+
+        let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+        assert!(sink.is_finite());
+        assert_eq!(
+            allocs, 0,
+            "expected 0 heap allocations in batched CpuV4Net + CpuV4VnniNet (smolgen={has_smolgen}), observed {allocs}"
         );
     }
 }

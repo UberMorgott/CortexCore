@@ -343,7 +343,19 @@ impl PackedV4Weights {
     }
 }
 
-/// Decoded output from `CpuV4Net::forward_value`.
+/// Default per-chunk token cap for batched FP32 `CpuV4Net` inference (empirically optimal L2 cap on Zen-5).
+pub const DEFAULT_FP32_BATCH_CHUNK_TOKENS: usize = 128;
+
+/// Borrowed view of one V4 state for zero-copy multi-state batched inference.
+#[derive(Debug, Clone, Copy)]
+pub struct V4StateRef<'a> {
+    pub entities_flat: &'a [f32],
+    pub entity_mask: &'a [f32],
+    pub pair_codes: &'a [u32],
+    pub goal: &'a [f32],
+}
+
+/// Decoded output from `CpuV4Net::forward_value` / `eval_batch`.
 #[derive(Debug, Clone, Copy)]
 pub struct CpuV4Value {
     /// Expected HL-Gauss scalar value in `[-1.0, 1.0]`.
@@ -354,6 +366,257 @@ pub struct CpuV4Value {
     /// Linear auxiliary scalar predictions.
     pub aux_scalars: [f32; MAX_V4_AUX_SCALARS],
     pub aux_scalars_len: u8,
+}
+
+#[inline]
+pub(crate) fn decode_v4_value(cfg: &V4Config, out_raw: &[f32]) -> CpuV4Value {
+    let hl_bins = cfg.hl_bins;
+    let value_unit = hl_gauss_expectation(&out_raw[..hl_bins]);
+
+    let mut aux_probs = [0.0f32; MAX_V4_AUX_PROBS];
+    for (i, dst) in aux_probs.iter_mut().take(cfg.aux_probs).enumerate() {
+        *dst = sigmoid_f32(out_raw[hl_bins + i]);
+    }
+    let mut aux_scalars = [0.0f32; MAX_V4_AUX_SCALARS];
+    let sc_off = hl_bins + cfg.aux_probs;
+    for (i, dst) in aux_scalars.iter_mut().take(cfg.aux_scalars).enumerate() {
+        *dst = out_raw[sc_off + i];
+    }
+
+    CpuV4Value {
+        value_unit,
+        aux_probs,
+        aux_probs_len: cfg.aux_probs as u8,
+        aux_scalars,
+        aux_scalars_len: cfg.aux_scalars as u8,
+    }
+}
+
+/// Picks the largest contiguous chunk `inputs[start..end]` with at least 1 state,
+/// `end - start <= max_batch`, and total entities `<= max_tokens` (unless `end - start == 1`).
+#[inline]
+pub(crate) fn next_batch_chunk_end(
+    inputs: &[V4StateRef<'_>],
+    start: usize,
+    max_batch: usize,
+    max_tokens: usize,
+) -> (usize, usize, usize) {
+    let n0 = inputs[start].entity_mask.len();
+    let mut end = start + 1;
+    let mut tok_sum = n0;
+    let mut max_n = n0;
+    let b_cap = max_batch.max(1);
+    while end < inputs.len() && (end - start) < b_cap {
+        let n_next = inputs[end].entity_mask.len();
+        if tok_sum + n_next > max_tokens {
+            break;
+        }
+        tok_sum += n_next;
+        max_n = max_n.max(n_next);
+        end += 1;
+    }
+    (end, tok_sum, max_n)
+}
+
+/// Pre-allocated zero-allocation scratch buffers for multi-state batched `CpuV4Net` inference.
+#[derive(Debug, Clone)]
+pub struct CpuV4BatchScratch {
+    d_model: usize,
+    d_ff: usize,
+    entity_dim: usize,
+    goal_dim: usize,
+    film_dim: usize,
+    val_out_pad: usize,
+    max_hd: usize,
+    max_batch: usize,
+    max_entities_per_state: usize,
+    max_total_entities: usize,
+    max_chunk_tokens: usize,
+
+    batch_len: usize,
+    total_tokens: usize,
+    pub(crate) offsets: Vec<usize>,
+    pub(crate) chunk_offsets: Vec<usize>,
+
+    pub(crate) entities_batch: Vec<f32>,
+    pub(crate) goals_batch: Vec<f32>,
+    pub(crate) film_batch: Vec<f32>,
+    pub(crate) h: Vec<f32>,
+    /// Reusable `[chunk_m, d_model]` workspace (`normed` / `attn_ctx`).
+    pub(crate) buf_d0: Vec<f32>,
+    /// Reusable `[chunk_m, d_model]` workspace (`attn_out` / `ffn_out`).
+    pub(crate) buf_d1: Vec<f32>,
+    pub(crate) qkv: Vec<f32>,
+    pub(crate) gate_up: Vec<f32>,
+    pub(crate) swiglu: Vec<f32>,
+
+    // Single-state attention workspace reused per state
+    pub(crate) attn_kt: Vec<f32>,
+    pub(crate) attn_vh: Vec<f32>,
+    pub(crate) attn_mask_bias: Vec<f32>,
+    pub(crate) attn_probs: Vec<f32>,
+    pub(crate) smolgen_g1: Vec<f32>,
+    pub(crate) smolgen_g2: Vec<f32>,
+
+    // Batched value head buffers
+    pub(crate) val_h0_batch: Vec<f32>,
+    pub(crate) val_h_batch: Vec<f32>,
+    pub(crate) val_out_batch: Vec<f32>,
+}
+
+impl CpuV4BatchScratch {
+    /// Pre-allocates contiguous buffers for `(max_batch, max_entities_per_state)` so repeated
+    /// `forward_trunk_batch` and `eval_batch` calls perform **0 heap allocations**.
+    pub fn for_net(net: &CpuV4Net, max_batch: usize, max_entities_per_state: usize) -> Self {
+        let cfg = net.config();
+        let max_b = max_batch.max(1);
+        let max_e = max_entities_per_state.max(1);
+        let max_total = max_b * max_e;
+        let max_chunk_tokens = DEFAULT_FP32_BATCH_CHUNK_TOKENS;
+        let chunk_tok_cap = max_total.min(max_chunk_tokens).max(max_e);
+        let max_e_pad16 = max_e.div_ceil(16) * 16;
+
+        let d = cfg.d_model;
+        let d_ff = cfg.d_ff;
+        let entity_dim = cfg.entity_dim;
+        let goal_dim = cfg.goal_dim;
+        let film_dim = if goal_dim > 0 { cfg.film_out_dim() } else { 0 };
+        let val_out_pad = net.packed.val_out_pad;
+        let max_hd = cfg.head_dim().max(cfg.pol_head_dim());
+
+        let mut offsets = vec![0usize; max_b + 1];
+        offsets[0] = 0;
+
+        Self {
+            d_model: d,
+            d_ff,
+            entity_dim,
+            goal_dim,
+            film_dim,
+            val_out_pad,
+            max_hd,
+            max_batch: max_b,
+            max_entities_per_state: max_e,
+            max_total_entities: max_total,
+            max_chunk_tokens,
+            batch_len: 0,
+            total_tokens: 0,
+            offsets,
+            chunk_offsets: vec![0usize; max_b + 1],
+            entities_batch: vec![0.0; chunk_tok_cap * entity_dim],
+            goals_batch: vec![0.0; max_b * goal_dim],
+            film_batch: vec![0.0; max_b * film_dim],
+            h: vec![0.0; max_total * d],
+            buf_d0: vec![0.0; chunk_tok_cap * d],
+            buf_d1: vec![0.0; chunk_tok_cap * d],
+            qkv: vec![0.0; chunk_tok_cap * 3 * d],
+            gate_up: vec![0.0; chunk_tok_cap * 2 * d_ff],
+            swiglu: vec![0.0; chunk_tok_cap * d_ff],
+            attn_kt: vec![0.0; max_hd * max_e_pad16],
+            attn_vh: vec![0.0; max_e * max_hd],
+            attn_mask_bias: vec![-1e9; max_e_pad16],
+            attn_probs: vec![0.0; 4 * max_e_pad16],
+            smolgen_g1: vec![1.0; cfg.n_heads],
+            smolgen_g2: vec![0.0; cfg.n_heads],
+            val_h0_batch: vec![0.0; max_b * d],
+            val_h_batch: vec![0.0; max_b * d],
+            val_out_batch: vec![0.0; max_b * val_out_pad],
+        }
+    }
+
+    /// Overrides the internal per-chunk token cap (resizes chunk buffers eagerly for 0 steady-state allocs).
+    pub fn with_max_chunk_tokens(mut self, max_chunk_tokens: usize) -> Self {
+        self.set_max_chunk_tokens(max_chunk_tokens);
+        self
+    }
+
+    /// Sets the internal per-chunk token cap (resizes chunk buffers eagerly for 0 steady-state allocs).
+    pub fn set_max_chunk_tokens(&mut self, max_chunk_tokens: usize) {
+        self.max_chunk_tokens = max_chunk_tokens.max(1);
+        let tok_cap = self
+            .max_total_entities
+            .min(self.max_chunk_tokens)
+            .max(self.max_entities_per_state);
+        self.ensure_chunk_capacity(self.max_batch, tok_cap, self.max_entities_per_state);
+    }
+
+    #[inline]
+    pub const fn max_chunk_tokens(&self) -> usize {
+        self.max_chunk_tokens
+    }
+
+    #[inline]
+    pub const fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    #[inline]
+    pub const fn batch_len(&self) -> usize {
+        self.batch_len
+    }
+
+    /// Token offsets `[0..=batch_len]` populated by `forward_trunk_batch`.
+    #[inline]
+    pub fn offsets(&self) -> &[usize] {
+        &self.offsets[..=self.batch_len]
+    }
+
+    /// All concatenated final trunk tokens `[total_tokens * d_model]` from `forward_trunk_batch`.
+    #[inline]
+    pub fn tokens(&self) -> &[f32] {
+        &self.h[..self.total_tokens * self.d_model]
+    }
+
+    /// Final trunk tokens `[n_idx * d_model]` for state `idx` from `forward_trunk_batch`.
+    #[inline]
+    pub fn state_tokens(&self, idx: usize) -> &[f32] {
+        let start = self.offsets[idx] * self.d_model;
+        let end = self.offsets[idx + 1] * self.d_model;
+        &self.h[start..end]
+    }
+
+    #[inline]
+    fn ensure_chunk_capacity(&mut self, chunk_b: usize, chunk_m: usize, max_n: usize) {
+        let d = self.d_model;
+        let d_ff = self.d_ff;
+        if self.chunk_offsets.len() < chunk_b + 1 {
+            self.chunk_offsets.resize(chunk_b + 1, 0);
+        }
+        if self.entities_batch.len() < chunk_m * self.entity_dim {
+            self.entities_batch.resize(chunk_m * self.entity_dim, 0.0);
+        }
+        if self.goal_dim > 0 && self.goals_batch.len() < chunk_b * self.goal_dim {
+            self.goals_batch.resize(chunk_b * self.goal_dim, 0.0);
+        }
+        if self.film_dim > 0 && self.film_batch.len() < chunk_b * self.film_dim {
+            self.film_batch.resize(chunk_b * self.film_dim, 0.0);
+        }
+        if self.buf_d0.len() < chunk_m * d {
+            self.buf_d0.resize(chunk_m * d, 0.0);
+            self.buf_d1.resize(chunk_m * d, 0.0);
+            self.qkv.resize(chunk_m * 3 * d, 0.0);
+            self.gate_up.resize(chunk_m * 2 * d_ff, 0.0);
+            self.swiglu.resize(chunk_m * d_ff, 0.0);
+        }
+        if self.val_h0_batch.len() < chunk_b * d {
+            self.val_h0_batch.resize(chunk_b * d, 0.0);
+            self.val_h_batch.resize(chunk_b * d, 0.0);
+            self.val_out_batch.resize(chunk_b * self.val_out_pad, 0.0);
+        }
+        let max_n_pad16 = max_n.div_ceil(16) * 16;
+        if self.attn_mask_bias.len() < max_n_pad16 {
+            self.attn_mask_bias.resize(max_n_pad16, -1e9);
+        }
+        if self.attn_probs.len() < 4 * max_n_pad16 {
+            self.attn_probs.resize(4 * max_n_pad16, 0.0);
+        }
+        if self.attn_kt.len() < self.max_hd * max_n_pad16 {
+            self.attn_kt.resize(self.max_hd * max_n_pad16, 0.0);
+        }
+        if self.attn_vh.len() < max_n * self.max_hd {
+            self.attn_vh.resize(max_n * self.max_hd, 0.0);
+        }
+    }
 }
 
 /// One ring-buffer entry inside `TrunkCache` storing trunk token states + lazy policy K/V projections.
@@ -1201,29 +1464,436 @@ impl CpuV4Net {
             out_raw,
         );
 
-        let hl_bins = self.config.hl_bins;
-        let value_unit = hl_gauss_expectation(&out_raw[..hl_bins]);
+        decode_v4_value(&self.config, out_raw)
+    }
 
-        let mut aux_probs = [0.0f32; MAX_V4_AUX_PROBS];
-        for (i, dst) in aux_probs.iter_mut().take(self.config.aux_probs).enumerate() {
-            *dst = sigmoid_f32(out_raw[hl_bins + i]);
+    /// Evaluates the Transformer trunk across `inputs.len()` independent states (supporting
+    /// mixed entity counts `N_i`) by concatenating token rows into batched GEMMs and chunking
+    /// internally for L2 locality. Populates `scratch.tokens()` / `scratch.state_tokens(i)`.
+    pub fn forward_trunk_batch(
+        &self,
+        inputs: &[V4StateRef<'_>],
+        scratch: &mut CpuV4BatchScratch,
+    ) {
+        let b_total = inputs.len();
+        if b_total == 0 {
+            scratch.batch_len = 0;
+            scratch.total_tokens = 0;
+            scratch.offsets[0] = 0;
+            return;
         }
-        let mut aux_scalars = [0.0f32; MAX_V4_AUX_SCALARS];
-        let sc_off = hl_bins + self.config.aux_probs;
-        for (i, dst) in aux_scalars
-            .iter_mut()
-            .take(self.config.aux_scalars)
-            .enumerate()
-        {
-            *dst = out_raw[sc_off + i];
+        let d = self.config.d_model;
+        if scratch.offsets.len() < b_total + 1 {
+            scratch.offsets.resize(b_total + 1, 0);
+        }
+        scratch.offsets[0] = 0;
+        let mut total_m = 0usize;
+        for (i, s) in inputs.iter().enumerate() {
+            total_m += s.entity_mask.len();
+            scratch.offsets[i + 1] = total_m;
+        }
+        if scratch.h.len() < total_m * d {
+            scratch.h.resize(total_m * d, 0.0);
         }
 
-        CpuV4Value {
-            value_unit,
-            aux_probs,
-            aux_probs_len: self.config.aux_probs as u8,
-            aux_scalars,
-            aux_scalars_len: self.config.aux_scalars as u8,
+        let max_b = scratch.max_batch;
+        let max_tok = scratch.max_chunk_tokens;
+        let mut start = 0usize;
+        while start < b_total {
+            let (end, chunk_m, max_n) = next_batch_chunk_end(inputs, start, max_b, max_tok);
+            let tok_base = scratch.offsets[start];
+            self.run_trunk_chunk_into_h(
+                &inputs[start..end],
+                tok_base,
+                chunk_m,
+                max_n,
+                true,
+                scratch,
+            );
+            start = end;
+        }
+        scratch.batch_len = b_total;
+        scratch.total_tokens = total_m;
+    }
+
+    /// Evaluates trunk + value head across `inputs.len()` independent states (supporting mixed
+    /// entity counts `N_i`) into `out[..inputs.len()]` with **0 steady-state heap allocations**,
+    /// automatically chunking when `inputs.len() > scratch.max_batch` or total tokens exceed
+    /// `scratch.max_chunk_tokens`.
+    pub fn eval_batch(
+        &self,
+        inputs: &[V4StateRef<'_>],
+        scratch: &mut CpuV4BatchScratch,
+        out: &mut [CpuV4Value],
+    ) {
+        let b_total = inputs.len();
+        assert!(
+            out.len() >= b_total,
+            "CpuV4Net::eval_batch: output slice len {} < inputs len {}",
+            out.len(),
+            b_total
+        );
+        if b_total == 0 {
+            return;
+        }
+
+        let d = self.config.d_model;
+        let tier = self.tier;
+        let val_out_pad = self.packed.val_out_pad;
+        let fn_g = self.packed.final_norm.as_slice();
+        let max_b = scratch.max_batch;
+        let max_tok = scratch.max_chunk_tokens;
+
+        let mut start = 0usize;
+        while start < b_total {
+            let (end, chunk_m, max_n) = next_batch_chunk_end(inputs, start, max_b, max_tok);
+            let chunk_b = end - start;
+            if scratch.h.len() < chunk_m * d {
+                scratch.h.resize(chunk_m * d, 0.0);
+            }
+            self.run_trunk_chunk_into_h(
+                &inputs[start..end],
+                0,
+                chunk_m,
+                max_n,
+                false,
+                scratch,
+            );
+
+            // Apply final RMSNorm only on token-0 of each state straight into val_h0_batch[chunk_b, d].
+            for b in 0..chunk_b {
+                let off_b = scratch.chunk_offsets[b];
+                simd::rms_norm_into(
+                    tier,
+                    &scratch.h[off_b * d..(off_b + 1) * d],
+                    fn_g,
+                    RMS_NORM_EPS,
+                    &mut scratch.val_h0_batch[b * d..(b + 1) * d],
+                );
+            }
+
+            // Batched Value MLP: val_fc1 -> SiLU -> val_fc2
+            simd::gemm_packed64(
+                tier,
+                chunk_b,
+                d,
+                d,
+                &scratch.val_h0_batch[..chunk_b * d],
+                self.packed.val_fc1.w.as_slice(),
+                self.packed.val_fc1.b.as_slice(),
+                &mut scratch.val_h_batch[..chunk_b * d],
+            );
+            simd::silu_inplace(tier, &mut scratch.val_h_batch[..chunk_b * d]);
+            simd::gemm_packed64(
+                tier,
+                chunk_b,
+                d,
+                val_out_pad,
+                &scratch.val_h_batch[..chunk_b * d],
+                self.packed.val_fc2_w_pad.as_slice(),
+                self.packed.val_fc2_b_pad.as_slice(),
+                &mut scratch.val_out_batch[..chunk_b * val_out_pad],
+            );
+
+            for b in 0..chunk_b {
+                out[start + b] = decode_v4_value(
+                    &self.config,
+                    &scratch.val_out_batch[b * val_out_pad..(b + 1) * val_out_pad],
+                );
+            }
+            start = end;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_trunk_chunk_into_h(
+        &self,
+        chunk: &[V4StateRef<'_>],
+        tok_base: usize,
+        chunk_m: usize,
+        max_n: usize,
+        apply_final_norm: bool,
+        scratch: &mut CpuV4BatchScratch,
+    ) {
+        let cfg = &self.config;
+        let chunk_b = chunk.len();
+        let d = cfg.d_model;
+        let d_ff = cfg.d_ff;
+        let entity_dim = cfg.entity_dim;
+        let goal_dim = cfg.goal_dim;
+        let n_heads = cfg.n_heads;
+        let head_dim = cfg.head_dim();
+        let lut_entries = cfg.pair_lut_entries();
+        let tier = self.tier;
+
+        scratch.ensure_chunk_capacity(chunk_b, chunk_m, max_n);
+
+        // Validate inputs and build local token offsets [0..=chunk_b].
+        scratch.chunk_offsets[0] = 0;
+        let mut cursor = 0usize;
+        for (b, s) in chunk.iter().enumerate() {
+            let n_b = s.entity_mask.len();
+            assert!(n_b >= 1, "at least GlobalSummary token 0 is required");
+            assert_eq!(s.entities_flat.len(), n_b * entity_dim);
+            assert_eq!(s.pair_codes.len(), n_b * n_b);
+            if goal_dim > 0 {
+                assert_eq!(s.goal.len(), goal_dim);
+            }
+            cursor += n_b;
+            scratch.chunk_offsets[b + 1] = cursor;
+        }
+        debug_assert_eq!(cursor, chunk_m);
+
+        // 0. Batched Goal-FiLM: [chunk_b, goal_dim] -> [chunk_b, film_dim]
+        let film_dim = if goal_dim > 0 { cfg.film_out_dim() } else { 0 };
+        let has_film = if let Some(ref film_lin) = self.packed.film_proj {
+            let goals_src: &[f32] = if chunk_b == 1 {
+                chunk[0].goal
+            } else {
+                for (b, s) in chunk.iter().enumerate() {
+                    scratch.goals_batch[b * goal_dim..(b + 1) * goal_dim].copy_from_slice(s.goal);
+                }
+                &scratch.goals_batch[..chunk_b * goal_dim]
+            };
+            simd::gemm_packed64(
+                tier,
+                chunk_b,
+                goal_dim,
+                film_dim,
+                goals_src,
+                film_lin.w.as_slice(),
+                film_lin.b.as_slice(),
+                &mut scratch.film_batch[..chunk_b * film_dim],
+            );
+            true
+        } else {
+            false
+        };
+
+        let zero_b = self.packed.zero_bias.as_slice();
+        let h_buf = &mut scratch.h[tok_base * d..(tok_base + chunk_m) * d];
+
+        // 1. Batched input projection: H = entities @ enc_w ([chunk_m, entity_dim] -> [chunk_m, d])
+        let entities_src: &[f32] = if chunk_b == 1 {
+            chunk[0].entities_flat
+        } else {
+            for (b, s) in chunk.iter().enumerate() {
+                let off = scratch.chunk_offsets[b];
+                let n_b = scratch.chunk_offsets[b + 1] - off;
+                scratch.entities_batch[off * entity_dim..(off + n_b) * entity_dim]
+                    .copy_from_slice(s.entities_flat);
+            }
+            &scratch.entities_batch[..chunk_m * entity_dim]
+        };
+        simd::gemm_packed64(
+            tier,
+            chunk_m,
+            entity_dim,
+            d,
+            entities_src,
+            self.packed.enc_w.as_slice(),
+            zero_b,
+            h_buf,
+        );
+
+        let qkv_stride = 3 * d;
+        let lut1_total = cfg.baked_pair_lut_single_len();
+
+        // 2. Transformer layers: batched GEMMs across chunk_m, per-state FiLM/Smolgen/Self-Attn.
+        for (l_idx, layer) in self.packed.layers.iter().enumerate() {
+            let film_base = l_idx * 4 * d;
+
+            // 2a. Pre-RMSNorm (+ per-state Goal-FiLM) for Self-Attention
+            let n1_g = layer.norm1.as_slice();
+            if has_film {
+                for b in 0..chunk_b {
+                    let off = scratch.chunk_offsets[b];
+                    let end_off = scratch.chunk_offsets[b + 1];
+                    let f_off = b * film_dim + film_base;
+                    let fg = &scratch.film_batch[f_off..f_off + d];
+                    let fb = &scratch.film_batch[f_off + d..f_off + 2 * d];
+                    for i in off..end_off {
+                        simd::rms_norm_film_into(
+                            tier,
+                            &h_buf[i * d..(i + 1) * d],
+                            n1_g,
+                            fg,
+                            fb,
+                            RMS_NORM_EPS,
+                            &mut scratch.buf_d0[i * d..(i + 1) * d],
+                        );
+                    }
+                }
+            } else {
+                for i in 0..chunk_m {
+                    simd::rms_norm_into(
+                        tier,
+                        &h_buf[i * d..(i + 1) * d],
+                        n1_g,
+                        RMS_NORM_EPS,
+                        &mut scratch.buf_d0[i * d..(i + 1) * d],
+                    );
+                }
+            }
+
+            // Batched QKV projection: [chunk_m, d] -> [chunk_m, 3*d]
+            simd::gemm_packed64(
+                tier,
+                chunk_m,
+                d,
+                qkv_stride,
+                &scratch.buf_d0[..chunk_m * d],
+                layer.qkv_w.as_slice(),
+                zero_b,
+                &mut scratch.qkv[..chunk_m * qkv_stride],
+            );
+
+            // Per-state Smolgen + 2D PairBias Self-Attention (h_buf still holds pre-layer tokens!)
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &self.baked_pair_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut2_slice = layer.smolgen.as_ref().map(|_| {
+                &self.baked_pair_lut
+                    [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len]
+            });
+
+            for (b, s) in chunk.iter().enumerate() {
+                let off = scratch.chunk_offsets[b];
+                let n_b = scratch.chunk_offsets[b + 1] - off;
+                let n_pad16 = n_b.div_ceil(16) * 16;
+
+                let lut_layer2 = if let (Some(sg), Some(l2)) = (layer.smolgen.as_ref(), lut2_slice)
+                {
+                    let h0 = &h_buf[off * d..(off + 1) * d];
+                    let wt = sg.w_t.as_slice();
+                    let sb = sg.b.as_slice();
+                    for head in 0..n_heads {
+                        let (d0, d1) = simd::dot2_f32(
+                            tier,
+                            h0,
+                            &wt[head * d..(head + 1) * d],
+                            &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                        );
+                        let alpha = d0 + sb[head];
+                        let beta = d1 + sb[n_heads + head];
+                        scratch.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                        scratch.smolgen_g2[head] = 0.5 * beta.tanh();
+                    }
+                    Some((
+                        l2,
+                        &scratch.smolgen_g1[..n_heads],
+                        &scratch.smolgen_g2[..n_heads],
+                    ))
+                } else {
+                    None
+                };
+
+                for j in 0..n_b {
+                    scratch.attn_mask_bias[j] = (1.0 - s.entity_mask[j]) * (-1e9f32);
+                }
+                scratch.attn_mask_bias[n_b..n_pad16].fill(-1e9f32);
+
+                simd::self_attend_v4(
+                    tier,
+                    n_b,
+                    n_heads,
+                    head_dim,
+                    &scratch.qkv[off * qkv_stride..(off + n_b) * qkv_stride],
+                    s.pair_codes,
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &scratch.attn_mask_bias[..n_pad16],
+                    &mut scratch.attn_kt,
+                    &mut scratch.attn_vh,
+                    &mut scratch.attn_probs,
+                    &mut scratch.buf_d0[off * d..(off + n_b) * d],
+                );
+            }
+
+            // Batched output projection + residual
+            simd::gemm_packed64(
+                tier,
+                chunk_m,
+                d,
+                d,
+                &scratch.buf_d0[..chunk_m * d],
+                layer.o_w.as_slice(),
+                zero_b,
+                &mut scratch.buf_d1[..chunk_m * d],
+            );
+            simd::add_inplace(tier, h_buf, &scratch.buf_d1[..chunk_m * d]);
+
+            // 2b. Pre-RMSNorm (+ per-state Goal-FiLM) for SwiGLU FFN
+            let n2_g = layer.norm2.as_slice();
+            if has_film {
+                for b in 0..chunk_b {
+                    let off = scratch.chunk_offsets[b];
+                    let end_off = scratch.chunk_offsets[b + 1];
+                    let f_off = b * film_dim + film_base;
+                    let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
+                    let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
+                    for i in off..end_off {
+                        simd::rms_norm_film_into(
+                            tier,
+                            &h_buf[i * d..(i + 1) * d],
+                            n2_g,
+                            fg,
+                            fb,
+                            RMS_NORM_EPS,
+                            &mut scratch.buf_d0[i * d..(i + 1) * d],
+                        );
+                    }
+                }
+            } else {
+                for i in 0..chunk_m {
+                    simd::rms_norm_into(
+                        tier,
+                        &h_buf[i * d..(i + 1) * d],
+                        n2_g,
+                        RMS_NORM_EPS,
+                        &mut scratch.buf_d0[i * d..(i + 1) * d],
+                    );
+                }
+            }
+
+            // Batched SwiGLU FFN: gate_up [chunk_m, 2*d_ff] -> swiglu [chunk_m, d_ff] -> down [chunk_m, d] + residual
+            simd::gemm_packed64(
+                tier,
+                chunk_m,
+                d,
+                2 * d_ff,
+                &scratch.buf_d0[..chunk_m * d],
+                layer.gate_up_w.as_slice(),
+                zero_b,
+                &mut scratch.gate_up[..chunk_m * 2 * d_ff],
+            );
+            for i in 0..chunk_m {
+                simd::swiglu_into(
+                    tier,
+                    &scratch.gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
+                    &mut scratch.swiglu[i * d_ff..(i + 1) * d_ff],
+                );
+            }
+            simd::gemm_packed64(
+                tier,
+                chunk_m,
+                d_ff,
+                d,
+                &scratch.swiglu[..chunk_m * d_ff],
+                layer.down_w.as_slice(),
+                zero_b,
+                &mut scratch.buf_d1[..chunk_m * d],
+            );
+            simd::add_inplace(tier, h_buf, &scratch.buf_d1[..chunk_m * d]);
+        }
+
+        // 3. Optional final RMSNorm across all tokens (skipped in eval_batch, which norms token-0 directly).
+        if apply_final_norm {
+            let fn_g = self.packed.final_norm.as_slice();
+            for i in 0..chunk_m {
+                simd::rms_norm_inplace(tier, &mut h_buf[i * d..(i + 1) * d], fn_g, RMS_NORM_EPS);
+            }
         }
     }
 

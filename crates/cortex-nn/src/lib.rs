@@ -48,10 +48,14 @@ pub use v4_config::{
     V4LayerLayout, V4WeightLayout, f16_to_f32, f32_to_f16, load_cbin_v4, read_cbin_v4_header,
     read_cbin_v5_compressed_header, save_cbin_v4,
 };
-pub use v4_cpu::{CpuV4Net, CpuV4Scratch, CpuV4Value};
+pub use v4_cpu::{
+    CpuV4BatchScratch, CpuV4Net, CpuV4Scratch, CpuV4Value, DEFAULT_FP32_BATCH_CHUNK_TOKENS,
+    V4StateRef,
+};
 pub use v4_vnni::{
-    CpuV4VnniNet, CpuV4VnniScratch, VnniBackend, active_vnni_backend, has_avx2_u7, has_avx512_vnni,
-    has_avx_vnni, load_cbin_v5_vnni, save_cbin_v5_compressed,
+    CpuV4VnniBatchScratch, CpuV4VnniNet, CpuV4VnniScratch, DEFAULT_VNNI_BATCH_CHUNK_TOKENS,
+    VnniBackend, active_vnni_backend, has_avx2_u7, has_avx512_vnni, has_avx_vnni,
+    load_cbin_v5_vnni, save_cbin_v5_compressed,
 };
 
 #[cfg(feature = "burn-backend")]
@@ -4757,6 +4761,371 @@ mod tests {
             B::sync(&device).expect("sync after flatten");
             let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3 / 5.0;
             eprintln!("  flatten_weights_into(Transaction, {tag}, {} params): {fl_ms:.2} ms", flat_buf.len());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 15A — Multi-state batched CPU V4 inference (FP32 + VNNI)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn wave15_batch_eval_and_trunk_parity() {
+        let tiers = v4_supported_tiers();
+        let vnni_backends = wave8_supported_vnni_backends();
+
+        // Exercise: (static + FiLM), (Smolgen + FiLM), (static + no FiLM), (Smolgen + no FiLM)
+        let mut cfg_no_film = V4Config::student_96x2();
+        cfg_no_film.goal_dim = 0;
+        let cases: Vec<(&str, CpuV4Net)> = vec![
+            (
+                "192x3_static_film",
+                make_v4_net_with_active_film(V4Config::tactical_192x3(), 15_001),
+            ),
+            (
+                "192x3_smolgen_film",
+                make_v4_net_with_active_smolgen(
+                    V4Config::tactical_192x3().with_smolgen(true),
+                    15_002,
+                ),
+            ),
+            (
+                "96x2_static_nofilm",
+                CpuV4Net::deterministic_init(cfg_no_film, 15_003).expect("init nofilm"),
+            ),
+            (
+                "96x2_smolgen_nofilm",
+                make_v4_net_with_active_smolgen(cfg_no_film.with_smolgen(true), 15_004),
+            ),
+        ];
+
+        // Mixed N_i pattern covering B=0, 1, 3, 4 (exact [12, 16, 24, 32]), 8, 13 (chunked!).
+        let mixed_ns_full = [12usize, 16, 24, 32, 1, 7, 17, 32, 5, 19, 13, 8, 24];
+
+        for (label, base_fp32) in &cases {
+            let cfg = *base_fp32.config();
+            let states_owned: Vec<_> = mixed_ns_full
+                .iter()
+                .enumerate()
+                .map(|(i, &n_e)| make_v4_inputs(&cfg, n_e, 4, 15_100 + i as u64))
+                .collect();
+            let state_refs: Vec<V4StateRef<'_>> = states_owned
+                .iter()
+                .map(|(ent, mask, pairs, goal, _, _, _)| V4StateRef {
+                    entities_flat: ent,
+                    entity_mask: mask,
+                    pair_codes: pairs,
+                    goal,
+                })
+                .collect();
+
+            // 1. CpuV4Net parity across all supported SimdTiers (Scalar, AVX2, AVX-512)
+            for &tier in &tiers {
+                let net = base_fp32.clone().with_tier(tier);
+                let mut sc_single = CpuV4Scratch::for_config(&cfg, 32, 4, 2);
+                let mut ref_vals = Vec::with_capacity(state_refs.len());
+                let mut ref_tokens = Vec::with_capacity(state_refs.len());
+                for s in &state_refs {
+                    net.forward_trunk(s.entities_flat, s.entity_mask, s.pair_codes, s.goal, &mut sc_single);
+                    ref_vals.push(net.forward_value(&mut sc_single));
+                    ref_tokens.push(sc_single.active_tokens().to_vec());
+                }
+
+                // Intentionally set max_batch=4 so B=8 and B=13 exercise internal chunking!
+                let mut b_scratch = CpuV4BatchScratch::for_net(&net, 4, 32);
+                for &b in &[0usize, 1, 3, 4, 8, 13] {
+                    let sub = &state_refs[..b];
+                    let mut out = vec![
+                        CpuV4Value {
+                            value_unit: f32::NAN,
+                            aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                            aux_probs_len: 0,
+                            aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                            aux_scalars_len: 0,
+                        };
+                        b
+                    ];
+                    net.eval_batch(sub, &mut b_scratch, &mut out);
+                    for i in 0..b {
+                        let d_val = (out[i].value_unit - ref_vals[i].value_unit).abs();
+                        assert!(
+                            d_val < 1e-5,
+                            "Wave15 FP32 eval_batch {label} {tier:?} B={b} i={i}: value diff {d_val:.3e}"
+                        );
+                        assert_eq!(out[i].aux_probs_len, ref_vals[i].aux_probs_len);
+                        for k in 0..out[i].aux_probs_len as usize {
+                            let d_p = (out[i].aux_probs[k] - ref_vals[i].aux_probs[k]).abs();
+                            assert!(
+                                d_p < 1e-5,
+                                "Wave15 FP32 eval_batch {label} {tier:?} B={b} i={i} aux_p[{k}]: diff {d_p:.3e}"
+                            );
+                        }
+                        assert_eq!(out[i].aux_scalars_len, ref_vals[i].aux_scalars_len);
+                        for k in 0..out[i].aux_scalars_len as usize {
+                            let d_s = (out[i].aux_scalars[k] - ref_vals[i].aux_scalars[k]).abs();
+                            assert!(
+                                d_s < 1e-5,
+                                "Wave15 FP32 eval_batch {label} {tier:?} B={b} i={i} aux_s[{k}]: diff {d_s:.3e}"
+                            );
+                        }
+                    }
+
+                    // Also verify forward_trunk_batch token parity.
+                    net.forward_trunk_batch(sub, &mut b_scratch);
+                    assert_eq!(b_scratch.batch_len(), b);
+                    assert_eq!(b_scratch.offsets().len(), b + 1);
+                    for i in 0..b {
+                        let got_toks = b_scratch.state_tokens(i);
+                        assert_eq!(got_toks.len(), ref_tokens[i].len());
+                        let max_tok_d = got_toks
+                            .iter()
+                            .zip(ref_tokens[i].iter())
+                            .map(|(a, c)| (a - c).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_tok_d < 1e-5,
+                            "Wave15 FP32 trunk_batch {label} {tier:?} B={b} i={i}: token diff {max_tok_d:.3e}"
+                        );
+                    }
+                }
+            }
+
+            // 2. CpuV4VnniNet BIT-EXACT parity vs single-state AND across ALL supported VnniBackends!
+            let vnni_base = CpuV4VnniNet::from_cpu_v4(base_fp32.clone());
+            let vnni_scalar = vnni_base.clone().with_backend(VnniBackend::Scalar);
+            let mut sc_v_single = CpuV4VnniScratch::for_config(&cfg, 32, 4, 2);
+            let mut v_ref_vals = Vec::with_capacity(state_refs.len());
+            let mut v_ref_tokens = Vec::with_capacity(state_refs.len());
+            for s in &state_refs {
+                vnni_scalar.forward_trunk(
+                    s.entities_flat,
+                    s.entity_mask,
+                    s.pair_codes,
+                    s.goal,
+                    &mut sc_v_single,
+                );
+                v_ref_vals.push(vnni_scalar.forward_value(&mut sc_v_single));
+                v_ref_tokens.push(sc_v_single.active_tokens().to_vec());
+            }
+
+            for &backend in &vnni_backends {
+                let vnni = vnni_base.clone().with_backend(backend);
+                // Intentionally set max_batch=4 and max_chunk_tokens=48 to stress chunking on mixed N_i!
+                let mut vb_scratch =
+                    CpuV4VnniBatchScratch::for_net(&vnni, 4, 32).with_max_chunk_tokens(48);
+                for &b in &[0usize, 1, 3, 4, 8, 13] {
+                    let sub = &state_refs[..b];
+                    let mut out = vec![
+                        CpuV4Value {
+                            value_unit: f32::NAN,
+                            aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                            aux_probs_len: 0,
+                            aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                            aux_scalars_len: 0,
+                        };
+                        b
+                    ];
+                    vnni.eval_batch(sub, &mut vb_scratch, &mut out);
+                    for i in 0..b {
+                        assert_eq!(
+                            out[i].value_unit.to_bits(),
+                            v_ref_vals[i].value_unit.to_bits(),
+                            "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i}: value not bit-exact ({} vs {})",
+                            out[i].value_unit,
+                            v_ref_vals[i].value_unit
+                        );
+                        for k in 0..out[i].aux_probs_len as usize {
+                            assert_eq!(
+                                out[i].aux_probs[k].to_bits(),
+                                v_ref_vals[i].aux_probs[k].to_bits(),
+                                "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i} aux_p[{k}] not bit-exact"
+                            );
+                        }
+                        for k in 0..out[i].aux_scalars_len as usize {
+                            assert_eq!(
+                                out[i].aux_scalars[k].to_bits(),
+                                v_ref_vals[i].aux_scalars[k].to_bits(),
+                                "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i} aux_s[{k}] not bit-exact"
+                            );
+                        }
+                    }
+
+                    vnni.forward_trunk_batch(sub, &mut vb_scratch);
+                    assert_eq!(vb_scratch.batch_len(), b);
+                    for i in 0..b {
+                        let got_toks = vb_scratch.state_tokens(i);
+                        assert_eq!(got_toks.len(), v_ref_tokens[i].len());
+                        for (idx_t, (a, c)) in got_toks.iter().zip(v_ref_tokens[i].iter()).enumerate() {
+                            assert_eq!(
+                                a.to_bits(),
+                                c.to_bits(),
+                                "Wave15 VNNI trunk_batch {label} {backend:?} B={b} i={i} tok[{idx_t}] not bit-exact"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "[Wave15A parity] verified FP32 ({:?}) <1e-5 & VNNI ({:?}) BIT-EXACT across B=0/1/3/4/8/13, mixed N_i, static/Smolgen, +/-FiLM",
+            tiers, vnni_backends
+        );
+    }
+
+    #[ignore = "Run on idle CPU: RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn v4_wave15_batch_bench -- --ignored --nocapture"]
+    #[test]
+    fn v4_wave15_batch_bench() {
+        use std::time::Instant;
+
+        let cfg = V4Config::tactical_192x3();
+        let base = make_v4_net_with_active_film(cfg, 202615);
+        let net_fp32 = base.clone().with_tier(SimdTier::Avx512);
+        let net_vnni = CpuV4VnniNet::from_cpu_v4(base);
+
+        let batch_sizes = [1usize, 2, 4, 8, 16];
+        let max_b = 16usize;
+
+        // Helper: min-of-5 rounds to filter transient OS scheduler preemptions cleanly.
+        let bench_min_us = |rounds: usize, states_per_round: usize, f: &mut dyn FnMut() -> f32| -> f64 {
+            let mut best = f64::INFINITY;
+            for _ in 0..rounds {
+                let t0 = Instant::now();
+                let chk = f();
+                assert!(chk.is_finite());
+                let us = t0.elapsed().as_secs_f64() * 1e6 / states_per_round as f64;
+                if us < best {
+                    best = us;
+                }
+            }
+            best
+        };
+
+        for &n_ent in &[16usize, 32usize] {
+            let states_owned: Vec<_> = (0..max_b)
+                .map(|i| make_v4_inputs(&cfg, n_ent, 4, 15_500 + (n_ent as u64) * 100 + i as u64))
+                .collect();
+            let state_refs: Vec<V4StateRef<'_>> = states_owned
+                .iter()
+                .map(|(ent, mask, pairs, goal, _, _, _)| V4StateRef {
+                    entities_flat: ent,
+                    entity_mask: mask,
+                    pair_codes: pairs,
+                    goal,
+                })
+                .collect();
+
+            let zero_val = CpuV4Value {
+                value_unit: 0.0,
+                aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                aux_probs_len: 0,
+                aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                aux_scalars_len: 0,
+            };
+
+            // Measure single-state trunk+value loop baseline (per-state us, min-of-5 rounds).
+            let mut sc_fp_s = CpuV4Scratch::for_config(&cfg, n_ent, 4, 2);
+            let mut sc_vn_s = CpuV4VnniScratch::for_config(&cfg, n_ent, 4, 2);
+            for _ in 0..10 {
+                for s in &state_refs[..4] {
+                    net_fp32.forward_trunk(s.entities_flat, s.entity_mask, s.pair_codes, s.goal, &mut sc_fp_s);
+                    let _ = net_fp32.forward_value(&mut sc_fp_s);
+                    net_vnni.forward_trunk(s.entities_flat, s.entity_mask, s.pair_codes, s.goal, &mut sc_vn_s);
+                    let _ = net_vnni.forward_value(&mut sc_vn_s);
+                }
+            }
+
+            let single_iters = if n_ent <= 16 { 128usize } else { 64usize };
+            let fp32_single_us = bench_min_us(5, single_iters, &mut || {
+                let mut sink = 0.0f32;
+                for it in 0..single_iters {
+                    let s = &state_refs[it % max_b];
+                    net_fp32.forward_trunk(s.entities_flat, s.entity_mask, s.pair_codes, s.goal, &mut sc_fp_s);
+                    sink += net_fp32.forward_value(&mut sc_fp_s).value_unit;
+                }
+                sink
+            });
+            let vnni_single_us = bench_min_us(5, single_iters, &mut || {
+                let mut sink = 0.0f32;
+                for it in 0..single_iters {
+                    let s = &state_refs[it % max_b];
+                    net_vnni.forward_trunk(s.entities_flat, s.entity_mask, s.pair_codes, s.goal, &mut sc_vn_s);
+                    sink += net_vnni.forward_value(&mut sc_vn_s).value_unit;
+                }
+                sink
+            });
+
+            eprintln!(
+                "\n[v4_wave15_batch_bench 192x3 N={n_ent}] single-loop: AVX512_packed={fp32_single_us:.2} us/state | AVX512_VNNI={vnni_single_us:.2} us/state"
+            );
+
+            // Chunk-cap sweep at B=16 to identify optimal L2 chunk cap.
+            let caps = [32usize, 64, 96, 128, 192, 256, 512];
+            let mut out = vec![zero_val; max_b];
+            eprint!("  chunk-cap sweep (B=16, us/state): ");
+            for &cap in &caps {
+                let mut sc_fp = CpuV4BatchScratch::for_net(&net_fp32, max_b, n_ent).with_max_chunk_tokens(cap);
+                let mut sc_vn = CpuV4VnniBatchScratch::for_net(&net_vnni, max_b, n_ent).with_max_chunk_tokens(cap);
+                for _ in 0..4 {
+                    net_fp32.eval_batch(&state_refs, &mut sc_fp, &mut out);
+                    net_vnni.eval_batch(&state_refs, &mut sc_vn, &mut out);
+                }
+                let reps = if n_ent <= 16 { 12usize } else { 6usize };
+                let fp_us = bench_min_us(5, reps * max_b, &mut || {
+                    let mut s = 0.0f32;
+                    for _ in 0..reps {
+                        net_fp32.eval_batch(&state_refs, &mut sc_fp, &mut out);
+                        s += out[0].value_unit;
+                    }
+                    s
+                });
+                let vn_us = bench_min_us(5, reps * max_b, &mut || {
+                    let mut s = 0.0f32;
+                    for _ in 0..reps {
+                        net_vnni.eval_batch(&state_refs, &mut sc_vn, &mut out);
+                        s += out[0].value_unit;
+                    }
+                    s
+                });
+                eprint!("M<={cap}:(FP={fp_us:.1},VN={vn_us:.1}) ");
+            }
+            eprintln!();
+
+            // Sweep B = 1, 2, 4, 8, 16 using default chunk caps.
+            let mut sc_fp = CpuV4BatchScratch::for_net(&net_fp32, max_b, n_ent);
+            let mut sc_vn = CpuV4VnniBatchScratch::for_net(&net_vnni, max_b, n_ent);
+            for &b in &batch_sizes {
+                let sub = &state_refs[..b];
+                let mut out_b = vec![zero_val; b];
+                for _ in 0..6 {
+                    net_fp32.eval_batch(sub, &mut sc_fp, &mut out_b);
+                    net_vnni.eval_batch(sub, &mut sc_vn, &mut out_b);
+                }
+                let total_states = if n_ent <= 16 { 192usize } else { 96usize };
+                let reps = (total_states / b).max(6);
+
+                let fp_us = bench_min_us(5, reps * b, &mut || {
+                    let mut s = 0.0f32;
+                    for _ in 0..reps {
+                        net_fp32.eval_batch(sub, &mut sc_fp, &mut out_b);
+                        s += out_b[b - 1].value_unit;
+                    }
+                    s
+                });
+                let vn_us = bench_min_us(5, reps * b, &mut || {
+                    let mut s = 0.0f32;
+                    for _ in 0..reps {
+                        net_vnni.eval_batch(sub, &mut sc_vn, &mut out_b);
+                        s += out_b[b - 1].value_unit;
+                    }
+                    s
+                });
+
+                eprintln!(
+                    "  B={b:2} (M={:3}): AVX512_packed={fp_us:6.2} us/state ({:.2}x) | AVX512_VNNI={vn_us:5.2} us/state ({:.2}x)",
+                    b * n_ent,
+                    fp32_single_us / fp_us,
+                    vnni_single_us / vn_us,
+                );
+            }
         }
     }
 }

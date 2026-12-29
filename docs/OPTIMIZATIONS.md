@@ -260,3 +260,21 @@ Release benchmarks (`RUSTFLAGS="-C target-cpu=native"`, AMD Zen-5):
 | **`StochasticMcts` exact backup** (`512 sims, 16A×8O`, best / med of 3) | `151.67 / 195.38 µs` | **`136.72 / 166.03 µs`** | **`1.11×` best / `1.18×` med** (bit-exact fp) |
 | **`StochasticMcts` Craft SSP** (`600 sims`, best / med of 3) | `34.72 / 40.93 µs` | **`30.06 / 36.95 µs`** | **`1.16×` best / `1.11×` med** (`-14.000000` exact) |
 | **`examples/grid_duel`** (`512 ep`, 3 runs, consuming + `heals<<56` fix) | `10526 / 11303 / 11988 ep/s` (`replay=2743`) | `9116 / 9772 / 11062 ep/s` (iter peak `13006 ep/s`, `replay=2758`) | `CpuNet` trunk-dominated; `heals<<56` fixes hash collisions (+15 transitions), zero-clone ingest |
+
+---
+
+## 11. Wave 15A — Multi-State Batched CPU V4 Inference (`CpuV4Net` & `CpuV4VnniNet`)
+
+Implemented zero-alloc multi-state batched inference (`V4StateRef`, `CpuV4BatchScratch`, `CpuV4VnniBatchScratch`, `forward_trunk_batch`, `eval_batch`) concatenating `B` independent states' token rows (`M = Σ N_i`, supporting mixed `N_i`) across all heavy weight matrices (`enc_w`, `qkv_w`, `o_w`, `gate_up_w`, `down_w`, `film_proj`, `val_fc1`, `val_fc2`) with per-state FiLM/Smolgen/PairBias/`self_attend_v4`, internal L2 chunking (`M <= 128` for both FP32 & VNNI), Wave 12 L1-fused row-local `u7` quantization, and token-0 fused final RMSNorm in `eval_batch`:
+- **Parity**: `wave15_batch_eval_and_trunk_parity` verifies `B = 0, 1, 3, 4, 8, 13`, mixed `N_i`, internal chunking (`max_batch=4`), static & Smolgen, with/without FiLM — `< 1e-5` on `CpuV4Net` across all `SimdTier`s and **bit-exact (`0` ULP)** on `CpuV4VnniNet` vs single-state across all `VnniBackend`s.
+- **Zero-alloc**: `cpu_v4_and_vnni_batch_eval_zero_heap_allocations` proves **0 heap allocations** for warmed `eval_batch` (including chunked `B=10 > max_batch=4`) and `forward_trunk_batch` across static & Smolgen.
+- **Chunk-cap sweep (`B=16`, 9800X3D 1 MB L2)**: `M <= 128` selected as default for both FP32 and VNNI (keeps `qkv` + `gate_up` + weight panel L2-hot, divides `N=16`/`N=32` evenly, avoids `M=512` L2 spills).
+
+Release benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave15_batch_bench`, 2 runs, `192×3`, min-of-5 rounds, µs/state):
+
+| Config (`192×3`, µs/state) | Single-loop (r1 / r2) | `B=1` (r1 / r2) | `B=2` (r1 / r2) | `B=4` (r1 / r2) | `B=8` (r1 / r2) | `B=16` (r1 / r2) | Best Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`N=16` `AVX512_packed`** | `177.37 / 180.05` | `165.66 / 173.23` | `168.13 / 165.15` | `157.88 / 167.55` | `159.58 / 166.05` | **`156.43 / 161.77`** | **`1.11–1.13×`** |
+| **`N=16` `AVX512_VNNI`** | `62.72 / 62.50` | `61.77 / 64.96` | `60.29 / 61.23` | `59.22 / 60.40` | `57.19 / 60.38` | **`56.87 / 57.44`** | **`1.09–1.10×`** |
+| **`N=32` `AVX512_packed`** | `339.64 / 331.96` | `337.59 / 342.51` | `333.05 / 323.89` | **`324.72 / 322.40`** | `332.91 / 331.40` | `325.38 / 332.08` | **`1.03–1.05×`** |
+| **`N=32` `AVX512_VNNI`** | `131.06 / 137.43` | `129.84 / 132.01` | `129.62 / 132.42` | **`122.62 / 125.20`** | `124.29 / 124.30` | `128.22 / 125.31` | **`1.07–1.11×`** |
