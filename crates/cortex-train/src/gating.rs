@@ -187,10 +187,14 @@ impl ExperimentLedger {
 
     pub fn read_all(&self) -> io::Result<Vec<ExperimentRecord>> {
         let file = File::open(&self.path)?;
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
         let mut out = Vec::new();
-        for line in reader.lines() {
-            let line = line?;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;

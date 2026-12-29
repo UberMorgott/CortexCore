@@ -350,3 +350,36 @@ Synchronized (`B::sync` before/after, grads consumed) RTX 5070 Ti CUDA 13.4 rele
 | **`smolgen` FP32** | `33.61 ->` **`17.06 ms`** (`30,012 s/s`, **`1.97×`**) | `36.04 ->` **`22.79 ms`** (`22,462 s/s`, **`1.58×`**) | `68.75 ->` **`45.03 ms`** (`11,369 s/s`, **`1.53×`**) | Clean `N=64`: `61.71 -> 45.66 ms` (`11,214 s/s`, **`1.35×`**) |
 | **`static` QAT** | `36.30 ->` **`19.65 ms`** (`26,061 s/s`, **`1.85×`**) | `42.45 ->` **`28.81 ms`** (`17,773 s/s`, **`1.47×`**) | `73.88 ->` **`59.48 ms`** (`8,608 s/s`, **`1.24×`**) | `N=64` QAT: `+6747 -> +5034 MiB` (**`-1.67 GiB`**) |
 | **`smolgen` QAT** | `38.92 ->` **`24.83 ms`** (`20,619 s/s`, **`1.57×`**) | `47.13 ->` **`30.20 ms`** (`16,955 s/s`, **`1.56×`**) | `72.08 ->` **`55.78 ms`** (`9,179 s/s`, **`1.29×`**) | Full-suite peak: `+6939 -> +5034 MiB` (**`-1.86 GiB`**) |
+
+---
+
+## 15. Wave 21 — LanguagePRO Rust Performance Pass (Batched SIMD Dispatch, Leaf Inlining, SoA Trunk Cache, Zero-Alloc FFI & Lock-Free `InferServer`)
+
+Applied the LanguagePRO Rust performance rulebook (`R-C10`, `R-L03`, `R-C03`, `R-C05`, `R-A01`, `R-A02`, `R-C01`, `R-C11`, `R-T02`, `R-L07`, `R-A11`, `R-I01`, `R-I04`, `R-B05`) across `cortex-nn`, `cortex-search`, `cortex-train`, and `cortex-env` (zero edits to `v4_burn.rs` or `crates/cortex-nn/Cargo.toml`):
+- **Single-dispatch batched SIMD + `#[inline(always)]` leaf helpers (`simd.rs`, `v4_vnni.rs`, `v4_cpu.rs`)**:
+  - Hoisted `for i in 0..n` / `0..chunk_m` loops inside single-dispatch `#[target_feature]` kernels for `rms_norm_batch_into`, `rms_norm_batch_inplace`, `rms_norm_film_batch_into`, `swiglu_batch_into`, `dot2_batch_bias`, and fused `(fp32_tier, vnni_backend)` `rms_norm_batch_u7` / `rms_norm_film_batch_u7` / `swiglu_batch_u7` — eliminating per-row `match tier`/`match backend` and `vzeroupper`/ABI crossings while preserving 100% bit-exact parity across all `VnniBackend`s.
+  - Promoted same-feature inner leaf helpers (`gelu_*`, `exp_neg_*`, `silu_*`, `sum_sq_*`, `load_bias_*`, `quantize_row_u7_known_scale_inline`, `store_i32_*`, `store_dequant_*`) from `#[inline]` to `#[inline(always)]` (rustc 1.101).
+- **SoA `TrunkSlotKey`, branchless wraps & cold grow paths (`v4_cpu.rs`, `v4_vnni.rs`)**:
+  - Split hot cache lookup keys into 32-byte `TrunkSlotKey` (`const { assert!(size_of::<TrunkSlotKey>() <= 32) }`) in parallel `slot_keys: Vec<TrunkSlotKey>` on `CpuV4Scratch` (2 keys/cache-line instead of striding ~208 B `TrunkCacheSlot`), replaced `(idx + 1) % len` with branchless wrap, and marked cold `grow_*` capacity paths `#[cold] #[inline(never)]`.
+- **Zero-alloc C-ABI `cortex_nn_eval_tensors` (`cpu_net.rs`, `ffi.rs`)**:
+  - Added `CpuNet::forward_priors_into`, reused `mask_buf: Vec<f32>` inside `CortexNnHandle`'s `Mutex<FfiScratch>`, and wrote priors directly into `out_priors` (`cortex_nn_eval_tensors_zero_heap_allocations` = 0 allocs; exact parity verified).
+- **Search & replay hot loops (`dirty_pair_cache.rs`, `gumbel.rs`, `beam.rs`, `replay.rs`)**:
+  - Upfront `&mut pair_codes[..n * n]` + `chunks_exact_mut(n)` in `dirty_pair_cache.rs`; `select_nth_unstable_by` for top-`m` selection in `gumbel.rs` and ungrouped `beam.rs` preserving exact tie-break order; division-free branchless ring wraps in `replay.rs` (`rng.rs` untouched).
+- **Lock-free `BatchedInferServer` + zero-alloc TLS reply channel + cache-line padding (`infer_server.rs`)**:
+  - Added `#[repr(align(64))] CachePadded<T>` separating server vs worker counters; gave each `InferClient` its own `SyncSender` (removed global `Mutex` on hot `infer()` send, preserving shutdown/overflow/panic fallback via `AtomicBool` + `InferRequest::drop` + `ReplyToken::drop`); reused per-thread `(SyncSender, Receiver)` in TLS (`infer_server_warmed_client_zero_heap_allocations` = 0 allocs) + server `rx.try_recv()` fast path.
+  - Dropped `Mutex + Condvar` reusable `ReplySlot` after benchmark showed Windows kernel-wait regression (`811–1575k` vs `2675–3412k req/s` with TLS `sync_channel(1)`).
+- **Cold I/O, flat `LoadBalancer`, workspace clippy perf gate (`pipeline.rs`, `gating.rs`, `distill.rs`, `Cargo.toml`)**:
+  - Hoisted `act_list` in `pipeline.rs` + flat `Vec<(DispatchKey, BucketStats)>` in `LoadBalancer`; hoisted `String` + `read_line` in `gating.rs`; `writeln!` in `distill.rs`; enabled `[workspace.lints.clippy]` perf lints (`perf`, `or_fun_call`, `needless_collect`, `assigning_clones`, `format_push_string`) and fixed all workspace clippy warnings (`0` warnings under `-D warnings`).
+
+Release end-to-end benchmarks (`RUSTFLAGS="-C target-cpu=native"`, AMD Ryzen 7 9800X3D Zen-5, `192×3, A=16`; best of 3 runs for `v4_wave6_simd_bench` & `InferServer`, best of 2 runs for `v4_wave15_batch_bench`):
+
+| Benchmark | Baseline | **Wave 21** | Delta |
+|---|---:|---:|---:|
+| **`v4_wave6_simd_bench` `N=16`** (Scalar / AVX2 / FP32 / VNNI) | `1590.8 / 392.2 / 190.6 / 77.0 µs` | **`1448.8 / 377.4 / 182.3 / 69.4 µs`** | **`-8.9% / -3.8% / -4.4% / -9.9%`** |
+| **`v4_wave6_simd_bench` `N=32`** (Scalar / AVX2 / FP32 / VNNI) | `3248.0 / 829.2 / 379.2 / 151.0 µs` | **`2875.7 / 757.0 / 362.7 / 139.7 µs`** | **`-11.5% / -8.7% / -4.4% / -7.5%`** |
+| **`v4_wave6_simd_bench` `N=48`** (Scalar / AVX2 / FP32 / VNNI) | `5274.8 / 1177.6 / 563.9 / 236.7 µs` | **`4470.1 / 1152.0 / 534.6 / 214.3 µs`** | **`-15.3% / -2.2% / -5.2% / -9.5%`** |
+| **`v4_wave6_simd_bench` `N=64`** (Scalar / AVX2 / FP32 / VNNI) | `7235.8 / 1597.4 / 771.4 / 330.2 µs` | **`6401.2 / 1558.7 / 714.9 / 290.8 µs`** | **`-11.5% / -2.4% / -7.3% / -11.9%`** |
+| **`v4_wave15_batch_bench` `N=16`** single / `B=8` / `B=16` (VNNI) | `66.80 / 62.65 / 63.32 µs/s` | **`59.31 / 57.09 / 57.30 µs/s`** | **`-11.2% / -8.9% / -9.5%`** |
+| **`v4_wave15_batch_bench` `N=32`** single / `B=4` / `B=16` (VNNI) | `136.86 / 131.05 / 133.88 µs/s` | **`121.03 / 118.00 / 117.46 µs/s`** | **`-11.6% / -10.0% / -12.3%`** |
+| **`v4_wave19_policy_bench` `N=16 / 32 / 64`** VNNI cold (warm) | `8.24 (4.25) / 15.60 (5.22) / 22.08 (5.80) µs` | **`6.75 (3.43) / 10.77 (3.84) / 18.28 (4.88) µs`** | **`-18.1%..31.0%`** cold (**`-15.9%..26.4%`** warm) |
+| **`InferServer` `workers=4 / 8 / 16`** (0 allocs/call) | `2223.0 / 643.9 / 712.3 k req/s` | **`3411.6 / 689.0 / 789.4 k req/s`** | **`1.53× / 1.07× / 1.11×`** |

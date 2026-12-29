@@ -227,10 +227,10 @@ impl<E: Env> BeamScratch<E> {
             self.recycle_state(n.state);
         }
         for slot in &mut self.dedup_table {
-            if let Some(n) = slot.take() {
-                if self.state_pool.len() < MAX_POOLED_STATES {
-                    self.state_pool.push(n.state);
-                }
+            if let Some(n) = slot.take()
+                && self.state_pool.len() < MAX_POOLED_STATES
+            {
+                self.state_pool.push(n.state);
             }
         }
         while let Some(slot) = self.unique_nodes.pop() {
@@ -840,16 +840,74 @@ fn prefilter_root_actions<E: Env, V: Evaluator<E>>(
     }
 
     sc.scored_root.clear();
+    let mut has_any_group = false;
+    let mut has_any_safety = false;
     for (i, a) in sc.root_legal.iter().enumerate() {
+        let saf = state.is_safety_action(a);
+        let grp = state.action_group_key(a);
+        has_any_safety |= saf;
+        has_any_group |= grp.is_some();
         sc.scored_root.push((
             i,
             sc.priors_buf.get(i).copied().unwrap_or(0.0),
-            state.is_safety_action(a),
-            state.action_group_key(a),
+            saf,
+            grp,
         ));
     }
-    sc.scored_root
-        .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let cmp_root = |a: &(usize, f32, bool, Option<u32>), b: &(usize, f32, bool, Option<u32>)| {
+        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    };
+
+    if !has_any_group {
+        let safety_cap = if has_any_safety {
+            safety_keep.min(limit.saturating_sub(1).max(1))
+        } else {
+            0
+        };
+        if safety_cap == 0 {
+            if limit < sc.scored_root.len() {
+                sc.scored_root.select_nth_unstable_by(limit - 1, cmp_root);
+            }
+            let take = limit.min(sc.scored_root.len());
+            sc.scored_root[..take].sort_unstable_by(cmp_root);
+            for &(idx, _, saf, _) in &sc.scored_root[..take] {
+                sc.root_chosen.push((sc.root_legal[idx].clone(), saf));
+            }
+        } else {
+            let mut saf_n = 0usize;
+            for i in 0..sc.scored_root.len() {
+                if sc.scored_root[i].2 {
+                    sc.scored_root.swap(i, saf_n);
+                    saf_n += 1;
+                }
+            }
+            let r = safety_cap.min(saf_n);
+            if r > 0 {
+                if saf_n > r {
+                    sc.scored_root[..saf_n].select_nth_unstable_by(r - 1, cmp_root);
+                }
+                sc.scored_root[..r].sort_unstable_by(cmp_root);
+                for &(idx, _, _, _) in &sc.scored_root[..r] {
+                    sc.root_chosen.push((sc.root_legal[idx].clone(), true));
+                }
+            }
+            let rem = limit.saturating_sub(r);
+            if rem > 0 && r < sc.scored_root.len() {
+                let suffix = &mut sc.scored_root[r..];
+                let take = rem.min(suffix.len());
+                if suffix.len() > take {
+                    suffix.select_nth_unstable_by(take - 1, cmp_root);
+                }
+                suffix[..take].sort_unstable_by(cmp_root);
+                for &(idx, _, saf, _) in &suffix[..take] {
+                    sc.root_chosen.push((sc.root_legal[idx].clone(), saf));
+                }
+            }
+        }
+        return;
+    }
+
+    sc.scored_root.sort_unstable_by(cmp_root);
 
     sc.picked_buf.clear();
     sc.picked_buf.resize(sc.root_legal.len(), false);
@@ -1032,10 +1090,10 @@ fn select_beam_with_safety_in_place<E: Env>(
         sc.dedup_table.resize_with(table_cap, || None);
     } else {
         for slot in sc.dedup_table[..table_cap].iter_mut() {
-            if let Some(n) = slot.take() {
-                if sc.state_pool.len() < MAX_POOLED_STATES {
-                    sc.state_pool.push(n.state);
-                }
+            if let Some(n) = slot.take()
+                && sc.state_pool.len() < MAX_POOLED_STATES
+            {
+                sc.state_pool.push(n.state);
             }
         }
     }
@@ -1139,11 +1197,9 @@ fn select_beam_with_safety_in_place<E: Env>(
             }
         }
     }
-    for slot in sc.unique_nodes.drain(..) {
-        if let Some(node) = slot {
-            if sc.state_pool.len() < MAX_POOLED_STATES {
-                sc.state_pool.push(node.state);
-            }
+    for node in sc.unique_nodes.drain(..).flatten() {
+        if sc.state_pool.len() < MAX_POOLED_STATES {
+            sc.state_pool.push(node.state);
         }
     }
 }
@@ -1311,7 +1367,7 @@ mod tests {
                             let hash = if i > 0 && rng.next_u64() % 6 == 0 {
                                 nodes[i - 1].hash
                             } else {
-                                (i as u64 + 1) * 1009 ^ rng.next_u64()
+                                ((i as u64 + 1) * 1009) ^ rng.next_u64()
                             };
                             let is_safety = match mode {
                                 0 => false,                   // zero safety

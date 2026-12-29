@@ -630,6 +630,27 @@ impl CpuV4BatchScratch {
     #[inline]
     fn ensure_chunk_capacity(&mut self, chunk_b: usize, chunk_m: usize, max_n: usize) {
         let d = self.d_model;
+        let max_n_pad16 = max_n.div_ceil(16) * 16;
+        if self.chunk_offsets.len() > chunk_b
+            && self.entities_batch.len() >= chunk_m * self.entity_dim
+            && (self.goal_dim == 0 || self.goals_batch.len() >= chunk_b * self.goal_dim)
+            && (self.film_dim == 0 || self.film_batch.len() >= chunk_b * self.film_dim)
+            && self.buf_d0.len() >= chunk_m * d
+            && self.val_h0_batch.len() >= chunk_b * d
+            && self.attn_mask_bias.len() >= max_n_pad16
+            && self.attn_probs.len() >= 4 * max_n_pad16
+            && self.attn_kt.len() >= self.max_hd * max_n_pad16
+            && self.attn_vh.len() >= max_n * self.max_hd
+        {
+            return;
+        }
+        self.grow_chunk_capacity(chunk_b, chunk_m, max_n);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_chunk_capacity(&mut self, chunk_b: usize, chunk_m: usize, max_n: usize) {
+        let d = self.d_model;
         let d_ff = self.d_ff;
         if self.chunk_offsets.len() < chunk_b + 1 {
             self.chunk_offsets.resize(chunk_b + 1, 0);
@@ -671,14 +692,21 @@ impl CpuV4BatchScratch {
     }
 }
 
+/// Hot 32-byte lookup key split out of `TrunkCacheSlot` (2 keys per 64-byte cache line).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TrunkSlotKey {
+    pub(crate) state_hash: u64,
+    pub(crate) goal_hash: u64,
+    pub(crate) net_ptr: usize,
+    pub(crate) valid: bool,
+    pub(crate) keyed: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<TrunkSlotKey>() <= 32);
+
 /// One ring-buffer entry inside `TrunkCache` storing trunk token states + lazy policy K/V projections.
 #[derive(Debug, Clone)]
 pub(crate) struct TrunkCacheSlot {
-    pub(crate) valid: bool,
-    pub(crate) keyed: bool,
-    pub(crate) net_ptr: usize,
-    pub(crate) state_hash: u64,
-    pub(crate) goal_hash: u64,
     pub(crate) n_entities: usize,
     /// Final trunk hidden states `H: [n_entities, d_model]`.
     pub(crate) h: Vec<f32>,
@@ -701,11 +729,6 @@ impl TrunkCacheSlot {
     fn new(max_entities: usize, d_model: usize, d_pol: usize) -> Self {
         let max_e_pad16 = max_entities.div_ceil(16) * 16;
         Self {
-            valid: false,
-            keyed: false,
-            net_ptr: 0,
-            state_hash: 0,
-            goal_hash: 0,
             n_entities: 0,
             h: vec![0.0; max_entities * d_model],
             entity_mask: vec![0.0; max_entities],
@@ -721,6 +744,21 @@ impl TrunkCacheSlot {
 
     #[inline]
     pub(crate) fn ensure_entities(&mut self, n: usize, d_model: usize, d_pol: usize) {
+        let n_pad16 = n.div_ceil(16) * 16;
+        if self.h.len() >= n * d_model
+            && self.entity_mask.len() >= n
+            && self.pol_kt.len() >= d_pol * n_pad16
+            && self.pol_mask_bias.len() >= n_pad16
+            && self.pol_vh.len() >= n * d_pol
+        {
+            return;
+        }
+        self.grow_entities(n, d_model, d_pol);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_entities(&mut self, n: usize, d_model: usize, d_pol: usize) {
         let n_pad16 = n.div_ceil(16) * 16;
         if self.h.len() < n * d_model {
             self.h.resize(n * d_model, 0.0);
@@ -745,6 +783,7 @@ impl TrunkCacheSlot {
 /// Reusable zero-allocation scratch buffers + ring-buffered `TrunkCache` for `CpuV4Net`.
 #[derive(Debug, Clone)]
 pub struct CpuV4Scratch {
+    pub(crate) slot_keys: Vec<TrunkSlotKey>,
     pub(crate) slots: Vec<TrunkCacheSlot>,
     pub(crate) active_slot: usize,
     pub(crate) next_evict: usize,
@@ -810,11 +849,13 @@ impl CpuV4Scratch {
             0
         };
 
+        let slot_keys = vec![TrunkSlotKey::default(); slots_n];
         let slots = (0..slots_n)
             .map(|_| TrunkCacheSlot::new(max_e, d, d_pol))
             .collect();
 
         Self {
+            slot_keys,
             slots,
             active_slot: 0,
             next_evict: 0,
@@ -853,9 +894,11 @@ impl CpuV4Scratch {
 
     /// Invalidates all cached trunk entries (call after mutating weights in-place).
     pub fn clear_cache(&mut self) {
+        for key in &mut self.slot_keys {
+            key.valid = false;
+            key.keyed = false;
+        }
         for slot in &mut self.slots {
-            slot.valid = false;
-            slot.keyed = false;
             slot.kv_valid = false;
         }
         self.active_slot = 0;
@@ -929,17 +972,18 @@ impl CpuV4Scratch {
             n_entities
         );
 
-        let slot_idx = if let Some(idx) = self.slots.iter().position(|slot| {
-            slot.valid
-                && slot.keyed
-                && slot.net_ptr == net_ptr
-                && slot.state_hash == state_hash
-                && slot.goal_hash == goal_hash
+        let slot_idx = if let Some(idx) = self.slot_keys.iter().position(|key| {
+            key.valid
+                && key.keyed
+                && key.net_ptr == net_ptr
+                && key.state_hash == state_hash
+                && key.goal_hash == goal_hash
         }) {
             idx
         } else {
             let idx = self.next_evict;
-            self.next_evict = (idx + 1) % self.slots.len();
+            let next = idx + 1;
+            self.next_evict = if next == self.slot_keys.len() { 0 } else { next };
             idx
         };
 
@@ -949,18 +993,37 @@ impl CpuV4Scratch {
         slot.h[..n_entities * d].copy_from_slice(&h_normed[..n_entities * d]);
         slot.entity_mask[..n_entities].copy_from_slice(&entity_mask[..n_entities]);
         slot.n_entities = n_entities;
-        slot.valid = true;
-        slot.keyed = true;
-        slot.net_ptr = net_ptr;
-        slot.state_hash = state_hash;
-        slot.goal_hash = goal_hash;
         slot.kv_valid = false;
+        let key = &mut self.slot_keys[slot_idx];
+        key.valid = true;
+        key.keyed = true;
+        key.net_ptr = net_ptr;
+        key.state_hash = state_hash;
+        key.goal_hash = goal_hash;
         self.active_slot = slot_idx;
         slot_idx
     }
 
     #[inline]
     pub(crate) fn ensure_trunk_capacity(&mut self, n_entities: usize) {
+        let d = self.d_model;
+        let d_pol = self.d_pol;
+        let n_pad16 = n_entities.div_ceil(16) * 16;
+        if self.normed.len() >= n_entities * d
+            && self.pol_kvat_tmp.len() >= n_entities * 4 * d_pol
+            && self.attn_mask_bias.len() >= n_pad16
+            && self.attn_probs.len() >= 4 * n_pad16
+            && self.attn_kt.len() >= self.max_hd * n_pad16
+            && self.attn_vh.len() >= n_entities * self.max_hd
+        {
+            return;
+        }
+        self.grow_trunk_capacity(n_entities);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_trunk_capacity(&mut self, n_entities: usize) {
         let d = self.d_model;
         let d_ff = self.d_ff;
         let d_pol = self.d_pol;
@@ -993,6 +1056,15 @@ impl CpuV4Scratch {
 
     #[inline]
     pub(crate) fn ensure_action_capacity(&mut self, n_actions: usize) {
+        if self.q_act.len() >= n_actions * self.d_pol && self.policy_logits.len() >= n_actions {
+            return;
+        }
+        self.grow_action_capacity(n_actions);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_action_capacity(&mut self, n_actions: usize) {
         let d_pol = self.d_pol;
         if self.q_act.len() < n_actions * d_pol {
             self.q_act.resize(n_actions * d_pol, 0.0);
@@ -1275,19 +1347,20 @@ impl CpuV4Net {
         scratch: &mut CpuV4Scratch,
     ) -> bool {
         let ptr = self.net_ptr();
-        for (idx, slot) in scratch.slots.iter().enumerate() {
-            if slot.valid
-                && slot.keyed
-                && slot.net_ptr == ptr
-                && slot.state_hash == state_hash
-                && slot.goal_hash == goal_hash
+        for (idx, key) in scratch.slot_keys.iter().enumerate() {
+            if key.valid
+                && key.keyed
+                && key.net_ptr == ptr
+                && key.state_hash == state_hash
+                && key.goal_hash == goal_hash
             {
                 scratch.active_slot = idx;
                 return true;
             }
         }
         let slot_idx = scratch.next_evict;
-        scratch.next_evict = (slot_idx + 1) % scratch.slots.len();
+        let next = slot_idx + 1;
+        scratch.next_evict = if next == scratch.slot_keys.len() { 0 } else { next };
         self.run_trunk_into_slot(
             slot_idx,
             true,
@@ -1427,27 +1500,27 @@ impl CpuV4Net {
             if has_film {
                 let fg = &scratch.film[film_base..film_base + d];
                 let fb = &scratch.film[film_base + d..film_base + 2 * d];
-                for i in 0..n {
-                    simd::rms_norm_film_into(
-                        tier,
-                        &h_buf[i * d..(i + 1) * d],
-                        n1_g,
-                        fg,
-                        fb,
-                        RMS_NORM_EPS,
-                        &mut scratch.normed[i * d..(i + 1) * d],
-                    );
-                }
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n1_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    &mut scratch.normed[..n * d],
+                );
             } else {
-                for i in 0..n {
-                    simd::rms_norm_into(
-                        tier,
-                        &h_buf[i * d..(i + 1) * d],
-                        n1_g,
-                        RMS_NORM_EPS,
-                        &mut scratch.normed[i * d..(i + 1) * d],
-                    );
-                }
+                simd::rms_norm_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n1_g,
+                    RMS_NORM_EPS,
+                    &mut scratch.normed[..n * d],
+                );
             }
 
             // Packed QKV projection: [N, d] -> [N, 3*d]
@@ -1511,27 +1584,27 @@ impl CpuV4Net {
             if has_film {
                 let fg = &scratch.film[film_base + 2 * d..film_base + 3 * d];
                 let fb = &scratch.film[film_base + 3 * d..film_base + 4 * d];
-                for i in 0..n {
-                    simd::rms_norm_film_into(
-                        tier,
-                        &h_buf[i * d..(i + 1) * d],
-                        n2_g,
-                        fg,
-                        fb,
-                        RMS_NORM_EPS,
-                        &mut scratch.normed[i * d..(i + 1) * d],
-                    );
-                }
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n2_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    &mut scratch.normed[..n * d],
+                );
             } else {
-                for i in 0..n {
-                    simd::rms_norm_into(
-                        tier,
-                        &h_buf[i * d..(i + 1) * d],
-                        n2_g,
-                        RMS_NORM_EPS,
-                        &mut scratch.normed[i * d..(i + 1) * d],
-                    );
-                }
+                simd::rms_norm_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n2_g,
+                    RMS_NORM_EPS,
+                    &mut scratch.normed[..n * d],
+                );
             }
 
             // SwiGLU: gate_up [N, 2*d_ff] -> silu(gate) * up [N, d_ff] -> down [N, d] + residual
@@ -1545,13 +1618,13 @@ impl CpuV4Net {
                 zero_b,
                 &mut scratch.gate_up[..n * 2 * d_ff],
             );
-            for i in 0..n {
-                simd::swiglu_into(
-                    tier,
-                    &scratch.gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
-                    &mut scratch.swiglu[i * d_ff..(i + 1) * d_ff],
-                );
-            }
+            simd::swiglu_batch_into(
+                tier,
+                n,
+                d_ff,
+                &scratch.gate_up[..n * 2 * d_ff],
+                &mut scratch.swiglu[..n * d_ff],
+            );
             simd::gemm_packed64(
                 tier,
                 n,
@@ -1567,19 +1640,18 @@ impl CpuV4Net {
 
         // 3. Final RMSNorm -> H (in-place)
         let fn_g = self.packed.final_norm.as_slice();
-        for i in 0..n {
-            simd::rms_norm_inplace(tier, &mut h_buf[i * d..(i + 1) * d], fn_g, RMS_NORM_EPS);
-        }
+        simd::rms_norm_batch_inplace(tier, n, d, h_buf, fn_g, RMS_NORM_EPS);
 
         let slot = &mut scratch.slots[slot_idx];
         slot.entity_mask[..n].copy_from_slice(entity_mask);
         slot.n_entities = n;
-        slot.valid = true;
-        slot.keyed = keyed;
-        slot.net_ptr = self.net_ptr();
-        slot.state_hash = state_hash;
-        slot.goal_hash = goal_hash;
         slot.kv_valid = false;
+        let key = &mut scratch.slot_keys[slot_idx];
+        key.valid = true;
+        key.keyed = keyed;
+        key.net_ptr = self.net_ptr();
+        key.state_hash = state_hash;
+        key.goal_hash = goal_hash;
         scratch.active_slot = slot_idx;
     }
 
@@ -1588,8 +1660,11 @@ impl CpuV4Net {
     pub fn forward_value(&self, scratch: &mut CpuV4Scratch) -> CpuV4Value {
         let d = self.config.d_model;
         let tier = self.tier;
+        debug_assert!(
+            scratch.slot_keys[scratch.active_slot].valid,
+            "forward_trunk must run before forward_value"
+        );
         let slot = &scratch.slots[scratch.active_slot];
-        debug_assert!(slot.valid, "forward_trunk must run before forward_value");
 
         let h0 = &slot.h[..d];
         let val_h = &mut scratch.val_h[..d];
@@ -1863,31 +1938,32 @@ impl CpuV4Net {
                 for b in 0..chunk_b {
                     let off = scratch.chunk_offsets[b];
                     let end_off = scratch.chunk_offsets[b + 1];
+                    let n_b = end_off - off;
                     let f_off = b * film_dim + film_base;
                     let fg = &scratch.film_batch[f_off..f_off + d];
                     let fb = &scratch.film_batch[f_off + d..f_off + 2 * d];
-                    for i in off..end_off {
-                        simd::rms_norm_film_into(
-                            tier,
-                            &h_buf[i * d..(i + 1) * d],
-                            n1_g,
-                            fg,
-                            fb,
-                            RMS_NORM_EPS,
-                            &mut scratch.buf_d0[i * d..(i + 1) * d],
-                        );
-                    }
-                }
-            } else {
-                for i in 0..chunk_m {
-                    simd::rms_norm_into(
+                    simd::rms_norm_film_batch_into(
                         tier,
-                        &h_buf[i * d..(i + 1) * d],
+                        n_b,
+                        d,
+                        &h_buf[off * d..end_off * d],
                         n1_g,
+                        fg,
+                        fb,
                         RMS_NORM_EPS,
-                        &mut scratch.buf_d0[i * d..(i + 1) * d],
+                        &mut scratch.buf_d0[off * d..end_off * d],
                     );
                 }
+            } else {
+                simd::rms_norm_batch_into(
+                    tier,
+                    chunk_m,
+                    d,
+                    h_buf,
+                    n1_g,
+                    RMS_NORM_EPS,
+                    &mut scratch.buf_d0[..chunk_m * d],
+                );
             }
 
             // Batched QKV projection: [chunk_m, d] -> [chunk_m, 3*d]
@@ -1984,31 +2060,32 @@ impl CpuV4Net {
                 for b in 0..chunk_b {
                     let off = scratch.chunk_offsets[b];
                     let end_off = scratch.chunk_offsets[b + 1];
+                    let n_b = end_off - off;
                     let f_off = b * film_dim + film_base;
                     let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
                     let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
-                    for i in off..end_off {
-                        simd::rms_norm_film_into(
-                            tier,
-                            &h_buf[i * d..(i + 1) * d],
-                            n2_g,
-                            fg,
-                            fb,
-                            RMS_NORM_EPS,
-                            &mut scratch.buf_d0[i * d..(i + 1) * d],
-                        );
-                    }
-                }
-            } else {
-                for i in 0..chunk_m {
-                    simd::rms_norm_into(
+                    simd::rms_norm_film_batch_into(
                         tier,
-                        &h_buf[i * d..(i + 1) * d],
+                        n_b,
+                        d,
+                        &h_buf[off * d..end_off * d],
                         n2_g,
+                        fg,
+                        fb,
                         RMS_NORM_EPS,
-                        &mut scratch.buf_d0[i * d..(i + 1) * d],
+                        &mut scratch.buf_d0[off * d..end_off * d],
                     );
                 }
+            } else {
+                simd::rms_norm_batch_into(
+                    tier,
+                    chunk_m,
+                    d,
+                    h_buf,
+                    n2_g,
+                    RMS_NORM_EPS,
+                    &mut scratch.buf_d0[..chunk_m * d],
+                );
             }
 
             // Batched SwiGLU FFN: gate_up [chunk_m, 2*d_ff] -> swiglu [chunk_m, d_ff] -> down [chunk_m, d] + residual
@@ -2022,13 +2099,13 @@ impl CpuV4Net {
                 zero_b,
                 &mut scratch.gate_up[..chunk_m * 2 * d_ff],
             );
-            for i in 0..chunk_m {
-                simd::swiglu_into(
-                    tier,
-                    &scratch.gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
-                    &mut scratch.swiglu[i * d_ff..(i + 1) * d_ff],
-                );
-            }
+            simd::swiglu_batch_into(
+                tier,
+                chunk_m,
+                d_ff,
+                &scratch.gate_up[..chunk_m * 2 * d_ff],
+                &mut scratch.swiglu[..chunk_m * d_ff],
+            );
             simd::gemm_packed64(
                 tier,
                 chunk_m,
@@ -2045,9 +2122,7 @@ impl CpuV4Net {
         // 3. Optional final RMSNorm across all tokens (skipped in eval_batch, which norms token-0 directly).
         if apply_final_norm {
             let fn_g = self.packed.final_norm.as_slice();
-            for i in 0..chunk_m {
-                simd::rms_norm_inplace(tier, &mut h_buf[i * d..(i + 1) * d], fn_g, RMS_NORM_EPS);
-            }
+            simd::rms_norm_batch_inplace(tier, chunk_m, d, h_buf, fn_g, RMS_NORM_EPS);
         }
     }
 
@@ -2057,7 +2132,7 @@ impl CpuV4Net {
         let tier = self.tier;
         let active = scratch.active_slot;
         debug_assert!(
-            scratch.slots[active].valid,
+            scratch.slot_keys[active].valid,
             "forward_trunk must run before forward_policy_q"
         );
         if scratch.slots[active].kv_valid && scratch.slots[active].kv_tier == tier {
@@ -2232,12 +2307,18 @@ impl CpuV4Net {
         let w0 = &self.packed.pol_fc2_w0.as_slice()[..d_pol];
         let w1 = &self.packed.pol_fc2_w1.as_slice()[..d_pol];
         let [b0, b1] = self.packed.pol_fc2_b;
-        for a in 0..n_act {
-            let ha = &scratch.pol_h[a * d_pol..(a + 1) * d_pol];
-            let (d0, d1) = simd::dot2_f32(tier, ha, w0, w1);
-            out_policy[a] = d0 + b0;
-            out_q[a] = d1 + b1;
-        }
+        simd::dot2_batch_bias(
+            tier,
+            n_act,
+            d_pol,
+            &scratch.pol_h[..n_act * d_pol],
+            w0,
+            w1,
+            b0,
+            b1,
+            &mut out_policy[..n_act],
+            &mut out_q[..n_act],
+        );
     }
 
     /// Convenience zero-allocation wrapper storing `(policy_logits, sibling_q)` inside `scratch`.
@@ -2258,12 +2339,18 @@ impl CpuV4Net {
         let w0 = &self.packed.pol_fc2_w0.as_slice()[..d_pol];
         let w1 = &self.packed.pol_fc2_w1.as_slice()[..d_pol];
         let [b0, b1] = self.packed.pol_fc2_b;
-        for a in 0..n_act {
-            let ha = &scratch.pol_h[a * d_pol..(a + 1) * d_pol];
-            let (d0, d1) = simd::dot2_f32(tier, ha, w0, w1);
-            scratch.policy_logits[a] = d0 + b0;
-            scratch.sibling_q[a] = d1 + b1;
-        }
+        simd::dot2_batch_bias(
+            tier,
+            n_act,
+            d_pol,
+            &scratch.pol_h[..n_act * d_pol],
+            w0,
+            w1,
+            b0,
+            b1,
+            &mut scratch.policy_logits[..n_act],
+            &mut scratch.sibling_q[..n_act],
+        );
         (&scratch.policy_logits[..n_act], &scratch.sibling_q[..n_act])
     }
 }

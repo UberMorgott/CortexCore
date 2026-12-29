@@ -79,8 +79,8 @@ pub fn import_legacy_ppnn_v3(path: impl AsRef<Path>) -> io::Result<CpuNet> {
     }
 
     let mut weights = Vec::with_capacity(count);
-    for chunk in raw.chunks_exact(4) {
-        weights.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in raw.as_chunks::<4>().0 {
+        weights.push(f32::from_le_bytes(chunk));
     }
 
     CpuNet::from_weights(cfg, weights).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))

@@ -648,22 +648,23 @@ impl CpuNet {
     }
 
     /// Precomputes `prior_base = bias + [state_embed, goal] @ W_ctx` once per state,
-    /// then scores `n_actions` candidates in a fused SIMD batch.
-    pub fn forward_priors_scratch(
+    /// then scores `n_actions` candidates directly into caller-provided `out[..n_actions]`
+    /// with **0 heap allocations**.
+    pub fn forward_priors_into(
         &self,
         n_actions: usize,
         actions_flat: &[f32],
         goal: &[f32],
         scratch: &mut CpuScratch,
-        out: &mut Vec<f32>,
+        out: &mut [f32],
     ) {
-        out.clear();
         if n_actions == 0 {
             return;
         }
         let cfg = &self.config;
         assert_eq!(actions_flat.len(), n_actions * cfg.action_dim);
         assert_eq!(goal.len(), cfg.goal_dim);
+        assert!(out.len() >= n_actions);
 
         if !scratch.prior_base_valid {
             let d = cfg.d_model;
@@ -681,7 +682,6 @@ impl CpuNet {
             scratch.prior_base_valid = true;
         }
 
-        out.resize(n_actions, 0.0);
         simd::score_priors_batch(
             self.tier,
             n_actions,
@@ -692,8 +692,26 @@ impl CpuNet {
             &scratch.prior_base,
             self.packed.prior_fc2_w.as_slice(),
             self.packed.prior_fc2_b,
-            out,
+            &mut out[..n_actions],
         );
+    }
+
+    /// Precomputes `prior_base = bias + [state_embed, goal] @ W_ctx` once per state,
+    /// then scores `n_actions` candidates in a fused SIMD batch.
+    pub fn forward_priors_scratch(
+        &self,
+        n_actions: usize,
+        actions_flat: &[f32],
+        goal: &[f32],
+        scratch: &mut CpuScratch,
+        out: &mut Vec<f32>,
+    ) {
+        out.clear();
+        if n_actions == 0 {
+            return;
+        }
+        out.resize(n_actions, 0.0);
+        self.forward_priors_into(n_actions, actions_flat, goal, scratch, out);
     }
 
     /// Convenience one-shot state evaluation on flat `[num_entities * entity_dim]` + `[goal_dim]`.
@@ -709,6 +727,7 @@ impl CpuNet {
     }
 
     /// Convenience one-shot batched prior scoring (computes trunk + factored priors).
+    #[allow(clippy::too_many_arguments)]
     pub fn prior_actions_raw(
         &self,
         entities_flat: &[f32],

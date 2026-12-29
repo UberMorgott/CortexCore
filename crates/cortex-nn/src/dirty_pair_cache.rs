@@ -122,24 +122,29 @@ impl<Sig: Copy + PartialEq> DirtyPairCache<Sig> {
 
             let dirty = self.dirty_indices.len();
             if 2 * dirty < n {
+                let codes = &mut self.pair_codes[..n * n];
+                let is_dirty = &self.is_dirty[..n];
                 // Recompute dirty rows `i in dirty_indices` across all columns `j in 0..n`.
                 for &i in &self.dirty_indices {
-                    let row = &mut self.pair_codes[i * n..(i + 1) * n];
+                    let row = &mut codes[i * n..(i + 1) * n];
                     for (j, cell) in row.iter_mut().enumerate() {
                         *cell = compute_pair(i, j);
                     }
                 }
                 // Recompute dirty columns `j in dirty_indices` for all non-dirty rows `i`.
                 for &j in &self.dirty_indices {
-                    for i in 0..n {
-                        if self.is_dirty[i] {
-                            continue;
+                    assert!(j < n);
+                    for (i, (&dirty_row, row)) in
+                        is_dirty.iter().zip(codes.chunks_exact_mut(n)).enumerate()
+                    {
+                        if !dirty_row {
+                            row[j] = compute_pair(i, j);
                         }
-                        self.pair_codes[i * n + j] = compute_pair(i, j);
                     }
                 }
+                let sigs = &mut self.sigs[..n];
                 for &d in &self.dirty_indices {
-                    self.sigs[d] = cur_sigs[d];
+                    sigs[d] = cur_sigs[d];
                 }
                 let clean = n - dirty;
                 self.stats.hits += 1;
@@ -150,8 +155,7 @@ impl<Sig: Copy + PartialEq> DirtyPairCache<Sig> {
 
         // Full recompute fallback.
         self.pair_codes.resize(n * n, 0);
-        for i in 0..n {
-            let row = &mut self.pair_codes[i * n..(i + 1) * n];
+        for (i, row) in self.pair_codes[..n * n].chunks_exact_mut(n).enumerate() {
             for (j, cell) in row.iter_mut().enumerate() {
                 *cell = compute_pair(i, j);
             }

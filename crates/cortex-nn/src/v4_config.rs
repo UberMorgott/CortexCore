@@ -259,13 +259,13 @@ impl PairBiasSpec {
         for idx in 0..lh {
             let src = &pair_table[idx * pair_buckets..(idx + 1) * pair_buckets];
             let out = &mut dst[idx * Self::JOINT_COUNT..(idx + 1) * Self::JOINT_COUNT];
-            for code in 0..Self::JOINT_COUNT {
+            for (code, slot) in out.iter_mut().enumerate() {
                 let ([b0, b1, b2, b3, b4], b5) = Self::bucket_indices(code as u32);
                 let mut sum = src[b0] + src[b1] + src[b2] + src[b3] + src[b4];
                 if let Some(sp) = b5 {
                     sum += src[sp];
                 }
-                out[code] = sum;
+                *slot = sum;
             }
         }
     }
@@ -475,7 +475,7 @@ impl V4Config {
         if self.d_model < 16 || self.d_model % 16 != 0 {
             return Err(format!("d_model ({}) must be a multiple of 16 >= 16", self.d_model));
         }
-        if self.n_heads == 0 || self.d_model % self.n_heads != 0 {
+        if self.n_heads == 0 || !self.d_model.is_multiple_of(self.n_heads) {
             return Err(format!(
                 "n_heads ({}) must divide d_model ({})",
                 self.n_heads, self.d_model
@@ -490,7 +490,7 @@ impl V4Config {
         if self.d_pol < 16 || self.d_pol % 16 != 0 {
             return Err(format!("d_pol ({}) must be a multiple of 16 >= 16", self.d_pol));
         }
-        if self.n_pol_heads == 0 || self.d_pol % self.n_pol_heads != 0 {
+        if self.n_pol_heads == 0 || !self.d_pol.is_multiple_of(self.n_pol_heads) {
             return Err(format!(
                 "n_pol_heads ({}) must divide d_pol ({})",
                 self.n_pol_heads, self.d_pol
@@ -905,8 +905,8 @@ pub fn load_cbin_v4(
         let mut raw = vec![0u8; count * 4];
         r.read_exact(&mut raw)?;
         let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(4) {
-            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in raw.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(chunk));
         }
         Ok(out)
     };

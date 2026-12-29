@@ -6,8 +6,10 @@
 //! queue saturation or oversized inputs, and records latency/fill statistics (with optional
 //! `LoadBalancer` integration).
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -84,41 +86,145 @@ impl<In: Send + 'static> StartupWarmup<In> {
     }
 }
 
-struct InferRequest<In, Out> {
-    bucket_idx: usize,
-    input: In,
-    submitted_at: Instant,
-    reply_tx: SyncSender<Out>,
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+enum ReplyPayload<In, Out> {
+    Ok(Out),
+    Returned(In),
+    ServerPanicked,
 }
 
-struct SharedMetrics {
+type ReplyPair<In, Out> = (
+    SyncSender<ReplyPayload<In, Out>>,
+    Receiver<ReplyPayload<In, Out>>,
+);
+
+struct ReplyToken<In, Out> {
+    tx: SyncSender<ReplyPayload<In, Out>>,
+    done: bool,
+}
+
+impl<In, Out> ReplyToken<In, Out> {
+    #[inline]
+    fn send_ok(mut self, out: Out) {
+        self.done = true;
+        let _ = self.tx.try_send(ReplyPayload::Ok(out));
+    }
+
+    #[inline]
+    fn send_returned(mut self, input: In) {
+        self.done = true;
+        let _ = self.tx.try_send(ReplyPayload::Returned(input));
+    }
+
+    #[inline]
+    fn cancel(mut self) {
+        self.done = true;
+    }
+}
+
+impl<In, Out> Drop for ReplyToken<In, Out> {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.tx.try_send(ReplyPayload::ServerPanicked);
+        }
+    }
+}
+
+thread_local! {
+    static TLS_REPLY_CHANNELS: RefCell<Vec<(TypeId, Box<dyn Any>)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn take_tls_reply_pair<In: Send + 'static, Out: Send + 'static>() -> ReplyPair<In, Out> {
+    let tid = TypeId::of::<(In, Out)>();
+    TLS_REPLY_CHANNELS.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        for (t, entry) in slots.iter_mut() {
+            if *t == tid
+                && let Some(opt) = entry.downcast_mut::<Option<ReplyPair<In, Out>>>()
+            {
+                return opt.take().unwrap_or_else(|| mpsc::sync_channel(1));
+            }
+        }
+        slots.push((tid, Box::new(None::<ReplyPair<In, Out>>)));
+        mpsc::sync_channel(1)
+    })
+}
+
+#[inline]
+fn return_tls_reply_pair<In: Send + 'static, Out: Send + 'static>(pair: ReplyPair<In, Out>) {
+    let tid = TypeId::of::<(In, Out)>();
+    let _ = TLS_REPLY_CHANNELS.try_with(|cell| {
+        if let Ok(mut slots) = cell.try_borrow_mut() {
+            for (t, entry) in slots.iter_mut() {
+                if *t == tid
+                    && let Some(opt) = entry.downcast_mut::<Option<ReplyPair<In, Out>>>()
+                {
+                    *opt = Some(pair);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+struct InferRequest<In, Out> {
+    bucket_idx: usize,
+    input: Option<In>,
+    reply: Option<ReplyToken<In, Out>>,
+}
+
+impl<In, Out> Drop for InferRequest<In, Out> {
+    fn drop(&mut self) {
+        if let (Some(input), Some(reply)) = (self.input.take(), self.reply.take()) {
+            reply.send_returned(input);
+        }
+    }
+}
+
+enum ServerMsg<In, Out> {
+    Req(InferRequest<In, Out>),
+    Shutdown,
+}
+
+struct ServerCounters {
     batches_run: AtomicU64,
     total_items: AtomicU64,
     total_dispatched_slots: AtomicU64,
     total_batch_ns: AtomicU64,
-    overflow_cpu_count: AtomicU64,
     warmup_batches: AtomicU64,
+}
+
+struct SharedMetrics {
+    /// Updated exclusively by the single owner server thread.
+    server: CachePadded<ServerCounters>,
+    /// Updated concurrently by worker threads on overflow/oversized/post-shutdown fallback.
+    overflow_cpu_count: CachePadded<AtomicU64>,
 }
 
 impl SharedMetrics {
     fn new() -> Self {
         Self {
-            batches_run: AtomicU64::new(0),
-            total_items: AtomicU64::new(0),
-            total_dispatched_slots: AtomicU64::new(0),
-            total_batch_ns: AtomicU64::new(0),
-            overflow_cpu_count: AtomicU64::new(0),
-            warmup_batches: AtomicU64::new(0),
+            server: CachePadded(ServerCounters {
+                batches_run: AtomicU64::new(0),
+                total_items: AtomicU64::new(0),
+                total_dispatched_slots: AtomicU64::new(0),
+                total_batch_ns: AtomicU64::new(0),
+                warmup_batches: AtomicU64::new(0),
+            }),
+            overflow_cpu_count: CachePadded(AtomicU64::new(0)),
         }
     }
 
     fn snapshot(&self) -> InferServerStats {
-        let batches_run = self.batches_run.load(Ordering::Relaxed);
-        let total_items = self.total_items.load(Ordering::Relaxed);
-        let total_dispatched_slots = self.total_dispatched_slots.load(Ordering::Relaxed);
-        let total_batch_ns = self.total_batch_ns.load(Ordering::Relaxed);
-        let overflow_cpu_count = self.overflow_cpu_count.load(Ordering::Relaxed);
-        let warmup_batches = self.warmup_batches.load(Ordering::Relaxed);
+        let batches_run = self.server.0.batches_run.load(Ordering::Relaxed);
+        let total_items = self.server.0.total_items.load(Ordering::Relaxed);
+        let total_dispatched_slots = self.server.0.total_dispatched_slots.load(Ordering::Relaxed);
+        let total_batch_ns = self.server.0.total_batch_ns.load(Ordering::Relaxed);
+        let overflow_cpu_count = self.overflow_cpu_count.0.load(Ordering::Relaxed);
+        let warmup_batches = self.server.0.warmup_batches.load(Ordering::Relaxed);
         let avg_fill = if total_dispatched_slots > 0 {
             total_items as f64 / total_dispatched_slots as f64
         } else {
@@ -144,7 +250,7 @@ struct SharedState<In, Out> {
     buckets: Vec<usize>,
     batch_sizes: Vec<usize>,
     op_kind: OpKind,
-    tx: Mutex<Option<SyncSender<InferRequest<In, Out>>>>,
+    closed: CachePadded<AtomicBool>,
     cpu_fallback: Arc<dyn Fn(usize, In) -> Out + Send + Sync>,
     metrics: Arc<SharedMetrics>,
     load_balancer: Option<Arc<Mutex<LoadBalancer>>>,
@@ -153,12 +259,14 @@ struct SharedState<In, Out> {
 /// Thread-safe (`Clone + Send + Sync`) worker handle to submit eval requests from Rayon or OS threads.
 pub struct InferClient<In, Out> {
     shared: Arc<SharedState<In, Out>>,
+    tx: SyncSender<ServerMsg<In, Out>>,
 }
 
 impl<In, Out> Clone for InferClient<In, Out> {
     fn clone(&self) -> Self {
         Self {
             shared: Arc::clone(&self.shared),
+            tx: self.tx.clone(),
         }
     }
 }
@@ -174,32 +282,54 @@ impl<In: Send + 'static, Out: Send + 'static> InferClient<In, Out> {
         let Some(bucket_idx) = self.shared.buckets.iter().position(|&b| shape_n <= b) else {
             return self.run_cpu_fallback(shape_n, input, None);
         };
+        if self.shared.closed.0.load(Ordering::Acquire) {
+            return self.run_cpu_fallback(shape_n, input, None);
+        }
         let bucket_n = self.shared.buckets[bucket_idx];
 
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let (reply_tx, reply_rx) = take_tls_reply_pair::<In, Out>();
+        let reply = ReplyToken {
+            tx: reply_tx.clone(),
+            done: false,
+        };
         let req = InferRequest {
             bucket_idx,
-            input,
-            submitted_at: Instant::now(),
-            reply_tx,
+            input: Some(input),
+            reply: Some(reply),
         };
 
-        let send_res = {
-            let guard = self.shared.tx.lock().unwrap();
-            match guard.as_ref() {
-                Some(tx) => tx.try_send(req),
-                None => Err(TrySendError::Disconnected(req)),
+        match self.tx.try_send(ServerMsg::Req(req)) {
+            Ok(()) => {
+                let res = reply_rx.recv();
+                return_tls_reply_pair((reply_tx, reply_rx));
+                match res {
+                    Ok(ReplyPayload::Ok(out)) => out,
+                    Ok(ReplyPayload::Returned(returned_in)) => {
+                        self.run_cpu_fallback(shape_n, returned_in, None)
+                    }
+                    Ok(ReplyPayload::ServerPanicked) | Err(_) => {
+                        panic!("BatchedInferServer dropped reply channel before sending output")
+                    }
+                }
             }
-        };
-
-        match send_res {
-            Ok(()) => reply_rx
-                .recv()
-                .expect("BatchedInferServer dropped reply channel before sending output"),
-            Err(TrySendError::Full(req)) => {
-                self.run_cpu_fallback(shape_n, req.input, Some(bucket_n))
+            Err(TrySendError::Full(ServerMsg::Req(mut req))) => {
+                let input = req.input.take().unwrap();
+                if let Some(reply) = req.reply.take() {
+                    reply.cancel();
+                }
+                return_tls_reply_pair((reply_tx, reply_rx));
+                self.run_cpu_fallback(shape_n, input, Some(bucket_n))
             }
-            Err(TrySendError::Disconnected(req)) => self.run_cpu_fallback(shape_n, req.input, None),
+            Err(TrySendError::Disconnected(ServerMsg::Req(mut req))) => {
+                let input = req.input.take().unwrap();
+                if let Some(reply) = req.reply.take() {
+                    reply.cancel();
+                }
+                return_tls_reply_pair((reply_tx, reply_rx));
+                self.run_cpu_fallback(shape_n, input, None)
+            }
+            Err(TrySendError::Full(ServerMsg::Shutdown))
+            | Err(TrySendError::Disconnected(ServerMsg::Shutdown)) => unreachable!(),
         }
     }
 
@@ -207,6 +337,7 @@ impl<In: Send + 'static, Out: Send + 'static> InferClient<In, Out> {
         self.shared
             .metrics
             .overflow_cpu_count
+            .0
             .fetch_add(1, Ordering::Relaxed);
         let t0 = Instant::now();
         let out = (self.shared.cpu_fallback)(shape_n, input);
@@ -236,13 +367,14 @@ struct BucketBuffer<In, Out> {
     bucket_n: usize,
     dummy: In,
     inputs: Vec<In>,
-    replies: Vec<SyncSender<Out>>,
+    replies: Vec<ReplyToken<In, Out>>,
     first_at: Option<Instant>,
 }
 
 /// Single-owner fixed-shape batched inference server.
 pub struct BatchedInferServer<In: Send + 'static, Out: Send + 'static> {
     shared: Arc<SharedState<In, Out>>,
+    tx: Option<SyncSender<ServerMsg<In, Out>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -345,13 +477,13 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
         let run_warmup = cfg.run_warmup;
         let op_kind = cfg.op_kind;
 
-        let (tx, rx) = mpsc::sync_channel::<InferRequest<In, Out>>(queue_cap);
+        let (tx, rx) = mpsc::sync_channel::<ServerMsg<In, Out>>(queue_cap);
         let metrics = Arc::new(SharedMetrics::new());
         let shared = Arc::new(SharedState {
             buckets: buckets.clone(),
             batch_sizes: batch_sizes.clone(),
             op_kind,
-            tx: Mutex::new(Some(tx)),
+            closed: CachePadded(AtomicBool::new(false)),
             cpu_fallback: Arc::new(cpu_fallback),
             metrics: Arc::clone(&metrics),
             load_balancer: load_balancer.clone(),
@@ -391,7 +523,7 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                                 "eval_batch must produce exactly {bs} outputs during warmup"
                             );
                             output_buf.clear();
-                            metrics.warmup_batches.fetch_add(1, Ordering::Relaxed);
+                            metrics.server.0.warmup_batches.fetch_add(1, Ordering::Relaxed);
                             if let Some(ref mut cb) = warmup.on_bucket_warmed {
                                 cb(bs, b.bucket_n);
                             }
@@ -430,18 +562,28 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                     );
                     let elapsed_ns = t0.elapsed().as_nanos() as u64;
 
-                    for (reply_tx, out) in b.replies.drain(..).zip(output_buf.drain(..valid)) {
-                        let _ = reply_tx.send(out);
+                    for (reply_tok, out) in b.replies.drain(..).zip(output_buf.drain(..valid)) {
+                        reply_tok.send_ok(out);
                     }
                     output_buf.clear();
                     b.first_at = None;
 
-                    metrics.batches_run.fetch_add(1, Ordering::Relaxed);
-                    metrics.total_items.fetch_add(valid as u64, Ordering::Relaxed);
+                    metrics.server.0.batches_run.fetch_add(1, Ordering::Relaxed);
                     metrics
+                        .server
+                        .0
+                        .total_items
+                        .fetch_add(valid as u64, Ordering::Relaxed);
+                    metrics
+                        .server
+                        .0
                         .total_dispatched_slots
                         .fetch_add(dispatch_b as u64, Ordering::Relaxed);
-                    metrics.total_batch_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+                    metrics
+                        .server
+                        .0
+                        .total_batch_ns
+                        .fetch_add(elapsed_ns, Ordering::Relaxed);
 
                     if let Some(ref lb_arc) = load_balancer
                         && let Ok(mut lb) = lb_arc.lock()
@@ -459,16 +601,16 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                     }
                 };
 
-                let enqueue = |req: InferRequest<In, Out>,
+                let enqueue = |mut req: InferRequest<In, Out>,
                                bucket_bufs: &mut [BucketBuffer<In, Out>],
                                eval_batch: &mut E,
                                output_buf: &mut Vec<Out>| {
                     let b = &mut bucket_bufs[req.bucket_idx];
                     let pos = b.replies.len();
-                    b.inputs[pos] = req.input;
-                    b.replies.push(req.reply_tx);
+                    b.inputs[pos] = req.input.take().unwrap();
+                    b.replies.push(req.reply.take().unwrap());
                     if b.first_at.is_none() {
-                        b.first_at = Some(req.submitted_at);
+                        b.first_at = Some(Instant::now());
                     }
                     if b.replies.len() == max_batch {
                         flush(b, eval_batch, output_buf);
@@ -476,6 +618,17 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                 };
 
                 loop {
+                    // Fast path: drain queued requests without clock reads or recv_timeout syscalls.
+                    if let Ok(msg) = rx.try_recv() {
+                        match msg {
+                            ServerMsg::Req(req) => {
+                                enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf);
+                                continue;
+                            }
+                            ServerMsg::Shutdown => break,
+                        }
+                    }
+
                     // Find earliest deadline across all non-empty buckets.
                     let earliest = bucket_bufs
                         .iter()
@@ -485,8 +638,10 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
 
                     match earliest {
                         None => match rx.recv() {
-                            Ok(req) => enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf),
-                            Err(_) => break,
+                            Ok(ServerMsg::Req(req)) => {
+                                enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf)
+                            }
+                            Ok(ServerMsg::Shutdown) | Err(_) => break,
                         },
                         Some(deadline) => {
                             let now = Instant::now();
@@ -501,8 +656,11 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                                 continue;
                             }
                             match rx.recv_timeout(deadline - now) {
-                                Ok(req) => {
+                                Ok(ServerMsg::Req(req)) => {
                                     enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf)
+                                }
+                                Ok(ServerMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                                    break
                                 }
                                 Err(RecvTimeoutError::Timeout) => {
                                     let now = Instant::now();
@@ -514,15 +672,16 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                                         }
                                     }
                                 }
-                                Err(RecvTimeoutError::Disconnected) => break,
                             }
                         }
                     }
                 }
 
                 // Drain any remaining queued or buffered items before exiting cleanly.
-                while let Ok(req) = rx.try_recv() {
-                    enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf);
+                while let Ok(msg) = rx.try_recv() {
+                    if let ServerMsg::Req(req) = msg {
+                        enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf);
+                    }
                 }
                 for b in &mut bucket_bufs {
                     flush(b, &mut eval_batch, &mut output_buf);
@@ -537,6 +696,7 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
 
         Self {
             shared,
+            tx: Some(tx),
             worker: Some(worker),
         }
     }
@@ -545,6 +705,11 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
     pub fn client(&self) -> InferClient<In, Out> {
         InferClient {
             shared: Arc::clone(&self.shared),
+            tx: self
+                .tx
+                .as_ref()
+                .expect("BatchedInferServer::client called after shutdown")
+                .clone(),
         }
     }
 
@@ -560,8 +725,9 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
     }
 
     fn shutdown_inner(&mut self) {
-        if let Ok(mut guard) = self.shared.tx.lock() {
-            guard.take();
+        self.shared.closed.0.store(true, Ordering::Release);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(ServerMsg::Shutdown);
         }
         if let Some(handle) = self.worker.take() {
             handle.join().expect("cortex-infer-server thread panicked");
@@ -571,8 +737,9 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
 
 impl<In: Send + 'static, Out: Send + 'static> Drop for BatchedInferServer<In, Out> {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.shared.tx.lock() {
-            guard.take();
+        self.shared.closed.0.store(true, Ordering::Release);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(ServerMsg::Shutdown);
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -1088,6 +1255,75 @@ mod tests {
                     .bucket_stats(DispatchKey::new(OpKind::EvalValue, tier_b, 32, 0))
                     .is_some_and(|s| s.cooldown_remaining > 0),
                 "expected overflow cooldown on multi-batch tier B={tier_b}, bucket N=32"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn infer_server_multi_worker_throughput_bench() {
+        use std::sync::Barrier;
+
+        for &n_workers in &[4usize, 8, 16] {
+            let iters_per_worker = 4_000usize;
+            let cfg = InferServerConfig {
+                fixed_batch: n_workers.min(16),
+                buckets: vec![32],
+                queue_capacity: 1024,
+                max_wait_us: 200,
+                run_warmup: false,
+                op_kind: OpKind::EvalValue,
+            };
+            let server = BatchedInferServer::start(
+                cfg,
+                StartupWarmup::new(|_| 0u64),
+                |_bn, batch_in: &[u64], batch_out: &mut Vec<u64>| {
+                    for &x in batch_in {
+                        batch_out.push(x.wrapping_mul(3).wrapping_add(1));
+                    }
+                },
+                |_sn, x| x.wrapping_mul(3).wrapping_add(1),
+            );
+            let client = server.client();
+
+            // Warmup all worker threads.
+            let bar = Arc::new(Barrier::new(n_workers));
+            let t0 = Instant::now();
+            let mut sum = 0u64;
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_workers);
+                for w in 0..n_workers {
+                    let c = client.clone();
+                    let b = Arc::clone(&bar);
+                    handles.push(s.spawn(move || {
+                        // Warmup TLS / channels
+                        let mut acc = 0u64;
+                        for k in 0..64u64 {
+                            acc = acc.wrapping_add(c.infer(16, k));
+                        }
+                        b.wait();
+                        for k in 0..iters_per_worker {
+                            let x = ((w as u64) << 32) | (k as u64);
+                            acc = acc.wrapping_add(c.infer(16, x));
+                        }
+                        acc
+                    }));
+                }
+                for h in handles {
+                    sum = sum.wrapping_add(h.join().unwrap());
+                }
+            });
+            let elapsed_s = t0.elapsed().as_secs_f64();
+            let total_reqs = n_workers * (iters_per_worker + 64);
+            let stats = server.shutdown();
+            std::hint::black_box(sum);
+            eprintln!(
+                "[infer_server_bench workers={n_workers:2}] {:.1} k req/s ({:.2} us/req) | batches={} fill={:.1}% overflow={}",
+                (total_reqs as f64 / elapsed_s) * 1e-3,
+                (elapsed_s * 1e6) / (total_reqs as f64),
+                stats.batches_run,
+                stats.avg_fill * 100.0,
+                stats.overflow_cpu_count,
             );
         }
     }

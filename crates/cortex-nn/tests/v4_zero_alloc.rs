@@ -468,7 +468,8 @@ fn cpu_v4_and_vnni_batch_eval_zero_heap_allocations() {
         // Mixed N_i including > max_batch=4 states (10 states) to prove internal chunking also does 0 allocs!
         let ns = [12usize, 16, 24, 32, 16, 20, 32, 12, 28, 16];
         let mut rng = SplitMix64::new(15_999 + has_smolgen as u64);
-        let owned: Vec<(Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>)> = ns
+        type OwnedV4State = (Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>);
+        let owned: Vec<OwnedV4State> = ns
             .iter()
             .map(|&n| {
                 let ent = (0..n * cfg.entity_dim)
@@ -556,7 +557,8 @@ fn cpu_v4_and_vnni_seed_keyed_trunk_slot_zero_heap_allocations() {
     let ns = [16usize, 24, 32, 20];
     let a = 16usize;
     let mut rng = SplitMix64::new(19_002);
-    let owned: Vec<(Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>)> = ns
+    type OwnedV4State = (Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>);
+    let owned: Vec<OwnedV4State> = ns
         .iter()
         .map(|&n| {
             let ent = (0..n * cfg.entity_dim)
@@ -636,5 +638,90 @@ fn cpu_v4_and_vnni_seed_keyed_trunk_slot_zero_heap_allocations() {
     assert_eq!(
         allocs, 0,
         "expected 0 heap allocations in seed_keyed_trunk_slot + prepacked policy hot path, observed {allocs}"
+    );
+}
+
+#[test]
+fn cortex_nn_eval_tensors_zero_heap_allocations() {
+    use cortex_env::FeatureSchema;
+    use cortex_nn::{
+        CORTEX_NN_OK, CortexNnHandle, CpuNet, ModelConfig, cortex_nn_eval_tensors, cortex_nn_free,
+        cortex_nn_init,
+    };
+    use std::ffi::CString;
+
+    let cfg = ModelConfig::from_schema(FeatureSchema::new("ffi_zero_alloc", 16, 12, 4), 2);
+    let net = CpuNet::deterministic_init(cfg, 202622).expect("init CpuNet");
+    let path = std::env::temp_dir().join("cortex_wave21_ffi_zero_alloc.cbin");
+    net.save_cbin(&path).expect("save cbin");
+
+    let c_path = CString::new(path.to_str().unwrap()).expect("cstr");
+    let mut handle: *mut CortexNnHandle = core::ptr::null_mut();
+    let rc = unsafe { cortex_nn_init(c_path.as_ptr(), cfg.schema_hash, 1, &mut handle) };
+    assert_eq!(rc, CORTEX_NN_OK);
+
+    let mut rng = SplitMix64::new(4221);
+    let n_ent = 16usize;
+    let n_act = 12usize;
+    let entities: Vec<f32> = (0..n_ent * cfg.entity_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let goal: Vec<f32> = (0..cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+    let actions: Vec<f32> = (0..n_act * cfg.action_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let mut out_val = 0.0f32;
+    let mut out_aux = [0.0f32; 2];
+    let mut out_pri = vec![0.0f32; n_act];
+
+    // Warm up once (null mask + actions).
+    let rc = unsafe {
+        cortex_nn_eval_tensors(
+            handle,
+            entities.as_ptr(),
+            core::ptr::null(),
+            n_ent,
+            goal.as_ptr(),
+            goal.len(),
+            actions.as_ptr(),
+            n_act,
+            &mut out_val,
+            out_aux.as_mut_ptr(),
+            out_aux.len(),
+            out_pri.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc, CORTEX_NN_OK);
+
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
+    let mut sink = 0.0f32;
+    for _ in 0..32 {
+        let rc = unsafe {
+            cortex_nn_eval_tensors(
+                handle,
+                entities.as_ptr(),
+                core::ptr::null(),
+                n_ent,
+                goal.as_ptr(),
+                goal.len(),
+                actions.as_ptr(),
+                n_act,
+                &mut out_val,
+                out_aux.as_mut_ptr(),
+                out_aux.len(),
+                out_pri.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, CORTEX_NN_OK);
+        sink += out_val + out_pri[0];
+    }
+    let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+
+    unsafe { cortex_nn_free(handle) };
+    let _ = std::fs::remove_file(&path);
+    assert!(sink.is_finite());
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations in cortex_nn_eval_tensors hot path, observed {allocs}"
     );
 }

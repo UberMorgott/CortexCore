@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 cortex-env = { path = "../cortex-env" }
 cortex-nn = { path = "../cortex-nn" }
+
+[lints]
+workspace = true

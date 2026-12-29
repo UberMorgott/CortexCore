@@ -301,9 +301,7 @@ fn solve_poe_craft_dp() -> (
 
     for &st in &all_stages {
         if st.is_terminal() {
-            for b in 0..=(MAX_BUDGET as usize) {
-                v[st as usize][b] = st.terminal_reward() as f64;
-            }
+            v[st as usize][..=(MAX_BUDGET as usize)].fill(st.terminal_reward() as f64);
         }
     }
 
@@ -508,6 +506,7 @@ impl ChanceEnv for TailBrickCraftEnv {
     /// 6 distinct outcomes on `RiskyVaalAltar`:
     /// - outcomes 0..=4 (19% each, 95% total): rewards +14, +15, +16, +17, +18 (mean +16.0).
     /// - outcome 5 (5% rare catastrophic brick): reward -200.0.
+    ///
     /// Exact true EV = -1.0 + 0.95 * 16.0 + 0.05 * (-200.0) = +4.2 < SafeSell (+10.0).
     /// Without the tail bucket (stopping sampling at max_k=2), EV looks like +15.0 > +10.0!
     fn sample_outcome(&self, action: &AltarAction, rng: &mut u64) -> u8 {

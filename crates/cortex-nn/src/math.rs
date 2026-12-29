@@ -3,6 +3,7 @@
 use crate::config::{HL_VMAX, HL_VMIN};
 
 /// Abramowitz & Stegun 7.1.26 approximation of `erf(x)` (max abs error <= 1.5e-7).
+#[allow(clippy::excessive_precision)]
 #[inline]
 pub fn erf_f32(x: f32) -> f32 {
     let sign = if x < 0.0 { -1.0f32 } else { 1.0f32 };

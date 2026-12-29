@@ -646,6 +646,7 @@ mod tests {
 
     /// Generates synthetic v4 test inputs with masked padding, rich non-zero 2D pair codes,
     /// and actions with valid and `-1` (missing) actor/target indices.
+    #[allow(clippy::type_complexity)]
     fn make_v4_inputs(
         cfg: &V4Config,
         n_ent: usize,
@@ -2628,9 +2629,7 @@ mod tests {
                     // Row 0: force max-range values (quantize to 0 and 127) to stress AVX2 vpmaddubsw.
                     if k >= 2 {
                         x[0] = -10.0;
-                        for kk in 1..k {
-                            x[kk] = 10.0;
-                        }
+                        x[1..k].fill(10.0);
                     }
                     if n >= 3 {
                         for v in &mut x[k..2 * k] {
@@ -3557,8 +3556,8 @@ mod tests {
                         .map(|_| rng.next_f32() * 4.0 - 2.0)
                         .collect();
                     // Row 0: exact .5 tie stress (scale = 1.0 -> half-integers hit round_ties_even)
-                    for kk in 0..k {
-                        x[kk] = match kk {
+                    for (kk, slot) in x.iter_mut().enumerate().take(k) {
+                        *slot = match kk {
                             0 => 0.0,
                             1 => 127.0,
                             _ => ((kk % 126) as f32) + 0.5,
@@ -4944,12 +4943,12 @@ mod tests {
                     net.forward_trunk_batch(sub, &mut b_scratch);
                     assert_eq!(b_scratch.batch_len(), b);
                     assert_eq!(b_scratch.offsets().len(), b + 1);
-                    for i in 0..b {
+                    for (i, ref_tok) in ref_tokens.iter().enumerate().take(b) {
                         let got_toks = b_scratch.state_tokens(i);
-                        assert_eq!(got_toks.len(), ref_tokens[i].len());
+                        assert_eq!(got_toks.len(), ref_tok.len());
                         let max_tok_d = got_toks
                             .iter()
-                            .zip(ref_tokens[i].iter())
+                            .zip(ref_tok.iter())
                             .map(|(a, c)| (a - c).abs())
                             .fold(0.0f32, f32::max);
                         assert!(
@@ -5022,10 +5021,10 @@ mod tests {
 
                     vnni.forward_trunk_batch(sub, &mut vb_scratch);
                     assert_eq!(vb_scratch.batch_len(), b);
-                    for i in 0..b {
+                    for (i, ref_tok) in v_ref_tokens.iter().enumerate().take(b) {
                         let got_toks = vb_scratch.state_tokens(i);
-                        assert_eq!(got_toks.len(), v_ref_tokens[i].len());
-                        for (idx_t, (a, c)) in got_toks.iter().zip(v_ref_tokens[i].iter()).enumerate() {
+                        assert_eq!(got_toks.len(), ref_tok.len());
+                        for (idx_t, (a, c)) in got_toks.iter().zip(ref_tok.iter()).enumerate() {
                             assert_eq!(
                                 a.to_bits(),
                                 c.to_bits(),
@@ -5637,9 +5636,7 @@ mod tests {
                 pairs[0] = u32::MAX; // unsigned clamp test for _mm512_min_epu32
             }
             let mut mask_bias = vec![0.0f32; n_pad];
-            for j in n..n_pad {
-                mask_bias[j] = -1e9;
-            }
+            mask_bias[n..n_pad].fill(-1e9);
             if n > 2 {
                 mask_bias[n - 1] = -1e9;
             }
@@ -6540,7 +6537,8 @@ mod tests {
         }
 
         // VNNI: bit-exact across batch->seed vs single-state AND bit-exact across all VnniBackends!
-        let mut ref_vnni_results: Option<Vec<(u32, Vec<u32>, Vec<u32>)>> = None;
+        type VnniSeedResult = (u32, Vec<u32>, Vec<u32>);
+        let mut ref_vnni_results: Option<Vec<VnniSeedResult>> = None;
         for &bk in &backends {
             let net_vnni = net_vnni_base.clone().with_backend(bk);
             let mut batch_vn = CpuV4VnniBatchScratch::for_net(&net_vnni, refs.len(), 48);

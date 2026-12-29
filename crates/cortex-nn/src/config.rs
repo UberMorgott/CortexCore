@@ -159,7 +159,7 @@ impl ModelConfig {
                 self.d_model
             ));
         }
-        if self.num_heads == 0 || self.d_model % self.num_heads != 0 {
+        if self.num_heads == 0 || !self.d_model.is_multiple_of(self.num_heads) {
             return Err(format!(
                 "num_heads ({}) must divide d_model ({})",
                 self.num_heads, self.d_model
@@ -530,13 +530,13 @@ pub fn load_cbin_with_header(
     let mut weights = Vec::with_capacity(count);
     match hdr.dtype {
         CbinDtype::F32 => {
-            for chunk in raw.chunks_exact(4) {
-                weights.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            for &chunk in raw.as_chunks::<4>().0 {
+                weights.push(f32::from_le_bytes(chunk));
             }
         }
         CbinDtype::Bf16 => {
-            for chunk in raw.chunks_exact(2) {
-                weights.push(bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
+            for &chunk in raw.as_chunks::<2>().0 {
+                weights.push(bf16_to_f32(u16::from_le_bytes(chunk)));
             }
         }
     }
