@@ -2401,9 +2401,13 @@ impl CpuV4VnniNet {
             h_buf,
         );
 
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
         let qkv_stride = 3 * d;
         let lut1_total = cfg.baked_pair_lut_single_len();
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            v4.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
+        }
+        v4.attn_mask_bias[n..n_pad16].fill(-1e9f32);
 
         // 2. Transformer layers: W8/u7 GEMMs; exact FP32 for RMSNorm/Smolgen/Attn/SwiGLU
         for (l_idx, layer) in self.layers.iter().enumerate() {
@@ -2415,13 +2419,14 @@ impl CpuV4VnniNet {
                 let wt = sg.w_t.as_slice();
                 let sb = sg.b.as_slice();
                 for head in 0..n_heads {
-                    let alpha =
-                        simd::dot_f32(tier, h0, &wt[head * d..(head + 1) * d]) + sb[head];
-                    let beta = simd::dot_f32(
+                    let (d0, d1) = simd::dot2_f32(
                         tier,
                         h0,
+                        &wt[head * d..(head + 1) * d],
                         &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
-                    ) + sb[n_heads + head];
+                    );
+                    let alpha = d0 + sb[head];
+                    let beta = d1 + sb[n_heads + head];
                     v4.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
                     v4.smolgen_g2[head] = 0.5 * beta.tanh();
                 }
@@ -2480,79 +2485,46 @@ impl CpuV4VnniNet {
             );
 
             // Exact FP32 Multi-Head Self-Attention + baked 2D PairBias
-            let qkv = &v4.qkv[..n * qkv_stride];
-            let scores = &mut v4.scores[..n];
-            let attn_ctx = &mut v4.attn_ctx[..n * d];
-
-            for head in 0..n_heads {
-                let h_off = head * head_dim;
-                let lut_off = (l_idx * n_heads + head) * lut_entries;
-                let lut_lh = &baked_lut[lut_off..lut_off + lut_entries];
-                let (lut2_lh, g1, g2) = if has_smolgen {
-                    (
-                        &baked_lut[lut1_total + lut_off..lut1_total + lut_off + lut_entries],
-                        v4.smolgen_g1[head],
-                        v4.smolgen_g2[head],
-                    )
-                } else {
-                    (lut_lh, 1.0, 0.0)
-                };
-
-                for i in 0..n {
-                    let qi = &qkv[i * qkv_stride + h_off..i * qkv_stride + h_off + head_dim];
-                    let pair_row = &pair_codes[i * n..(i + 1) * n];
-
-                    let mut max_s = f32::NEG_INFINITY;
-                    if has_smolgen {
-                        for j in 0..n {
-                            let k_off = j * qkv_stride + d + h_off;
-                            let kj = &qkv[k_off..k_off + head_dim];
-                            let code = (pair_row[j] as usize).min(lut_entries - 1);
-                            let bias = g1 * lut_lh[code] + g2 * lut2_lh[code];
-                            let s = simd::dot_f32(tier, qi, kj) * scale
-                                + bias
-                                + (1.0 - entity_mask[j]) * (-1e9f32);
-                            scores[j] = s;
-                            if s > max_s {
-                                max_s = s;
-                            }
-                        }
-                    } else {
-                        for j in 0..n {
-                            let k_off = j * qkv_stride + d + h_off;
-                            let kj = &qkv[k_off..k_off + head_dim];
-                            let code = (pair_row[j] as usize).min(lut_entries - 1);
-                            let s = simd::dot_f32(tier, qi, kj) * scale
-                                + lut_lh[code]
-                                + (1.0 - entity_mask[j]) * (-1e9f32);
-                            scores[j] = s;
-                            if s > max_s {
-                                max_s = s;
-                            }
-                        }
-                    }
-
-                    let mut sum_exp = 0.0f32;
-                    for s in scores.iter_mut() {
-                        let w = (*s - max_s).exp();
-                        *s = w;
-                        sum_exp += w;
-                    }
-                    let inv_sum = 1.0 / sum_exp.max(1e-20);
-
-                    let ctx_ih = &mut attn_ctx[i * d + h_off..i * d + h_off + head_dim];
-                    ctx_ih.fill(0.0);
-                    for (j, &w_raw) in scores.iter().enumerate() {
-                        let w = w_raw * inv_sum;
-                        let v_off = j * qkv_stride + 2 * d + h_off;
-                        let vj = &qkv[v_off..v_off + head_dim];
-                        simd::axpy_f32(tier, w, vj, ctx_ih);
-                    }
-                }
-            }
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &baked_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut_layer2 = if has_smolgen {
+                Some((
+                    &baked_lut
+                        [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len],
+                    &v4.smolgen_g1[..n_heads],
+                    &v4.smolgen_g2[..n_heads],
+                ))
+            } else {
+                None
+            };
+            simd::self_attend_v4(
+                tier,
+                n,
+                n_heads,
+                head_dim,
+                &v4.qkv[..n * qkv_stride],
+                pair_codes,
+                lut_layer1,
+                lut_layer2,
+                lut_entries,
+                &v4.attn_mask_bias[..n_pad16],
+                &mut v4.attn_kt,
+                &mut v4.attn_vh,
+                &mut v4.attn_probs,
+                &mut v4.attn_ctx[..n * d],
+            );
 
             // W8/u7 Output projection + FP32 residual
-            quantize_activations_u7(backend, n, d, attn_ctx, act_u7, act_scales, act_mins);
+            quantize_activations_u7(
+                backend,
+                n,
+                d,
+                &v4.attn_ctx[..n * d],
+                act_u7,
+                act_scales,
+                act_mins,
+            );
             gemm_w8u7(
                 backend,
                 n,
@@ -2642,18 +2614,11 @@ impl CpuV4VnniNet {
             simd::add_inplace(tier, h_buf, &v4.ffn_out[..n * d]);
         }
 
-        // 3. Exact FP32 Final RMSNorm -> H
+        // 3. Exact FP32 Final RMSNorm -> H (in-place)
         let fn_g = self.final_norm.as_slice();
         for i in 0..n {
-            simd::rms_norm_into(
-                tier,
-                &h_buf[i * d..(i + 1) * d],
-                fn_g,
-                RMS_NORM_EPS,
-                &mut v4.normed[i * d..(i + 1) * d],
-            );
+            simd::rms_norm_inplace(tier, &mut h_buf[i * d..(i + 1) * d], fn_g, RMS_NORM_EPS);
         }
-        h_buf.copy_from_slice(&v4.normed[..n * d]);
 
         let slot = &mut v4.slots[slot_idx];
         slot.entity_mask[..n].copy_from_slice(entity_mask);
@@ -2865,9 +2830,8 @@ impl CpuV4VnniNet {
         let pol_v = &slot.pol_v[..n_ent * d_pol];
         let pol_actor = &slot.pol_actor[..n_ent * d_pol];
         let pol_target = &slot.pol_target[..n_ent * d_pol];
-        let scores = &mut v4.scores[..n_ent];
 
-        // 2. Add actor/target embeddings + FP32 4-head Cross-Attn
+        // 2. Add actor/target embeddings
         for a in 0..n_act {
             let qa = &mut v4.q_act[a * d_pol..(a + 1) * d_pol];
             let a_idx = actor_indices[a];
@@ -2880,18 +2844,25 @@ impl CpuV4VnniNet {
                 let off = (t_idx as usize) * d_pol;
                 simd::add_inplace(tier, qa, &pol_target[off..off + d_pol]);
             }
-            simd::attend_shared_kv(
-                tier,
-                n_pol_heads,
-                pol_head_dim,
-                qa,
-                pol_k,
-                pol_v,
-                mask,
-                scores,
-                &mut v4.pol_ctx[a * d_pol..(a + 1) * d_pol],
-            );
         }
+
+        // Batched FP32 multi-head Cross-Attention over shared entity K/V
+        simd::attend_shared_kv_batch(
+            tier,
+            n_act,
+            n_ent,
+            n_pol_heads,
+            pol_head_dim,
+            &v4.q_act[..n_act * d_pol],
+            pol_k,
+            pol_v,
+            mask,
+            &mut v4.attn_mask_bias,
+            &mut v4.attn_kt,
+            &mut v4.attn_vh,
+            &mut v4.attn_probs,
+            &mut v4.pol_ctx[..n_act * d_pol],
+        );
 
         // 3. Residual O: res_a = Q_a + pol_o(ctx_a) (W8/u7)
         quantize_activations_u7(
@@ -2965,8 +2936,9 @@ impl CpuV4VnniNet {
         let [b0, b1] = self.pol_fc2_b;
         for a in 0..n_act {
             let ha = &scratch.v4.pol_h[a * d_pol..(a + 1) * d_pol];
-            out_policy[a] = simd::dot_f32(tier, ha, w0) + b0;
-            out_q[a] = simd::dot_f32(tier, ha, w1) + b1;
+            let (d0, d1) = simd::dot2_f32(tier, ha, w0, w1);
+            out_policy[a] = d0 + b0;
+            out_q[a] = d1 + b1;
         }
     }
 
@@ -2990,8 +2962,9 @@ impl CpuV4VnniNet {
         let [b0, b1] = self.pol_fc2_b;
         for a in 0..n_act {
             let ha = &scratch.v4.pol_h[a * d_pol..(a + 1) * d_pol];
-            scratch.v4.policy_logits[a] = simd::dot_f32(tier, ha, w0) + b0;
-            scratch.v4.sibling_q[a] = simd::dot_f32(tier, ha, w1) + b1;
+            let (d0, d1) = simd::dot2_f32(tier, ha, w0, w1);
+            scratch.v4.policy_logits[a] = d0 + b0;
+            scratch.v4.sibling_q[a] = d1 + b1;
         }
         (
             &scratch.v4.policy_logits[..n_act],

@@ -422,6 +422,7 @@ pub struct CpuV4Scratch {
     d_model: usize,
     d_ff: usize,
     d_pol: usize,
+    max_hd: usize,
     hl_bins: usize,
     aux_probs: usize,
     aux_scalars: usize,
@@ -431,7 +432,10 @@ pub struct CpuV4Scratch {
     pub(crate) qkv: Vec<f32>,
     pub(crate) attn_ctx: Vec<f32>,
     pub(crate) attn_out: Vec<f32>,
-    pub(crate) scores: Vec<f32>,
+    pub(crate) attn_kt: Vec<f32>,
+    pub(crate) attn_vh: Vec<f32>,
+    pub(crate) attn_mask_bias: Vec<f32>,
+    pub(crate) attn_probs: Vec<f32>,
     pub(crate) gate_up: Vec<f32>,
     pub(crate) swiglu: Vec<f32>,
     pub(crate) ffn_out: Vec<f32>,
@@ -463,10 +467,12 @@ impl CpuV4Scratch {
     ) -> Self {
         let slots_n = trunk_cache_slots.max(1);
         let max_e = max_entities.max(1);
+        let max_e_pad16 = max_e.div_ceil(16) * 16;
         let max_a = max_actions.max(1);
         let d = cfg.d_model;
         let d_ff = cfg.d_ff;
         let d_pol = cfg.d_pol;
+        let max_hd = cfg.head_dim().max(cfg.pol_head_dim());
         let val_out_pad = cfg.val_out_dim().div_ceil(16) * 16;
         let film_dim = if cfg.goal_dim > 0 {
             cfg.film_out_dim()
@@ -485,6 +491,7 @@ impl CpuV4Scratch {
             d_model: d,
             d_ff,
             d_pol,
+            max_hd,
             hl_bins: cfg.hl_bins,
             aux_probs: cfg.aux_probs,
             aux_scalars: cfg.aux_scalars,
@@ -492,7 +499,10 @@ impl CpuV4Scratch {
             qkv: vec![0.0; max_e * 3 * d],
             attn_ctx: vec![0.0; max_e * d],
             attn_out: vec![0.0; max_e * d],
-            scores: vec![0.0; max_e],
+            attn_kt: vec![0.0; max_hd * max_e_pad16],
+            attn_vh: vec![0.0; max_e * max_hd],
+            attn_mask_bias: vec![-1e9; max_e_pad16],
+            attn_probs: vec![0.0; 4 * max_e_pad16],
             gate_up: vec![0.0; max_e * 2 * d_ff],
             swiglu: vec![0.0; max_e * d_ff],
             ffn_out: vec![0.0; max_e * d],
@@ -568,10 +578,22 @@ impl CpuV4Scratch {
             self.qkv.resize(n_entities * 3 * d, 0.0);
             self.attn_ctx.resize(n_entities * d, 0.0);
             self.attn_out.resize(n_entities * d, 0.0);
-            self.scores.resize(n_entities, 0.0);
             self.gate_up.resize(n_entities * 2 * d_ff, 0.0);
             self.swiglu.resize(n_entities * d_ff, 0.0);
             self.ffn_out.resize(n_entities * d, 0.0);
+        }
+        let n_pad16 = n_entities.div_ceil(16) * 16;
+        if self.attn_mask_bias.len() < n_pad16 {
+            self.attn_mask_bias.resize(n_pad16, -1e9);
+        }
+        if self.attn_probs.len() < 4 * n_pad16 {
+            self.attn_probs.resize(4 * n_pad16, 0.0);
+        }
+        if self.attn_kt.len() < self.max_hd * n_pad16 {
+            self.attn_kt.resize(self.max_hd * n_pad16, 0.0);
+        }
+        if self.attn_vh.len() < n_entities * self.max_hd {
+            self.attn_vh.resize(n_entities * self.max_hd, 0.0);
         }
     }
 
@@ -949,9 +971,13 @@ impl CpuV4Net {
             h_buf,
         );
 
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
         let qkv_stride = 3 * d;
         let lut1_total = self.config.baked_pair_lut_single_len();
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            scratch.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
+        }
+        scratch.attn_mask_bias[n..n_pad16].fill(-1e9f32);
 
         // 2. N Pre-RMSNorm Transformer blocks (Goal-FiLM + 2D PairBias/Smolgen Self-Attn + SwiGLU FFN)
         for (l_idx, layer) in self.packed.layers.iter().enumerate() {
@@ -963,13 +989,14 @@ impl CpuV4Net {
                 let wt = sg.w_t.as_slice();
                 let sb = sg.b.as_slice();
                 for head in 0..n_heads {
-                    let alpha =
-                        simd::dot_f32(tier, h0, &wt[head * d..(head + 1) * d]) + sb[head];
-                    let beta = simd::dot_f32(
+                    let (d0, d1) = simd::dot2_f32(
                         tier,
                         h0,
+                        &wt[head * d..(head + 1) * d],
                         &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
-                    ) + sb[n_heads + head];
+                    );
+                    let alpha = d0 + sb[head];
+                    let beta = d1 + sb[n_heads + head];
                     scratch.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
                     scratch.smolgen_g2[head] = 0.5 * beta.tanh();
                 }
@@ -1019,76 +1046,35 @@ impl CpuV4Net {
             );
 
             // Multi-head self-attention with 1-lookup baked 2D PairBias + key padding mask
-            let qkv = &scratch.qkv[..n * qkv_stride];
-            let scores = &mut scratch.scores[..n];
-            let attn_ctx = &mut scratch.attn_ctx[..n * d];
-
-            for head in 0..n_heads {
-                let h_off = head * head_dim;
-                let lut_off = (l_idx * n_heads + head) * lut_entries;
-                let lut_lh = &self.baked_pair_lut[lut_off..lut_off + lut_entries];
-                let (lut2_lh, g1, g2) = if has_smolgen {
-                    (
-                        &self.baked_pair_lut[lut1_total + lut_off..lut1_total + lut_off + lut_entries],
-                        scratch.smolgen_g1[head],
-                        scratch.smolgen_g2[head],
-                    )
-                } else {
-                    (lut_lh, 1.0, 0.0)
-                };
-
-                for i in 0..n {
-                    let qi = &qkv[i * qkv_stride + h_off..i * qkv_stride + h_off + head_dim];
-                    let pair_row = &pair_codes[i * n..(i + 1) * n];
-
-                    let mut max_s = f32::NEG_INFINITY;
-                    if has_smolgen {
-                        for j in 0..n {
-                            let k_off = j * qkv_stride + d + h_off;
-                            let kj = &qkv[k_off..k_off + head_dim];
-                            let code = (pair_row[j] as usize).min(lut_entries - 1);
-                            let bias = g1 * lut_lh[code] + g2 * lut2_lh[code];
-                            let s = simd::dot_f32(tier, qi, kj) * scale
-                                + bias
-                                + (1.0 - entity_mask[j]) * (-1e9f32);
-                            scores[j] = s;
-                            if s > max_s {
-                                max_s = s;
-                            }
-                        }
-                    } else {
-                        for j in 0..n {
-                            let k_off = j * qkv_stride + d + h_off;
-                            let kj = &qkv[k_off..k_off + head_dim];
-                            let code = (pair_row[j] as usize).min(lut_entries - 1);
-                            let s = simd::dot_f32(tier, qi, kj) * scale
-                                + lut_lh[code]
-                                + (1.0 - entity_mask[j]) * (-1e9f32);
-                            scores[j] = s;
-                            if s > max_s {
-                                max_s = s;
-                            }
-                        }
-                    }
-
-                    let mut sum_exp = 0.0f32;
-                    for s in scores.iter_mut() {
-                        let w = (*s - max_s).exp();
-                        *s = w;
-                        sum_exp += w;
-                    }
-                    let inv_sum = 1.0 / sum_exp.max(1e-20);
-
-                    let ctx_ih = &mut attn_ctx[i * d + h_off..i * d + h_off + head_dim];
-                    ctx_ih.fill(0.0);
-                    for (j, &w_raw) in scores.iter().enumerate() {
-                        let w = w_raw * inv_sum;
-                        let v_off = j * qkv_stride + 2 * d + h_off;
-                        let vj = &qkv[v_off..v_off + head_dim];
-                        simd::axpy_f32(tier, w, vj, ctx_ih);
-                    }
-                }
-            }
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &self.baked_pair_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut_layer2 = if has_smolgen {
+                Some((
+                    &self.baked_pair_lut
+                        [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len],
+                    &scratch.smolgen_g1[..n_heads],
+                    &scratch.smolgen_g2[..n_heads],
+                ))
+            } else {
+                None
+            };
+            simd::self_attend_v4(
+                tier,
+                n,
+                n_heads,
+                head_dim,
+                &scratch.qkv[..n * qkv_stride],
+                pair_codes,
+                lut_layer1,
+                lut_layer2,
+                lut_entries,
+                &scratch.attn_mask_bias[..n_pad16],
+                &mut scratch.attn_kt,
+                &mut scratch.attn_vh,
+                &mut scratch.attn_probs,
+                &mut scratch.attn_ctx[..n * d],
+            );
 
             // Output projection + residual
             simd::gemm_packed64(
@@ -1096,7 +1082,7 @@ impl CpuV4Net {
                 n,
                 d,
                 d,
-                attn_ctx,
+                &scratch.attn_ctx[..n * d],
                 layer.o_w.as_slice(),
                 zero_b,
                 &mut scratch.attn_out[..n * d],
@@ -1162,18 +1148,11 @@ impl CpuV4Net {
             simd::add_inplace(tier, h_buf, &scratch.ffn_out[..n * d]);
         }
 
-        // 3. Final RMSNorm -> H
+        // 3. Final RMSNorm -> H (in-place)
         let fn_g = self.packed.final_norm.as_slice();
         for i in 0..n {
-            simd::rms_norm_into(
-                tier,
-                &h_buf[i * d..(i + 1) * d],
-                fn_g,
-                RMS_NORM_EPS,
-                &mut scratch.normed[i * d..(i + 1) * d],
-            );
+            simd::rms_norm_inplace(tier, &mut h_buf[i * d..(i + 1) * d], fn_g, RMS_NORM_EPS);
         }
-        h_buf.copy_from_slice(&scratch.normed[..n * d]);
 
         let slot = &mut scratch.slots[slot_idx];
         slot.entity_mask[..n].copy_from_slice(entity_mask);
@@ -1344,9 +1323,8 @@ impl CpuV4Net {
         let pol_v = &slot.pol_v[..n_ent * d_pol];
         let pol_actor = &slot.pol_actor[..n_ent * d_pol];
         let pol_target = &slot.pol_target[..n_ent * d_pol];
-        let scores = &mut scratch.scores[..n_ent];
 
-        // 2. Add W_actor(H[actor_idx]) + W_target(H[target_idx]) (-1 -> zero) + 4-head Cross-Attn
+        // 2. Add W_actor(H[actor_idx]) + W_target(H[target_idx]) (-1 -> zero)
         for a in 0..n_act {
             let qa = &mut scratch.q_act[a * d_pol..(a + 1) * d_pol];
             let a_idx = actor_indices[a];
@@ -1359,18 +1337,25 @@ impl CpuV4Net {
                 let off = (t_idx as usize) * d_pol;
                 simd::add_inplace(tier, qa, &pol_target[off..off + d_pol]);
             }
-            simd::attend_shared_kv(
-                tier,
-                n_pol_heads,
-                pol_head_dim,
-                qa,
-                pol_k,
-                pol_v,
-                mask,
-                scores,
-                &mut scratch.pol_ctx[a * d_pol..(a + 1) * d_pol],
-            );
         }
+
+        // Batched multi-head Cross-Attention over shared entity K/V
+        simd::attend_shared_kv_batch(
+            tier,
+            n_act,
+            n_ent,
+            n_pol_heads,
+            pol_head_dim,
+            &scratch.q_act[..n_act * d_pol],
+            pol_k,
+            pol_v,
+            mask,
+            &mut scratch.attn_mask_bias,
+            &mut scratch.attn_kt,
+            &mut scratch.attn_vh,
+            &mut scratch.attn_probs,
+            &mut scratch.pol_ctx[..n_act * d_pol],
+        );
 
         // 3. Residual O: res_a = Q_a + pol_o(ctx_a)
         simd::gemm_packed64(
@@ -1427,8 +1412,9 @@ impl CpuV4Net {
         let [b0, b1] = self.packed.pol_fc2_b;
         for a in 0..n_act {
             let ha = &scratch.pol_h[a * d_pol..(a + 1) * d_pol];
-            out_policy[a] = simd::dot_f32(tier, ha, w0) + b0;
-            out_q[a] = simd::dot_f32(tier, ha, w1) + b1;
+            let (d0, d1) = simd::dot2_f32(tier, ha, w0, w1);
+            out_policy[a] = d0 + b0;
+            out_q[a] = d1 + b1;
         }
     }
 
@@ -1452,8 +1438,9 @@ impl CpuV4Net {
         let [b0, b1] = self.packed.pol_fc2_b;
         for a in 0..n_act {
             let ha = &scratch.pol_h[a * d_pol..(a + 1) * d_pol];
-            scratch.policy_logits[a] = simd::dot_f32(tier, ha, w0) + b0;
-            scratch.sibling_q[a] = simd::dot_f32(tier, ha, w1) + b1;
+            let (d0, d1) = simd::dot2_f32(tier, ha, w0, w1);
+            scratch.policy_logits[a] = d0 + b0;
+            scratch.sibling_q[a] = d1 + b1;
         }
         (&scratch.policy_logits[..n_act], &scratch.sibling_q[..n_act])
     }

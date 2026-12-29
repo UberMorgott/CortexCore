@@ -183,3 +183,18 @@ Trained `192×3` compressed `.cbin` v5 export (generic release compression & cal
 | **FP32 baseline** | `6,455,112 B` (`1.00×`) | — | Reference checkpoint |
 | **`W8/u7` (`.cbin` v5)** | **`1,661,004 B`** (`3.89×`) | `1,867,272 B` | 256-state calibration: `val_MAE=0.00933`, `pol_cos=0.997254`, `q_spearman=0.96775`; `1T=192.5 µs/state (2.06×)`, `16T=23.6 µs/state (2.19×)`, 20-seed paired search `1.68×` wall-clock speedup |
 | **`W4Group32` (`.cbin` v5)** | **`944,844 B`** (`6.83×`) | — | PTQ `pol_cos=0.987` (QAT recommended before shipping `W4`) |
+
+---
+
+## 7. Wave 11: Vectorized V4 Attention & Elementwise SIMD Kernels (Measured)
+
+Replaced scalar `self_attend_v4` / `attend_shared_kv_batch` / `silu_inplace` / `dot2_f32` / `rms_norm_inplace` hot paths with 4-query tiled AVX-512 & AVX2 kernels (`pack_kt_vh`, pre-`P×V` probability normalization, exact `exp_neg` underflow `< -88.0 -> 0.0` with `NaN` preservation, release bounds assertions, and zero-key `ctx_batch` clearing).
+
+Measured across 2 runs with `RUSTFLAGS="-C target-cpu=native" cargo test --release -p cortex-nn v4_wave6_simd_bench -- --ignored --nocapture` on AMD Zen-5 (`192×3`, `1,572,287` params, `A=16`):
+
+| Entities `N` | Scalar (`µs`, run1 / run2) | AVX2 `4×16` (`µs`, run1 / run2) | AVX-512 packed FP32 (`µs`, run1 / run2; vs Wave-6/8) | AVX-512 VNNI `W8/u7` (`µs`, run1 / run2; vs Wave-6/8) |
+|---:|---:|---:|---:|---:|
+| **`16`** | `1445.5` / `1411.0` | `412.5` / `372.5` | `190.7` / `191.1` (`1.20×`) | **`67.1`** / **`72.5`** (`1.55×`) |
+| **`32`** | `2961.8` / `3012.5` | `725.1` / `751.6` | `358.0` / `342.4` (`1.42×`) | **`133.4`** / **`133.5`** (`2.06×`) |
+| **`48`** | `4912.4` / `4948.8` | `1100.1` / `1124.8` | `543.4` / `579.9` (`1.59×`) | **`207.3`** / **`223.8`** (`2.49×`) |
+| **`64`** | `6028.4` / `5904.7` | `1540.2` / `1486.4` | `775.2` / `719.9` (`1.75×`) | **`292.0`** / **`287.9`** (`3.34×`) |

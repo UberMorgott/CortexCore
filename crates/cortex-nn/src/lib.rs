@@ -1885,6 +1885,313 @@ mod tests {
         }
     }
 
+    #[test]
+    fn v4_wave11_simd_kernels_and_edge_cases() {
+        let tiers = v4_supported_tiers();
+        let mut rng = SplitMix64::new(0x11_C0DE);
+
+        // 1. silu_inplace on non-multiple-of-16/8 lengths + accuracy (< 1e-6).
+        for &len in &[1usize, 7, 13, 19, 37] {
+            let input: Vec<f32> = (0..len)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 20.0)
+                .collect();
+            let mut ref_out = input.clone();
+            simd::silu_inplace(SimdTier::Scalar, &mut ref_out);
+            assert!(ref_out.iter().all(|v| v.is_finite()));
+            for &tier in &tiers {
+                if tier == SimdTier::Scalar {
+                    continue;
+                }
+                let mut got = input.clone();
+                simd::silu_inplace(tier, &mut got);
+                assert!(
+                    got.iter().all(|v| v.is_finite()),
+                    "silu_inplace {tier:?} len={len} produced non-finite output"
+                );
+                let max_err = got
+                    .iter()
+                    .zip(ref_out.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err < 1e-6,
+                    "silu_inplace {tier:?} len={len} max_err={max_err} >= 1e-6"
+                );
+            }
+        }
+
+        // 2. dot2_f32 & rms_norm_inplace parity vs Scalar (< 1e-6).
+        for &len in &[16usize, 48, 128, 192] {
+            let x: Vec<f32> = (0..len).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let w0: Vec<f32> = (0..len).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let w1: Vec<f32> = (0..len).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let (r0, r1) = simd::dot2_f32(SimdTier::Scalar, &x, &w0, &w1);
+            assert!(r0.is_finite() && r1.is_finite());
+            let mut rn_ref = x.clone();
+            simd::rms_norm_inplace(SimdTier::Scalar, &mut rn_ref, &w0, 1e-6);
+            assert!(rn_ref.iter().all(|v| v.is_finite()));
+
+            for &tier in &tiers {
+                if tier == SimdTier::Scalar {
+                    continue;
+                }
+                let (g0, g1) = simd::dot2_f32(tier, &x, &w0, &w1);
+                assert!(g0.is_finite() && g1.is_finite());
+                assert!((g0 - r0).abs() < 1e-5 && (g1 - r1).abs() < 1e-5);
+                let mut rn = x.clone();
+                simd::rms_norm_inplace(tier, &mut rn, &w0, 1e-6);
+                assert!(rn.iter().all(|v| v.is_finite()));
+                let err = rn
+                    .iter()
+                    .zip(rn_ref.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(err < 1e-6, "rms_norm_inplace {tier:?} len={len} err={err}");
+            }
+        }
+
+        // 3. Odd entity/action counts, non-32 head_dim (12 & 16), Smolgen, and all-masked keys.
+        let mut cfg_hd12 = V4Config::for_domain(32, 24, 8, 16, 48, 2, 4, 96, 48);
+        cfg_hd12.n_pol_heads = 4; // pol_head_dim = 12
+        let cfg_smol = V4Config::student_96x2().with_smolgen(true);
+        let cfg_hd16 = V4Config::for_domain(32, 24, 8, 32, 64, 2, 4, 128, 64);
+
+        let configs: Vec<(&str, CpuV4Net)> = vec![
+            (
+                "hd12_static",
+                make_v4_net_with_active_film(cfg_hd12, 1101),
+            ),
+            (
+                "hd16_static",
+                make_v4_net_with_active_film(cfg_hd16, 1102),
+            ),
+            (
+                "hd32_smolgen",
+                make_v4_net_with_active_smolgen(cfg_smol, 1103),
+            ),
+        ];
+
+        for (label, base) in &configs {
+            let cfg = *base.config();
+            let net_ref = base.clone().with_tier(SimdTier::Scalar);
+            for &(n_ent, n_act, all_masked) in &[
+                (1usize, 1usize, false),
+                (5, 3, false),
+                (17, 7, false),
+                (33, 13, false),
+                (10, 5, true),
+            ] {
+                let (ent, mut mask, pairs, goal, acts, ai, ti) =
+                    make_v4_inputs(&cfg, n_ent, n_act, 1150 + n_ent as u64);
+                if all_masked {
+                    mask.fill(0.0);
+                }
+                let mut sc_ref = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+                net_ref.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_ref);
+                let v_ref = net_ref.forward_value(&mut sc_ref);
+                let (p_ref, q_ref) = net_ref.forward_policy_q(&acts, &ai, &ti, &mut sc_ref);
+                let p_ref = p_ref.to_vec();
+                let q_ref = q_ref.to_vec();
+                assert!(v_ref.value_unit.is_finite());
+                assert!(p_ref.iter().all(|v| v.is_finite()) && q_ref.iter().all(|v| v.is_finite()));
+
+                for &tier in &tiers {
+                    if tier == SimdTier::Scalar {
+                        continue;
+                    }
+                    let net_t = base.clone().with_tier(tier);
+                    let mut sc_t = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+                    net_t.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_t);
+                    let v_t = net_t.forward_value(&mut sc_t);
+                    let (p_t, q_t) = net_t.forward_policy_q(&acts, &ai, &ti, &mut sc_t);
+                    assert!(
+                        v_t.value_unit.is_finite()
+                            && p_t.iter().all(|v| v.is_finite())
+                            && q_t.iter().all(|v| v.is_finite()),
+                        "Wave11 {label} {tier:?} N={n_ent} A={n_act} masked={all_masked}: non-finite output"
+                    );
+
+                    let mut max_d = (v_t.value_unit - v_ref.value_unit).abs();
+                    for (a, b) in p_t.iter().zip(p_ref.iter()) {
+                        max_d = max_d.max((a - b).abs());
+                    }
+                    for (a, b) in q_t.iter().zip(q_ref.iter()) {
+                        max_d = max_d.max((a - b).abs());
+                    }
+                    assert!(
+                        max_d < 1e-5,
+                        "Wave11 {label} {tier:?} N={n_ent} A={n_act} masked={all_masked}: max_diff={max_d}"
+                    );
+                }
+            }
+        }
+
+        // 4. VNNI bit-exactness across VnniBackends with same fp32_tier on odd sizes.
+        let vnni_base = CpuV4VnniNet::from_cpu_v4(configs[2].1.clone());
+        let cfg = *vnni_base.config();
+        let (ent, mask, pairs, goal, acts, ai, ti) = make_v4_inputs(&cfg, 17, 7, 1199);
+        let vnni_scalar = vnni_base.clone().with_backend(VnniBackend::Scalar);
+        let mut sc_s = CpuV4VnniScratch::for_config(&cfg, 17, 7, 2);
+        vnni_scalar.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_s);
+        let vs = vnni_scalar.forward_value(&mut sc_s);
+        let (ps, qs) = vnni_scalar.forward_policy_q(&acts, &ai, &ti, &mut sc_s);
+        let ps = ps.to_vec();
+        let qs = qs.to_vec();
+        assert!(
+            vs.value_unit.is_finite()
+                && ps.iter().all(|v| v.is_finite())
+                && qs.iter().all(|v| v.is_finite())
+        );
+
+        let mut sc_a = CpuV4VnniScratch::for_config(&cfg, 17, 7, 2);
+        vnni_base.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_a);
+        let va = vnni_base.forward_value(&mut sc_a);
+        let (pa, qa) = vnni_base.forward_policy_q(&acts, &ai, &ti, &mut sc_a);
+        assert_eq!(va.value_unit.to_bits(), vs.value_unit.to_bits());
+        for (a, b) in pa.iter().zip(ps.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in qa.iter().zip(qs.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // 5. Numerical & edge-case regressions on Scalar, AVX2, and AVX-512:
+        //    (a) mask=[1.0, 0.0] with V=[0.0, 1e38] -> exact 0.0 (exact exp underflow)
+        //    (b) equal logits with V=2e38 -> finite 2e38 (pre-P*V probability normalization)
+        //    (c) NaN score/input -> NaN output (single-chunk and multi-chunk N_k=20)
+        //    (d) n_keys == 0 && n_queries > 0 zeros ctx_batch
+        for &tier in &tiers {
+            // (a) Masked key with V=1e38 must contribute exact 0.0 (both hd=16 and hd=32).
+            for &hd in &[16usize, 32] {
+                let n_q = 5usize; // exercises 4-query tile + 1-query tail
+                let n_k = 2usize;
+                let n_h = 2usize;
+                let d = n_h * hd;
+                let n_pad16 = n_k.div_ceil(16) * 16;
+                let q_batch = vec![0.0f32; n_q * d];
+                let k = vec![0.0f32; n_k * d];
+                let mut v = vec![0.0f32; n_k * d];
+                v[d..2 * d].fill(1e38f32);
+                let mask = [1.0f32, 0.0f32];
+                let mut mb = vec![0.0f32; n_pad16];
+                let mut kt = vec![0.0f32; hd * n_pad16];
+                let mut vh = vec![0.0f32; n_k * hd];
+                let mut probs = vec![0.0f32; 4 * n_pad16];
+                let mut ctx = vec![-1.0f32; n_q * d];
+                simd::attend_shared_kv_batch(
+                    tier, n_q, n_k, n_h, hd, &q_batch, &k, &v, &mask, &mut mb, &mut kt, &mut vh,
+                    &mut probs, &mut ctx,
+                );
+                assert!(
+                    ctx.iter().all(|&x| x == 0.0),
+                    "{tier:?} hd={hd} masked V=1e38 leaked non-zero value: {:?}",
+                    &ctx[..d.min(8)]
+                );
+
+                // Also verify self_attend_v4 for masked V=1e38.
+                let mut qkv = vec![0.0f32; n_k * 3 * d];
+                for c in 0..d {
+                    qkv[3 * d + 2 * d + c] = 1e38f32;
+                }
+                let pair_codes = vec![0u32; n_k * n_k];
+                let lut = vec![0.0f32; n_h];
+                let mut mb_sa = vec![-1e9f32; n_pad16];
+                mb_sa[0] = 0.0;
+                let mut out_sa = vec![-1.0f32; n_k * d];
+                simd::self_attend_v4(
+                    tier, n_k, n_h, hd, &qkv, &pair_codes, &lut, None, 1, &mb_sa, &mut kt,
+                    &mut vh, &mut probs, &mut out_sa,
+                );
+                assert!(
+                    out_sa.iter().all(|&x| x == 0.0),
+                    "{tier:?} hd={hd} self_attend_v4 masked V=1e38 leaked non-zero"
+                );
+            }
+
+            // (b) Equal logits with V=2e38 must remain finite 2e38 (not overflow to +inf).
+            for &hd in &[16usize, 32] {
+                let n_q = 5usize;
+                let n_k = 2usize;
+                let n_h = 2usize;
+                let d = n_h * hd;
+                let n_pad16 = n_k.div_ceil(16) * 16;
+                let q_batch = vec![0.0f32; n_q * d];
+                let k = vec![0.0f32; n_k * d];
+                let v = vec![2.0e38f32; n_k * d];
+                let mask = [1.0f32, 1.0f32];
+                let mut mb = vec![0.0f32; n_pad16];
+                let mut kt = vec![0.0f32; hd * n_pad16];
+                let mut vh = vec![0.0f32; n_k * hd];
+                let mut probs = vec![0.0f32; 4 * n_pad16];
+                let mut ctx = vec![0.0f32; n_q * d];
+                simd::attend_shared_kv_batch(
+                    tier, n_q, n_k, n_h, hd, &q_batch, &k, &v, &mask, &mut mb, &mut kt, &mut vh,
+                    &mut probs, &mut ctx,
+                );
+                assert!(
+                    ctx.iter().all(|&x| x.is_finite() && (x - 2.0e38f32).abs() <= 1.0e32f32),
+                    "{tier:?} hd={hd} equal-logit V=2e38 overflowed or drifted: {:?}",
+                    &ctx[..d.min(8)]
+                );
+            }
+
+            // (c) NaN score/input must propagate NaN output (both N_k=2 and multi-chunk N_k=20).
+            for &n_k in &[2usize, 20] {
+                let n_q = 5usize;
+                let n_h = 1usize;
+                let hd = 32usize;
+                let d = n_h * hd;
+                let n_pad16 = n_k.div_ceil(16) * 16;
+                let q_batch = vec![1.0f32; n_q * d];
+                let mut k = vec![0.0f32; n_k * d];
+                k[0] = f32::NAN; // NaN in first chunk; subsequent chunks are finite 0.0
+                let v = vec![1.0f32; n_k * d];
+                let mask = vec![1.0f32; n_k];
+                let mut mb = vec![0.0f32; n_pad16];
+                let mut kt = vec![0.0f32; hd * n_pad16];
+                let mut vh = vec![0.0f32; n_k * hd];
+                let mut probs = vec![0.0f32; 4 * n_pad16];
+                let mut ctx = vec![0.0f32; n_q * d];
+                simd::attend_shared_kv_batch(
+                    tier, n_q, n_k, n_h, hd, &q_batch, &k, &v, &mask, &mut mb, &mut kt, &mut vh,
+                    &mut probs, &mut ctx,
+                );
+                assert!(
+                    ctx.iter().all(|x| x.is_nan()),
+                    "{tier:?} n_k={n_k} attend_shared_kv_batch swallowed NaN: {:?}",
+                    &ctx[..4]
+                );
+
+                let mut qkv = vec![0.0f32; n_k * 3 * d];
+                qkv[0] = f32::NAN; // query 0 has NaN; others finite
+                let pair_codes = vec![0u32; n_k * n_k];
+                let lut = vec![0.0f32; n_h];
+                let mut mb_sa = vec![-1e9f32; n_pad16];
+                mb_sa[..n_k].fill(0.0);
+                let mut out_sa = vec![0.0f32; n_k * d];
+                simd::self_attend_v4(
+                    tier, n_k, n_h, hd, &qkv, &pair_codes, &lut, None, 1, &mb_sa, &mut kt,
+                    &mut vh, &mut probs, &mut out_sa,
+                );
+                assert!(
+                    out_sa[..d].iter().all(|x| x.is_nan()),
+                    "{tier:?} n_k={n_k} self_attend_v4 swallowed NaN on query 0"
+                );
+            }
+
+            // (d) n_keys == 0 && n_queries > 0 must zero ctx_batch (no stale residue).
+            let mut ctx_zero = vec![42.0f32; 5 * 32];
+            simd::attend_shared_kv_batch(
+                tier, 5, 0, 2, 16, &[], &[], &[], &[], &mut [], &mut [], &mut [], &mut [],
+                &mut ctx_zero,
+            );
+            assert!(
+                ctx_zero.iter().all(|&x| x == 0.0),
+                "{tier:?} n_keys==0 left stale data in ctx_batch"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Wave-7A SOTA Core tests:
     //   1. Variable-N Smolgen: init identity, .cbin v4 legacy load + v5 roundtrip,
