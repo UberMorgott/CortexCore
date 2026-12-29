@@ -546,3 +546,95 @@ fn cpu_v4_and_vnni_batch_eval_zero_heap_allocations() {
         );
     }
 }
+
+#[test]
+fn cpu_v4_and_vnni_seed_keyed_trunk_slot_zero_heap_allocations() {
+    let cfg = V4Config::tactical_192x3();
+    let net_fp32 = CpuV4Net::deterministic_init(cfg, 19_001).expect("init v4");
+    let net_vnni = CpuV4VnniNet::from_cpu_v4(net_fp32.clone());
+
+    let ns = [16usize, 24, 32, 20];
+    let a = 16usize;
+    let mut rng = SplitMix64::new(19_002);
+    let owned: Vec<(Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>)> = ns
+        .iter()
+        .map(|&n| {
+            let ent = (0..n * cfg.entity_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let mut mask = vec![1.0f32; n];
+            mask[n - 1] = 0.0;
+            let pairs = (0..n * n).map(|k| (k % 2304) as u32).collect();
+            let goal = (0..cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+            (ent, mask, pairs, goal)
+        })
+        .collect();
+    let refs: Vec<V4StateRef<'_>> = owned
+        .iter()
+        .map(|(ent, mask, pairs, goal)| V4StateRef {
+            entities_flat: ent,
+            entity_mask: mask,
+            pair_codes: pairs,
+            goal,
+        })
+        .collect();
+    let actions: Vec<f32> = (0..a * cfg.action_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let actor_idx: Vec<i16> = (0..a).map(|i| (i % 15) as i16).collect();
+    let target_idx: Vec<i16> = (0..a).map(|i| ((i + 3) % 15) as i16).collect();
+
+    let mut batch_fp = CpuV4BatchScratch::for_net(&net_fp32, refs.len(), 32);
+    let mut batch_vn = CpuV4VnniBatchScratch::for_net(&net_vnni, refs.len(), 32);
+    let mut sc_fp = CpuV4Scratch::for_config(&cfg, 32, a, 8);
+    let mut sc_vn = CpuV4VnniScratch::for_config(&cfg, 32, a, 8);
+    let mut out_pol = vec![0.0f32; a];
+    let mut out_q = vec![0.0f32; a];
+
+    // Warmup
+    net_fp32.forward_trunk_batch(&refs, &mut batch_fp);
+    net_vnni.forward_trunk_batch(&refs, &mut batch_vn);
+    for (i, (_, mask, _, _)) in owned.iter().enumerate() {
+        net_fp32.seed_keyed_trunk_slot(&mut sc_fp, i as u64, 7, mask.len(), batch_fp.state_tokens(i), mask);
+        let _ = net_fp32.forward_value(&mut sc_fp);
+        net_fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+
+        net_vnni.seed_keyed_trunk_slot(&mut sc_vn, i as u64, 7, mask.len(), batch_vn.state_tokens(i), mask);
+        let _ = net_vnni.forward_value(&mut sc_vn);
+        net_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+    }
+
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
+
+    let mut sink = 0.0f32;
+    for iter in 0..4u64 {
+        net_fp32.forward_trunk_batch(&refs, &mut batch_fp);
+        net_vnni.forward_trunk_batch(&refs, &mut batch_vn);
+        for (i, (ent, mask, pairs, goal)) in owned.iter().enumerate() {
+            let sh = iter * 16 + i as u64;
+            net_fp32.seed_keyed_trunk_slot(&mut sc_fp, sh, 7, mask.len(), batch_fp.state_tokens(i), mask);
+            let v1 = net_fp32.forward_value(&mut sc_fp);
+            // Cold + warm repeated policy calls on prepacked K_t/V_h
+            net_fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+            let hit1 = net_fp32.forward_trunk_cached(sh, 7, ent, mask, pairs, goal, &mut sc_fp);
+            assert!(hit1);
+            net_fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+            sink += v1.value_unit + out_pol[0] + out_q[0];
+
+            net_vnni.seed_keyed_trunk_slot(&mut sc_vn, sh, 7, mask.len(), batch_vn.state_tokens(i), mask);
+            let v2 = net_vnni.forward_value(&mut sc_vn);
+            net_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+            let hit2 = net_vnni.forward_trunk_cached(sh, 7, ent, mask, pairs, goal, &mut sc_vn);
+            assert!(hit2);
+            net_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+            sink += v2.value_unit + out_pol[a - 1] + out_q[a - 1];
+        }
+    }
+
+    let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+    assert!(sink.is_finite());
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations in seed_keyed_trunk_slot + prepacked policy hot path, observed {allocs}"
+    );
+}

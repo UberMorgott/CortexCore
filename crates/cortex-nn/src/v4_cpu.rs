@@ -90,10 +90,8 @@ pub(crate) struct PackedV4Weights {
     pub(crate) val_fc2_b_pad: AlignedBuf,
     pub(crate) val_out_pad: usize,
     pub(crate) act_proj: PackedLinear,
-    pub(crate) actor_w: AlignedBuf,
-    pub(crate) target_w: AlignedBuf,
-    pub(crate) pol_k_w: AlignedBuf,
-    pub(crate) pol_v_w: AlignedBuf,
+    /// Concatenated `[d_model, 4 * d_pol]` packed panels for `[pol_k | pol_v | actor | target]`.
+    pub(crate) pol_kvat_w: AlignedBuf,
     pub(crate) pol_o: PackedLinear,
     pub(crate) pol_fc1: PackedLinear,
     pub(crate) pol_fc2_w0: AlignedBuf,
@@ -165,7 +163,18 @@ impl PackedV4Weights {
             &mut pol_fc2_w1,
         );
 
-        let zero_len = (3 * cfg.d_model).max(2 * cfg.d_ff).max(cfg.d_pol);
+        let zero_len = (3 * cfg.d_model).max(2 * cfg.d_ff).max(4 * cfg.d_pol);
+
+        let mut pol_kvat_w = AlignedBuf::zeros(simd::pack_o64_len(cfg.d_model, 4 * cfg.d_pol));
+        Self::pack_kvat_o64_into(
+            &flat[layout.pol_k.w_off..layout.pol_k.w_off + cfg.d_model * cfg.d_pol],
+            &flat[layout.pol_v.w_off..layout.pol_v.w_off + cfg.d_model * cfg.d_pol],
+            &flat[layout.actor_proj.w_off..layout.actor_proj.w_off + cfg.d_model * cfg.d_pol],
+            &flat[layout.target_proj.w_off..layout.target_proj.w_off + cfg.d_model * cfg.d_pol],
+            cfg.d_model,
+            cfg.d_pol,
+            pol_kvat_w.as_mut_slice(),
+        );
 
         Self {
             enc_w: pack_mat(layout.enc_proj),
@@ -177,10 +186,7 @@ impl PackedV4Weights {
             val_fc2_b_pad,
             val_out_pad,
             act_proj: pack_lin(layout.act_proj),
-            actor_w: pack_mat(layout.actor_proj),
-            target_w: pack_mat(layout.target_proj),
-            pol_k_w: pack_mat(layout.pol_k),
-            pol_v_w: pack_mat(layout.pol_v),
+            pol_kvat_w,
             pol_o: pack_lin(layout.pol_o),
             pol_fc1: pack_lin(layout.pol_fc1),
             pol_fc2_w0,
@@ -244,10 +250,15 @@ impl PackedV4Weights {
             &mut self.val_fc2_b_pad,
         );
         upd_lin(&mut self.act_proj, layout.act_proj);
-        upd_mat(&mut self.actor_w, layout.actor_proj);
-        upd_mat(&mut self.target_w, layout.target_proj);
-        upd_mat(&mut self.pol_k_w, layout.pol_k);
-        upd_mat(&mut self.pol_v_w, layout.pol_v);
+        Self::pack_kvat_o64_into(
+            &flat[layout.pol_k.w_off..layout.pol_k.w_off + cfg.d_model * cfg.d_pol],
+            &flat[layout.pol_v.w_off..layout.pol_v.w_off + cfg.d_model * cfg.d_pol],
+            &flat[layout.actor_proj.w_off..layout.actor_proj.w_off + cfg.d_model * cfg.d_pol],
+            &flat[layout.target_proj.w_off..layout.target_proj.w_off + cfg.d_model * cfg.d_pol],
+            cfg.d_model,
+            cfg.d_pol,
+            self.pol_kvat_w.as_mut_slice(),
+        );
         upd_lin(&mut self.pol_o, layout.pol_o);
         upd_lin(&mut self.pol_fc1, layout.pol_fc1);
         self.pol_fc2_b = Self::pack_pol_fc2(
@@ -257,6 +268,47 @@ impl PackedV4Weights {
             &mut self.pol_fc2_w0,
             &mut self.pol_fc2_w1,
         );
+    }
+
+    fn pack_kvat_o64_into(
+        k_src: &[f32],
+        v_src: &[f32],
+        a_src: &[f32],
+        t_src: &[f32],
+        d_in: usize,
+        d_pol: usize,
+        dst: &mut [f32],
+    ) {
+        let total_out = 4 * d_pol;
+        let n_panels = total_out.div_ceil(64);
+        let panel_elems = d_in * 64;
+        let srcs = [k_src, v_src, a_src, t_src];
+        for p in 0..n_panels {
+            let col0 = p * 64;
+            let p_dst = &mut dst[p * panel_elems..(p + 1) * panel_elems];
+            let s_idx = col0 / d_pol;
+            let local_col = col0 % d_pol;
+            if col0 + 64 <= total_out && local_col + 64 <= d_pol {
+                let src = srcs[s_idx];
+                for k in 0..d_in {
+                    let s = k * d_pol + local_col;
+                    let d = k * 64;
+                    p_dst[d..d + 64].copy_from_slice(&src[s..s + 64]);
+                }
+            } else {
+                for k in 0..d_in {
+                    let d = k * 64;
+                    for j in 0..64 {
+                        let col = col0 + j;
+                        p_dst[d + j] = if col < total_out {
+                            srcs[col / d_pol][k * d_pol + (col % d_pol)]
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn pack_val_fc2_slices(
@@ -634,14 +686,20 @@ pub(crate) struct TrunkCacheSlot {
     pub(crate) entity_mask: Vec<f32>,
     /// Lazy policy/Q entity projections (computed only on first `forward_policy_q` call for this slot).
     pub(crate) kv_valid: bool,
-    pub(crate) pol_k: Vec<f32>,
-    pub(crate) pol_v: Vec<f32>,
+    pub(crate) kv_tier: SimdTier,
+    /// Prepacked per-head transposed keys `[n_pol_heads * pol_head_dim * max_e_pad16]`.
+    pub(crate) pol_kt: Vec<f32>,
+    /// Prepacked per-head contiguous values `[n_pol_heads * max_e * pol_head_dim]`.
+    pub(crate) pol_vh: Vec<f32>,
+    /// Precomputed key padding mask bias `[max_e_pad16]`.
+    pub(crate) pol_mask_bias: Vec<f32>,
     pub(crate) pol_actor: Vec<f32>,
     pub(crate) pol_target: Vec<f32>,
 }
 
 impl TrunkCacheSlot {
     fn new(max_entities: usize, d_model: usize, d_pol: usize) -> Self {
+        let max_e_pad16 = max_entities.div_ceil(16) * 16;
         Self {
             valid: false,
             keyed: false,
@@ -652,8 +710,10 @@ impl TrunkCacheSlot {
             h: vec![0.0; max_entities * d_model],
             entity_mask: vec![0.0; max_entities],
             kv_valid: false,
-            pol_k: vec![0.0; max_entities * d_pol],
-            pol_v: vec![0.0; max_entities * d_pol],
+            kv_tier: SimdTier::Scalar,
+            pol_kt: vec![0.0; d_pol * max_e_pad16],
+            pol_vh: vec![0.0; max_entities * d_pol],
+            pol_mask_bias: vec![-1e9; max_e_pad16],
             pol_actor: vec![0.0; max_entities * d_pol],
             pol_target: vec![0.0; max_entities * d_pol],
         }
@@ -661,15 +721,21 @@ impl TrunkCacheSlot {
 
     #[inline]
     pub(crate) fn ensure_entities(&mut self, n: usize, d_model: usize, d_pol: usize) {
+        let n_pad16 = n.div_ceil(16) * 16;
         if self.h.len() < n * d_model {
             self.h.resize(n * d_model, 0.0);
         }
         if self.entity_mask.len() < n {
             self.entity_mask.resize(n, 0.0);
         }
-        if self.pol_k.len() < n * d_pol {
-            self.pol_k.resize(n * d_pol, 0.0);
-            self.pol_v.resize(n * d_pol, 0.0);
+        if self.pol_kt.len() < d_pol * n_pad16 {
+            self.pol_kt.resize(d_pol * n_pad16, 0.0);
+        }
+        if self.pol_mask_bias.len() < n_pad16 {
+            self.pol_mask_bias.resize(n_pad16, -1e9);
+        }
+        if self.pol_vh.len() < n * d_pol {
+            self.pol_vh.resize(n * d_pol, 0.0);
             self.pol_actor.resize(n * d_pol, 0.0);
             self.pol_target.resize(n * d_pol, 0.0);
         }
@@ -682,7 +748,7 @@ pub struct CpuV4Scratch {
     pub(crate) slots: Vec<TrunkCacheSlot>,
     pub(crate) active_slot: usize,
     pub(crate) next_evict: usize,
-    d_model: usize,
+    pub(crate) d_model: usize,
     d_ff: usize,
     d_pol: usize,
     max_hd: usize,
@@ -711,6 +777,7 @@ pub struct CpuV4Scratch {
     pub(crate) val_out_pad: Vec<f32>,
 
     // Policy/Q head scratch
+    pub(crate) pol_kvat_tmp: Vec<f32>,
     pub(crate) q_act: Vec<f32>,
     pub(crate) pol_ctx: Vec<f32>,
     pub(crate) pol_o_out: Vec<f32>,
@@ -774,6 +841,7 @@ impl CpuV4Scratch {
             smolgen_g2: vec![0.0; cfg.n_heads],
             val_h: vec![0.0; d],
             val_out_pad: vec![0.0; val_out_pad],
+            pol_kvat_tmp: vec![0.0; max_e * 4 * d_pol],
             q_act: vec![0.0; max_a * d_pol],
             pol_ctx: vec![0.0; max_a * d_pol],
             pol_o_out: vec![0.0; max_a * d_pol],
@@ -832,10 +900,70 @@ impl CpuV4Scratch {
         &self.val_out_pad[start..start + self.aux_scalars]
     }
 
+    /// Inserts precomputed final normalized trunk tokens `h_normed[..n_entities * d_model]`
+    /// and `entity_mask[..n_entities]` into the keyed ring-buffer `TrunkCache` slot (updating
+    /// an existing matching key in-place or evicting `next_evict`), sets `active_slot`, and
+    /// returns the slot index (`0` heap allocations when `n_entities <= max_entities`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_keyed_trunk_slot(
+        &mut self,
+        net_ptr: usize,
+        state_hash: u64,
+        goal_hash: u64,
+        n_entities: usize,
+        h_normed: &[f32],
+        entity_mask: &[f32],
+    ) -> usize {
+        let d = self.d_model;
+        assert!(n_entities >= 1, "at least GlobalSummary token 0 is required");
+        assert!(
+            h_normed.len() >= n_entities * d,
+            "insert_keyed_trunk_slot: h_normed len {} < {}",
+            h_normed.len(),
+            n_entities * d
+        );
+        assert!(
+            entity_mask.len() >= n_entities,
+            "insert_keyed_trunk_slot: entity_mask len {} < {}",
+            entity_mask.len(),
+            n_entities
+        );
+
+        let slot_idx = if let Some(idx) = self.slots.iter().position(|slot| {
+            slot.valid
+                && slot.keyed
+                && slot.net_ptr == net_ptr
+                && slot.state_hash == state_hash
+                && slot.goal_hash == goal_hash
+        }) {
+            idx
+        } else {
+            let idx = self.next_evict;
+            self.next_evict = (idx + 1) % self.slots.len();
+            idx
+        };
+
+        self.ensure_trunk_capacity(n_entities);
+        let slot = &mut self.slots[slot_idx];
+        slot.ensure_entities(n_entities, d, self.d_pol);
+        slot.h[..n_entities * d].copy_from_slice(&h_normed[..n_entities * d]);
+        slot.entity_mask[..n_entities].copy_from_slice(&entity_mask[..n_entities]);
+        slot.n_entities = n_entities;
+        slot.valid = true;
+        slot.keyed = true;
+        slot.net_ptr = net_ptr;
+        slot.state_hash = state_hash;
+        slot.goal_hash = goal_hash;
+        slot.kv_valid = false;
+        self.active_slot = slot_idx;
+        slot_idx
+    }
+
     #[inline]
     pub(crate) fn ensure_trunk_capacity(&mut self, n_entities: usize) {
         let d = self.d_model;
         let d_ff = self.d_ff;
+        let d_pol = self.d_pol;
         if self.normed.len() < n_entities * d {
             self.normed.resize(n_entities * d, 0.0);
             self.qkv.resize(n_entities * 3 * d, 0.0);
@@ -844,6 +972,9 @@ impl CpuV4Scratch {
             self.gate_up.resize(n_entities * 2 * d_ff, 0.0);
             self.swiglu.resize(n_entities * d_ff, 0.0);
             self.ffn_out.resize(n_entities * d, 0.0);
+        }
+        if self.pol_kvat_tmp.len() < n_entities * 4 * d_pol {
+            self.pol_kvat_tmp.resize(n_entities * 4 * d_pol, 0.0);
         }
         let n_pad16 = n_entities.div_ceil(16) * 16;
         if self.attn_mask_bias.len() < n_pad16 {
@@ -1104,6 +1235,29 @@ impl CpuV4Net {
     #[inline]
     fn net_ptr(&self) -> usize {
         self as *const Self as usize
+    }
+
+    /// Seeds a keyed `TrunkCache` slot in `scratch` from precomputed final normalized trunk
+    /// tokens (e.g. `CpuV4BatchScratch::state_tokens(i)`), setting `active_slot` so subsequent
+    /// `forward_value`, `forward_policy_q_into`, and `forward_trunk_cached` hits work with 0 allocs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_keyed_trunk_slot(
+        &self,
+        scratch: &mut CpuV4Scratch,
+        state_hash: u64,
+        goal_hash: u64,
+        n_entities: usize,
+        h_normed: &[f32],
+        entity_mask: &[f32],
+    ) -> usize {
+        scratch.insert_keyed_trunk_slot(
+            self.net_ptr(),
+            state_hash,
+            goal_hash,
+            n_entities,
+            h_normed,
+            entity_mask,
+        )
     }
 
     /// Evaluates the Transformer trunk into the ring-buffered `TrunkCache` keyed by
@@ -1897,60 +2051,64 @@ impl CpuV4Net {
         }
     }
 
-    /// Lazily populates entity `K, V, Actor, Target` projections for the active trunk slot.
+    /// Lazily populates prepacked entity `K_t, V_h, mask_bias` and `Actor, Target` projections
+    /// for the active trunk slot.
     fn ensure_policy_kv(&self, scratch: &mut CpuV4Scratch) {
-        let slot = &mut scratch.slots[scratch.active_slot];
-        debug_assert!(slot.valid, "forward_trunk must run before forward_policy_q");
-        if slot.kv_valid {
+        let tier = self.tier;
+        let active = scratch.active_slot;
+        debug_assert!(
+            scratch.slots[active].valid,
+            "forward_trunk must run before forward_policy_q"
+        );
+        if scratch.slots[active].kv_valid && scratch.slots[active].kv_tier == tier {
             return;
         }
-        let n = slot.n_entities;
+        let n = scratch.slots[active].n_entities;
         let d = self.config.d_model;
         let d_pol = self.config.d_pol;
-        let tier = self.tier;
+        let n_pol_heads = self.config.n_pol_heads;
+        let pol_head_dim = self.config.pol_head_dim();
         let zero_b = self.packed.zero_bias.as_slice();
+
+        scratch.ensure_trunk_capacity(n);
+        let slot = &mut scratch.slots[active];
+        slot.ensure_entities(n, d, d_pol);
         let h = &slot.h[..n * d];
+        let kvat_stride = 4 * d_pol;
+        let pol_kvat = &mut scratch.pol_kvat_tmp[..n * kvat_stride];
 
         simd::gemm_packed64(
             tier,
             n,
             d,
-            d_pol,
+            kvat_stride,
             h,
-            self.packed.pol_k_w.as_slice(),
+            self.packed.pol_kvat_w.as_slice(),
             zero_b,
-            &mut slot.pol_k[..n * d_pol],
+            pol_kvat,
         );
-        simd::gemm_packed64(
+        simd::pack_kv_all_heads(
             tier,
             n,
-            d,
-            d_pol,
-            h,
-            self.packed.pol_v_w.as_slice(),
-            zero_b,
-            &mut slot.pol_v[..n * d_pol],
+            n_pol_heads,
+            pol_head_dim,
+            pol_kvat,
+            kvat_stride,
+            &pol_kvat[d_pol..],
+            kvat_stride,
+            &slot.entity_mask[..n],
+            &mut slot.pol_mask_bias,
+            &mut slot.pol_kt,
+            &mut slot.pol_vh,
         );
-        simd::gemm_packed64(
-            tier,
-            n,
-            d,
-            d_pol,
-            h,
-            self.packed.actor_w.as_slice(),
-            zero_b,
-            &mut slot.pol_actor[..n * d_pol],
-        );
-        simd::gemm_packed64(
-            tier,
-            n,
-            d,
-            d_pol,
-            h,
-            self.packed.target_w.as_slice(),
-            zero_b,
-            &mut slot.pol_target[..n * d_pol],
-        );
+        for i in 0..n {
+            let src_a = i * kvat_stride + 2 * d_pol;
+            let src_t = src_a + d_pol;
+            let dst = i * d_pol;
+            slot.pol_actor[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_a..src_a + d_pol]);
+            slot.pol_target[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_t..src_t + d_pol]);
+        }
+        slot.kv_tier = tier;
         slot.kv_valid = true;
     }
 
@@ -1988,9 +2146,6 @@ impl CpuV4Net {
 
         let slot = &scratch.slots[scratch.active_slot];
         let n_ent = slot.n_entities;
-        let mask = &slot.entity_mask[..n_ent];
-        let pol_k = &slot.pol_k[..n_ent * d_pol];
-        let pol_v = &slot.pol_v[..n_ent * d_pol];
         let pol_actor = &slot.pol_actor[..n_ent * d_pol];
         let pol_target = &slot.pol_target[..n_ent * d_pol];
 
@@ -2009,20 +2164,17 @@ impl CpuV4Net {
             }
         }
 
-        // Batched multi-head Cross-Attention over shared entity K/V
-        simd::attend_shared_kv_batch(
+        // Batched multi-head Cross-Attention over prepacked per-head entity K_t / V_h
+        simd::attend_shared_kv_prepacked(
             tier,
             n_act,
             n_ent,
             n_pol_heads,
             pol_head_dim,
             &scratch.q_act[..n_act * d_pol],
-            pol_k,
-            pol_v,
-            mask,
-            &mut scratch.attn_mask_bias,
-            &mut scratch.attn_kt,
-            &mut scratch.attn_vh,
+            &slot.pol_kt,
+            &slot.pol_vh,
+            &slot.pol_mask_bias,
             &mut scratch.attn_probs,
             &mut scratch.pol_ctx[..n_act * d_pol],
         );
