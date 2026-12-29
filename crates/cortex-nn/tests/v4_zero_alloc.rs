@@ -6,10 +6,11 @@ use std::cell::Cell;
 
 use cortex_env::SplitMix64;
 use cortex_nn::{
-    CbinFormat, CpuV4BatchScratch, CpuV4MoeFfn, CpuV4MoeScratch, CpuV4Net, CpuV4Scratch,
-    CpuV4Value, CpuV4VnniBatchScratch, CpuV4VnniNet, CpuV4VnniScratch, CpuV4W4BatchScratch,
-    CpuV4W4Scratch, Layer0DeltaCache, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS, PairBiasSpec,
-    V4Config, V4StateRef, load_cbin_v5_vnni, load_cbin_v5_w4_native,
+    CbinFormat, CpuV4BatchScratch, CpuV4MoeFfn, CpuV4MoeNet, CpuV4MoeNetScratch, CpuV4MoeScratch,
+    CpuV4Net, CpuV4Scratch, CpuV4Value, CpuV4VnniBatchScratch, CpuV4VnniMoeNetScratch,
+    CpuV4VnniNet, CpuV4VnniScratch, CpuV4W4BatchScratch, CpuV4W4Scratch, Layer0DeltaCache,
+    MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS, PairBiasSpec, V4Config, V4StateRef, load_cbin_v5_vnni,
+    load_cbin_v5_w4_native,
 };
 
 struct CountingAlloc;
@@ -1198,6 +1199,125 @@ fn cpu_v4_w4_l0_delta_incremental_zero_heap_allocations() {
         assert_eq!(
             allocs, 0,
             "expected 0 heap allocations in CpuV4W4Net Layer0DeltaCache incremental hot path ({cfg_name}), observed {allocs}"
+        );
+    }
+}
+
+#[test]
+fn cpu_v4_moe_net_and_vnni_zero_heap_allocations() {
+    for &(cfg_name, smolgen) in &[("192x3_moe_static", false), ("192x3_moe_smolgen", true)] {
+        let base = V4Config::tactical_192x3().with_smolgen(smolgen);
+        let cfg = base.with_moe(8, 2, 128, 128);
+        let net_fp32 = CpuV4MoeNet::deterministic_init(cfg, 30_404).expect("init moe net");
+        let net_vnni = net_fp32.to_vnni();
+
+        let n = 32usize;
+        let a = 16usize;
+        let mut rng = SplitMix64::new(30_405);
+        let entities: Vec<f32> = (0..n * base.entity_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let mut mask = vec![1.0f32; n];
+        mask[n - 1] = 0.0;
+        mask[n - 2] = 0.0;
+        let pair_codes: Vec<u32> = (0..n * n).map(|k| (k % 2304) as u32).collect();
+        let goal: Vec<f32> = (0..base.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+        let actions: Vec<f32> = (0..a * base.action_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let actor_idx: Vec<i16> = (0..a)
+            .map(|i| if i % 5 == 0 { -1 } else { (i % (n - 2)) as i16 })
+            .collect();
+        let target_idx: Vec<i16> = (0..a)
+            .map(|i| if i % 4 == 0 { -1 } else { ((i * 3 + 1) % (n - 2)) as i16 })
+            .collect();
+
+        let mut sc_fp = CpuV4MoeNetScratch::for_config(&cfg, n, a, 8);
+        let mut sc_vn = CpuV4VnniMoeNetScratch::for_config(&cfg, n, a, 8);
+        let mut out_pol = vec![0.0f32; a];
+        let mut out_q = vec![0.0f32; a];
+
+        // Warmup all paths once before enabling allocation tracking.
+        net_fp32.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_fp);
+        let _ = net_fp32.forward_value(&mut sc_fp);
+        net_fp32.forward_policy_q_into(
+            &actions,
+            &actor_idx,
+            &target_idx,
+            &mut sc_fp,
+            &mut out_pol,
+            &mut out_q,
+        );
+        let _ = net_fp32.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut sc_fp);
+
+        net_vnni.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_vn);
+        let _ = net_vnni.forward_value(&mut sc_vn);
+        net_vnni.forward_policy_q_into(
+            &actions,
+            &actor_idx,
+            &target_idx,
+            &mut sc_vn,
+            &mut out_pol,
+            &mut out_q,
+        );
+        let _ = net_vnni.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut sc_vn);
+
+        ALLOC_COUNT.with(|count| count.set(Some(0)));
+
+        let mut sink = 0.0f32;
+        for iter in 0..8u64 {
+            let vo_fp = net_fp32.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut sc_fp);
+            net_fp32.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_fp);
+            let v_fp = net_fp32.forward_value(&mut sc_fp);
+            net_fp32.forward_policy_q_into(
+                &actions,
+                &actor_idx,
+                &target_idx,
+                &mut sc_fp,
+                &mut out_pol,
+                &mut out_q,
+            );
+            let _ = net_fp32.forward_trunk_cached(
+                iter % 4,
+                30,
+                &entities,
+                &mask,
+                &pair_codes,
+                &goal,
+                &mut sc_fp,
+            );
+            let v_fp2 = net_fp32.forward_value(&mut sc_fp);
+            sink += vo_fp.value_unit + v_fp.value_unit + v_fp2.value_unit + out_pol[0] + out_q[0];
+
+            let vo_vn = net_vnni.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut sc_vn);
+            net_vnni.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_vn);
+            let v_vn = net_vnni.forward_value(&mut sc_vn);
+            net_vnni.forward_policy_q_into(
+                &actions,
+                &actor_idx,
+                &target_idx,
+                &mut sc_vn,
+                &mut out_pol,
+                &mut out_q,
+            );
+            let _ = net_vnni.forward_trunk_cached(
+                iter % 4,
+                30,
+                &entities,
+                &mask,
+                &pair_codes,
+                &goal,
+                &mut sc_vn,
+            );
+            let v_vn2 = net_vnni.forward_value(&mut sc_vn);
+            sink += vo_vn.value_unit + v_vn.value_unit + v_vn2.value_unit + out_pol[a - 1] + out_q[a - 1];
+        }
+
+        let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+        assert!(sink.is_finite());
+        assert_eq!(
+            allocs, 0,
+            "expected 0 heap allocations in CpuV4MoeNet/CpuV4VnniMoeNet hot path ({cfg_name}), observed {allocs}"
         );
     }
 }

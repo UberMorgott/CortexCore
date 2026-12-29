@@ -271,7 +271,7 @@ impl PackedV4Weights {
         );
     }
 
-    fn pack_kvat_o64_into(
+    pub(crate) fn pack_kvat_o64_into(
         k_src: &[f32],
         v_src: &[f32],
         a_src: &[f32],

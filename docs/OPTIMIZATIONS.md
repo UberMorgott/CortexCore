@@ -687,3 +687,40 @@ Synchronized (`AdCuda::sync` pre/post, grads consumed, 2 release runs on idle RT
 | **Full `smolgen` FP32 `N=64`** | `41.62 ms` (`6,183 MiB` sep) | **`41.29 ms`** (`12,399 s/s`, `5,063 MiB`) | **`1.01×`**, **`-1,120 MiB` (`-1.09 GiB`) VRAM** |
 | **Full `smolgen` QAT `N=16`** | `19.58 ms` | **`18.96 ms`** (`27,006 s/s`) | **`1.03×`** |
 | **Full `smolgen` QAT `N=64`** | `48.07 ms` | **`47.18 ms`** (`10,853 s/s`) | **`1.02×`** |
+
+---
+
+## 28. Wave 30 — End-to-End Full-Trunk Sparse MoE Transformer (`V4MoeModel<B>`, `CpuV4MoeNet`, `CpuV4VnniMoeNet`, `.cbin` v6 Full-Model)
+
+Wired Wave 25B (`CpuV4MoeFfn` / `CpuV4VnniMoeFfn`) and Wave 27A (`V4MoeFfn::forward_device`) into a complete end-to-end Sparse MoE Transformer across `crates/cortex-nn/src/{v4_moe.rs, v4_moe_burn.rs, lib.rs}` and `crates/cortex-nn/tests/v4_zero_alloc.rs` (zero edits to `Cargo.toml`, `v4_burn.rs`, `v4_cuda_kernels.rs`, `v4_optim_cuda.rs`, or `v4_w4_vnni.rs`; dense `.cbin` v4/v5 and FFN-only `.cbin` v6 stay 100% backwards-compatible):
+
+- **Full-Trunk CPU & `W8/u7` VNNI (`v4_moe.rs`)**:
+  - `CpuV4MoeNet` (FP32) and `CpuV4VnniMoeNet` (single-representation `W8/u7` across `AVX-512 VNNI`, `AVX-VNNI`, `AVX2`, `Scalar`) mirror `CpuV4Net`/`CpuV4VnniNet` (entity encoder, FiLM, PairBias/Smolgen attention, value head, policy/Q cross-attention head, keyed `TrunkCache`) with per-layer `CpuV4MoeFfn` / `CpuV4VnniMoeFfn`.
+  - **Wave 22 `H[0]` Value-Only Pruning**: `eval_value_only` prunes the final layer to GlobalSummary token `0` (`gemm_w8u7_ob_range` Q-only on token 0 in VNNI, `O(N)` `self_attend_v4_query0`, 1-row `o_proj`/`norm2`, and routes **only token 0** through the final layer's MoE FFN), cutting `N=16..64` latency by ~`27–33%`.
+  - **`.cbin` v6 Full-Model Serialization (`CBIN_V6_MOE_NET_MAGIC = b"CORTEXM6"`)**: `save_cbin_v6_moe_net` / `load_cbin_v6_moe_net` / `load_cbin_v6_vnni_moe_net` / `read_cbin_v6_moe_net_header` store `V4MoeConfig`, all canonical non-FFN trunk/head weights, and per-layer indexed MoE FFN weights + frozen `routing_bias` with schema hash validation, trailing-byte rejection, byte-identical roundtrip, and mutual exclusion from FFN-only `CBIN_V6_MOE_MAGIC` checkpoints.
+- **Full-Trunk Burn GPU/NdArray Trainer (`v4_moe_burn.rs`)**:
+  - `V4MoeTransformerBlock<B>` + `V4MoeModel<B>`: reuses Wave 20 fused `V4RmsNorm` / `try_fused_swiglu` / `try_fused_scale_mask_softmax`, Wave 24 XOR-swizzled FlashAttention-with-PairBias (`try_fused_flash_pair_attn_bnhd`), and Wave 15B factorized Smolgen with `V4MoeFfn<B>` in every block.
+  - **Zero-Host-Sync Training**: `forward_trunk_with_counts` and `forward_with_counts` return `(output, Vec<Tensor<B, 1>>)` with **0 `.into_data()`/`.to_data()` calls** (enforced by `v4_moe_forward_device_static_zero_host_sync_audit`); `apply_routing_bias_updates_device` syncs accumulated `[K]` counts across all layers in **1 batched `Transaction`**.
+  - **Single-`Transaction` Export & `V4FusedAdamW` Integration**: `to_cpu_moe_net` exports every trunk, head, and per-layer MoE tensor in **1 `Transaction`** (`to_cpu_vnni_moe_net` / `save_cbin_v6` / `from_cpu_moe_net` / `load_from_cpu_moe_net`), and trains natively with Wave 27B `V4FusedAdamW`.
+- **Verification**:
+  - `CpuV4VnniMoeNet` **0 ULP bit-exact** across all 4 `VnniBackend`s (`Scalar`, `Avx2`, `AvxVnni`, `Avx512Vnni`) for `forward_trunk`, `forward_value`, `forward_policy_q_into`, and `eval_value_only`; `eval_value_only` matches `forward_trunk + forward_value` (`0` ULP static VNNI, `< 1e-5` Smolgen VNNI & FP32).
+  - `V4MoeModel` matches `CpuV4MoeNet` (`< 1e-4` `Autodiff<NdArray>`, `< 1e-3` `Autodiff<Cuda>`), backprops finite non-zero gradients through encoder, FiLM, PairBias/Smolgen, ALL layer routers/shared/active experts, value head, and policy/Q head, and decreases loss over 5 consecutive `V4FusedAdamW` steps with on-device routing bias updates.
+  - `cpu_v4_moe_net_and_vnni_zero_heap_allocations` (`--release v4_zero_alloc` 13/13): **0 heap allocations** on repeated static & Smolgen `CpuV4MoeNet` and `CpuV4VnniMoeNet` calls.
+
+Release Zen-5 CPU full-model benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave30_moe_trunk_cpu_bench`, 2 runs, `192×3` dense `1,572,287` params / `1.78 MiB` VNNI vs Sparse MoE `K=8, top_k=2, shared=128, expert=128` **`2,682,839` params = `1.71×` total capacity**, `0.75×` active FFN MACs, `3.04 MiB` VNNI, `A=16`):
+
+| Shape (`192×3, A=16`, µs, r1 / r2) | Dense FP32 | **MoE `1.71×` FP32** | Dense VNNI | **MoE `1.71×` VNNI** |
+|---|---:|---:|---:|---:|
+| **`N=16` FULL (`trunk+val+pol`)** | `167.95 / 168.66` | **`169.89 / 169.35`** (`0.99× / 1.00×`) | `63.90 / 64.14` | `71.00 / 70.13` (`0.90× / 0.91×`) |
+| **`N=16` `eval_value_only`** | `123.20 / 123.63` | **`123.45 / 123.06`** (`1.00× / 1.00×`) | `44.51 / 44.38` | `49.20 / 48.99` (`0.90× / 0.91×`) |
+| **`N=32` FULL (`trunk+val+pol`)** | `370.40 / 364.40` | **`339.26 / 336.20`** (**`1.09× / 1.08×`**) | `138.81 / 136.07` | **`134.70`** / `142.60` (`1.03× / 0.95×`) |
+| **`N=32` `eval_value_only`** | `259.82 / 262.03` | **`246.27 / 248.13`** (**`1.06× / 1.06×`**) | `95.73 / 96.24` | `104.14` / **`92.52`** (`0.92× / 1.04×`) |
+| **`N=64` FULL (`trunk+val+pol`)** | `746.61 / 747.71` | **`698.28 / 681.02`** (**`1.07× / 1.10×`**) | `300.46 / 296.85` | **`300.68`** / `307.27` (`1.00× / 0.97×`) |
+| **`N=64` `eval_value_only`** | `518.11 / 537.34` | **`472.83 / 474.69`** (**`1.10× / 1.13×`**) | `214.44 / 194.27` | **`196.61`** / `215.33` (`1.09× / 0.90×`) |
+
+Synced RTX 5070 Ti GPU benchmark (`wave30_cuda_v4_moe_model_benchmark`, `--release --features gpu-cuda`, `B=512, A=16`, `fwd+bwd+V4FusedAdamW` with zero-sync on-device count accumulation):
+
+| Config (`B=512, A=16`) | Params | `N=16` ms/step (`samp/s`) | `N=32` ms/step (`samp/s`) |
+|---|---:|---:|---:|
+| **`static` `V4MoeModel` + `V4FusedAdamW`** | `2,682,839` (`1.71×`) | **`24.27 ms`** (**`21,096 s/s`**) | **`39.32 ms`** (**`13,020 s/s`**) |
+| **`smolgen` `V4MoeModel` + `V4FusedAdamW`** | `2,690,363` (`1.70×`) | **`24.33–24.74 ms`** (**`20,695–21,044 s/s`**) | **`36.88–37.81 ms`** (**`13,542–13,882 s/s`**) |

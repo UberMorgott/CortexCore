@@ -275,7 +275,7 @@ impl PackedI8Matrix {
         }
     }
 
-    fn from_concat4_f32(
+    pub(crate) fn from_concat4_f32(
         s0: &[f32],
         s1: &[f32],
         s2: &[f32],
@@ -366,7 +366,7 @@ impl PackedI8Matrix {
 
     /// Resident heap bytes held by this packed matrix (weights + scales + zp-correction).
     #[inline]
-    fn resident_bytes(&self) -> usize {
+    pub(crate) fn resident_bytes(&self) -> usize {
         self.weights.as_slice().len()
             + (self.w_scale.as_slice().len() + self.w_sum_scaled.as_slice().len()) * 4
     }
@@ -635,13 +635,13 @@ impl PackedI8Matrix {
 
 /// Quantized `W8/u7` linear layer with exact FP32 bias vector.
 #[derive(Debug, Clone)]
-struct PackedI8Linear {
-    w: PackedI8Matrix,
-    b: AlignedBuf,
+pub(crate) struct PackedI8Linear {
+    pub(crate) w: PackedI8Matrix,
+    pub(crate) b: AlignedBuf,
 }
 
 impl PackedI8Linear {
-    fn from_f32(w_src: &[f32], b_src: &[f32], d_in: usize, d_out: usize) -> Self {
+    pub(crate) fn from_f32(w_src: &[f32], b_src: &[f32], d_in: usize, d_out: usize) -> Self {
         Self {
             w: PackedI8Matrix::from_f32(w_src, d_in, d_out),
             b: AlignedBuf::from_slice_padded(b_src),
@@ -654,7 +654,7 @@ impl PackedI8Linear {
     }
 
     #[inline]
-    fn resident_bytes(&self) -> usize {
+    pub(crate) fn resident_bytes(&self) -> usize {
         self.w.resident_bytes() + self.b.as_slice().len() * 4
     }
 }
@@ -4061,9 +4061,9 @@ impl CpuV4VnniBatchScratch {
 pub struct CpuV4VnniScratch {
     pub v4: CpuV4Scratch,
     max_k_pad4: usize,
-    act_u7: Vec<u8>,
-    act_scales: Vec<f32>,
-    act_mins: Vec<f32>,
+    pub(crate) act_u7: Vec<u8>,
+    pub(crate) act_scales: Vec<f32>,
+    pub(crate) act_mins: Vec<f32>,
 }
 
 impl CpuV4VnniScratch {
@@ -4140,7 +4140,7 @@ impl CpuV4VnniScratch {
     }
 
     #[inline]
-    fn ensure_vnni_capacity(&mut self, n_rows: usize, k_pad4: usize) {
+    pub(crate) fn ensure_vnni_capacity(&mut self, n_rows: usize, k_pad4: usize) {
         let needed = n_rows * k_pad4.max(self.max_k_pad4);
         if self.act_u7.len() >= needed && self.act_scales.len() >= n_rows {
             return;

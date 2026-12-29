@@ -67,9 +67,12 @@ pub use v4_cpu::{
     V4StateRef,
 };
 pub use v4_moe::{
-    CBIN_V6_MOE_MAGIC, CBIN_V6_MOE_ROUTING_DSV3, CBIN_V6_MOE_VERSION, CbinV6MoeHeader,
-    CpuV4MoeFfn, CpuV4MoeScratch, CpuV4VnniMoeFfn, DEFAULT_MOE_BIAS_UPDATE_RATE, V4MoeConfig,
-    read_cbin_v6_moe_header, update_routing_bias,
+    CBIN_V6_MOE_MAGIC, CBIN_V6_MOE_NET_FLAG_SMOLGEN, CBIN_V6_MOE_NET_MAGIC,
+    CBIN_V6_MOE_NET_VERSION, CBIN_V6_MOE_ROUTING_DSV3, CBIN_V6_MOE_VERSION, CbinV6MoeHeader,
+    CbinV6MoeNetHeader, CpuV4MoeFfn, CpuV4MoeNet, CpuV4MoeNetScratch, CpuV4MoeScratch,
+    CpuV4VnniMoeFfn, CpuV4VnniMoeNet, CpuV4VnniMoeNetScratch, DEFAULT_MOE_BIAS_UPDATE_RATE,
+    V4MoeConfig, load_cbin_v6_moe_net, load_cbin_v6_vnni_moe_net, read_cbin_v6_moe_header,
+    read_cbin_v6_moe_net_header, save_cbin_v6_moe_net, update_routing_bias,
 };
 pub use v4_prune::{compact_v4_ffn_weights, mask_v4_ffn_weights};
 pub use v4_vnni::{
@@ -96,7 +99,7 @@ pub use v4_burn::{
 };
 
 #[cfg(feature = "burn-backend")]
-pub use v4_moe_burn::{V4MoeExpertBurn, V4MoeFfn};
+pub use v4_moe_burn::{V4MoeExpertBurn, V4MoeFfn, V4MoeModel, V4MoeTransformerBlock};
 
 #[cfg(feature = "burn-backend")]
 pub use v4_optim_cuda::{

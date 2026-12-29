@@ -15,12 +15,17 @@ use std::path::Path;
 use cortex_env::SplitMix64;
 use serde::{Deserialize, Serialize};
 
+use crate::config::LinearSlice;
 use crate::math::sigmoid_f32;
 use crate::simd::{self, AlignedBuf, SimdTier};
-use crate::v4_config::V4Config;
+use crate::v4_config::{MatrixSlice, PairBiasSpec, RMS_NORM_EPS, V4Config, VecSlice};
+use crate::v4_cpu::{
+    CpuV4Scratch, CpuV4Value, PackedLinear, PackedSmolgen, PackedV4Weights, decode_v4_value,
+};
 use crate::v4_vnni::{
-    PackedI8Matrix, VnniBackend, active_vnni_backend, gemm_w8u7, quantize_activations_u7,
-    swiglu_batch_u7,
+    CpuV4VnniScratch, PackedI8Linear, PackedI8Matrix, VnniBackend, active_vnni_backend, gemm_w8u7,
+    gemm_w8u7_add_residual, gemm_w8u7_ob_range, quantize_activations_u7, rms_norm_batch_u7,
+    rms_norm_film_batch_u7, swiglu_batch_u7,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -28,6 +33,11 @@ use core::arch::x86_64::*;
 
 pub const CBIN_V6_MOE_MAGIC: [u8; 4] = *b"CBIN";
 pub const CBIN_V6_MOE_VERSION: u32 = 6;
+/// Distinct 8-byte magic for full-trunk Sparse MoE `.cbin` v6 checkpoints (100% backwards-compatible
+/// with FFN-only `CBIN_V6_MOE_MAGIC` checkpoints).
+pub const CBIN_V6_MOE_NET_MAGIC: [u8; 8] = *b"CORTEXM6";
+pub const CBIN_V6_MOE_NET_VERSION: u32 = 6;
+pub const CBIN_V6_MOE_NET_FLAG_SMOLGEN: u32 = 1 << 0;
 /// DeepSeek-V3 sigmoid routing with aux-loss-free selection bias and unbiased combine weights.
 pub const CBIN_V6_MOE_ROUTING_DSV3: u32 = 1;
 pub const DEFAULT_MOE_BIAS_UPDATE_RATE: f32 = 1e-3;
@@ -153,6 +163,26 @@ impl V4MoeConfig {
     #[inline]
     pub fn active_width_ratio(&self) -> f32 {
         (self.shared_d_ff + self.top_k * self.expert_d_ff) as f32 / self.base.d_ff as f32
+    }
+
+    /// Total full-model parameters (`CpuV4MoeNet` / `V4MoeModel` excluding training-only survival head):
+    /// non-FFN trunk + heads + all layers' MoE FFNs.
+    #[inline]
+    pub fn total_model_params(&self) -> usize {
+        self.base.param_count() - self.dense_ffn_params() + self.total_ffn_params()
+    }
+
+    /// Active full-model parameters touched per token:
+    /// non-FFN trunk + heads + all layers' active MoE FFN parameters.
+    #[inline]
+    pub fn active_model_params(&self) -> usize {
+        self.base.param_count() - self.dense_ffn_params() + self.active_ffn_params()
+    }
+
+    /// Total full-model parameter capacity ratio relative to the dense `base` `V4Config`.
+    #[inline]
+    pub fn total_model_capacity_ratio(&self) -> f32 {
+        self.total_model_params() as f32 / self.base.param_count() as f32
     }
 }
 
@@ -1139,6 +1169,134 @@ impl CpuV4MoeFfn {
         }
     }
 
+    /// Writes the raw FP32 MoE FFN payload (router + biases + shared + indexed routed experts).
+    pub(crate) fn write_payload_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        let d = self.d_model;
+        let k = self.num_routed_experts;
+        let write_f32s = |w: &mut W, vals: &[f32]| -> io::Result<()> {
+            for &v in vals {
+                w.write_all(&v.to_le_bytes())?;
+            }
+            Ok(())
+        };
+
+        let router_w = unpack_router_w(self.router_w.as_slice(), d, k, self.k_pad16);
+        write_f32s(w, &router_w)?;
+        write_f32s(w, &self.router_bias.as_slice()[..k])?;
+        write_f32s(w, &self.routing_bias)?;
+
+        let shared_gu = unpack_matrix_o64(self.shared.gate_up_w.as_slice(), d, 2 * self.shared_d_ff);
+        let shared_dn = unpack_matrix_o64(self.shared.down_w.as_slice(), self.shared_d_ff, d);
+        write_f32s(w, &shared_gu)?;
+        write_f32s(w, &shared_dn)?;
+
+        for (e, expert) in self.routed.iter().enumerate() {
+            w.write_all(&(e as u32).to_le_bytes())?;
+            let gu = unpack_matrix_o64(expert.gate_up_w.as_slice(), d, 2 * self.expert_d_ff);
+            let dn = unpack_matrix_o64(expert.down_w.as_slice(), self.expert_d_ff, d);
+            write_f32s(w, &gu)?;
+            write_f32s(w, &dn)?;
+        }
+        Ok(())
+    }
+
+    /// Reads the raw FP32 MoE FFN payload from `r`.
+    pub(crate) fn read_payload_from<R: Read>(
+        r: &mut R,
+        d: usize,
+        k: usize,
+        top_k: usize,
+        shared_d_ff: usize,
+        expert_d_ff: usize,
+        bias_update_rate: f32,
+    ) -> io::Result<Self> {
+        let read_f32s = |r: &mut R, count: usize| -> io::Result<Vec<f32>> {
+            let mut raw = vec![0u8; count * 4];
+            r.read_exact(&mut raw)?;
+            let mut out = Vec::with_capacity(count);
+            for &chunk in raw.as_chunks::<4>().0 {
+                out.push(f32::from_le_bytes(chunk));
+            }
+            Ok(out)
+        };
+
+        let router_w = read_f32s(r, d * k)?;
+        let router_bias = read_f32s(r, k)?;
+        let routing_bias = read_f32s(r, k)?;
+        let shared_gu = read_f32s(r, d * 2 * shared_d_ff)?;
+        let shared_dn = read_f32s(r, shared_d_ff * d)?;
+
+        let mut routed_vecs = Vec::with_capacity(k);
+        for e in 0..k {
+            let mut idx_b = [0u8; 4];
+            r.read_exact(&mut idx_b)?;
+            let idx = u32::from_le_bytes(idx_b) as usize;
+            if idx != e {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("v6 MoE routed expert index mismatch: got {idx}, expected {e}"),
+                ));
+            }
+            let gu = read_f32s(r, d * 2 * expert_d_ff)?;
+            let dn = read_f32s(r, expert_d_ff * d)?;
+            routed_vecs.push((gu, dn));
+        }
+
+        let routed_refs: Vec<(&[f32], &[f32])> = routed_vecs
+            .iter()
+            .map(|(gu, dn)| (gu.as_slice(), dn.as_slice()))
+            .collect();
+        Self::from_parts(
+            d,
+            k,
+            top_k,
+            shared_d_ff,
+            expert_d_ff,
+            bias_update_rate,
+            &router_w,
+            &router_bias,
+            &routing_bias,
+            (&shared_gu, &shared_dn),
+            &routed_refs,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// Exports unpacked row-major FP32 weights `(router_w, router_bias, routing_bias, shared, routed)`
+    /// for Burn `V4MoeModel::from_cpu_moe_net`.
+    #[cfg(feature = "burn-backend")]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn export_raw_parts(
+        &self,
+    ) -> (
+        Vec<f32>,
+        Vec<f32>,
+        Vec<f32>,
+        (Vec<f32>, Vec<f32>),
+        Vec<(Vec<f32>, Vec<f32>)>,
+    ) {
+        let d = self.d_model;
+        let k = self.num_routed_experts;
+        let router_w = unpack_router_w(self.router_w.as_slice(), d, k, self.k_pad16);
+        let router_bias = self.router_bias.as_slice()[..k].to_vec();
+        let routing_bias = self.routing_bias.clone();
+        let shared = (
+            unpack_matrix_o64(self.shared.gate_up_w.as_slice(), d, 2 * self.shared_d_ff),
+            unpack_matrix_o64(self.shared.down_w.as_slice(), self.shared_d_ff, d),
+        );
+        let routed = self
+            .routed
+            .iter()
+            .map(|e| {
+                (
+                    unpack_matrix_o64(e.gate_up_w.as_slice(), d, 2 * self.expert_d_ff),
+                    unpack_matrix_o64(e.down_w.as_slice(), self.expert_d_ff, d),
+                )
+            })
+            .collect();
+        (router_w, router_bias, routing_bias, shared, routed)
+    }
+
     /// Saves this MoE FFN layer to a validated `.cbin` v6 MoE checkpoint (`CBIN_V6_MOE_VERSION = 6`).
     pub fn save_cbin_v6(&self, path: impl AsRef<Path>, schema_hash: u64) -> io::Result<()> {
         if let Some(parent) = path.as_ref().parent()
@@ -1165,30 +1323,7 @@ impl CpuV4MoeFfn {
         w.write_all(&schema_hash.to_le_bytes())?;
         w.write_all(&payload_bytes.to_le_bytes())?;
 
-        let write_f32s = |w: &mut BufWriter<File>, vals: &[f32]| -> io::Result<()> {
-            for &v in vals {
-                w.write_all(&v.to_le_bytes())?;
-            }
-            Ok(())
-        };
-
-        let router_w = unpack_router_w(self.router_w.as_slice(), d, k, self.k_pad16);
-        write_f32s(&mut w, &router_w)?;
-        write_f32s(&mut w, &self.router_bias.as_slice()[..k])?;
-        write_f32s(&mut w, &self.routing_bias)?;
-
-        let shared_gu = unpack_matrix_o64(self.shared.gate_up_w.as_slice(), d, 2 * self.shared_d_ff);
-        let shared_dn = unpack_matrix_o64(self.shared.down_w.as_slice(), self.shared_d_ff, d);
-        write_f32s(&mut w, &shared_gu)?;
-        write_f32s(&mut w, &shared_dn)?;
-
-        for (e, expert) in self.routed.iter().enumerate() {
-            w.write_all(&(e as u32).to_le_bytes())?;
-            let gu = unpack_matrix_o64(expert.gate_up_w.as_slice(), d, 2 * self.expert_d_ff);
-            let dn = unpack_matrix_o64(expert.down_w.as_slice(), self.expert_d_ff, d);
-            write_f32s(&mut w, &gu)?;
-            write_f32s(&mut w, &dn)?;
-        }
+        self.write_payload_to(&mut w)?;
         w.flush()
     }
 
@@ -1213,43 +1348,15 @@ impl CpuV4MoeFfn {
             ));
         }
 
-        let read_f32s = |r: &mut BufReader<File>, count: usize| -> io::Result<Vec<f32>> {
-            let mut raw = vec![0u8; count * 4];
-            r.read_exact(&mut raw)?;
-            let mut out = Vec::with_capacity(count);
-            for &chunk in raw.as_chunks::<4>().0 {
-                out.push(f32::from_le_bytes(chunk));
-            }
-            Ok(out)
-        };
-
-        let d = hdr.d_model as usize;
-        let k = hdr.num_routed_experts as usize;
-        let top_k = hdr.top_k as usize;
-        let shared_d_ff = hdr.shared_d_ff as usize;
-        let expert_d_ff = hdr.expert_d_ff as usize;
-
-        let router_w = read_f32s(&mut r, d * k)?;
-        let router_bias = read_f32s(&mut r, k)?;
-        let routing_bias = read_f32s(&mut r, k)?;
-        let shared_gu = read_f32s(&mut r, d * 2 * shared_d_ff)?;
-        let shared_dn = read_f32s(&mut r, shared_d_ff * d)?;
-
-        let mut routed_vecs = Vec::with_capacity(k);
-        for e in 0..k {
-            let mut idx_b = [0u8; 4];
-            r.read_exact(&mut idx_b)?;
-            let idx = u32::from_le_bytes(idx_b) as usize;
-            if idx != e {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("v6 MoE routed expert index mismatch: got {idx}, expected {e}"),
-                ));
-            }
-            let gu = read_f32s(&mut r, d * 2 * expert_d_ff)?;
-            let dn = read_f32s(&mut r, expert_d_ff * d)?;
-            routed_vecs.push((gu, dn));
-        }
+        let ffn = Self::read_payload_from(
+            &mut r,
+            hdr.d_model as usize,
+            hdr.num_routed_experts as usize,
+            hdr.top_k as usize,
+            hdr.shared_d_ff as usize,
+            hdr.expert_d_ff as usize,
+            hdr.bias_update_rate,
+        )?;
 
         let mut extra = [0u8; 1];
         if r.read(&mut extra)? != 0 {
@@ -1258,25 +1365,7 @@ impl CpuV4MoeFfn {
                 "unexpected trailing bytes after .cbin v6 MoE payload",
             ));
         }
-
-        let routed_refs: Vec<(&[f32], &[f32])> = routed_vecs
-            .iter()
-            .map(|(gu, dn)| (gu.as_slice(), dn.as_slice()))
-            .collect();
-        Self::from_parts(
-            d,
-            k,
-            top_k,
-            shared_d_ff,
-            expert_d_ff,
-            hdr.bias_update_rate,
-            &router_w,
-            &router_bias,
-            &routing_bias,
-            (&shared_gu, &shared_dn),
-            &routed_refs,
-        )
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        Ok(ffn)
     }
 }
 
@@ -1424,6 +1513,19 @@ impl CpuV4VnniMoeFfn {
     #[inline]
     pub fn apply_routing_bias_update(&mut self, expert_counts: &[u64]) {
         update_routing_bias(&mut self.routing_bias, expert_counts, self.bias_update_rate);
+    }
+
+    #[inline]
+    pub fn resident_bytes(&self) -> usize {
+        let mut total = (self.router_w.as_slice().len()
+            + self.router_bias.as_slice().len()
+            + self.routing_bias.len())
+            * 4;
+        total += self.shared.gate_up.resident_bytes() + self.shared.down.resident_bytes();
+        for e in &self.routed {
+            total += e.gate_up.resident_bytes() + e.down.resident_bytes();
+        }
+        total
     }
 
     /// Executes quantized `W8/u7` MoE FFN with **0 steady-state heap allocations** and
@@ -1725,6 +1827,2836 @@ pub fn read_cbin_v6_moe_header(path: impl AsRef<Path>) -> io::Result<CbinV6MoeHe
     let file = File::open(path)?;
     let mut r = BufReader::new(file);
     read_v6_moe_header_from(&mut r)
+}
+
+// ---------------------------------------------------------------------------
+// Full-Trunk Sparse MoE Transformer: CpuV4MoeNet (FP32) & CpuV4VnniMoeNet (W8/u7)
+// + Self-Validating .cbin v6 Full-Model Serialization (CBIN_V6_MOE_NET_MAGIC)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct V4MoeTrunkLayerLayout {
+    pub(crate) norm1: VecSlice,
+    pub(crate) qkv: MatrixSlice,
+    pub(crate) o_proj: MatrixSlice,
+    pub(crate) norm2: VecSlice,
+}
+
+/// Canonical flat layout for all non-FFN trunk & head weights of a full-trunk MoE model
+/// (mirrors `V4WeightLayout` with each layer's dense `gate_up`/`down` omitted).
+#[derive(Debug, Clone)]
+pub(crate) struct V4MoeTrunkLayout {
+    pub(crate) enc_proj: MatrixSlice,
+    pub(crate) film_proj: Option<LinearSlice>,
+    pub(crate) pair_table: VecSlice,
+    pub(crate) layers: Vec<V4MoeTrunkLayerLayout>,
+    pub(crate) final_norm: VecSlice,
+    pub(crate) val_fc1: LinearSlice,
+    pub(crate) val_fc2: LinearSlice,
+    pub(crate) act_proj: LinearSlice,
+    pub(crate) actor_proj: MatrixSlice,
+    pub(crate) target_proj: MatrixSlice,
+    pub(crate) pol_k: MatrixSlice,
+    pub(crate) pol_v: MatrixSlice,
+    pub(crate) pol_o: LinearSlice,
+    pub(crate) pol_fc1: LinearSlice,
+    pub(crate) pol_fc2: LinearSlice,
+    pub(crate) pair_table_dyn: Option<VecSlice>,
+    pub(crate) smolgen_projs: Vec<LinearSlice>,
+    pub(crate) total_trunk_params: usize,
+}
+
+impl V4MoeTrunkLayout {
+    pub(crate) fn compute(cfg: &V4Config) -> Self {
+        let mut cursor = 0usize;
+        let alloc_mat = |c: &mut usize, d_in: usize, d_out: usize| {
+            let sl = MatrixSlice {
+                w_off: *c,
+                d_in,
+                d_out,
+            };
+            *c += d_in * d_out;
+            sl
+        };
+        let alloc_lin = |c: &mut usize, d_in: usize, d_out: usize| {
+            let w_off = *c;
+            *c += d_in * d_out;
+            let b_off = *c;
+            *c += d_out;
+            LinearSlice {
+                w_off,
+                b_off,
+                d_in,
+                d_out,
+            }
+        };
+        let alloc_vec = |c: &mut usize, len: usize| {
+            let sl = VecSlice { off: *c, len };
+            *c += len;
+            sl
+        };
+
+        let d = cfg.d_model;
+        let d_pol = cfg.d_pol;
+        let enc_proj = alloc_mat(&mut cursor, cfg.entity_dim, d);
+        let film_proj = (cfg.goal_dim > 0).then(|| alloc_lin(&mut cursor, cfg.goal_dim, cfg.film_out_dim()));
+        let pair_table = alloc_vec(&mut cursor, cfg.n_layers * cfg.n_heads * cfg.pair_buckets);
+
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for _ in 0..cfg.n_layers {
+            layers.push(V4MoeTrunkLayerLayout {
+                norm1: alloc_vec(&mut cursor, d),
+                qkv: alloc_mat(&mut cursor, d, 3 * d),
+                o_proj: alloc_mat(&mut cursor, d, d),
+                norm2: alloc_vec(&mut cursor, d),
+            });
+        }
+
+        let final_norm = alloc_vec(&mut cursor, d);
+        let val_fc1 = alloc_lin(&mut cursor, d, d);
+        let val_fc2 = alloc_lin(&mut cursor, d, cfg.val_out_dim());
+        let act_proj = alloc_lin(&mut cursor, cfg.action_dim, d_pol);
+        let actor_proj = alloc_mat(&mut cursor, d, d_pol);
+        let target_proj = alloc_mat(&mut cursor, d, d_pol);
+        let pol_k = alloc_mat(&mut cursor, d, d_pol);
+        let pol_v = alloc_mat(&mut cursor, d, d_pol);
+        let pol_o = alloc_lin(&mut cursor, d_pol, d_pol);
+        let pol_fc1 = alloc_lin(&mut cursor, d_pol, d_pol);
+        let pol_fc2 = alloc_lin(&mut cursor, d_pol, 2);
+
+        let (pair_table_dyn, smolgen_projs) = if cfg.has_smolgen {
+            let ptd = alloc_vec(&mut cursor, cfg.n_layers * cfg.n_heads * cfg.pair_buckets);
+            let mut projs = Vec::with_capacity(cfg.n_layers);
+            for _ in 0..cfg.n_layers {
+                projs.push(alloc_lin(&mut cursor, d, 2 * cfg.n_heads));
+            }
+            (Some(ptd), projs)
+        } else {
+            (None, Vec::new())
+        };
+
+        Self {
+            enc_proj,
+            film_proj,
+            pair_table,
+            layers,
+            final_norm,
+            val_fc1,
+            val_fc2,
+            act_proj,
+            actor_proj,
+            target_proj,
+            pol_k,
+            pol_v,
+            pol_o,
+            pol_fc1,
+            pol_fc2,
+            pair_table_dyn,
+            smolgen_projs,
+            total_trunk_params: cursor,
+        }
+    }
+}
+
+fn bake_moe_pair_luts(cfg: &V4Config, layout: &V4MoeTrunkLayout, flat: &[f32]) -> Vec<f32> {
+    let pt = &flat[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len];
+    let mut baked = PairBiasSpec::bake_lut(pt, cfg.n_layers, cfg.n_heads, cfg.pair_buckets);
+    if let Some(ptd) = layout.pair_table_dyn {
+        let lut2 = PairBiasSpec::bake_lut(
+            &flat[ptd.off..ptd.off + ptd.len],
+            cfg.n_layers,
+            cfg.n_heads,
+            cfg.pair_buckets,
+        );
+        baked.extend_from_slice(&lut2);
+    }
+    baked
+}
+
+/// Reusable zero-allocation scratch workspace for FP32 [`CpuV4MoeNet`].
+#[derive(Debug, Clone)]
+pub struct CpuV4MoeNetScratch {
+    pub v4: CpuV4Scratch,
+    pub moe: CpuV4MoeScratch,
+}
+
+impl CpuV4MoeNetScratch {
+    pub fn for_config(
+        cfg: &V4MoeConfig,
+        max_entities: usize,
+        max_actions: usize,
+        trunk_cache_slots: usize,
+    ) -> Self {
+        Self {
+            v4: CpuV4Scratch::for_config(&cfg.base, max_entities, max_actions, trunk_cache_slots),
+            moe: CpuV4MoeScratch::for_config(cfg, max_entities.max(1)),
+        }
+    }
+
+    #[inline]
+    pub fn clear_cache(&mut self) {
+        self.v4.clear_cache();
+    }
+
+    #[inline]
+    pub fn active_tokens(&self) -> &[f32] {
+        self.v4.active_tokens()
+    }
+
+    #[inline]
+    pub fn hl_logits(&self) -> &[f32] {
+        self.v4.hl_logits()
+    }
+
+    #[inline]
+    pub fn aux_prob_logits(&self) -> &[f32] {
+        self.v4.aux_prob_logits()
+    }
+
+    #[inline]
+    pub fn aux_scalar_outputs(&self) -> &[f32] {
+        self.v4.aux_scalar_outputs()
+    }
+
+    #[inline]
+    pub fn active_kv_cached(&self) -> bool {
+        self.v4.active_kv_cached()
+    }
+}
+
+/// Reusable zero-allocation scratch workspace for quantized `W8/u7` [`CpuV4VnniMoeNet`].
+#[derive(Debug, Clone)]
+pub struct CpuV4VnniMoeNetScratch {
+    pub vnni: CpuV4VnniScratch,
+    pub moe: CpuV4MoeScratch,
+}
+
+impl CpuV4VnniMoeNetScratch {
+    pub fn for_config(
+        cfg: &V4MoeConfig,
+        max_entities: usize,
+        max_actions: usize,
+        trunk_cache_slots: usize,
+    ) -> Self {
+        Self {
+            vnni: CpuV4VnniScratch::for_config(
+                &cfg.base,
+                max_entities,
+                max_actions,
+                trunk_cache_slots,
+            ),
+            moe: CpuV4MoeScratch::for_config(cfg, max_entities.max(1)),
+        }
+    }
+
+    #[inline]
+    pub fn clear_cache(&mut self) {
+        self.vnni.clear_cache();
+    }
+
+    #[inline]
+    pub fn active_tokens(&self) -> &[f32] {
+        self.vnni.active_tokens()
+    }
+
+    #[inline]
+    pub fn hl_logits(&self) -> &[f32] {
+        self.vnni.hl_logits()
+    }
+
+    #[inline]
+    pub fn aux_prob_logits(&self) -> &[f32] {
+        self.vnni.v4.aux_prob_logits()
+    }
+
+    #[inline]
+    pub fn aux_scalar_outputs(&self) -> &[f32] {
+        self.vnni.v4.aux_scalar_outputs()
+    }
+
+    #[inline]
+    pub fn active_kv_cached(&self) -> bool {
+        self.vnni.active_kv_cached()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PackedMoeLayerFp32 {
+    norm1: AlignedBuf,
+    qkv_w: AlignedBuf,
+    o_w: AlignedBuf,
+    norm2: AlignedBuf,
+    smolgen: Option<PackedSmolgen>,
+    ffn: CpuV4MoeFfn,
+}
+
+/// Zero-allocation FP32 end-to-end Sparse MoE Transformer (`CpuV4Net` encoder, FiLM,
+/// PairBias/Smolgen attention, Wave 22 `H[0]` value pruning, value & policy/Q heads,
+/// with `CpuV4MoeFfn` in every transformer layer).
+#[derive(Debug, Clone)]
+pub struct CpuV4MoeNet {
+    config: V4MoeConfig,
+    trunk_weights: Vec<f32>,
+    baked_pair_lut: Vec<f32>,
+    enc_w: AlignedBuf,
+    film_proj: Option<PackedLinear>,
+    layers: Vec<PackedMoeLayerFp32>,
+    final_norm: AlignedBuf,
+    val_fc1: PackedLinear,
+    val_fc2_w_pad: AlignedBuf,
+    val_fc2_b_pad: AlignedBuf,
+    val_out_pad: usize,
+    act_proj: PackedLinear,
+    pol_kvat_w: AlignedBuf,
+    pol_o: PackedLinear,
+    pol_fc1: PackedLinear,
+    pol_fc2_w0: AlignedBuf,
+    pol_fc2_w1: AlignedBuf,
+    pol_fc2_b: [f32; 2],
+    zero_bias: AlignedBuf,
+    tier: SimdTier,
+}
+
+impl CpuV4MoeNet {
+    /// Deterministic initialization for tests and benchmarks (unit RMSNorm gammas, zero-init FiLM
+    /// & Smolgen, Xavier-like projections, per-layer deterministic `CpuV4MoeFfn`).
+    pub fn deterministic_init(config: V4MoeConfig, seed: u64) -> Result<Self, String> {
+        config.validate()?;
+        let base = &config.base;
+        let layout = V4MoeTrunkLayout::compute(base);
+        let mut w = vec![0.0f32; layout.total_trunk_params];
+        let mut rng = SplitMix64::new(seed);
+
+        let fill_mat = |w: &mut [f32], rng: &mut SplitMix64, sl: MatrixSlice| {
+            let scale = (1.0 / (sl.d_in as f32)).sqrt();
+            for v in &mut w[sl.w_off..sl.w_off + sl.d_in * sl.d_out] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * scale;
+            }
+        };
+        let fill_lin = |w: &mut [f32], rng: &mut SplitMix64, sl: LinearSlice| {
+            let scale = (1.0 / (sl.d_in as f32)).sqrt();
+            for v in &mut w[sl.w_off..sl.w_off + sl.d_in * sl.d_out] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * scale;
+            }
+            for v in &mut w[sl.b_off..sl.b_off + sl.d_out] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * 0.05;
+            }
+        };
+        let fill_ones = |w: &mut [f32], sl: VecSlice| {
+            w[sl.off..sl.off + sl.len].fill(1.0);
+        };
+
+        fill_mat(&mut w, &mut rng, layout.enc_proj);
+        for v in &mut w[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len] {
+            *v = (rng.next_f32() * 2.0 - 1.0) * 0.2;
+        }
+        for l in &layout.layers {
+            fill_ones(&mut w, l.norm1);
+            fill_mat(&mut w, &mut rng, l.qkv);
+            fill_mat(&mut w, &mut rng, l.o_proj);
+            fill_ones(&mut w, l.norm2);
+        }
+        fill_ones(&mut w, layout.final_norm);
+        fill_lin(&mut w, &mut rng, layout.val_fc1);
+        fill_lin(&mut w, &mut rng, layout.val_fc2);
+        fill_lin(&mut w, &mut rng, layout.act_proj);
+        fill_mat(&mut w, &mut rng, layout.actor_proj);
+        fill_mat(&mut w, &mut rng, layout.target_proj);
+        fill_mat(&mut w, &mut rng, layout.pol_k);
+        fill_mat(&mut w, &mut rng, layout.pol_v);
+        fill_lin(&mut w, &mut rng, layout.pol_o);
+        fill_lin(&mut w, &mut rng, layout.pol_fc1);
+        fill_lin(&mut w, &mut rng, layout.pol_fc2);
+
+        let mut layer_ffns = Vec::with_capacity(base.n_layers);
+        for l in 0..base.n_layers {
+            layer_ffns.push(CpuV4MoeFfn::deterministic_init(
+                &config,
+                seed.wrapping_add(1000 + l as u64),
+            )?);
+        }
+        Self::from_parts(config, w, layer_ffns)
+    }
+
+    /// Constructs `CpuV4MoeNet` from canonical flat non-FFN trunk/head weights and `n_layers`
+    /// `CpuV4MoeFfn` instances.
+    pub fn from_parts(
+        config: V4MoeConfig,
+        trunk_weights: Vec<f32>,
+        layer_ffns: Vec<CpuV4MoeFfn>,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let base = &config.base;
+        let layout = V4MoeTrunkLayout::compute(base);
+        if trunk_weights.len() != layout.total_trunk_params {
+            return Err(format!(
+                "v4 MoE trunk weight len {} != expected {}",
+                trunk_weights.len(),
+                layout.total_trunk_params
+            ));
+        }
+        if layer_ffns.len() != base.n_layers {
+            return Err(format!(
+                "v4 MoE layer_ffns count {} != n_layers ({})",
+                layer_ffns.len(),
+                base.n_layers
+            ));
+        }
+        for (l, ffn) in layer_ffns.iter().enumerate() {
+            if ffn.d_model != base.d_model
+                || ffn.num_routed_experts != config.num_routed_experts
+                || ffn.top_k != config.top_k
+                || ffn.shared_d_ff != config.shared_d_ff
+                || ffn.expert_d_ff != config.expert_d_ff
+            {
+                return Err(format!("v4 MoE layer {l} FFN dimensions mismatch config"));
+            }
+        }
+
+        let flat = trunk_weights.as_slice();
+        let baked_pair_lut = bake_moe_pair_luts(base, &layout, flat);
+        let tier = simd::active_tier();
+
+        let pack_mat = |sl: MatrixSlice| {
+            simd::pack_matrix_o64(&flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out], sl.d_in, sl.d_out)
+        };
+        let pack_lin = |sl: LinearSlice| PackedLinear {
+            w: simd::pack_matrix_o64(
+                &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
+                sl.d_in,
+                sl.d_out,
+            ),
+            b: AlignedBuf::from_slice_padded(&flat[sl.b_off..sl.b_off + sl.d_out]),
+        };
+        let pack_vec =
+            |sl: VecSlice| AlignedBuf::from_slice_padded(&flat[sl.off..sl.off + sl.len]);
+
+        let layers = layout
+            .layers
+            .iter()
+            .zip(layer_ffns)
+            .enumerate()
+            .map(|(i, (l, ffn))| PackedMoeLayerFp32 {
+                norm1: pack_vec(l.norm1),
+                qkv_w: pack_mat(l.qkv),
+                o_w: pack_mat(l.o_proj),
+                norm2: pack_vec(l.norm2),
+                smolgen: layout
+                    .smolgen_projs
+                    .get(i)
+                    .map(|&sl| PackedSmolgen::from_flat(sl, flat)),
+                ffn: ffn.with_tier(tier),
+            })
+            .collect();
+
+        let val_out = base.val_out_dim();
+        let val_out_pad = val_out.div_ceil(16) * 16;
+        let mut val_fc2_w_pad = AlignedBuf::zeros(simd::pack_o64_len(base.d_model, val_out_pad));
+        let mut val_fc2_b_pad = AlignedBuf::zeros(val_out_pad);
+        PackedV4Weights::pack_val_fc2(
+            base,
+            layout.val_fc2,
+            flat,
+            val_out_pad,
+            &mut val_fc2_w_pad,
+            &mut val_fc2_b_pad,
+        );
+
+        let mut pol_fc2_w0 = AlignedBuf::zeros(base.d_pol);
+        let mut pol_fc2_w1 = AlignedBuf::zeros(base.d_pol);
+        let pol_fc2_b = PackedV4Weights::pack_pol_fc2(
+            base,
+            layout.pol_fc2,
+            flat,
+            &mut pol_fc2_w0,
+            &mut pol_fc2_w1,
+        );
+
+        let mut pol_kvat_w = AlignedBuf::zeros(simd::pack_o64_len(base.d_model, 4 * base.d_pol));
+        PackedV4Weights::pack_kvat_o64_into(
+            &flat[layout.pol_k.w_off..layout.pol_k.w_off + base.d_model * base.d_pol],
+            &flat[layout.pol_v.w_off..layout.pol_v.w_off + base.d_model * base.d_pol],
+            &flat[layout.actor_proj.w_off..layout.actor_proj.w_off + base.d_model * base.d_pol],
+            &flat[layout.target_proj.w_off..layout.target_proj.w_off + base.d_model * base.d_pol],
+            base.d_model,
+            base.d_pol,
+            pol_kvat_w.as_mut_slice(),
+        );
+
+        let enc_w = pack_mat(layout.enc_proj);
+        let film_proj = layout.film_proj.map(pack_lin);
+        let final_norm = pack_vec(layout.final_norm);
+        let val_fc1 = pack_lin(layout.val_fc1);
+        let act_proj = pack_lin(layout.act_proj);
+        let pol_o = pack_lin(layout.pol_o);
+        let pol_fc1 = pack_lin(layout.pol_fc1);
+        let zero_len = (3 * base.d_model).max(4 * base.d_pol);
+
+        Ok(Self {
+            config,
+            trunk_weights,
+            baked_pair_lut,
+            enc_w,
+            film_proj,
+            layers,
+            final_norm,
+            val_fc1,
+            val_fc2_w_pad,
+            val_fc2_b_pad,
+            val_out_pad,
+            act_proj,
+            pol_kvat_w,
+            pol_o,
+            pol_fc1,
+            pol_fc2_w0,
+            pol_fc2_w1,
+            pol_fc2_b,
+            zero_bias: AlignedBuf::zeros(zero_len),
+            tier,
+        })
+    }
+
+    #[inline]
+    pub const fn config(&self) -> &V4MoeConfig {
+        &self.config
+    }
+
+    #[inline]
+    pub fn param_count(&self) -> usize {
+        self.config.total_model_params()
+    }
+
+    #[inline]
+    pub fn trunk_weights(&self) -> &[f32] {
+        &self.trunk_weights
+    }
+
+    #[inline]
+    pub fn layer_ffn(&self, layer: usize) -> &CpuV4MoeFfn {
+        &self.layers[layer].ffn
+    }
+
+    #[inline]
+    pub fn layer_ffn_mut(&mut self, layer: usize) -> &mut CpuV4MoeFfn {
+        &mut self.layers[layer].ffn
+    }
+
+    #[inline]
+    pub const fn tier(&self) -> SimdTier {
+        self.tier
+    }
+
+    #[inline]
+    pub fn with_tier(mut self, tier: SimdTier) -> Self {
+        self.tier = tier;
+        for layer in &mut self.layers {
+            layer.ffn.tier = tier;
+        }
+        self
+    }
+
+    /// Quantizes this FP32 full-trunk MoE network into a single-representation `W8/u7`
+    /// [`CpuV4VnniMoeNet`] (FP32 routers/norms/Smolgen/output heads, `W8/u7` trunk & experts).
+    pub fn to_vnni(&self) -> CpuV4VnniMoeNet {
+        CpuV4VnniMoeNet::from_fp32(self)
+    }
+
+    pub fn save_cbin_v6(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        save_cbin_v6_moe_net(path, self)
+    }
+
+    pub fn load_cbin_v6(
+        path: impl AsRef<Path>,
+        expected_schema_hash: Option<u64>,
+    ) -> io::Result<Self> {
+        load_cbin_v6_moe_net(path, expected_schema_hash)
+    }
+
+    #[inline]
+    fn net_ptr(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_trunk_cached(
+        &self,
+        state_hash: u64,
+        goal_hash: u64,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        scratch: &mut CpuV4MoeNetScratch,
+    ) -> bool {
+        let ptr = self.net_ptr();
+        for (idx, key) in scratch.v4.slot_keys.iter().enumerate() {
+            if key.valid
+                && key.keyed
+                && key.net_ptr == ptr
+                && key.state_hash == state_hash
+                && key.goal_hash == goal_hash
+            {
+                scratch.v4.active_slot = idx;
+                return true;
+            }
+        }
+        let slot_idx = scratch.v4.next_evict;
+        let next = slot_idx + 1;
+        scratch.v4.next_evict = if next == scratch.v4.slot_keys.len() { 0 } else { next };
+        self.run_trunk_into_slot(
+            slot_idx,
+            true,
+            state_hash,
+            goal_hash,
+            entities_flat,
+            entity_mask,
+            pair_codes,
+            goal,
+            scratch,
+        );
+        false
+    }
+
+    pub fn forward_trunk(
+        &self,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        scratch: &mut CpuV4MoeNetScratch,
+    ) {
+        self.run_trunk_into_slot(
+            0,
+            false,
+            0,
+            0,
+            entities_flat,
+            entity_mask,
+            pair_codes,
+            goal,
+            scratch,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_trunk_into_slot(
+        &self,
+        slot_idx: usize,
+        keyed: bool,
+        state_hash: u64,
+        goal_hash: u64,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        scratch: &mut CpuV4MoeNetScratch,
+    ) {
+        let base = &self.config.base;
+        let n = entity_mask.len();
+        let d = base.d_model;
+        let n_heads = base.n_heads;
+        let head_dim = base.head_dim();
+        let lut_entries = base.pair_lut_entries();
+        let tier = self.tier;
+
+        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        debug_assert_eq!(entities_flat.len(), n * base.entity_dim);
+        debug_assert_eq!(pair_codes.len(), n * n);
+
+        let v4 = &mut scratch.v4;
+        v4.ensure_trunk_capacity(n);
+        v4.slots[slot_idx].ensure_entities(n, d, base.d_pol);
+
+        let has_film = if let Some(ref film_lin) = self.film_proj {
+            debug_assert_eq!(goal.len(), base.goal_dim);
+            let film_dim = base.film_out_dim();
+            if v4.film.len() < film_dim {
+                v4.film.resize(film_dim, 0.0);
+            }
+            simd::gemm_packed64(
+                tier,
+                1,
+                base.goal_dim,
+                film_dim,
+                goal,
+                film_lin.w.as_slice(),
+                film_lin.b.as_slice(),
+                &mut v4.film[..film_dim],
+            );
+            true
+        } else {
+            false
+        };
+
+        let zero_b = self.zero_bias.as_slice();
+        let h_buf = &mut v4.slots[slot_idx].h[..n * d];
+
+        simd::gemm_packed64(
+            tier,
+            n,
+            base.entity_dim,
+            d,
+            entities_flat,
+            self.enc_w.as_slice(),
+            zero_b,
+            h_buf,
+        );
+
+        let qkv_stride = 3 * d;
+        let lut1_total = base.baked_pair_lut_single_len();
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            v4.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
+        }
+        v4.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let film_base = l_idx * 4 * d;
+            let has_smolgen = if let Some(ref sg) = layer.smolgen {
+                let h0 = &h_buf[..d];
+                let wt = sg.w_t.as_slice();
+                let sb = sg.b.as_slice();
+                for head in 0..n_heads {
+                    let (d0, d1) = simd::dot2_f32(
+                        tier,
+                        h0,
+                        &wt[head * d..(head + 1) * d],
+                        &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                    );
+                    let alpha = d0 + sb[head];
+                    let beta = d1 + sb[n_heads + head];
+                    v4.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                    v4.smolgen_g2[head] = 0.5 * beta.tanh();
+                }
+                true
+            } else {
+                false
+            };
+
+            let n1_g = layer.norm1.as_slice();
+            if has_film {
+                let fg = &v4.film[film_base..film_base + d];
+                let fb = &v4.film[film_base + d..film_base + 2 * d];
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n1_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..n * d],
+                );
+            } else {
+                simd::rms_norm_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n1_g,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..n * d],
+                );
+            }
+
+            simd::gemm_packed64(
+                tier,
+                n,
+                d,
+                qkv_stride,
+                &v4.normed[..n * d],
+                layer.qkv_w.as_slice(),
+                zero_b,
+                &mut v4.qkv[..n * qkv_stride],
+            );
+
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &self.baked_pair_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut_layer2 = if has_smolgen {
+                Some((
+                    &self.baked_pair_lut
+                        [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len],
+                    &v4.smolgen_g1[..n_heads],
+                    &v4.smolgen_g2[..n_heads],
+                ))
+            } else {
+                None
+            };
+            simd::self_attend_v4(
+                tier,
+                n,
+                n_heads,
+                head_dim,
+                &v4.qkv[..n * qkv_stride],
+                pair_codes,
+                lut_layer1,
+                lut_layer2,
+                lut_entries,
+                &v4.attn_mask_bias[..n_pad16],
+                &mut v4.attn_kt,
+                &mut v4.attn_vh,
+                &mut v4.attn_probs,
+                &mut v4.attn_ctx[..n * d],
+            );
+
+            simd::gemm_packed64(
+                tier,
+                n,
+                d,
+                d,
+                &v4.attn_ctx[..n * d],
+                layer.o_w.as_slice(),
+                zero_b,
+                &mut v4.attn_out[..n * d],
+            );
+            simd::add_inplace(tier, h_buf, &v4.attn_out[..n * d]);
+
+            let n2_g = layer.norm2.as_slice();
+            if has_film {
+                let fg = &v4.film[film_base + 2 * d..film_base + 3 * d];
+                let fb = &v4.film[film_base + 3 * d..film_base + 4 * d];
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n2_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..n * d],
+                );
+            } else {
+                simd::rms_norm_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n2_g,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..n * d],
+                );
+            }
+
+            layer.ffn.forward(
+                &v4.normed[..n * d],
+                Some(entity_mask),
+                &mut v4.ffn_out[..n * d],
+                None,
+                &mut scratch.moe,
+            );
+            simd::add_inplace(tier, h_buf, &v4.ffn_out[..n * d]);
+        }
+
+        simd::rms_norm_batch_inplace(tier, n, d, h_buf, self.final_norm.as_slice(), RMS_NORM_EPS);
+
+        let slot = &mut v4.slots[slot_idx];
+        slot.entity_mask[..n].copy_from_slice(entity_mask);
+        slot.n_entities = n;
+        slot.kv_valid = false;
+        let key = &mut v4.slot_keys[slot_idx];
+        key.valid = true;
+        key.keyed = keyed;
+        key.net_ptr = self.net_ptr();
+        key.state_hash = state_hash;
+        key.goal_hash = goal_hash;
+        v4.active_slot = slot_idx;
+    }
+
+    pub fn forward_value(&self, scratch: &mut CpuV4MoeNetScratch) -> CpuV4Value {
+        let base = &self.config.base;
+        let d = base.d_model;
+        let tier = self.tier;
+        let v4 = &mut scratch.v4;
+        debug_assert!(
+            v4.slot_keys[v4.active_slot].valid,
+            "forward_trunk must run before forward_value"
+        );
+        let h0 = &v4.slots[v4.active_slot].h[..d];
+        let val_h = &mut v4.val_h[..d];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            d,
+            h0,
+            self.val_fc1.w.as_slice(),
+            self.val_fc1.b.as_slice(),
+            val_h,
+        );
+        simd::silu_inplace(tier, val_h);
+
+        let val_out_pad = self.val_out_pad;
+        let out_raw = &mut v4.val_out_pad[..val_out_pad];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            val_out_pad,
+            val_h,
+            self.val_fc2_w_pad.as_slice(),
+            self.val_fc2_b_pad.as_slice(),
+            out_raw,
+        );
+        decode_v4_value(base, out_raw)
+    }
+
+    /// Evaluates value + multi-task outputs with Wave 22 final-layer `H[0]` pruning:
+    /// the final transformer layer runs `O(N)` `self_attend_v4_query0`, 1-row `o_proj`, and
+    /// routes **only token 0** through the final layer's MoE FFN (**0 steady-state allocs**).
+    pub fn eval_value_only(
+        &self,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        scratch: &mut CpuV4MoeNetScratch,
+    ) -> CpuV4Value {
+        let base = &self.config.base;
+        let n = entity_mask.len();
+        let d = base.d_model;
+        let n_heads = base.n_heads;
+        let head_dim = base.head_dim();
+        let lut_entries = base.pair_lut_entries();
+        let tier = self.tier;
+
+        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        debug_assert_eq!(entities_flat.len(), n * base.entity_dim);
+        debug_assert_eq!(pair_codes.len(), n * n);
+
+        let v4 = &mut scratch.v4;
+        v4.ensure_trunk_capacity(n);
+        v4.slots[0].ensure_entities(n, d, base.d_pol);
+        v4.slot_keys[0].valid = false;
+        v4.slot_keys[0].keyed = false;
+        v4.slots[0].kv_valid = false;
+
+        let has_film = if let Some(ref film_lin) = self.film_proj {
+            debug_assert_eq!(goal.len(), base.goal_dim);
+            let film_dim = base.film_out_dim();
+            if v4.film.len() < film_dim {
+                v4.film.resize(film_dim, 0.0);
+            }
+            simd::gemm_packed64(
+                tier,
+                1,
+                base.goal_dim,
+                film_dim,
+                goal,
+                film_lin.w.as_slice(),
+                film_lin.b.as_slice(),
+                &mut v4.film[..film_dim],
+            );
+            true
+        } else {
+            false
+        };
+
+        let zero_b = self.zero_bias.as_slice();
+        let h_buf = &mut v4.slots[0].h[..n * d];
+
+        simd::gemm_packed64(
+            tier,
+            n,
+            base.entity_dim,
+            d,
+            entities_flat,
+            self.enc_w.as_slice(),
+            zero_b,
+            h_buf,
+        );
+
+        let qkv_stride = 3 * d;
+        let lut1_total = base.baked_pair_lut_single_len();
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            v4.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
+        }
+        v4.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        let last_layer = self.layers.len() - 1;
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let film_base = l_idx * 4 * d;
+            let has_smolgen = if let Some(ref sg) = layer.smolgen {
+                let h0 = &h_buf[..d];
+                let wt = sg.w_t.as_slice();
+                let sb = sg.b.as_slice();
+                for head in 0..n_heads {
+                    let (d0, d1) = simd::dot2_f32(
+                        tier,
+                        h0,
+                        &wt[head * d..(head + 1) * d],
+                        &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                    );
+                    let alpha = d0 + sb[head];
+                    let beta = d1 + sb[n_heads + head];
+                    v4.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                    v4.smolgen_g2[head] = 0.5 * beta.tanh();
+                }
+                true
+            } else {
+                false
+            };
+
+            let n1_g = layer.norm1.as_slice();
+            if has_film {
+                let fg = &v4.film[film_base..film_base + d];
+                let fb = &v4.film[film_base + d..film_base + 2 * d];
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n1_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..n * d],
+                );
+            } else {
+                simd::rms_norm_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n1_g,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..n * d],
+                );
+            }
+
+            simd::gemm_packed64(
+                tier,
+                n,
+                d,
+                qkv_stride,
+                &v4.normed[..n * d],
+                layer.qkv_w.as_slice(),
+                zero_b,
+                &mut v4.qkv[..n * qkv_stride],
+            );
+
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &self.baked_pair_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut_layer2 = if has_smolgen {
+                Some((
+                    &self.baked_pair_lut
+                        [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len],
+                    &v4.smolgen_g1[..n_heads],
+                    &v4.smolgen_g2[..n_heads],
+                ))
+            } else {
+                None
+            };
+
+            let m_out = if l_idx == last_layer {
+                simd::self_attend_v4_query0(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    &v4.qkv[..n * qkv_stride],
+                    &pair_codes[..n],
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &v4.attn_mask_bias[..n_pad16],
+                    &mut v4.attn_probs,
+                    &mut v4.attn_ctx[..d],
+                );
+                1
+            } else {
+                simd::self_attend_v4(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    &v4.qkv[..n * qkv_stride],
+                    pair_codes,
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &v4.attn_mask_bias[..n_pad16],
+                    &mut v4.attn_kt,
+                    &mut v4.attn_vh,
+                    &mut v4.attn_probs,
+                    &mut v4.attn_ctx[..n * d],
+                );
+                n
+            };
+
+            simd::gemm_packed64(
+                tier,
+                m_out,
+                d,
+                d,
+                &v4.attn_ctx[..m_out * d],
+                layer.o_w.as_slice(),
+                zero_b,
+                &mut v4.attn_out[..m_out * d],
+            );
+            simd::add_inplace(tier, &mut h_buf[..m_out * d], &v4.attn_out[..m_out * d]);
+
+            let n2_g = layer.norm2.as_slice();
+            if has_film {
+                let fg = &v4.film[film_base + 2 * d..film_base + 3 * d];
+                let fb = &v4.film[film_base + 3 * d..film_base + 4 * d];
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    m_out,
+                    d,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..m_out * d],
+                );
+            } else {
+                simd::rms_norm_batch_into(
+                    tier,
+                    m_out,
+                    d,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..m_out * d],
+                );
+            }
+
+            layer.ffn.forward(
+                &v4.normed[..m_out * d],
+                Some(&entity_mask[..m_out]),
+                &mut v4.ffn_out[..m_out * d],
+                None,
+                &mut scratch.moe,
+            );
+            simd::add_inplace(tier, &mut h_buf[..m_out * d], &v4.ffn_out[..m_out * d]);
+        }
+
+        simd::rms_norm_into(
+            tier,
+            &h_buf[..d],
+            self.final_norm.as_slice(),
+            RMS_NORM_EPS,
+            &mut v4.normed[..d],
+        );
+        let val_h = &mut v4.val_h[..d];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            d,
+            &v4.normed[..d],
+            self.val_fc1.w.as_slice(),
+            self.val_fc1.b.as_slice(),
+            val_h,
+        );
+        simd::silu_inplace(tier, val_h);
+        let val_out_pad = self.val_out_pad;
+        let out_raw = &mut v4.val_out_pad[..val_out_pad];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            val_out_pad,
+            val_h,
+            self.val_fc2_w_pad.as_slice(),
+            self.val_fc2_b_pad.as_slice(),
+            out_raw,
+        );
+        decode_v4_value(base, out_raw)
+    }
+
+    fn ensure_policy_kv(&self, scratch: &mut CpuV4MoeNetScratch) {
+        let base = &self.config.base;
+        let tier = self.tier;
+        let v4 = &mut scratch.v4;
+        let active = v4.active_slot;
+        debug_assert!(
+            v4.slot_keys[active].valid,
+            "forward_trunk must run before forward_policy_q"
+        );
+        if v4.slots[active].kv_valid && v4.slots[active].kv_tier == tier {
+            return;
+        }
+        let n = v4.slots[active].n_entities;
+        let d = base.d_model;
+        let d_pol = base.d_pol;
+        let n_pol_heads = base.n_pol_heads;
+        let pol_head_dim = base.pol_head_dim();
+        let zero_b = self.zero_bias.as_slice();
+
+        v4.ensure_trunk_capacity(n);
+        let slot = &mut v4.slots[active];
+        slot.ensure_entities(n, d, d_pol);
+        let h = &slot.h[..n * d];
+        let kvat_stride = 4 * d_pol;
+        let pol_kvat = &mut v4.pol_kvat_tmp[..n * kvat_stride];
+
+        simd::gemm_packed64(
+            tier,
+            n,
+            d,
+            kvat_stride,
+            h,
+            self.pol_kvat_w.as_slice(),
+            zero_b,
+            pol_kvat,
+        );
+        simd::pack_kv_all_heads(
+            tier,
+            n,
+            n_pol_heads,
+            pol_head_dim,
+            pol_kvat,
+            kvat_stride,
+            &pol_kvat[d_pol..],
+            kvat_stride,
+            &slot.entity_mask[..n],
+            &mut slot.pol_mask_bias,
+            &mut slot.pol_kt,
+            &mut slot.pol_vh,
+        );
+        for i in 0..n {
+            let src_a = i * kvat_stride + 2 * d_pol;
+            let src_t = src_a + d_pol;
+            let dst = i * d_pol;
+            slot.pol_actor[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_a..src_a + d_pol]);
+            slot.pol_target[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_t..src_t + d_pol]);
+        }
+        slot.kv_tier = tier;
+        slot.kv_valid = true;
+    }
+
+    fn run_policy_q_hidden(
+        &self,
+        actions_flat: &[f32],
+        actor_indices: &[i16],
+        target_indices: &[i16],
+        scratch: &mut CpuV4MoeNetScratch,
+    ) {
+        let base = &self.config.base;
+        let n_act = actor_indices.len();
+        debug_assert_eq!(target_indices.len(), n_act);
+        debug_assert_eq!(actions_flat.len(), n_act * base.action_dim);
+
+        self.ensure_policy_kv(scratch);
+        let v4 = &mut scratch.v4;
+        v4.ensure_action_capacity(n_act);
+
+        let d_pol = base.d_pol;
+        let n_pol_heads = base.n_pol_heads;
+        let pol_head_dim = base.pol_head_dim();
+        let tier = self.tier;
+
+        simd::gemm_packed64(
+            tier,
+            n_act,
+            base.action_dim,
+            d_pol,
+            actions_flat,
+            self.act_proj.w.as_slice(),
+            self.act_proj.b.as_slice(),
+            &mut v4.q_act[..n_act * d_pol],
+        );
+
+        let slot = &v4.slots[v4.active_slot];
+        let n_ent = slot.n_entities;
+        let pol_actor = &slot.pol_actor[..n_ent * d_pol];
+        let pol_target = &slot.pol_target[..n_ent * d_pol];
+
+        for a in 0..n_act {
+            let qa = &mut v4.q_act[a * d_pol..(a + 1) * d_pol];
+            let a_idx = actor_indices[a];
+            if a_idx >= 0 && (a_idx as usize) < n_ent {
+                let off = (a_idx as usize) * d_pol;
+                simd::add_inplace(tier, qa, &pol_actor[off..off + d_pol]);
+            }
+            let t_idx = target_indices[a];
+            if t_idx >= 0 && (t_idx as usize) < n_ent {
+                let off = (t_idx as usize) * d_pol;
+                simd::add_inplace(tier, qa, &pol_target[off..off + d_pol]);
+            }
+        }
+
+        simd::attend_shared_kv_prepacked(
+            tier,
+            n_act,
+            n_ent,
+            n_pol_heads,
+            pol_head_dim,
+            &v4.q_act[..n_act * d_pol],
+            &slot.pol_kt,
+            &slot.pol_vh,
+            &slot.pol_mask_bias,
+            &mut v4.attn_probs,
+            &mut v4.pol_ctx[..n_act * d_pol],
+        );
+
+        simd::gemm_packed64(
+            tier,
+            n_act,
+            d_pol,
+            d_pol,
+            &v4.pol_ctx[..n_act * d_pol],
+            self.pol_o.w.as_slice(),
+            self.pol_o.b.as_slice(),
+            &mut v4.pol_o_out[..n_act * d_pol],
+        );
+        simd::add_inplace(tier, &mut v4.pol_o_out[..n_act * d_pol], &v4.q_act[..n_act * d_pol]);
+
+        simd::gemm_packed64(
+            tier,
+            n_act,
+            d_pol,
+            d_pol,
+            &v4.pol_o_out[..n_act * d_pol],
+            self.pol_fc1.w.as_slice(),
+            self.pol_fc1.b.as_slice(),
+            &mut v4.pol_h[..n_act * d_pol],
+        );
+        simd::silu_inplace(tier, &mut v4.pol_h[..n_act * d_pol]);
+    }
+
+    pub fn forward_policy_q_into(
+        &self,
+        actions_flat: &[f32],
+        actor_indices: &[i16],
+        target_indices: &[i16],
+        scratch: &mut CpuV4MoeNetScratch,
+        out_policy: &mut [f32],
+        out_q: &mut [f32],
+    ) {
+        let n_act = actor_indices.len();
+        debug_assert!(out_policy.len() >= n_act && out_q.len() >= n_act);
+        if n_act == 0 {
+            return;
+        }
+        self.run_policy_q_hidden(actions_flat, actor_indices, target_indices, scratch);
+        let d_pol = self.config.base.d_pol;
+        let tier = self.tier;
+        let w0 = &self.pol_fc2_w0.as_slice()[..d_pol];
+        let w1 = &self.pol_fc2_w1.as_slice()[..d_pol];
+        let [b0, b1] = self.pol_fc2_b;
+        simd::dot2_batch_bias(
+            tier,
+            n_act,
+            d_pol,
+            &scratch.v4.pol_h[..n_act * d_pol],
+            w0,
+            w1,
+            b0,
+            b1,
+            &mut out_policy[..n_act],
+            &mut out_q[..n_act],
+        );
+    }
+
+    pub fn forward_policy_q<'a>(
+        &self,
+        actions_flat: &[f32],
+        actor_indices: &[i16],
+        target_indices: &[i16],
+        scratch: &'a mut CpuV4MoeNetScratch,
+    ) -> (&'a [f32], &'a [f32]) {
+        let n_act = actor_indices.len();
+        if n_act == 0 {
+            return (&[], &[]);
+        }
+        self.run_policy_q_hidden(actions_flat, actor_indices, target_indices, scratch);
+        let d_pol = self.config.base.d_pol;
+        let tier = self.tier;
+        let w0 = &self.pol_fc2_w0.as_slice()[..d_pol];
+        let w1 = &self.pol_fc2_w1.as_slice()[..d_pol];
+        let [b0, b1] = self.pol_fc2_b;
+        simd::dot2_batch_bias(
+            tier,
+            n_act,
+            d_pol,
+            &scratch.v4.pol_h[..n_act * d_pol],
+            w0,
+            w1,
+            b0,
+            b1,
+            &mut scratch.v4.policy_logits[..n_act],
+            &mut scratch.v4.sibling_q[..n_act],
+        );
+        (&scratch.v4.policy_logits[..n_act], &scratch.v4.sibling_q[..n_act])
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PackedMoeLayerVnni {
+    norm1: AlignedBuf,
+    qkv: PackedI8Matrix,
+    o_proj: PackedI8Matrix,
+    norm2: AlignedBuf,
+    smolgen: Option<PackedSmolgen>,
+    ffn: CpuV4VnniMoeFfn,
+}
+
+/// Zero-allocation universal `W8/u7` SIMD end-to-end Sparse MoE Transformer (`AVX-512 VNNI`,
+/// `AVX-VNNI`, `AVX2`, `Scalar`) with **0 ULP bit-exact** parity across all 4 `VnniBackend`s.
+#[derive(Debug, Clone)]
+pub struct CpuV4VnniMoeNet {
+    config: V4MoeConfig,
+    baked_pair_lut: Vec<f32>,
+    enc_proj: PackedI8Matrix,
+    film_proj: Option<PackedI8Linear>,
+    layers: Vec<PackedMoeLayerVnni>,
+    final_norm: AlignedBuf,
+    val_fc1: PackedI8Linear,
+    val_fc2_w_pad: AlignedBuf,
+    val_fc2_b_pad: AlignedBuf,
+    val_out_pad: usize,
+    act_proj: PackedI8Linear,
+    pol_kvat: PackedI8Matrix,
+    pol_o: PackedI8Linear,
+    pol_fc1: PackedI8Linear,
+    pol_fc2_w0: AlignedBuf,
+    pol_fc2_w1: AlignedBuf,
+    pol_fc2_b: [f32; 2],
+    backend: VnniBackend,
+    fp32_tier: SimdTier,
+}
+
+impl CpuV4VnniMoeNet {
+    /// Quantizes an FP32 [`CpuV4MoeNet`] into a single-representation `W8/u7` `CpuV4VnniMoeNet`.
+    pub fn from_fp32(src: &CpuV4MoeNet) -> Self {
+        let layer_ffns = src.layers.iter().map(|l| l.ffn.to_vnni()).collect();
+        Self::from_parts(src.config, &src.trunk_weights, layer_ffns)
+            .expect("valid CpuV4MoeNet weights")
+            .with_fp32_tier(src.tier)
+    }
+
+    pub fn from_parts(
+        config: V4MoeConfig,
+        trunk_weights: &[f32],
+        layer_ffns: Vec<CpuV4VnniMoeFfn>,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let base = &config.base;
+        let layout = V4MoeTrunkLayout::compute(base);
+        if trunk_weights.len() != layout.total_trunk_params {
+            return Err(format!(
+                "v4 VNNI MoE trunk weight len {} != expected {}",
+                trunk_weights.len(),
+                layout.total_trunk_params
+            ));
+        }
+        if layer_ffns.len() != base.n_layers {
+            return Err(format!(
+                "v4 VNNI MoE layer_ffns count {} != n_layers ({})",
+                layer_ffns.len(),
+                base.n_layers
+            ));
+        }
+
+        let flat = trunk_weights;
+        let baked_pair_lut = bake_moe_pair_luts(base, &layout, flat);
+        let backend = active_vnni_backend();
+        let fp32_tier = simd::active_tier();
+
+        let q_mat = |sl: MatrixSlice| {
+            PackedI8Matrix::from_f32(&flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out], sl.d_in, sl.d_out)
+        };
+        let q_lin = |sl: LinearSlice| {
+            PackedI8Linear::from_f32(
+                &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
+                &flat[sl.b_off..sl.b_off + sl.d_out],
+                sl.d_in,
+                sl.d_out,
+            )
+        };
+        let pack_vec =
+            |sl: VecSlice| AlignedBuf::from_slice_padded(&flat[sl.off..sl.off + sl.len]);
+
+        let layers = layout
+            .layers
+            .iter()
+            .zip(layer_ffns)
+            .enumerate()
+            .map(|(i, (l, ffn))| PackedMoeLayerVnni {
+                norm1: pack_vec(l.norm1),
+                qkv: q_mat(l.qkv),
+                o_proj: q_mat(l.o_proj),
+                norm2: pack_vec(l.norm2),
+                smolgen: layout
+                    .smolgen_projs
+                    .get(i)
+                    .map(|&sl| PackedSmolgen::from_flat(sl, flat)),
+                ffn: ffn.with_backend(backend).with_fp32_tier(fp32_tier),
+            })
+            .collect();
+
+        let val_out = base.val_out_dim();
+        let val_out_pad = val_out.div_ceil(16) * 16;
+        let mut val_fc2_w_pad = AlignedBuf::zeros(simd::pack_o64_len(base.d_model, val_out_pad));
+        let mut val_fc2_b_pad = AlignedBuf::zeros(val_out_pad);
+        PackedV4Weights::pack_val_fc2(
+            base,
+            layout.val_fc2,
+            flat,
+            val_out_pad,
+            &mut val_fc2_w_pad,
+            &mut val_fc2_b_pad,
+        );
+
+        let mut pol_fc2_w0 = AlignedBuf::zeros(base.d_pol);
+        let mut pol_fc2_w1 = AlignedBuf::zeros(base.d_pol);
+        let pol_fc2_b = PackedV4Weights::pack_pol_fc2(
+            base,
+            layout.pol_fc2,
+            flat,
+            &mut pol_fc2_w0,
+            &mut pol_fc2_w1,
+        );
+
+        Ok(Self {
+            config,
+            baked_pair_lut,
+            enc_proj: q_mat(layout.enc_proj),
+            film_proj: layout.film_proj.map(q_lin),
+            layers,
+            final_norm: pack_vec(layout.final_norm),
+            val_fc1: q_lin(layout.val_fc1),
+            val_fc2_w_pad,
+            val_fc2_b_pad,
+            val_out_pad,
+            act_proj: q_lin(layout.act_proj),
+            pol_kvat: PackedI8Matrix::from_concat4_f32(
+                &flat[layout.pol_k.w_off..layout.pol_k.w_off + base.d_model * base.d_pol],
+                &flat[layout.pol_v.w_off..layout.pol_v.w_off + base.d_model * base.d_pol],
+                &flat[layout.actor_proj.w_off..layout.actor_proj.w_off + base.d_model * base.d_pol],
+                &flat[layout.target_proj.w_off
+                    ..layout.target_proj.w_off + base.d_model * base.d_pol],
+                base.d_model,
+                base.d_pol,
+            ),
+            pol_o: q_lin(layout.pol_o),
+            pol_fc1: q_lin(layout.pol_fc1),
+            pol_fc2_w0,
+            pol_fc2_w1,
+            pol_fc2_b,
+            backend,
+            fp32_tier,
+        })
+    }
+
+    pub fn load_cbin_v6(
+        path: impl AsRef<Path>,
+        expected_schema_hash: Option<u64>,
+    ) -> io::Result<Self> {
+        load_cbin_v6_vnni_moe_net(path, expected_schema_hash)
+    }
+
+    #[inline]
+    pub const fn config(&self) -> &V4MoeConfig {
+        &self.config
+    }
+
+    #[inline]
+    pub const fn backend(&self) -> VnniBackend {
+        self.backend
+    }
+
+    #[inline]
+    pub fn with_backend(mut self, backend: VnniBackend) -> Self {
+        self.backend = backend;
+        for layer in &mut self.layers {
+            layer.ffn.backend = backend;
+        }
+        self
+    }
+
+    #[inline]
+    pub const fn fp32_tier(&self) -> SimdTier {
+        self.fp32_tier
+    }
+
+    #[inline]
+    pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        self.fp32_tier = tier;
+        for layer in &mut self.layers {
+            layer.ffn.fp32_tier = tier;
+        }
+        self
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        let mut total = self.baked_pair_lut.len() * 4;
+        total += self.enc_proj.resident_bytes();
+        if let Some(ref fp) = self.film_proj {
+            total += fp.resident_bytes();
+        }
+        for l in &self.layers {
+            total += (l.norm1.as_slice().len() + l.norm2.as_slice().len()) * 4;
+            total += l.qkv.resident_bytes() + l.o_proj.resident_bytes() + l.ffn.resident_bytes();
+            if let Some(ref sg) = l.smolgen {
+                total += (sg.w_t.as_slice().len() + sg.b.as_slice().len()) * 4;
+            }
+        }
+        total += self.final_norm.as_slice().len() * 4;
+        total += self.val_fc1.resident_bytes()
+            + (self.val_fc2_w_pad.as_slice().len() + self.val_fc2_b_pad.as_slice().len()) * 4;
+        total += self.act_proj.resident_bytes()
+            + self.pol_kvat.resident_bytes()
+            + self.pol_o.resident_bytes()
+            + self.pol_fc1.resident_bytes()
+            + (self.pol_fc2_w0.as_slice().len() + self.pol_fc2_w1.as_slice().len() + 2) * 4;
+        total
+    }
+
+    #[inline]
+    fn net_ptr(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_trunk_cached(
+        &self,
+        state_hash: u64,
+        goal_hash: u64,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        scratch: &mut CpuV4VnniMoeNetScratch,
+    ) -> bool {
+        let ptr = self.net_ptr();
+        for (idx, key) in scratch.vnni.v4.slot_keys.iter().enumerate() {
+            if key.valid
+                && key.keyed
+                && key.net_ptr == ptr
+                && key.state_hash == state_hash
+                && key.goal_hash == goal_hash
+            {
+                scratch.vnni.v4.active_slot = idx;
+                return true;
+            }
+        }
+        let slot_idx = scratch.vnni.v4.next_evict;
+        let next = slot_idx + 1;
+        scratch.vnni.v4.next_evict = if next == scratch.vnni.v4.slot_keys.len() { 0 } else { next };
+        self.run_trunk_into_slot(
+            slot_idx,
+            true,
+            state_hash,
+            goal_hash,
+            entities_flat,
+            entity_mask,
+            pair_codes,
+            goal,
+            scratch,
+        );
+        false
+    }
+
+    pub fn forward_trunk(
+        &self,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        scratch: &mut CpuV4VnniMoeNetScratch,
+    ) {
+        self.run_trunk_into_slot(
+            0,
+            false,
+            0,
+            0,
+            entities_flat,
+            entity_mask,
+            pair_codes,
+            goal,
+            scratch,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_trunk_into_slot(
+        &self,
+        slot_idx: usize,
+        keyed: bool,
+        state_hash: u64,
+        goal_hash: u64,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        scratch: &mut CpuV4VnniMoeNetScratch,
+    ) {
+        let base = &self.config.base;
+        let n = entity_mask.len();
+        let d = base.d_model;
+        let n_heads = base.n_heads;
+        let head_dim = base.head_dim();
+        let lut_entries = base.pair_lut_entries();
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        let baked_lut = self.baked_pair_lut.as_slice();
+
+        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        debug_assert_eq!(entities_flat.len(), n * base.entity_dim);
+        debug_assert_eq!(pair_codes.len(), n * n);
+
+        let max_k = d.max(base.entity_dim).max(base.goal_dim);
+        scratch.vnni.ensure_vnni_capacity(n, max_k.div_ceil(4) * 4);
+        let v4 = &mut scratch.vnni.v4;
+        v4.ensure_trunk_capacity(n);
+        v4.slots[slot_idx].ensure_entities(n, d, base.d_pol);
+        let act_u7 = &mut scratch.vnni.act_u7;
+        let act_scales = &mut scratch.vnni.act_scales;
+        let act_mins = &mut scratch.vnni.act_mins;
+
+        let has_film = if let Some(ref film_lin) = self.film_proj {
+            debug_assert_eq!(goal.len(), base.goal_dim);
+            let film_dim = base.film_out_dim();
+            if v4.film.len() < film_dim {
+                v4.film.resize(film_dim, 0.0);
+            }
+            quantize_activations_u7(backend, 1, base.goal_dim, goal, act_u7, act_scales, act_mins);
+            gemm_w8u7(
+                backend,
+                1,
+                &film_lin.w,
+                act_u7,
+                act_scales,
+                act_mins,
+                Some(film_lin.b.as_slice()),
+                &mut v4.film[..film_dim],
+            );
+            true
+        } else {
+            false
+        };
+
+        let h_buf = &mut v4.slots[slot_idx].h[..n * d];
+
+        quantize_activations_u7(
+            backend,
+            n,
+            base.entity_dim,
+            entities_flat,
+            act_u7,
+            act_scales,
+            act_mins,
+        );
+        gemm_w8u7(
+            backend,
+            n,
+            &self.enc_proj,
+            act_u7,
+            act_scales,
+            act_mins,
+            None,
+            h_buf,
+        );
+
+        let qkv_stride = 3 * d;
+        let lut1_total = base.baked_pair_lut_single_len();
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            v4.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
+        }
+        v4.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let film_base = l_idx * 4 * d;
+            let has_smolgen = if let Some(ref sg) = layer.smolgen {
+                let h0 = &h_buf[..d];
+                let wt = sg.w_t.as_slice();
+                let sb = sg.b.as_slice();
+                for head in 0..n_heads {
+                    let (d0, d1) = simd::dot2_f32(
+                        tier,
+                        h0,
+                        &wt[head * d..(head + 1) * d],
+                        &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                    );
+                    let alpha = d0 + sb[head];
+                    let beta = d1 + sb[n_heads + head];
+                    v4.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                    v4.smolgen_g2[head] = 0.5 * beta.tanh();
+                }
+                true
+            } else {
+                false
+            };
+
+            let n1_g = layer.norm1.as_slice();
+            let d_pad4 = layer.qkv.k_pad4;
+            let row_buf = &mut v4.normed[..d];
+            if has_film {
+                let fg = &v4.film[film_base..film_base + d];
+                let fb = &v4.film[film_base + d..film_base + 2 * d];
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    n,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n1_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                );
+            } else {
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    n,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n1_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                );
+            }
+
+            gemm_w8u7(
+                backend,
+                n,
+                &layer.qkv,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut v4.qkv[..n * qkv_stride],
+            );
+
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &baked_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut_layer2 = if has_smolgen {
+                Some((
+                    &baked_lut
+                        [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len],
+                    &v4.smolgen_g1[..n_heads],
+                    &v4.smolgen_g2[..n_heads],
+                ))
+            } else {
+                None
+            };
+            simd::self_attend_v4(
+                tier,
+                n,
+                n_heads,
+                head_dim,
+                &v4.qkv[..n * qkv_stride],
+                pair_codes,
+                lut_layer1,
+                lut_layer2,
+                lut_entries,
+                &v4.attn_mask_bias[..n_pad16],
+                &mut v4.attn_kt,
+                &mut v4.attn_vh,
+                &mut v4.attn_probs,
+                &mut v4.attn_ctx[..n * d],
+            );
+
+            quantize_activations_u7(backend, n, d, &v4.attn_ctx[..n * d], act_u7, act_scales, act_mins);
+            gemm_w8u7_add_residual(
+                backend,
+                n,
+                &layer.o_proj,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                h_buf,
+            );
+
+            // Exact FP32 Pre-RMSNorm (+ optional FiLM) for FP32 router + single-u7 MoE FFN
+            let n2_g = layer.norm2.as_slice();
+            if has_film {
+                let fg = &v4.film[film_base + 2 * d..film_base + 3 * d];
+                let fb = &v4.film[film_base + 3 * d..film_base + 4 * d];
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n2_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..n * d],
+                );
+            } else {
+                simd::rms_norm_batch_into(
+                    tier,
+                    n,
+                    d,
+                    h_buf,
+                    n2_g,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..n * d],
+                );
+            }
+
+            layer.ffn.forward(
+                &v4.normed[..n * d],
+                Some(entity_mask),
+                &mut v4.ffn_out[..n * d],
+                None,
+                &mut scratch.moe,
+            );
+            simd::add_inplace(tier, h_buf, &v4.ffn_out[..n * d]);
+        }
+
+        simd::rms_norm_batch_inplace(tier, n, d, h_buf, self.final_norm.as_slice(), RMS_NORM_EPS);
+
+        let slot = &mut v4.slots[slot_idx];
+        slot.entity_mask[..n].copy_from_slice(entity_mask);
+        slot.n_entities = n;
+        slot.kv_valid = false;
+        let key = &mut v4.slot_keys[slot_idx];
+        key.valid = true;
+        key.keyed = keyed;
+        key.net_ptr = self.net_ptr();
+        key.state_hash = state_hash;
+        key.goal_hash = goal_hash;
+        v4.active_slot = slot_idx;
+    }
+
+    pub fn forward_value(&self, scratch: &mut CpuV4VnniMoeNetScratch) -> CpuV4Value {
+        let base = &self.config.base;
+        let d = base.d_model;
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        scratch.vnni.ensure_vnni_capacity(1, d.div_ceil(4) * 4);
+        let v4 = &mut scratch.vnni.v4;
+        debug_assert!(
+            v4.slot_keys[v4.active_slot].valid,
+            "forward_trunk must run before forward_value"
+        );
+        let h0 = &v4.slots[v4.active_slot].h[..d];
+        quantize_activations_u7(
+            backend,
+            1,
+            d,
+            h0,
+            &mut scratch.vnni.act_u7,
+            &mut scratch.vnni.act_scales,
+            &mut scratch.vnni.act_mins,
+        );
+        let val_h = &mut v4.val_h[..d];
+        gemm_w8u7(
+            backend,
+            1,
+            &self.val_fc1.w,
+            &scratch.vnni.act_u7,
+            &scratch.vnni.act_scales,
+            &scratch.vnni.act_mins,
+            Some(self.val_fc1.b.as_slice()),
+            val_h,
+        );
+        simd::silu_inplace(tier, val_h);
+
+        let val_out_pad = self.val_out_pad;
+        let out_raw = &mut v4.val_out_pad[..val_out_pad];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            val_out_pad,
+            val_h,
+            self.val_fc2_w_pad.as_slice(),
+            self.val_fc2_b_pad.as_slice(),
+            out_raw,
+        );
+        decode_v4_value(base, out_raw)
+    }
+
+    /// Evaluates `W8/u7` value + multi-task outputs with Wave 22 final-layer `H[0]` pruning:
+    /// final layer computes Q only on token 0 (`gemm_w8u7_ob_range`), `O(N)` `self_attend_v4_query0`,
+    /// 1-row `o_proj`, and routes **only token 0** through the final layer's `CpuV4VnniMoeFfn`
+    /// (**0 ULP bit-exact** with `forward_trunk + forward_value` and **0 steady-state allocs**).
+    pub fn eval_value_only(
+        &self,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        scratch: &mut CpuV4VnniMoeNetScratch,
+    ) -> CpuV4Value {
+        let base = &self.config.base;
+        let n = entity_mask.len();
+        let d = base.d_model;
+        let n_heads = base.n_heads;
+        let head_dim = base.head_dim();
+        let lut_entries = base.pair_lut_entries();
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        let baked_lut = self.baked_pair_lut.as_slice();
+
+        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        debug_assert_eq!(entities_flat.len(), n * base.entity_dim);
+        debug_assert_eq!(pair_codes.len(), n * n);
+
+        let max_k = d.max(base.entity_dim).max(base.goal_dim);
+        scratch.vnni.ensure_vnni_capacity(n, max_k.div_ceil(4) * 4);
+        let v4 = &mut scratch.vnni.v4;
+        v4.ensure_trunk_capacity(n);
+        v4.slots[0].ensure_entities(n, d, base.d_pol);
+        v4.slot_keys[0].valid = false;
+        v4.slot_keys[0].keyed = false;
+        v4.slots[0].kv_valid = false;
+        let act_u7 = &mut scratch.vnni.act_u7;
+        let act_scales = &mut scratch.vnni.act_scales;
+        let act_mins = &mut scratch.vnni.act_mins;
+
+        let has_film = if let Some(ref film_lin) = self.film_proj {
+            debug_assert_eq!(goal.len(), base.goal_dim);
+            let film_dim = base.film_out_dim();
+            if v4.film.len() < film_dim {
+                v4.film.resize(film_dim, 0.0);
+            }
+            quantize_activations_u7(backend, 1, base.goal_dim, goal, act_u7, act_scales, act_mins);
+            gemm_w8u7(
+                backend,
+                1,
+                &film_lin.w,
+                act_u7,
+                act_scales,
+                act_mins,
+                Some(film_lin.b.as_slice()),
+                &mut v4.film[..film_dim],
+            );
+            true
+        } else {
+            false
+        };
+
+        let h_buf = &mut v4.slots[0].h[..n * d];
+
+        quantize_activations_u7(
+            backend,
+            n,
+            base.entity_dim,
+            entities_flat,
+            act_u7,
+            act_scales,
+            act_mins,
+        );
+        gemm_w8u7(
+            backend,
+            n,
+            &self.enc_proj,
+            act_u7,
+            act_scales,
+            act_mins,
+            None,
+            h_buf,
+        );
+
+        let qkv_stride = 3 * d;
+        let lut1_total = base.baked_pair_lut_single_len();
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            v4.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
+        }
+        v4.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        let last_layer = self.layers.len() - 1;
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let film_base = l_idx * 4 * d;
+            let has_smolgen = if let Some(ref sg) = layer.smolgen {
+                let h0 = &h_buf[..d];
+                let wt = sg.w_t.as_slice();
+                let sb = sg.b.as_slice();
+                for head in 0..n_heads {
+                    let (d0, d1) = simd::dot2_f32(
+                        tier,
+                        h0,
+                        &wt[head * d..(head + 1) * d],
+                        &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                    );
+                    let alpha = d0 + sb[head];
+                    let beta = d1 + sb[n_heads + head];
+                    v4.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                    v4.smolgen_g2[head] = 0.5 * beta.tanh();
+                }
+                true
+            } else {
+                false
+            };
+
+            let n1_g = layer.norm1.as_slice();
+            let d_pad4 = layer.qkv.k_pad4;
+            let row_buf = &mut v4.normed[..d];
+            if has_film {
+                let fg = &v4.film[film_base..film_base + d];
+                let fb = &v4.film[film_base + d..film_base + 2 * d];
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    n,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n1_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                );
+            } else {
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    n,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n1_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                );
+            }
+
+            if l_idx == last_layer {
+                let d_ob = d / 16;
+                gemm_w8u7_ob_range(
+                    backend,
+                    n,
+                    &layer.qkv,
+                    d_ob,
+                    3 * d_ob,
+                    qkv_stride,
+                    act_u7,
+                    act_scales,
+                    act_mins,
+                    None,
+                    &mut v4.qkv[..n * qkv_stride],
+                );
+                gemm_w8u7_ob_range(
+                    backend,
+                    1,
+                    &layer.qkv,
+                    0,
+                    d_ob,
+                    qkv_stride,
+                    act_u7,
+                    act_scales,
+                    act_mins,
+                    None,
+                    &mut v4.qkv[..d],
+                );
+            } else {
+                gemm_w8u7(
+                    backend,
+                    n,
+                    &layer.qkv,
+                    act_u7,
+                    act_scales,
+                    act_mins,
+                    None,
+                    &mut v4.qkv[..n * qkv_stride],
+                );
+            }
+
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &baked_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut_layer2 = if has_smolgen {
+                Some((
+                    &baked_lut
+                        [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len],
+                    &v4.smolgen_g1[..n_heads],
+                    &v4.smolgen_g2[..n_heads],
+                ))
+            } else {
+                None
+            };
+
+            let m_out = if l_idx == last_layer {
+                simd::self_attend_v4_query0(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    &v4.qkv[..n * qkv_stride],
+                    &pair_codes[..n],
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &v4.attn_mask_bias[..n_pad16],
+                    &mut v4.attn_probs,
+                    &mut v4.attn_ctx[..d],
+                );
+                1
+            } else {
+                simd::self_attend_v4(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    &v4.qkv[..n * qkv_stride],
+                    pair_codes,
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &v4.attn_mask_bias[..n_pad16],
+                    &mut v4.attn_kt,
+                    &mut v4.attn_vh,
+                    &mut v4.attn_probs,
+                    &mut v4.attn_ctx[..n * d],
+                );
+                n
+            };
+
+            quantize_activations_u7(
+                backend,
+                m_out,
+                d,
+                &v4.attn_ctx[..m_out * d],
+                act_u7,
+                act_scales,
+                act_mins,
+            );
+            gemm_w8u7_add_residual(
+                backend,
+                m_out,
+                &layer.o_proj,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut h_buf[..m_out * d],
+            );
+
+            let n2_g = layer.norm2.as_slice();
+            if has_film {
+                let fg = &v4.film[film_base + 2 * d..film_base + 3 * d];
+                let fb = &v4.film[film_base + 3 * d..film_base + 4 * d];
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    m_out,
+                    d,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..m_out * d],
+                );
+            } else {
+                simd::rms_norm_batch_into(
+                    tier,
+                    m_out,
+                    d,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    RMS_NORM_EPS,
+                    &mut v4.normed[..m_out * d],
+                );
+            }
+
+            layer.ffn.forward(
+                &v4.normed[..m_out * d],
+                Some(&entity_mask[..m_out]),
+                &mut v4.ffn_out[..m_out * d],
+                None,
+                &mut scratch.moe,
+            );
+            simd::add_inplace(tier, &mut h_buf[..m_out * d], &v4.ffn_out[..m_out * d]);
+        }
+
+        let d_pad4 = self.val_fc1.w.k_pad4;
+        rms_norm_batch_u7(
+            tier,
+            backend,
+            1,
+            d,
+            d_pad4,
+            &h_buf[..d],
+            self.final_norm.as_slice(),
+            RMS_NORM_EPS,
+            &mut v4.normed[..d],
+            &mut act_u7[..d_pad4],
+            &mut act_scales[..1],
+            &mut act_mins[..1],
+        );
+        let val_h = &mut v4.val_h[..d];
+        gemm_w8u7(
+            backend,
+            1,
+            &self.val_fc1.w,
+            act_u7,
+            act_scales,
+            act_mins,
+            Some(self.val_fc1.b.as_slice()),
+            val_h,
+        );
+        simd::silu_inplace(tier, val_h);
+        let val_out_pad = self.val_out_pad;
+        let out_raw = &mut v4.val_out_pad[..val_out_pad];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            val_out_pad,
+            val_h,
+            self.val_fc2_w_pad.as_slice(),
+            self.val_fc2_b_pad.as_slice(),
+            out_raw,
+        );
+        decode_v4_value(base, out_raw)
+    }
+
+    fn ensure_policy_kv(&self, scratch: &mut CpuV4VnniMoeNetScratch) {
+        let base = &self.config.base;
+        let d = base.d_model;
+        let d_pol = base.d_pol;
+        let n_pol_heads = base.n_pol_heads;
+        let pol_head_dim = base.pol_head_dim();
+        let tier = self.fp32_tier;
+        let active = scratch.vnni.v4.active_slot;
+        debug_assert!(
+            scratch.vnni.v4.slot_keys[active].valid,
+            "forward_trunk must run before forward_policy_q"
+        );
+        if scratch.vnni.v4.slots[active].kv_valid && scratch.vnni.v4.slots[active].kv_tier == tier {
+            return;
+        }
+        let n = scratch.vnni.v4.slots[active].n_entities;
+        scratch.vnni.ensure_vnni_capacity(n, d.div_ceil(4) * 4);
+        scratch.vnni.v4.ensure_trunk_capacity(n);
+
+        let backend = self.backend;
+        let slot = &mut scratch.vnni.v4.slots[active];
+        slot.ensure_entities(n, d, d_pol);
+        let h = &slot.h[..n * d];
+        let kvat_stride = 4 * d_pol;
+        let pol_kvat = &mut scratch.vnni.v4.pol_kvat_tmp[..n * kvat_stride];
+
+        quantize_activations_u7(
+            backend,
+            n,
+            d,
+            h,
+            &mut scratch.vnni.act_u7,
+            &mut scratch.vnni.act_scales,
+            &mut scratch.vnni.act_mins,
+        );
+        gemm_w8u7(
+            backend,
+            n,
+            &self.pol_kvat,
+            &scratch.vnni.act_u7,
+            &scratch.vnni.act_scales,
+            &scratch.vnni.act_mins,
+            None,
+            pol_kvat,
+        );
+        simd::pack_kv_all_heads(
+            tier,
+            n,
+            n_pol_heads,
+            pol_head_dim,
+            pol_kvat,
+            kvat_stride,
+            &pol_kvat[d_pol..],
+            kvat_stride,
+            &slot.entity_mask[..n],
+            &mut slot.pol_mask_bias,
+            &mut slot.pol_kt,
+            &mut slot.pol_vh,
+        );
+        for i in 0..n {
+            let src_a = i * kvat_stride + 2 * d_pol;
+            let src_t = src_a + d_pol;
+            let dst = i * d_pol;
+            slot.pol_actor[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_a..src_a + d_pol]);
+            slot.pol_target[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_t..src_t + d_pol]);
+        }
+        slot.kv_tier = tier;
+        slot.kv_valid = true;
+    }
+
+    fn run_policy_q_hidden(
+        &self,
+        actions_flat: &[f32],
+        actor_indices: &[i16],
+        target_indices: &[i16],
+        scratch: &mut CpuV4VnniMoeNetScratch,
+    ) {
+        let base = &self.config.base;
+        let n_act = actor_indices.len();
+        debug_assert_eq!(target_indices.len(), n_act);
+        debug_assert_eq!(actions_flat.len(), n_act * base.action_dim);
+
+        self.ensure_policy_kv(scratch);
+        let d_pol = base.d_pol;
+        let k_max = base.action_dim.max(d_pol);
+        scratch.vnni.ensure_vnni_capacity(n_act, k_max.div_ceil(4) * 4);
+        scratch.vnni.v4.ensure_action_capacity(n_act);
+
+        let n_pol_heads = base.n_pol_heads;
+        let pol_head_dim = base.pol_head_dim();
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+
+        let v4 = &mut scratch.vnni.v4;
+        let act_u7 = &mut scratch.vnni.act_u7;
+        let act_scales = &mut scratch.vnni.act_scales;
+        let act_mins = &mut scratch.vnni.act_mins;
+
+        quantize_activations_u7(
+            backend,
+            n_act,
+            base.action_dim,
+            actions_flat,
+            act_u7,
+            act_scales,
+            act_mins,
+        );
+        gemm_w8u7(
+            backend,
+            n_act,
+            &self.act_proj.w,
+            act_u7,
+            act_scales,
+            act_mins,
+            Some(self.act_proj.b.as_slice()),
+            &mut v4.q_act[..n_act * d_pol],
+        );
+
+        let slot = &v4.slots[v4.active_slot];
+        let n_ent = slot.n_entities;
+        let pol_actor = &slot.pol_actor[..n_ent * d_pol];
+        let pol_target = &slot.pol_target[..n_ent * d_pol];
+
+        for a in 0..n_act {
+            let qa = &mut v4.q_act[a * d_pol..(a + 1) * d_pol];
+            let a_idx = actor_indices[a];
+            if a_idx >= 0 && (a_idx as usize) < n_ent {
+                let off = (a_idx as usize) * d_pol;
+                simd::add_inplace(tier, qa, &pol_actor[off..off + d_pol]);
+            }
+            let t_idx = target_indices[a];
+            if t_idx >= 0 && (t_idx as usize) < n_ent {
+                let off = (t_idx as usize) * d_pol;
+                simd::add_inplace(tier, qa, &pol_target[off..off + d_pol]);
+            }
+        }
+
+        simd::attend_shared_kv_prepacked(
+            tier,
+            n_act,
+            n_ent,
+            n_pol_heads,
+            pol_head_dim,
+            &v4.q_act[..n_act * d_pol],
+            &slot.pol_kt,
+            &slot.pol_vh,
+            &slot.pol_mask_bias,
+            &mut v4.attn_probs,
+            &mut v4.pol_ctx[..n_act * d_pol],
+        );
+
+        quantize_activations_u7(
+            backend,
+            n_act,
+            d_pol,
+            &v4.pol_ctx[..n_act * d_pol],
+            act_u7,
+            act_scales,
+            act_mins,
+        );
+        gemm_w8u7_add_residual(
+            backend,
+            n_act,
+            &self.pol_o.w,
+            act_u7,
+            act_scales,
+            act_mins,
+            Some(self.pol_o.b.as_slice()),
+            &mut v4.q_act[..n_act * d_pol],
+        );
+
+        quantize_activations_u7(
+            backend,
+            n_act,
+            d_pol,
+            &v4.q_act[..n_act * d_pol],
+            act_u7,
+            act_scales,
+            act_mins,
+        );
+        gemm_w8u7(
+            backend,
+            n_act,
+            &self.pol_fc1.w,
+            act_u7,
+            act_scales,
+            act_mins,
+            Some(self.pol_fc1.b.as_slice()),
+            &mut v4.pol_h[..n_act * d_pol],
+        );
+        simd::silu_inplace(tier, &mut v4.pol_h[..n_act * d_pol]);
+    }
+
+    pub fn forward_policy_q_into(
+        &self,
+        actions_flat: &[f32],
+        actor_indices: &[i16],
+        target_indices: &[i16],
+        scratch: &mut CpuV4VnniMoeNetScratch,
+        out_policy: &mut [f32],
+        out_q: &mut [f32],
+    ) {
+        let n_act = actor_indices.len();
+        debug_assert!(out_policy.len() >= n_act && out_q.len() >= n_act);
+        if n_act == 0 {
+            return;
+        }
+        self.run_policy_q_hidden(actions_flat, actor_indices, target_indices, scratch);
+        let d_pol = self.config.base.d_pol;
+        let tier = self.fp32_tier;
+        let w0 = &self.pol_fc2_w0.as_slice()[..d_pol];
+        let w1 = &self.pol_fc2_w1.as_slice()[..d_pol];
+        let [b0, b1] = self.pol_fc2_b;
+        simd::dot2_batch_bias(
+            tier,
+            n_act,
+            d_pol,
+            &scratch.vnni.v4.pol_h[..n_act * d_pol],
+            w0,
+            w1,
+            b0,
+            b1,
+            &mut out_policy[..n_act],
+            &mut out_q[..n_act],
+        );
+    }
+
+    pub fn forward_policy_q<'a>(
+        &self,
+        actions_flat: &[f32],
+        actor_indices: &[i16],
+        target_indices: &[i16],
+        scratch: &'a mut CpuV4VnniMoeNetScratch,
+    ) -> (&'a [f32], &'a [f32]) {
+        let n_act = actor_indices.len();
+        if n_act == 0 {
+            return (&[], &[]);
+        }
+        self.run_policy_q_hidden(actions_flat, actor_indices, target_indices, scratch);
+        let d_pol = self.config.base.d_pol;
+        let tier = self.fp32_tier;
+        let w0 = &self.pol_fc2_w0.as_slice()[..d_pol];
+        let w1 = &self.pol_fc2_w1.as_slice()[..d_pol];
+        let [b0, b1] = self.pol_fc2_b;
+        simd::dot2_batch_bias(
+            tier,
+            n_act,
+            d_pol,
+            &scratch.vnni.v4.pol_h[..n_act * d_pol],
+            w0,
+            w1,
+            b0,
+            b1,
+            &mut scratch.vnni.v4.policy_logits[..n_act],
+            &mut scratch.vnni.v4.sibling_q[..n_act],
+        );
+        (
+            &scratch.vnni.v4.policy_logits[..n_act],
+            &scratch.vnni.v4.sibling_q[..n_act],
+        )
+    }
+}
+
+/// Parsed `.cbin` v6 full-model Sparse MoE checkpoint header (`CBIN_V6_MOE_NET_MAGIC = b"CORTEXM6"`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CbinV6MoeNetHeader {
+    pub version: u32,
+    pub routing_version: u32,
+    pub flags: u32,
+    pub config: V4MoeConfig,
+    pub trunk_param_count: u64,
+    pub payload_bytes: u64,
+}
+
+fn cbin_v6_moe_net_payload_bytes(cfg: &V4MoeConfig, trunk_params: usize) -> Option<u64> {
+    let base = &cfg.base;
+    let ffn_bytes = cbin_v6_moe_payload_bytes(
+        base.d_model,
+        cfg.num_routed_experts,
+        cfg.shared_d_ff,
+        cfg.expert_d_ff,
+    )?;
+    let layer_bytes = ffn_bytes.checked_add(4)?;
+    let all_layers_bytes = layer_bytes.checked_mul(base.n_layers as u64)?;
+    let trunk_bytes = (trunk_params as u64).checked_mul(4)?;
+    trunk_bytes.checked_add(all_layers_bytes)
+}
+
+fn read_v6_moe_net_header_from<R: Read>(r: &mut R) -> io::Result<CbinV6MoeNetHeader> {
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if magic != CBIN_V6_MOE_NET_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid .cbin v6 full-model MoE magic header (expected CORTEXM6)",
+        ));
+    }
+    let read_u32 = |r: &mut R| -> io::Result<u32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let read_u64 = |r: &mut R| -> io::Result<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    };
+    let read_f32 = |r: &mut R| -> io::Result<f32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b)?;
+        Ok(f32::from_le_bytes(b))
+    };
+
+    let version = read_u32(r)?;
+    if version != CBIN_V6_MOE_NET_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported .cbin v6 full-model MoE version {version}"),
+        ));
+    }
+    let routing_version = read_u32(r)?;
+    if routing_version != CBIN_V6_MOE_ROUTING_DSV3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported .cbin v6 full-model MoE routing_version {routing_version}"),
+        ));
+    }
+    let flags = read_u32(r)?;
+    if (flags & !CBIN_V6_MOE_NET_FLAG_SMOLGEN) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported .cbin v6 full-model MoE flags {flags:#x}"),
+        ));
+    }
+
+    let base = V4Config {
+        entity_dim: read_u32(r)? as usize,
+        action_dim: read_u32(r)? as usize,
+        goal_dim: read_u32(r)? as usize,
+        d_model: read_u32(r)? as usize,
+        n_heads: read_u32(r)? as usize,
+        n_layers: read_u32(r)? as usize,
+        d_ff: read_u32(r)? as usize,
+        d_pol: read_u32(r)? as usize,
+        n_pol_heads: read_u32(r)? as usize,
+        pair_buckets: read_u32(r)? as usize,
+        hl_bins: read_u32(r)? as usize,
+        aux_probs: read_u32(r)? as usize,
+        aux_scalars: read_u32(r)? as usize,
+        schema_hash: read_u64(r)?,
+        has_smolgen: (flags & CBIN_V6_MOE_NET_FLAG_SMOLGEN) != 0,
+    };
+    let config = V4MoeConfig {
+        base,
+        num_routed_experts: read_u32(r)? as usize,
+        top_k: read_u32(r)? as usize,
+        shared_d_ff: read_u32(r)? as usize,
+        expert_d_ff: read_u32(r)? as usize,
+        bias_update_rate: read_f32(r)?,
+    };
+    config
+        .validate()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let trunk_param_count = read_u64(r)?;
+    let payload_bytes = read_u64(r)?;
+    let expected_trunk = V4MoeTrunkLayout::compute(&config.base).total_trunk_params as u64;
+    if trunk_param_count != expected_trunk {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "v6 full-model MoE trunk_param_count mismatch: header={trunk_param_count}, expected={expected_trunk}"
+            ),
+        ));
+    }
+    let expected_payload = cbin_v6_moe_net_payload_bytes(&config, expected_trunk as usize)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "v6 payload size overflow"))?;
+    if payload_bytes != expected_payload {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "v6 full-model MoE payload_bytes mismatch: header={payload_bytes}, expected={expected_payload}"
+            ),
+        ));
+    }
+
+    Ok(CbinV6MoeNetHeader {
+        version,
+        routing_version,
+        flags,
+        config,
+        trunk_param_count,
+        payload_bytes,
+    })
+}
+
+/// Inspects a full-model `.cbin` v6 MoE (`CORTEXM6`) header without reading weights.
+pub fn read_cbin_v6_moe_net_header(path: impl AsRef<Path>) -> io::Result<CbinV6MoeNetHeader> {
+    let file = File::open(path)?;
+    let mut r = BufReader::new(file);
+    read_v6_moe_net_header_from(&mut r)
+}
+
+/// Saves a full-trunk [`CpuV4MoeNet`] to a self-validating `.cbin` v6 (`CORTEXM6`) checkpoint
+/// with byte-identical roundtrip and schema hash validation.
+pub fn save_cbin_v6_moe_net(path: impl AsRef<Path>, net: &CpuV4MoeNet) -> io::Result<()> {
+    if let Some(parent) = path.as_ref().parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let cfg = &net.config;
+    let base = &cfg.base;
+    let trunk_params = net.trunk_weights.len();
+    let payload_bytes = cbin_v6_moe_net_payload_bytes(cfg, trunk_params)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "v6 payload size overflow"))?;
+    let flags = if base.has_smolgen {
+        CBIN_V6_MOE_NET_FLAG_SMOLGEN
+    } else {
+        0
+    };
+
+    let file = File::create(path)?;
+    let mut w = BufWriter::new(file);
+    w.write_all(&CBIN_V6_MOE_NET_MAGIC)?;
+    w.write_all(&CBIN_V6_MOE_NET_VERSION.to_le_bytes())?;
+    w.write_all(&CBIN_V6_MOE_ROUTING_DSV3.to_le_bytes())?;
+    w.write_all(&flags.to_le_bytes())?;
+    w.write_all(&(base.entity_dim as u32).to_le_bytes())?;
+    w.write_all(&(base.action_dim as u32).to_le_bytes())?;
+    w.write_all(&(base.goal_dim as u32).to_le_bytes())?;
+    w.write_all(&(base.d_model as u32).to_le_bytes())?;
+    w.write_all(&(base.n_heads as u32).to_le_bytes())?;
+    w.write_all(&(base.n_layers as u32).to_le_bytes())?;
+    w.write_all(&(base.d_ff as u32).to_le_bytes())?;
+    w.write_all(&(base.d_pol as u32).to_le_bytes())?;
+    w.write_all(&(base.n_pol_heads as u32).to_le_bytes())?;
+    w.write_all(&(base.pair_buckets as u32).to_le_bytes())?;
+    w.write_all(&(base.hl_bins as u32).to_le_bytes())?;
+    w.write_all(&(base.aux_probs as u32).to_le_bytes())?;
+    w.write_all(&(base.aux_scalars as u32).to_le_bytes())?;
+    w.write_all(&base.schema_hash.to_le_bytes())?;
+    w.write_all(&(cfg.num_routed_experts as u32).to_le_bytes())?;
+    w.write_all(&(cfg.top_k as u32).to_le_bytes())?;
+    w.write_all(&(cfg.shared_d_ff as u32).to_le_bytes())?;
+    w.write_all(&(cfg.expert_d_ff as u32).to_le_bytes())?;
+    w.write_all(&cfg.bias_update_rate.to_le_bytes())?;
+    w.write_all(&(trunk_params as u64).to_le_bytes())?;
+    w.write_all(&payload_bytes.to_le_bytes())?;
+
+    for &v in &net.trunk_weights {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    for (l, layer) in net.layers.iter().enumerate() {
+        w.write_all(&(l as u32).to_le_bytes())?;
+        layer.ffn.write_payload_to(&mut w)?;
+    }
+    w.flush()
+}
+
+/// Loads and validates a full-trunk `.cbin` v6 (`CORTEXM6`) checkpoint into [`CpuV4MoeNet`].
+pub fn load_cbin_v6_moe_net(
+    path: impl AsRef<Path>,
+    expected_schema_hash: Option<u64>,
+) -> io::Result<CpuV4MoeNet> {
+    let file = File::open(path)?;
+    let mut r = BufReader::new(file);
+    let hdr = read_v6_moe_net_header_from(&mut r)?;
+
+    if let Some(exp) = expected_schema_hash
+        && hdr.config.base.schema_hash != exp
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "v6 full-model MoE schema_hash mismatch: checkpoint={:#018x}, expected={exp:#018x}",
+                hdr.config.base.schema_hash
+            ),
+        ));
+    }
+
+    let trunk_len = hdr.trunk_param_count as usize;
+    let mut raw_trunk = vec![0u8; trunk_len * 4];
+    r.read_exact(&mut raw_trunk)?;
+    let mut trunk_weights = Vec::with_capacity(trunk_len);
+    for &chunk in raw_trunk.as_chunks::<4>().0 {
+        trunk_weights.push(f32::from_le_bytes(chunk));
+    }
+
+    let cfg = hdr.config;
+    let mut layer_ffns = Vec::with_capacity(cfg.base.n_layers);
+    for l in 0..cfg.base.n_layers {
+        let mut idx_b = [0u8; 4];
+        r.read_exact(&mut idx_b)?;
+        let idx = u32::from_le_bytes(idx_b) as usize;
+        if idx != l {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("v6 full-model MoE layer index mismatch: got {idx}, expected {l}"),
+            ));
+        }
+        layer_ffns.push(CpuV4MoeFfn::read_payload_from(
+            &mut r,
+            cfg.base.d_model,
+            cfg.num_routed_experts,
+            cfg.top_k,
+            cfg.shared_d_ff,
+            cfg.expert_d_ff,
+            cfg.bias_update_rate,
+        )?);
+    }
+
+    let mut extra = [0u8; 1];
+    if r.read(&mut extra)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected trailing bytes after .cbin v6 full-model MoE payload",
+        ));
+    }
+
+    CpuV4MoeNet::from_parts(cfg, trunk_weights, layer_ffns)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Loads a full-trunk `.cbin` v6 (`CORTEXM6`) checkpoint and quantizes directly into
+/// single-representation `W8/u7` [`CpuV4VnniMoeNet`].
+pub fn load_cbin_v6_vnni_moe_net(
+    path: impl AsRef<Path>,
+    expected_schema_hash: Option<u64>,
+) -> io::Result<CpuV4VnniMoeNet> {
+    let fp32 = load_cbin_v6_moe_net(path, expected_schema_hash)?;
+    Ok(fp32.to_vnni())
 }
 
 #[cfg(test)]
@@ -2212,6 +5144,507 @@ mod tests {
                 "  {label:<17} | FP32 dense={best_df:6.2} us  MoE={best_mf:6.2} us ({:4.2}x) | VNNI dense={best_dv:5.2} us  MoE={best_mv:5.2} us ({:4.2}x)",
                 best_df / best_mf,
                 best_dv / best_mv,
+            );
+        }
+    }
+
+    fn make_nonzero_moe_net(cfg: V4MoeConfig, seed: u64) -> CpuV4MoeNet {
+        let base_net = CpuV4MoeNet::deterministic_init(cfg, seed).expect("init moe net");
+        let layout = V4MoeTrunkLayout::compute(&cfg.base);
+        let mut w = base_net.trunk_weights().to_vec();
+        let mut rng = SplitMix64::new(seed ^ 0xA5A5_1234);
+        if let Some(fp) = layout.film_proj {
+            for v in &mut w[fp.w_off..fp.w_off + fp.d_in * fp.d_out] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * 0.05;
+            }
+            for v in &mut w[fp.b_off..fp.b_off + fp.d_out] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * 0.05;
+            }
+        }
+        if let Some(ptd) = layout.pair_table_dyn {
+            for v in &mut w[ptd.off..ptd.off + ptd.len] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * 0.15;
+            }
+        }
+        for sl in &layout.smolgen_projs {
+            for v in &mut w[sl.w_off..sl.w_off + sl.d_in * sl.d_out] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * 0.05;
+            }
+            for v in &mut w[sl.b_off..sl.b_off + sl.d_out] {
+                *v = (rng.next_f32() * 2.0 - 1.0) * 0.1;
+            }
+        }
+        let mut ffns: Vec<CpuV4MoeFfn> = (0..cfg.base.n_layers)
+            .map(|l| base_net.layer_ffn(l).clone())
+            .collect();
+        for (l, ffn) in ffns.iter_mut().enumerate() {
+            for (k, b) in ffn.routing_bias_mut().iter_mut().enumerate() {
+                *b = ((k as f32 - 3.5) + (l as f32) * 0.3) * 0.05;
+            }
+        }
+        CpuV4MoeNet::from_parts(cfg, w, ffns).expect("from_parts")
+    }
+
+    #[test]
+    fn cpu_v4_moe_net_and_vnni_parity_and_eval_value_only() {
+        let dense = V4Config::tactical_192x3();
+        let moe_std = dense.with_moe(8, 2, 128, 128);
+        assert_eq!(dense.param_count(), 1_572_287);
+        assert_eq!(moe_std.total_model_params(), 2_682_839);
+        assert!((moe_std.total_model_capacity_ratio() - 1.7063).abs() < 1e-3);
+
+        let configs = [
+            ("static_192x3_moe", moe_std),
+            (
+                "smolgen_192x3_moe",
+                V4Config::tactical_192x3()
+                    .with_smolgen(true)
+                    .with_moe(8, 2, 128, 128),
+            ),
+            (
+                "no_film_96x2_moe",
+                V4Config::for_domain(32, 24, 0, 16, 96, 2, 3, 256, 64).with_moe(4, 2, 64, 64),
+            ),
+        ];
+
+        for (label, cfg) in configs {
+            let base = &cfg.base;
+            let net = make_nonzero_moe_net(cfg, 30_001);
+
+            let n = 24usize;
+            let a = 12usize;
+            let mut rng = SplitMix64::new(30_099);
+            let entities: Vec<f32> = (0..n * base.entity_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let mut mask = vec![1.0f32; n];
+            mask[n - 1] = 0.0;
+            mask[n - 2] = 0.0;
+            let pair_codes: Vec<u32> = (0..n * n)
+                .map(|k| (k % base.pair_lut_entries()) as u32)
+                .collect();
+            let goal: Vec<f32> = (0..base.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+            let actions: Vec<f32> = (0..a * base.action_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let actor_idx: Vec<i16> = (0..a)
+                .map(|i| if i % 5 == 0 { -1 } else { (i % (n - 2)) as i16 })
+                .collect();
+            let target_idx: Vec<i16> = (0..a)
+                .map(|i| if i % 4 == 0 { -1 } else { ((i * 3 + 1) % (n - 2)) as i16 })
+                .collect();
+
+            // 1. FP32 SIMD tiers vs Scalar (< 1e-4) + eval_value_only parity (< 1e-5)
+            let net_scalar = net.clone().with_tier(SimdTier::Scalar);
+            let mut sc = CpuV4MoeNetScratch::for_config(&cfg, n, a, 4);
+            net_scalar.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc);
+            let v_ref = net_scalar.forward_value(&mut sc);
+            let hl_ref = sc.hl_logits().to_vec();
+            let mut p_ref = vec![0.0f32; a];
+            let mut q_ref = vec![0.0f32; a];
+            net_scalar.forward_policy_q_into(
+                &actions,
+                &actor_idx,
+                &target_idx,
+                &mut sc,
+                &mut p_ref,
+                &mut q_ref,
+            );
+
+            for tier in supported_tiers() {
+                let nt = net.clone().with_tier(tier);
+                nt.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc);
+                let v = nt.forward_value(&mut sc);
+                let hl = sc.hl_logits().to_vec();
+                let mut p = vec![0.0f32; a];
+                let mut q = vec![0.0f32; a];
+                nt.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc, &mut p, &mut q);
+                let vo = nt.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut sc);
+                let hl_vo = sc.hl_logits().to_vec();
+
+                assert!(
+                    (v.value_unit - v_ref.value_unit).abs() < 1e-4,
+                    "{label} {tier:?} value mismatch: {} vs {}",
+                    v.value_unit,
+                    v_ref.value_unit
+                );
+                let hl_err = hl
+                    .iter()
+                    .zip(hl_ref.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                let p_err = p
+                    .iter()
+                    .zip(p_ref.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                let q_err = q
+                    .iter()
+                    .zip(q_ref.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    hl_err < 1e-4 && p_err < 1e-4 && q_err < 1e-4,
+                    "{label} {tier:?} tier err hl={hl_err} p={p_err} q={q_err}"
+                );
+
+                // eval_value_only matches forward_trunk + forward_value (< 1e-5 FP32)
+                let vo_hl_err = hl_vo
+                    .iter()
+                    .zip(hl.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    (vo.value_unit - v.value_unit).abs() < 1e-5 && vo_hl_err < 1e-5,
+                    "{label} {tier:?} FP32 eval_value_only mismatch: val={} hl={vo_hl_err}",
+                    (vo.value_unit - v.value_unit).abs()
+                );
+            }
+
+            // 2. VNNI 0 ULP bit-exact across ALL 4 VnniBackends + eval_value_only 0 ULP bit-exact!
+            let vnni_base = net.to_vnni().with_fp32_tier(simd::active_tier());
+            let vnni_scalar = vnni_base.clone().with_backend(VnniBackend::Scalar);
+            let mut vsc = CpuV4VnniMoeNetScratch::for_config(&cfg, n, a, 4);
+
+            vnni_scalar.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut vsc);
+            let tok_ref = vsc.active_tokens().to_vec();
+            let vv_ref = vnni_scalar.forward_value(&mut vsc);
+            let vhl_ref = vsc.hl_logits().to_vec();
+            let mut vp_ref = vec![0.0f32; a];
+            let mut vq_ref = vec![0.0f32; a];
+            vnni_scalar.forward_policy_q_into(
+                &actions,
+                &actor_idx,
+                &target_idx,
+                &mut vsc,
+                &mut vp_ref,
+                &mut vq_ref,
+            );
+            let vvo_ref = vnni_scalar.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut vsc);
+            let vhl_vo_ref = vsc.hl_logits().to_vec();
+            assert!(vnni_base.resident_bytes() > 0);
+
+            for backend in supported_vnni_backends() {
+                let vn = vnni_base.clone().with_backend(backend);
+                vn.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut vsc);
+                let tok = vsc.active_tokens().to_vec();
+                let vv = vn.forward_value(&mut vsc);
+                let vhl = vsc.hl_logits().to_vec();
+                let mut vp = vec![0.0f32; a];
+                let mut vq = vec![0.0f32; a];
+                vn.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut vsc, &mut vp, &mut vq);
+
+                assert_eq!(
+                    vv.value_unit.to_bits(),
+                    vv_ref.value_unit.to_bits(),
+                    "{label} {backend:?} value_unit bit mismatch"
+                );
+                for (i, (&x, &y)) in tok.iter().zip(tok_ref.iter()).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{label} {backend:?} tok[{i}] bit mismatch");
+                }
+                for (i, (&x, &y)) in vhl.iter().zip(vhl_ref.iter()).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{label} {backend:?} hl[{i}] bit mismatch");
+                }
+                for (i, (&x, &y)) in vp.iter().zip(vp_ref.iter()).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{label} {backend:?} pol[{i}] bit mismatch");
+                }
+                for (i, (&x, &y)) in vq.iter().zip(vq_ref.iter()).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{label} {backend:?} q[{i}] bit mismatch");
+                }
+
+                // eval_value_only MUST be 0 ULP bit-exact across ALL 4 VnniBackends,
+                // 0 ULP bit-exact vs forward_trunk+forward_value on static, and < 1e-5 on Smolgen.
+                let vvo = vn.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut vsc);
+                let vhl_vo = vsc.hl_logits().to_vec();
+                assert_eq!(
+                    vvo.value_unit.to_bits(),
+                    vvo_ref.value_unit.to_bits(),
+                    "{label} {backend:?} eval_value_only cross-backend value_unit bit mismatch"
+                );
+                for (i, (&x, &y)) in vhl_vo.iter().zip(vhl_vo_ref.iter()).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "{label} {backend:?} eval_value_only cross-backend hl[{i}] bit mismatch"
+                    );
+                }
+                for i in 0..base.aux_probs {
+                    assert_eq!(vvo.aux_probs[i].to_bits(), vvo_ref.aux_probs[i].to_bits());
+                }
+                for i in 0..base.aux_scalars {
+                    assert_eq!(vvo.aux_scalars[i].to_bits(), vvo_ref.aux_scalars[i].to_bits());
+                }
+
+                if !base.has_smolgen {
+                    assert_eq!(
+                        vvo.value_unit.to_bits(),
+                        vv_ref.value_unit.to_bits(),
+                        "{label} {backend:?} static eval_value_only vs full trunk bit mismatch"
+                    );
+                    for (i, (&x, &y)) in vhl_vo.iter().zip(vhl_ref.iter()).enumerate() {
+                        assert_eq!(x.to_bits(), y.to_bits(), "{label} {backend:?} static hl[{i}] mismatch");
+                    }
+                } else {
+                    let hl_diff = vhl_vo
+                        .iter()
+                        .zip(vhl_ref.iter())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        (vvo.value_unit - vv_ref.value_unit).abs() < 1e-5 && hl_diff < 1e-5,
+                        "{label} {backend:?} smolgen eval_value_only vs full trunk err: val={} hl={hl_diff}",
+                        (vvo.value_unit - vv_ref.value_unit).abs()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cbin_v6_moe_net_roundtrip_bit_exact_and_validation() {
+        for &(tag, smolgen) in &[("static", false), ("smolgen", true)] {
+            let mut base = V4Config::tactical_192x3().with_smolgen(smolgen);
+            base.schema_hash = 0x3030_CAFE_BABE_0001u64 ^ if smolgen { 0xFF } else { 0 };
+            let cfg = base.with_moe(8, 2, 128, 128);
+            let net = make_nonzero_moe_net(cfg, 30_777);
+
+            let p1 = std::env::temp_dir().join(format!("cortex_w30_moe_net_{tag}_1.cbin"));
+            let p2 = std::env::temp_dir().join(format!("cortex_w30_moe_net_{tag}_2.cbin"));
+            let p_bad = std::env::temp_dir().join(format!("cortex_w30_moe_net_{tag}_bad.cbin"));
+            let p_ffn = std::env::temp_dir().join(format!("cortex_w30_moe_ffn_{tag}.cbin"));
+
+            save_cbin_v6_moe_net(&p1, &net).expect("save full moe net");
+            let hdr = read_cbin_v6_moe_net_header(&p1).expect("read full moe header");
+            assert_eq!(hdr.version, CBIN_V6_MOE_NET_VERSION);
+            assert_eq!(hdr.routing_version, CBIN_V6_MOE_ROUTING_DSV3);
+            assert_eq!(hdr.config, cfg);
+            assert_eq!(
+                hdr.flags,
+                if smolgen { CBIN_V6_MOE_NET_FLAG_SMOLGEN } else { 0 }
+            );
+
+            // Schema hash mismatch rejected.
+            assert!(load_cbin_v6_moe_net(&p1, Some(base.schema_hash ^ 1)).is_err());
+
+            // Byte-identical roundtrip.
+            let loaded = load_cbin_v6_moe_net(&p1, Some(base.schema_hash)).expect("load full moe");
+            save_cbin_v6_moe_net(&p2, &loaded).expect("resave full moe");
+            let b1 = std::fs::read(&p1).expect("read b1");
+            let b2 = std::fs::read(&p2).expect("read b2");
+            assert_eq!(b1, b2, ".cbin v6 full-model roundtrip must be byte-identical");
+
+            // Bit-exact inference on both FP32 & VNNI.
+            let n = 16usize;
+            let a = 8usize;
+            let mut rng = SplitMix64::new(30_888);
+            let entities: Vec<f32> = (0..n * base.entity_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let mask = vec![1.0f32; n];
+            let pair_codes: Vec<u32> = (0..n * n).map(|k| (k % 2304) as u32).collect();
+            let goal: Vec<f32> = (0..base.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+            let actions: Vec<f32> = (0..a * base.action_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let actor_idx: Vec<i16> = (0..a).map(|i| (i % n) as i16).collect();
+            let target_idx: Vec<i16> = (0..a).map(|i| ((i + 2) % n) as i16).collect();
+
+            let mut sc = CpuV4MoeNetScratch::for_config(&cfg, n, a, 2);
+            net.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc);
+            let v1 = net.forward_value(&mut sc);
+            let mut pol1 = vec![0.0f32; a];
+            let mut q1 = vec![0.0f32; a];
+            net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc, &mut pol1, &mut q1);
+
+            loaded.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc);
+            let v2 = loaded.forward_value(&mut sc);
+            let mut pol2 = vec![0.0f32; a];
+            let mut q2 = vec![0.0f32; a];
+            loaded.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc, &mut pol2, &mut q2);
+            assert_eq!(v1.value_unit.to_bits(), v2.value_unit.to_bits());
+            assert_eq!(pol1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), pol2.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+            assert_eq!(q1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), q2.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+
+            let vnni_a = net.to_vnni();
+            let vnni_b = load_cbin_v6_vnni_moe_net(&p1, Some(base.schema_hash)).expect("load vnni moe");
+            let mut vsc = CpuV4VnniMoeNetScratch::for_config(&cfg, n, a, 2);
+            let vv1 = vnni_a.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut vsc);
+            let vv2 = vnni_b.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut vsc);
+            assert_eq!(vv1.value_unit.to_bits(), vv2.value_unit.to_bits());
+
+            // Trailing byte rejected.
+            let mut bad = b1;
+            bad.push(0x42);
+            std::fs::write(&p_bad, &bad).expect("write bad");
+            assert!(load_cbin_v6_moe_net(&p_bad, Some(base.schema_hash)).is_err());
+
+            // Backwards compatibility: FFN-only .cbin v6 and full-model .cbin v6 do not confuse each other.
+            net.layer_ffn(0)
+                .save_cbin_v6(&p_ffn, base.schema_hash)
+                .expect("save ffn v6");
+            assert!(read_cbin_v6_moe_header(&p1).is_err());
+            assert!(read_cbin_v6_moe_net_header(&p_ffn).is_err());
+            let _ = CpuV4MoeFfn::load_cbin_v6(&p_ffn, Some(base.schema_hash)).expect("load ffn v6");
+
+            let _ = std::fs::remove_file(&p1);
+            let _ = std::fs::remove_file(&p2);
+            let _ = std::fs::remove_file(&p_bad);
+            let _ = std::fs::remove_file(&p_ffn);
+        }
+    }
+
+    #[test]
+    #[ignore = "Wave 30 Zen-5 CPU full-model dense vs MoE benchmark: RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn v4_wave30_moe_trunk_cpu_bench -- --ignored --nocapture"]
+    fn v4_wave30_moe_trunk_cpu_bench() {
+        use crate::v4_cpu::CpuV4Net;
+        use crate::v4_vnni::CpuV4VnniNet;
+
+        let dense_cfg = V4Config::tactical_192x3();
+        let moe_cfg = dense_cfg.with_moe(8, 2, 128, 128);
+
+        let dense_fp32 = CpuV4Net::deterministic_init(dense_cfg, 30_100).expect("dense init");
+        let dense_vnni = CpuV4VnniNet::from_cpu_v4(dense_fp32.clone());
+
+        let mut moe_fp32 = CpuV4MoeNet::deterministic_init(moe_cfg, 30_101).expect("moe init");
+        // Gently balance per-layer routing biases to reflect trained uniform expert routing.
+        let mut rng = SplitMix64::new(30_200);
+        let cal_x: Vec<f32> = (0..128 * dense_cfg.d_model)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let mut cal_out = vec![0.0f32; cal_x.len()];
+        let mut cal_sc = CpuV4MoeScratch::for_config(&moe_cfg, 128);
+        let mut cal_cnt = vec![0u64; moe_cfg.num_routed_experts];
+        for l in 0..dense_cfg.n_layers {
+            for _ in 0..60 {
+                moe_fp32
+                    .layer_ffn(l)
+                    .forward(&cal_x, None, &mut cal_out, Some(&mut cal_cnt), &mut cal_sc);
+                update_routing_bias(moe_fp32.layer_ffn_mut(l).routing_bias_mut(), &cal_cnt, 0.005);
+            }
+        }
+        let moe_vnni = moe_fp32.to_vnni();
+
+        eprintln!(
+            "[Wave 30 Full-Trunk CPU Bench] tier={:?} vnni={:?} | Dense 192x3={} params (VNNI {} B) vs MoE K=8 top2 128/128={} params ({:.2}x total cap, {:.2}x active FFN MACs, VNNI {} B)",
+            simd::active_tier(),
+            active_vnni_backend(),
+            dense_cfg.param_count(),
+            dense_vnni.resident_bytes(),
+            moe_cfg.total_model_params(),
+            moe_cfg.total_model_capacity_ratio(),
+            moe_cfg.active_width_ratio(),
+            moe_vnni.resident_bytes(),
+        );
+
+        let a = 16usize;
+        let mut out_pol = vec![0.0f32; a];
+        let mut out_q = vec![0.0f32; a];
+
+        for &(n, iters) in &[(16usize, 800usize), (32, 450), (64, 220)] {
+            let entities: Vec<f32> = (0..n * dense_cfg.entity_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let mask = vec![1.0f32; n];
+            let pair_codes: Vec<u32> = (0..n * n).map(|k| (k % 2304) as u32).collect();
+            let goal: Vec<f32> = (0..dense_cfg.goal_dim)
+                .map(|_| rng.next_f32() - 0.5)
+                .collect();
+            let actions: Vec<f32> = (0..a * dense_cfg.action_dim)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let actor_idx: Vec<i16> = (0..a).map(|i| (i % n) as i16).collect();
+            let target_idx: Vec<i16> = (0..a).map(|i| ((i + 3) % n) as i16).collect();
+
+            let mut sc_df = CpuV4Scratch::for_config(&dense_cfg, n, a, 2);
+            let mut sc_dv = CpuV4VnniScratch::for_config(&dense_cfg, n, a, 2);
+            let mut sc_mf = CpuV4MoeNetScratch::for_config(&moe_cfg, n, a, 2);
+            let mut sc_mv = CpuV4VnniMoeNetScratch::for_config(&moe_cfg, n, a, 2);
+
+            let rounds = 7usize;
+            let mut best_df_full = f64::INFINITY;
+            let mut best_mf_full = f64::INFINITY;
+            let mut best_dv_full = f64::INFINITY;
+            let mut best_mv_full = f64::INFINITY;
+            let mut best_df_val = f64::INFINITY;
+            let mut best_mf_val = f64::INFINITY;
+            let mut best_dv_val = f64::INFINITY;
+            let mut best_mv_val = f64::INFINITY;
+
+            for _ in 0..rounds {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    dense_fp32.forward_trunk(black_box(&entities), &mask, &pair_codes, &goal, &mut sc_df);
+                    let v = dense_fp32.forward_value(&mut sc_df);
+                    dense_fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_df, &mut out_pol, &mut out_q);
+                    black_box((v.value_unit, out_pol[0], out_q[0]));
+                }
+                best_df_full = best_df_full.min(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    moe_fp32.forward_trunk(black_box(&entities), &mask, &pair_codes, &goal, &mut sc_mf);
+                    let v = moe_fp32.forward_value(&mut sc_mf);
+                    moe_fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_mf, &mut out_pol, &mut out_q);
+                    black_box((v.value_unit, out_pol[0], out_q[0]));
+                }
+                best_mf_full = best_mf_full.min(t1.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let t2 = Instant::now();
+                for _ in 0..iters {
+                    dense_vnni.forward_trunk(black_box(&entities), &mask, &pair_codes, &goal, &mut sc_dv);
+                    let v = dense_vnni.forward_value(&mut sc_dv);
+                    dense_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_dv, &mut out_pol, &mut out_q);
+                    black_box((v.value_unit, out_pol[0], out_q[0]));
+                }
+                best_dv_full = best_dv_full.min(t2.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let t3 = Instant::now();
+                for _ in 0..iters {
+                    moe_vnni.forward_trunk(black_box(&entities), &mask, &pair_codes, &goal, &mut sc_mv);
+                    let v = moe_vnni.forward_value(&mut sc_mv);
+                    moe_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_mv, &mut out_pol, &mut out_q);
+                    black_box((v.value_unit, out_pol[0], out_q[0]));
+                }
+                best_mv_full = best_mv_full.min(t3.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let t4 = Instant::now();
+                for _ in 0..iters {
+                    let v = dense_fp32.eval_value_only(black_box(&entities), &mask, &pair_codes, &goal, &mut sc_df);
+                    black_box(v.value_unit);
+                }
+                best_df_val = best_df_val.min(t4.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let t5 = Instant::now();
+                for _ in 0..iters {
+                    let v = moe_fp32.eval_value_only(black_box(&entities), &mask, &pair_codes, &goal, &mut sc_mf);
+                    black_box(v.value_unit);
+                }
+                best_mf_val = best_mf_val.min(t5.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let t6 = Instant::now();
+                for _ in 0..iters {
+                    let v = dense_vnni.eval_value_only(black_box(&entities), &mask, &pair_codes, &goal, &mut sc_dv);
+                    black_box(v.value_unit);
+                }
+                best_dv_val = best_dv_val.min(t6.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let t7 = Instant::now();
+                for _ in 0..iters {
+                    let v = moe_vnni.eval_value_only(black_box(&entities), &mask, &pair_codes, &goal, &mut sc_mv);
+                    black_box(v.value_unit);
+                }
+                best_mv_val = best_mv_val.min(t7.elapsed().as_secs_f64() * 1e6 / iters as f64);
+            }
+
+            eprintln!(
+                "  N={n:2} A={a} FULL | FP32 dense={best_df_full:6.2} us  MoE={best_mf_full:6.2} us ({:4.2}x) | VNNI dense={best_dv_full:6.2} us  MoE={best_mv_full:6.2} us ({:4.2}x)",
+                best_df_full / best_mf_full,
+                best_dv_full / best_mv_full,
+            );
+            eprintln!(
+                "  N={n:2} A={a} VAL0 | FP32 dense={best_df_val:6.2} us  MoE={best_mf_val:6.2} us ({:4.2}x) | VNNI dense={best_dv_val:6.2} us  MoE={best_mv_val:6.2} us ({:4.2}x)",
+                best_df_val / best_mf_val,
+                best_dv_val / best_mv_val,
             );
         }
     }
