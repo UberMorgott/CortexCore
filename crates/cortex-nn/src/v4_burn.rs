@@ -186,9 +186,7 @@ impl<B: Backend> V4TransformerBlock<B> {
         film_layer: Option<Tensor<B, 2>>,
         qat: bool,
     ) -> Tensor<B, 3> {
-        let [b, n, d] = x.dims();
-        let head_dim = d / n_heads;
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let [b, _, d] = x.dims();
 
         // Optional Variable-N Smolgen modulation from pre-layer global summary token h_0 (FP32):
         // bias = (1 + 0.5 * tanh(alpha_h)) * LUT1 + (0.5 * tanh(beta_h)) * LUT2
@@ -209,6 +207,118 @@ impl<B: Backend> V4TransformerBlock<B> {
             }
             _ => pair_bias,
         };
+
+        self.forward_with_eff_pair_bias_qat(
+            x,
+            n_heads,
+            d_ff,
+            eff_pair_bias,
+            pad_penalty,
+            film_layer,
+            qat,
+        )
+    }
+
+    /// Computes factorized Smolgen `[B, H, N, N]` pair bias from pre-layer `h0: [B, D]`,
+    /// untracked `indicator: [B, N*N, pb]`, and per-layer basis weights `w1_l, w2_l: [1, H, pb]`.
+    pub(crate) fn smolgen_pair_bias_factorized(
+        &self,
+        h0: Tensor<B, 2>,
+        n: usize,
+        n_heads: usize,
+        indicator: &Tensor<B, 3>,
+        w1_l: Tensor<B, 3>,
+        w2_l: Tensor<B, 3>,
+    ) -> Tensor<B, 4> {
+        let [b, _] = h0.dims();
+        let [_, _, pb] = indicator.dims();
+        let sg = self
+            .smolgen_proj
+            .as_ref()
+            .expect("smolgen_proj must exist for factorized Smolgen forward");
+
+        // Algebraic identity: g1 * (I @ W1_l) + g2 * (I @ W2_l) == I @ (g1 * W1_l + g2 * W2_l).
+        let ab = sg.forward(h0);
+        let alpha = ab
+            .clone()
+            .slice([0..b, 0..n_heads])
+            .reshape([b, n_heads, 1]);
+        let beta = ab
+            .slice([0..b, n_heads..2 * n_heads])
+            .reshape([b, n_heads, 1]);
+        let g1 = alpha.tanh() * 0.5 + 1.0;
+        let g2 = beta.tanh() * 0.5;
+        let w_eff = w1_l * g1 + w2_l * g2; // [b, n_heads, pb]
+
+        if n == 1 {
+            // Avoid singleton-row (M=1 / backward K=1) 3D matmul in Burn 0.21 / CubeCL.
+            (w_eff * indicator.clone())
+                .sum_dim(2)
+                .reshape([b, n_heads, 1, 1])
+        } else if n_heads == 1 {
+            // Avoid singleton-col (N=1) 3D matmul.
+            (indicator.clone() * w_eff)
+                .sum_dim(2)
+                .reshape([b, 1, n, n])
+        } else if pb == 1 {
+            (w_eff * indicator.clone().swap_dims(1, 2)).reshape([b, n_heads, n, n])
+        } else {
+            // Unpadded [B, N*N, pb] @ [B, pb, H] avoids per-layer h_pad zeros + slice_assign
+            // backward overhead (measured 2.31x faster at N=32 and 1.44x faster at N=64 on RTX 5070 Ti).
+            indicator
+                .clone()
+                .matmul(w_eff.swap_dims(1, 2))
+                .swap_dims(1, 2)
+                .reshape([b, n_heads, n, n])
+        }
+    }
+
+    /// Factorized Smolgen forward: blends basis weights in bucket space (`[B, H, pb]`) before one
+    /// batched GEMM `[B, N*N, pb] @ [B, pb, H]`, avoiding `[L, B, H, N, N]` materialization,
+    /// 5D non-aligned slicing, and `N*N` gate backward reductions.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_smolgen_factorized_with_qat(
+        &self,
+        x: Tensor<B, 3>,
+        n_heads: usize,
+        d_ff: usize,
+        indicator: &Tensor<B, 3>,
+        w1_l: Tensor<B, 3>,
+        w2_l: Tensor<B, 3>,
+        pad_penalty: Tensor<B, 4>,
+        film_layer: Option<Tensor<B, 2>>,
+        qat: bool,
+    ) -> Tensor<B, 3> {
+        let [b, n, d] = x.dims();
+        let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
+        let eff_pair_bias =
+            self.smolgen_pair_bias_factorized(h0, n, n_heads, indicator, w1_l, w2_l);
+
+        self.forward_with_eff_pair_bias_qat(
+            x,
+            n_heads,
+            d_ff,
+            eff_pair_bias,
+            pad_penalty,
+            film_layer,
+            qat,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_eff_pair_bias_qat(
+        &self,
+        x: Tensor<B, 3>,
+        n_heads: usize,
+        d_ff: usize,
+        eff_pair_bias: Tensor<B, 4>,
+        pad_penalty: Tensor<B, 4>,
+        film_layer: Option<Tensor<B, 2>>,
+        qat: bool,
+    ) -> Tensor<B, 3> {
+        let [b, n, d] = x.dims();
+        let head_dim = d / n_heads;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
 
         // 1. Pre-RMSNorm + optional Goal-FiLM -> Self-Attention with additive 2D pair_bias
         let mut h = self.norm1.forward(x.clone());
@@ -419,6 +529,29 @@ impl<B: Backend> V4Model<B> {
         self.gather_pair_biases_with_groups(pair_codes, None)
     }
 
+    /// Builds the untracked `[B * N * N, pair_buckets]` 0/1 pair-bucket indicator matrix on-device
+    /// from dense `pair_codes: [B, N, N]`, preserving exact clamping and tactical special bit.
+    pub(crate) fn build_pair_indicator(&self, pair_codes: Tensor<B, 3, Int>) -> Tensor<B, 2> {
+        let [b, n, _] = pair_codes.dims();
+        let pb = self.config.pair_buckets;
+        let bnn = b * n * n;
+        let device = pair_codes.device();
+        let flat_codes = pair_codes.reshape([bnn]);
+
+        if pb == PAIR_BUCKETS_TACTICAL {
+            let c = flat_codes.clamp(0, (PairBiasSpec::JOINT_COUNT - 1) as i32);
+            self.tactical_pair_lut
+                .as_ref()
+                .expect("tactical_pair_lut must exist for PAIR_BUCKETS_TACTICAL")
+                .clone()
+                .select(0, c)
+        } else {
+            let c = flat_codes.clamp(0, (pb - 1) as i32);
+            let r_pb = Tensor::<B, 1, Int>::arange(0..pb as i64, &device).reshape([1, pb]);
+            c.reshape([bnn, 1]).equal(r_pb).float()
+        }
+    }
+
     pub(crate) fn gather_pair_biases_with_groups(
         &self,
         pair_codes: Tensor<B, 3, Int>,
@@ -432,20 +565,7 @@ impl<B: Backend> V4Model<B> {
         let bnn = b * n * n;
         let device = pair_codes.device();
 
-        let flat_codes = pair_codes.reshape([bnn]);
-
-        let indicator = if pb == PAIR_BUCKETS_TACTICAL {
-            let c = flat_codes.clamp(0, (PairBiasSpec::JOINT_COUNT - 1) as i32);
-            self.tactical_pair_lut
-                .as_ref()
-                .expect("tactical_pair_lut must exist for PAIR_BUCKETS_TACTICAL")
-                .clone()
-                .select(0, c)
-        } else {
-            let c = flat_codes.clamp(0, (pb - 1) as i32);
-            let r_pb = Tensor::<B, 1, Int>::arange(0..pb as i64, &device).reshape([1, pb]);
-            c.reshape([bnn, 1]).equal(r_pb).float()
-        };
+        let indicator = self.build_pair_indicator(pair_codes);
 
         let g = match split_g {
             Some(g) if g >= 2 && bnn.is_multiple_of(g) && bnn / g >= 2 => g,
@@ -510,6 +630,15 @@ impl<B: Backend> V4Model<B> {
         pair_codes: Tensor<B, 3, Int>,
         goal: Option<Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
+        if let Some(ref pt_dyn) = self.pair_table_dyn {
+            return self.forward_trunk_smolgen_factorized(
+                entities,
+                entity_mask,
+                pair_codes,
+                pt_dyn,
+                goal,
+            );
+        }
         let (all_pair_bias, all_pair_bias_dyn) = self.gather_pair_biases(pair_codes);
         self.forward_trunk_with_pair_biases(
             entities,
@@ -518,6 +647,60 @@ impl<B: Backend> V4Model<B> {
             all_pair_bias_dyn,
             goal,
         )
+    }
+
+    /// Factorized Smolgen trunk: computes untracked `[B, N*N, pb]` indicator once, then per layer
+    /// blends `[1, H, pb]` basis weights with `[B, H, 1]` gates in bucket space before one batched
+    /// matmul `[B, N*N, pb] @ [B, pb, H]`.
+    fn forward_trunk_smolgen_factorized(
+        &self,
+        entities: Tensor<B, 3>,
+        entity_mask: Tensor<B, 2>,
+        pair_codes: Tensor<B, 3, Int>,
+        pair_table_dyn: &Param<Tensor<B, 3>>,
+        goal: Option<Tensor<B, 2>>,
+    ) -> Tensor<B, 3> {
+        let [b, n, _] = entities.dims();
+        let d = self.config.d_model;
+        let n_heads = self.config.n_heads;
+        let d_ff = self.config.d_ff;
+        let pb = self.config.pair_buckets;
+
+        let indicator = self
+            .build_pair_indicator(pair_codes)
+            .reshape([b, n * n, pb]);
+        let pt1 = self.pair_table.val();
+        let pt2 = pair_table_dyn.val();
+
+        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat);
+        let pad_penalty = ((entity_mask.neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
+
+        let all_film = match (&self.film_proj, goal) {
+            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat)),
+            _ => None,
+        };
+
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let w1_l = pt1.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
+            let w2_l = pt2.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
+            let film_l = all_film.as_ref().map(|f| {
+                let start = l_idx * 4 * d;
+                f.clone().slice([0..b, start..(start + 4 * d)])
+            });
+            x = layer.forward_smolgen_factorized_with_qat(
+                x,
+                n_heads,
+                d_ff,
+                &indicator,
+                w1_l,
+                w2_l,
+                pad_penalty.clone(),
+                film_l,
+                self.qat,
+            );
+        }
+
+        self.final_norm.forward(x)
     }
 
     pub(crate) fn forward_trunk_with_pair_biases(

@@ -278,3 +278,20 @@ Release benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave15_batch_bench`, 
 | **`N=16` `AVX512_VNNI`** | `62.72 / 62.50` | `61.77 / 64.96` | `60.29 / 61.23` | `59.22 / 60.40` | `57.19 / 60.38` | **`56.87 / 57.44`** | **`1.09–1.10×`** |
 | **`N=32` `AVX512_packed`** | `339.64 / 331.96` | `337.59 / 342.51` | `333.05 / 323.89` | **`324.72 / 322.40`** | `332.91 / 331.40` | `325.38 / 332.08` | **`1.03–1.05×`** |
 | **`N=32` `AVX512_VNNI`** | `131.06 / 137.43` | `129.84 / 132.01` | `129.62 / 132.42` | **`122.62 / 125.20`** | `124.29 / 124.30` | `128.22 / 125.31` | **`1.07–1.11×`** |
+
+---
+
+## 12. Wave 15B — Algebraic Smolgen GPU Factorization (`v4_burn.rs`)
+
+Eliminated Smolgen's `[L, B, H, N, N]` dual-table materialization, 5D non-aligned slicing (`zeros` + `slice_assign` backward), and `N×N` `sum_dim` gate backward reductions via the exact algebraic identity `g1 * (I @ W1_l) + g2 * (I @ W2_l) == I @ (g1 * W1_l + g2 * W2_l)`:
+- **Factorized path** (`forward_trunk_smolgen_factorized` / `smolgen_pair_bias_factorized`): computes the untracked `[B, N*N, pb]` 0/1 indicator once (preserving tactical LUT / generic one-hot clamping & special bit), blends per-layer `[1, H, pb]` basis weights with `[B, H, 1]` gates in bucket space (`384 KB` instead of `12.6 MB`), and executes one unpadded batched GEMM `[B, N*N, pb] @ [B, pb, H]` (`swap_dims(1, 2).reshape([B, H, N, N])`), with singleton guards for `N == 1`, `H == 1`, and `pb == 1`. Static (`has_smolgen == false`) remains untouched on Wave 13 Split-K.
+- **Unpadded vs 16-padded A/B** (`B=512`, `192×3`, 3-layer Smolgen fwd+bwd microbench on RTX 5070 Ti): unpadded `H=6` (`10.38 ms` at `N=32`, `25.52 ms` at `N=64`) beat `h_pad=16` (`23.98 ms` / `36.65 ms`, **`2.31×`** at `N=32`, **`1.44×`** at `N=64`) by eliminating 3× per-layer `zeros` + `slice_assign` backward buffers (`~384 MB` saved at `N=64`).
+- **Parity**: `wave15b_smolgen_factorized_parity_ndarray` (`< 1e-4`) and `wave15b_smolgen_factorized_parity_cuda` (`< 1e-3`) verify isolated (strictly non-zero grads even at `N=1`) and full-trunk forward + backward gradients (`pair_table`, `pair_table_dyn`, `smolgen_w`, `smolgen_b`, `enc_linear`, `x`) plus `CpuV4Net` parity and exact `.cbin` weight layout across static, tactical Smolgen (`H=6`), generic Smolgen (`H=4`), and singleton-head Smolgen (`H=1`) for `N=1` and `N=16`.
+
+Synchronized (`B::sync` before/after, grads consumed) RTX 5070 Ti CUDA 13.4 release measurements (`wave13_cuda_v4_benchmark`, `192×3`, `B=512, A=32`, `78–89%` concurrent background GPU load):
+
+| Config (`192×3`, `B=512, A=32`) | `static` (Wave 13 Split-K) | **`smolgen` Wave 15B** | Wave 13 5D `smolgen` | VRAM / Behavior |
+|---|---:|---:|---:|---|
+| **`N=32` full step** (`86%` bg load) | `149.04 ms` (`3435 s/s`) | **`150.69 ms`** (`3398 s/s`, **`+1.1%`** vs static) | `154.60–170.46 ms` (Wave 13 idle: `153.96–184.49 ms`, `+273%` vs static `41.24 ms`) | `11857 MiB` vs `11889 MiB` (`+1.65 ms` over static) |
+| **`N=64` full step** (clean process, `71–97%` bg) | `202.91 ms` (`2523 s/s`, `11472 MiB`) | **`202.89 ms`** (`2523 s/s`, **`1.00×`** of static) | **`1710.12 ms`** under `8.43 GiB` free VRAM (WDDM spill, **`8.43×`** slower) | **`11597 MiB` (`+125 MiB` vs static, ZERO WDDM spill)** |
+| **`N=64` full step** (`wave13_cuda_v4_benchmark`, `86%` bg) | `242.72 ms` (`11441 MiB`) | **`230.13 ms`** (`2225 s/s`, **`12180 MiB`**, `3816 MiB` free) | **`15947 MiB`** (`49 MiB` free — **`+3.77 GiB`** over Wave 15B; evicts bg app / spills WDDM) | **Saves `3.77 GiB` VRAM** at `N=64`; eliminates WDDM thrash |

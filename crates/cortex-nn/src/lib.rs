@@ -4629,6 +4629,15 @@ mod tests {
             t0.elapsed().as_secs_f64() * 1e3 / iters as f64
         };
 
+        let vram_status = || -> String {
+            std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=utilization.gpu,memory.used,memory.free", "--format=csv,noheader"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+
         let bs = 512usize;
         let ba = 32usize;
         for &has_smolgen in &[false, true] {
@@ -4643,15 +4652,7 @@ mod tests {
                     .collect();
                 let pair_t = Tensor::<B, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
 
-                let iters = 15usize;
-                let old_ms = bench_gather(&model, &pair_t, iters, &|m, pc| old_gather_pair_biases(m, pc));
-                let lut_2d_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(1)));
-                let sk128_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(128)));
-                let sk256_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(256)));
-                let sk512_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(512)));
-                let default_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases(pc));
-
-                // Full V4Model forward+backward step: OLD (20-op 2D) vs NEW (LUT + Split-K).
+                // Full V4Model forward+backward step inputs.
                 let ent_t = Tensor::<B, 3>::from_data(
                     TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]),
                     &device,
@@ -4676,28 +4677,55 @@ mod tests {
                 let t_pol = Tensor::<B, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), &device);
                 let a_mask = Tensor::<B, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &device);
 
-                let bench_full = |use_old: bool| -> f64 {
+                #[derive(Clone, Copy)]
+                enum FullMode {
+                    Old2d,
+                    Wave13SplitK,
+                    Current,
+                }
+
+                let bench_full = |mode: FullMode, steps: usize| -> f64 {
                     let run_once = || {
-                        let o = if use_old {
-                            let (pb1, pb2) = old_gather_pair_biases(&model, pair_t.clone());
-                            let tokens = model.forward_trunk_with_pair_biases(
-                                ent_t.clone(),
-                                mask_t.clone(),
-                                pb1,
-                                pb2,
-                                Some(goal_t.clone()),
-                            );
-                            let value = model.forward_value(&tokens);
-                            let policy_q = model.forward_policy_q(
-                                &tokens,
-                                &mask_t,
-                                act_t.clone(),
-                                ai_t.clone(),
-                                ti_t.clone(),
-                            );
-                            V4Output { tokens, value, policy_q }
-                        } else {
-                            model.forward(
+                        let o = match mode {
+                            FullMode::Old2d => {
+                                let (pb1, pb2) = old_gather_pair_biases(&model, pair_t.clone());
+                                let tokens = model.forward_trunk_with_pair_biases(
+                                    ent_t.clone(),
+                                    mask_t.clone(),
+                                    pb1,
+                                    pb2,
+                                    Some(goal_t.clone()),
+                                );
+                                let value = model.forward_value(&tokens);
+                                let policy_q = model.forward_policy_q(
+                                    &tokens,
+                                    &mask_t,
+                                    act_t.clone(),
+                                    ai_t.clone(),
+                                    ti_t.clone(),
+                                );
+                                V4Output { tokens, value, policy_q }
+                            }
+                            FullMode::Wave13SplitK => {
+                                let (pb1, pb2) = model.gather_pair_biases(pair_t.clone());
+                                let tokens = model.forward_trunk_with_pair_biases(
+                                    ent_t.clone(),
+                                    mask_t.clone(),
+                                    pb1,
+                                    pb2,
+                                    Some(goal_t.clone()),
+                                );
+                                let value = model.forward_value(&tokens);
+                                let policy_q = model.forward_policy_q(
+                                    &tokens,
+                                    &mask_t,
+                                    act_t.clone(),
+                                    ai_t.clone(),
+                                    ti_t.clone(),
+                                );
+                                V4Output { tokens, value, policy_q }
+                            }
+                            FullMode::Current => model.forward(
                                 ent_t.clone(),
                                 mask_t.clone(),
                                 pair_t.clone(),
@@ -4705,7 +4733,7 @@ mod tests {
                                 act_t.clone(),
                                 ai_t.clone(),
                                 ti_t.clone(),
-                            )
+                            ),
                         };
                         let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
                             + o.value.hl_logits.mean()
@@ -4714,7 +4742,17 @@ mod tests {
                         let g_pt = model.pair_table.grad(&grads).expect("pt grad").sum();
                         let g_enc = model.enc_linear.weight.grad(&grads).expect("enc grad").sum();
                         match &model.pair_table_dyn {
-                            Some(ptd) => g_pt + g_enc + ptd.grad(&grads).expect("ptd grad").sum(),
+                            Some(ptd) => {
+                                let g_sg = model.layers[0]
+                                    .smolgen_proj
+                                    .as_ref()
+                                    .expect("smolgen_proj")
+                                    .weight
+                                    .grad(&grads)
+                                    .expect("sg grad")
+                                    .sum();
+                                g_pt + g_enc + ptd.grad(&grads).expect("ptd grad").sum() + g_sg
+                            }
                             None => g_pt + g_enc,
                         }
                     };
@@ -4723,7 +4761,6 @@ mod tests {
                         assert!(chk.is_finite());
                     }
                     B::sync(&device).expect("sync before full step");
-                    let steps = 10usize;
                     let t0 = Instant::now();
                     let mut last = None;
                     for _ in 0..steps {
@@ -4735,19 +4772,42 @@ mod tests {
                     t0.elapsed().as_secs_f64() * 1e3 / steps as f64
                 };
 
-                let old_step_ms = bench_full(true);
-                let new_step_ms = bench_full(false);
-                let old_sps = (bs as f64) * 1e3 / old_step_ms;
-                let new_sps = (bs as f64) * 1e3 / new_step_ms;
-
-                eprintln!(
-                    "[Wave13 SYNC CUDA 192x3 {tag} B={bs} N={bn} A={ba}] gather(fwd+bwd): old2d={old_ms:.2}ms | lut2d={lut_2d_ms:.2}ms | sk128={sk128_ms:.2}ms | sk256={sk256_ms:.2}ms | sk512={sk512_ms:.2}ms | def={default_ms:.2}ms ({:.2}x vs old2d)",
-                    old_ms / default_ms.max(1e-6),
-                );
-                eprintln!(
-                    "  full_step(fwd+bwd): old={old_step_ms:.2}ms ({old_sps:.0} s/s) -> new={new_step_ms:.2}ms ({new_sps:.0} s/s) ({:.2}x)",
-                    old_step_ms / new_step_ms.max(1e-6),
-                );
+                if has_smolgen {
+                    // Run Wave 15B factorized FIRST on clean VRAM before any legacy 5D allocation.
+                    let w15b_ms = bench_full(FullMode::Current, 10);
+                    let w15b_vram = vram_status();
+                    let w15b_sps = (bs as f64) * 1e3 / w15b_ms;
+                    let w13_steps = if bn >= 64 { 3 } else { 10 };
+                    let w13_ms = bench_full(FullMode::Wave13SplitK, w13_steps);
+                    let w13_vram = vram_status();
+                    let w13_sps = (bs as f64) * 1e3 / w13_ms;
+                    eprintln!(
+                        "[Wave15B SYNC CUDA 192x3 {tag} B={bs} N={bn} A={ba}] full_step(fwd+bwd): wave13_5d={w13_ms:.2}ms ({w13_sps:.0} s/s) -> wave15b_fac={w15b_ms:.2}ms ({w15b_sps:.0} s/s) ({:.2}x vs wave13)",
+                        w13_ms / w15b_ms.max(1e-6),
+                    );
+                    eprintln!("  VRAM: wave15b=[{w15b_vram}] | wave13_5d=[{w13_vram}]");
+                } else {
+                    let iters = 15usize;
+                    let old_ms = bench_gather(&model, &pair_t, iters, &|m, pc| old_gather_pair_biases(m, pc));
+                    let lut_2d_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(1)));
+                    let sk128_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(128)));
+                    let sk256_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(256)));
+                    let sk512_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(512)));
+                    let default_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases(pc));
+                    let old_step_ms = bench_full(FullMode::Old2d, 10);
+                    let new_step_ms = bench_full(FullMode::Current, 10);
+                    let stat_vram = vram_status();
+                    let old_sps = (bs as f64) * 1e3 / old_step_ms;
+                    let new_sps = (bs as f64) * 1e3 / new_step_ms;
+                    eprintln!(
+                        "[Wave13 SYNC CUDA 192x3 {tag} B={bs} N={bn} A={ba}] gather(fwd+bwd): old2d={old_ms:.2}ms | lut2d={lut_2d_ms:.2}ms | sk128={sk128_ms:.2}ms | sk256={sk256_ms:.2}ms | sk512={sk512_ms:.2}ms | def={default_ms:.2}ms ({:.2}x vs old2d)",
+                        old_ms / default_ms.max(1e-6),
+                    );
+                    eprintln!(
+                        "  full_step(fwd+bwd): old={old_step_ms:.2}ms ({old_sps:.0} s/s) -> new={new_step_ms:.2}ms ({new_sps:.0} s/s) ({:.2}x) | VRAM=[{stat_vram}]",
+                        old_step_ms / new_step_ms.max(1e-6),
+                    );
+                }
             }
 
             // Benchmark batched Transaction flatten_weights_into on CUDA.
@@ -5127,5 +5187,413 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 15B — Algebraic Smolgen GPU Factorization forward + backward parity
+    // -----------------------------------------------------------------------
+
+    #[cfg(any(feature = "burn-ndarray", feature = "gpu-cuda"))]
+    fn assert_wave15b_smolgen_parity<B: burn::tensor::backend::AutodiffBackend>(
+        device: &B::Device,
+        tol: f32,
+        backend_tag: &str,
+    ) {
+        use burn::tensor::{Int, Tensor, TensorData};
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            assert_eq!(a.len(), b.len());
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        // Cover:
+        // 1. Tactical static (non-Smolgen, pb=32, H=3) — verifies static path untouched.
+        // 2. Tactical Smolgen (pb=32, H=6).
+        // 3. Generic non-tactical Smolgen (pb=12, H=4).
+        // 4. Generic non-tactical Smolgen with singleton H=1 (exercises n_heads==1 guard).
+        let cfg_static = V4Config::student_96x2().with_smolgen(false);
+        let cfg_tact_sg = V4Config::tactical_192x3().with_smolgen(true);
+        let cfg_gen_sg = V4Config::for_domain(24, 16, 8, 12, 64, 2, 4, 128, 32).with_smolgen(true);
+        let cfg_gen_h1 = V4Config::for_domain(24, 16, 8, 10, 32, 2, 1, 64, 32).with_smolgen(true);
+
+        let configs: [(&str, V4Config); 4] = [
+            ("tactical_static_h3", cfg_static),
+            ("tactical_smolgen_h6", cfg_tact_sg),
+            ("generic_smolgen_h4", cfg_gen_sg),
+            ("generic_smolgen_h1", cfg_gen_h1),
+        ];
+
+        for (case_idx, (label, cfg)) in configs.iter().enumerate() {
+            let cpu = if cfg.has_smolgen {
+                make_v4_net_with_active_smolgen(*cfg, 15_200 + case_idx as u64)
+            } else {
+                make_v4_net_with_active_film(*cfg, 15_200 + case_idx as u64)
+            };
+            let model = V4Model::<B>::new(*cfg, device)
+                .load_weights_from_flat(cpu.weights(), device)
+                .expect("load weights into Burn V4Model");
+
+            // Verify exact .cbin weight layout preservation.
+            assert_eq!(model.flatten_weights(), cpu.weights());
+
+            // Test N=1 (B=1 & B=4) and N=16 (B=4, with sample-0 CpuV4Net parity).
+            for &(b_sz, n_ent) in &[(1usize, 1usize), (4, 1), (4, 16)] {
+                let mut rng = SplitMix64::new(
+                    15_300 + (case_idx as u64) * 97 + (b_sz as u64) * 13 + n_ent as u64,
+                );
+                let ent_vec: Vec<f32> = (0..b_sz * n_ent * cfg.entity_dim)
+                    .map(|_| rng.next_f32() * 2.0 - 1.0)
+                    .collect();
+                let mut mask_vec = vec![1.0f32; b_sz * n_ent];
+                if n_ent >= 4 {
+                    for bi in 0..b_sz {
+                        mask_vec[bi * n_ent + (n_ent - 1)] = 0.0;
+                    }
+                }
+                let max_code = if cfg.pair_buckets == PAIR_BUCKETS_TACTICAL {
+                    PAIR_JOINT_COUNT_TACTICAL as i32
+                } else {
+                    cfg.pair_buckets as i32
+                };
+                let mut pair_vec: Vec<i32> = (0..b_sz * n_ent * n_ent)
+                    .map(|k| {
+                        // Exercise negative & above-max clamping + special bit (LSB=1) explicitly.
+                        if k == 0 {
+                            -7
+                        } else if k == 1 {
+                            max_code + 53
+                        } else {
+                            (rng.next_u64() % max_code as u64) as i32
+                        }
+                    })
+                    .collect();
+                if n_ent == 1 && b_sz > 1 {
+                    pair_vec[0] = -3;
+                    pair_vec[1] = max_code + 9;
+                }
+                let goal_vec: Vec<f32> = (0..b_sz * cfg.goal_dim)
+                    .map(|_| rng.next_f32() * 2.0 - 1.0)
+                    .collect();
+                let inv_bn = 1.0f32 / (b_sz * n_ent) as f32;
+                let w_out_vec: Vec<f32> = (0..b_sz * n_ent * cfg.d_model)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * inv_bn)
+                    .collect();
+
+                let ent_old = Tensor::<B, 3>::from_data(
+                    TensorData::new(ent_vec.clone(), [b_sz, n_ent, cfg.entity_dim]),
+                    device,
+                )
+                .require_grad();
+                let ent_new = Tensor::<B, 3>::from_data(
+                    TensorData::new(ent_vec.clone(), [b_sz, n_ent, cfg.entity_dim]),
+                    device,
+                )
+                .require_grad();
+                let mask_t = Tensor::<B, 2>::from_data(
+                    TensorData::new(mask_vec.clone(), [b_sz, n_ent]),
+                    device,
+                );
+                let pair_t = Tensor::<B, 3, Int>::from_data(
+                    TensorData::new(pair_vec.clone(), [b_sz, n_ent, n_ent]),
+                    device,
+                );
+                let goal_t = Tensor::<B, 2>::from_data(
+                    TensorData::new(goal_vec.clone(), [b_sz, cfg.goal_dim]),
+                    device,
+                );
+                let w_out_t = Tensor::<B, 3>::from_data(
+                    TensorData::new(w_out_vec, [b_sz, n_ent, cfg.d_model]),
+                    device,
+                );
+
+                // A. Direct isolated Smolgen algebraic parity (non-zero grads even at N=1 where softmax cancels pair_bias!):
+                //    compares old (I @ W1)*g1 + (I @ W2)*g2 vs new I @ (g1*W1 + g2*W2) across all layers.
+                if cfg.has_smolgen {
+                    let h0_vec: Vec<f32> = (0..b_sz * cfg.d_model)
+                        .map(|_| rng.next_f32() * 2.0 - 1.0)
+                        .collect();
+                    let inv_pb = 1.0f32 / (b_sz * cfg.n_heads * n_ent * n_ent) as f32;
+                    let w_pb_vec: Vec<f32> = (0..cfg.n_layers * b_sz * cfg.n_heads * n_ent * n_ent)
+                        .map(|_| (rng.next_f32() * 2.0 - 1.0) * inv_pb)
+                        .collect();
+                    let w_pb_t = Tensor::<B, 5>::from_data(
+                        TensorData::new(w_pb_vec, [cfg.n_layers, b_sz, cfg.n_heads, n_ent, n_ent]),
+                        device,
+                    );
+                    let h0_old = Tensor::<B, 2>::from_data(
+                        TensorData::new(h0_vec.clone(), [b_sz, cfg.d_model]),
+                        device,
+                    )
+                    .require_grad();
+                    let h0_new = Tensor::<B, 2>::from_data(
+                        TensorData::new(h0_vec, [b_sz, cfg.d_model]),
+                        device,
+                    )
+                    .require_grad();
+
+                    // Old direct path: gather_pair_biases_with_groups(g=1) -> slice 5D -> pb1*g1 + pb2*g2
+                    let (pb1_all, pb2_all) =
+                        model.gather_pair_biases_with_groups(pair_t.clone(), Some(1));
+                    let pb2_all = pb2_all.expect("pb2_all");
+                    let mut old_loss: Option<Tensor<B, 1>> = None;
+                    let mut old_pb_flat = Vec::new();
+                    for (l_idx, layer) in model.layers.iter().enumerate() {
+                        let pb1_l = pb1_all
+                            .clone()
+                            .slice([l_idx..(l_idx + 1), 0..b_sz, 0..cfg.n_heads, 0..n_ent, 0..n_ent])
+                            .reshape([b_sz, cfg.n_heads, n_ent, n_ent]);
+                        let pb2_l = pb2_all
+                            .clone()
+                            .slice([l_idx..(l_idx + 1), 0..b_sz, 0..cfg.n_heads, 0..n_ent, 0..n_ent])
+                            .reshape([b_sz, cfg.n_heads, n_ent, n_ent]);
+                        let sg = layer.smolgen_proj.as_ref().expect("smolgen_proj");
+                        let ab = sg.forward(h0_old.clone());
+                        let alpha = ab.clone().slice([0..b_sz, 0..cfg.n_heads]).reshape([b_sz, cfg.n_heads, 1, 1]);
+                        let beta = ab.slice([0..b_sz, cfg.n_heads..2 * cfg.n_heads]).reshape([b_sz, cfg.n_heads, 1, 1]);
+                        let eff = pb1_l * (alpha.tanh() * 0.5 + 1.0) + pb2_l * (beta.tanh() * 0.5);
+                        old_pb_flat.extend(eff.clone().into_data().to_vec::<f32>().unwrap());
+                        let wl = w_pb_t
+                            .clone()
+                            .slice([l_idx..(l_idx + 1), 0..b_sz, 0..cfg.n_heads, 0..n_ent, 0..n_ent])
+                            .reshape([b_sz, cfg.n_heads, n_ent, n_ent]);
+                        let term = (eff * wl).sum();
+                        old_loss = Some(match old_loss { Some(acc) => acc + term, None => term });
+                    }
+                    let d_grads_old = old_loss.unwrap().backward();
+
+                    // New factorized direct path: indicator once -> layer.smolgen_pair_bias_factorized
+                    let ind = model
+                        .build_pair_indicator(pair_t.clone())
+                        .reshape([b_sz, n_ent * n_ent, cfg.pair_buckets]);
+                    let pt1 = model.pair_table.val();
+                    let pt2 = model.pair_table_dyn.as_ref().unwrap().val();
+                    let mut new_loss: Option<Tensor<B, 1>> = None;
+                    let mut new_pb_flat = Vec::new();
+                    for (l_idx, layer) in model.layers.iter().enumerate() {
+                        let w1_l = pt1.clone().slice([l_idx..(l_idx + 1), 0..cfg.n_heads, 0..cfg.pair_buckets]);
+                        let w2_l = pt2.clone().slice([l_idx..(l_idx + 1), 0..cfg.n_heads, 0..cfg.pair_buckets]);
+                        let eff = layer.smolgen_pair_bias_factorized(
+                            h0_new.clone(),
+                            n_ent,
+                            cfg.n_heads,
+                            &ind,
+                            w1_l,
+                            w2_l,
+                        );
+                        new_pb_flat.extend(eff.clone().into_data().to_vec::<f32>().unwrap());
+                        let wl = w_pb_t
+                            .clone()
+                            .slice([l_idx..(l_idx + 1), 0..b_sz, 0..cfg.n_heads, 0..n_ent, 0..n_ent])
+                            .reshape([b_sz, cfg.n_heads, n_ent, n_ent]);
+                        let term = (eff * wl).sum();
+                        new_loss = Some(match new_loss { Some(acc) => acc + term, None => term });
+                    }
+                    let d_grads_new = new_loss.unwrap().backward();
+
+                    let d_fwd = max_diff(&old_pb_flat, &new_pb_flat);
+                    let d_h0 = max_diff(
+                        &h0_old.grad(&d_grads_old).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        &h0_new.grad(&d_grads_new).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    );
+                    let d_pt_old = model.pair_table.grad(&d_grads_old).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let d_pt_new = model.pair_table.grad(&d_grads_new).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let d_pt = max_diff(&d_pt_old, &d_pt_new);
+                    let ptd = model.pair_table_dyn.as_ref().unwrap();
+                    let d_ptd_old = ptd.grad(&d_grads_old).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let d_ptd_new = ptd.grad(&d_grads_new).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let d_ptd = max_diff(&d_ptd_old, &d_ptd_new);
+                    // Ensure N=1 really exercises non-zero gradients in the isolated test.
+                    assert!(
+                        d_pt_new.iter().map(|v| v.abs()).fold(0.0f32, f32::max) > 1e-6,
+                        "isolated pair_table grad unexpectedly zero ({label} B={b_sz} N={n_ent})"
+                    );
+                    assert!(
+                        d_ptd_new.iter().map(|v| v.abs()).fold(0.0f32, f32::max) > 1e-7,
+                        "isolated pair_table_dyn grad unexpectedly zero ({label} B={b_sz} N={n_ent})"
+                    );
+                    let mut d_sw = 0.0f32;
+                    let mut d_sb = 0.0f32;
+                    for layer in &model.layers {
+                        let sg = layer.smolgen_proj.as_ref().unwrap();
+                        d_sw = d_sw.max(max_diff(
+                            &sg.weight.grad(&d_grads_old).unwrap().into_data().to_vec::<f32>().unwrap(),
+                            &sg.weight.grad(&d_grads_new).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        ));
+                        let sb = sg.bias.as_ref().unwrap();
+                        d_sb = d_sb.max(max_diff(
+                            &sb.grad(&d_grads_old).unwrap().into_data().to_vec::<f32>().unwrap(),
+                            &sb.grad(&d_grads_new).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        ));
+                    }
+                    assert!(d_fwd < tol, "Wave15B isolated [{backend_tag}] {label} B={b_sz} N={n_ent} fwd={d_fwd:.3e}");
+                    assert!(d_h0 < tol, "Wave15B isolated [{backend_tag}] {label} B={b_sz} N={n_ent} h0={d_h0:.3e}");
+                    assert!(d_pt < tol, "Wave15B isolated [{backend_tag}] {label} B={b_sz} N={n_ent} pt={d_pt:.3e}");
+                    assert!(d_ptd < tol, "Wave15B isolated [{backend_tag}] {label} B={b_sz} N={n_ent} ptd={d_ptd:.3e}");
+                    assert!(d_sw < tol, "Wave15B isolated [{backend_tag}] {label} B={b_sz} N={n_ent} sw={d_sw:.3e}");
+                    assert!(d_sb < tol, "Wave15B isolated [{backend_tag}] {label} B={b_sz} N={n_ent} sb={d_sb:.3e}");
+                }
+
+                // B. Full V4Model end-to-end trunk + value + backward parity:
+                // Reference OLD formulation: (I @ W1) * g1 + (I @ W2) * g2 via gather_pair_biases (2D g=1) + forward_trunk_with_pair_biases.
+                let (old_pb1, old_pb2) = model.gather_pair_biases_with_groups(pair_t.clone(), Some(1));
+                let tok_old = model.forward_trunk_with_pair_biases(
+                    ent_old.clone(),
+                    mask_t.clone(),
+                    old_pb1,
+                    old_pb2,
+                    Some(goal_t.clone()),
+                );
+                let old_vals = tok_old.clone().into_data().to_vec::<f32>().unwrap();
+                let old_hl = model
+                    .forward_value(&tok_old)
+                    .hl_logits
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap();
+                let grads_old = (tok_old * w_out_t.clone()).sum().backward();
+
+                // Factorized NEW formulation: model.forward_trunk (I @ (g1*W1 + g2*W2) for Smolgen).
+                let tok_new = model.forward_trunk(
+                    ent_new.clone(),
+                    mask_t,
+                    pair_t,
+                    Some(goal_t),
+                );
+                let new_vals = tok_new.clone().into_data().to_vec::<f32>().unwrap();
+                let new_hl = model
+                    .forward_value(&tok_new)
+                    .hl_logits
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap();
+                let grads_new = (tok_new * w_out_t).sum().backward();
+
+                let fwd_err = max_diff(&old_vals, &new_vals);
+                let hl_err = max_diff(&old_hl, &new_hl);
+
+                // Check input entities (x) gradient parity.
+                let gx_old = ent_old.grad(&grads_old).expect("x grad old").into_data().to_vec::<f32>().unwrap();
+                let gx_new = ent_new.grad(&grads_new).expect("x grad new").into_data().to_vec::<f32>().unwrap();
+                let gx_err = max_diff(&gx_old, &gx_new);
+
+                // Check pair_table gradient parity.
+                let gpt_old = model.pair_table.grad(&grads_old).expect("pt grad old").into_data().to_vec::<f32>().unwrap();
+                let gpt_new = model.pair_table.grad(&grads_new).expect("pt grad new").into_data().to_vec::<f32>().unwrap();
+                let gpt_err = max_diff(&gpt_old, &gpt_new);
+
+                // Check enc_linear gradient parity.
+                let genc_old = model.enc_linear.weight.grad(&grads_old).expect("enc grad old").into_data().to_vec::<f32>().unwrap();
+                let genc_new = model.enc_linear.weight.grad(&grads_new).expect("enc grad new").into_data().to_vec::<f32>().unwrap();
+                let genc_err = max_diff(&genc_old, &genc_new);
+
+                let mut gptd_err = 0.0f32;
+                let mut gsw_max = 0.0f32;
+                let mut gsb_max = 0.0f32;
+                if cfg.has_smolgen {
+                    let ptd = model.pair_table_dyn.as_ref().expect("pair_table_dyn");
+                    let gptd_old = ptd.grad(&grads_old).expect("ptd grad old").into_data().to_vec::<f32>().unwrap();
+                    let gptd_new = ptd.grad(&grads_new).expect("ptd grad new").into_data().to_vec::<f32>().unwrap();
+                    gptd_err = max_diff(&gptd_old, &gptd_new);
+
+                    for layer in &model.layers {
+                        let sg = layer.smolgen_proj.as_ref().expect("smolgen_proj");
+                        let gsw_old = sg.weight.grad(&grads_old).expect("sg w grad old").into_data().to_vec::<f32>().unwrap();
+                        let gsw_new = sg.weight.grad(&grads_new).expect("sg w grad new").into_data().to_vec::<f32>().unwrap();
+                        gsw_max = gsw_max.max(max_diff(&gsw_old, &gsw_new));
+
+                        let sb = sg.bias.as_ref().expect("smolgen bias");
+                        let gsb_old = sb.grad(&grads_old).expect("sg b grad old").into_data().to_vec::<f32>().unwrap();
+                        let gsb_new = sb.grad(&grads_new).expect("sg b grad new").into_data().to_vec::<f32>().unwrap();
+                        gsb_max = gsb_max.max(max_diff(&gsb_old, &gsb_new));
+                    }
+                }
+
+                // Verify CpuV4Net parity on sample 0 for both N=1 and N=16.
+                let clamped_u32_0: Vec<u32> = pair_vec[..n_ent * n_ent]
+                    .iter()
+                    .map(|&c| c.clamp(0, max_code - 1) as u32)
+                    .collect();
+                let mut sc = CpuV4Scratch::for_config(cfg, n_ent, 4, 2);
+                cpu.forward_trunk(
+                    &ent_vec[..n_ent * cfg.entity_dim],
+                    &mask_vec[..n_ent],
+                    &clamped_u32_0,
+                    &goal_vec[..cfg.goal_dim],
+                    &mut sc,
+                );
+                let _ = cpu.forward_value(&mut sc);
+                let cpu_hl_err = max_diff(&new_hl[..cfg.hl_bins], sc.hl_logits());
+                let cpu_tok_old = max_diff(&old_vals[..n_ent * cfg.d_model], sc.active_tokens());
+                let cpu_tok_new = max_diff(&new_vals[..n_ent * cfg.d_model], sc.active_tokens());
+                eprintln!(
+                    "[Wave15B {backend_tag}] {label} B={b_sz} N={n_ent}: hl={hl_err:.2e} tok={fwd_err:.2e} gx={gx_err:.2e} genc={genc_err:.2e} gpt={gpt_err:.2e} gptd={gptd_err:.2e} gsw={gsw_max:.2e} gsb={gsb_max:.2e} cpu_hl={cpu_hl_err:.2e} cpu_tok(old={cpu_tok_old:.2e}, new={cpu_tok_new:.2e})"
+                );
+                assert!(
+                    hl_err < tol,
+                    "Wave15B [{backend_tag}] {label} B={b_sz} N={n_ent} hl_logits drift {hl_err:.3e} >= {tol:.1e}"
+                );
+                // Raw 3-layer RMSNorm tokens on CUDA can differ by ~1.0e-3 across fused TF32 graphs even when N=1 softmax is constant 1.0.
+                let tok_tol = if backend_tag == "CUDA" { tol * 2.0 } else { tol };
+                assert!(
+                    fwd_err < tok_tol,
+                    "Wave15B [{backend_tag}] {label} B={b_sz} N={n_ent} fwd token drift {fwd_err:.3e} >= {tok_tol:.1e}"
+                );
+                assert!(
+                    gx_err < tol,
+                    "Wave15B [{backend_tag}] {label} B={b_sz} N={n_ent} x grad drift {gx_err:.3e} >= {tol:.1e}"
+                );
+                assert!(
+                    gpt_err < tol,
+                    "Wave15B [{backend_tag}] {label} B={b_sz} N={n_ent} pair_table grad drift {gpt_err:.3e} >= {tol:.1e}"
+                );
+                assert!(
+                    genc_err < tol,
+                    "Wave15B [{backend_tag}] {label} B={b_sz} N={n_ent} enc_linear grad drift {genc_err:.3e} >= {tol:.1e}"
+                );
+                if cfg.has_smolgen {
+                    assert!(
+                        gptd_err < tol,
+                        "Wave15B [{backend_tag}] {label} B={b_sz} N={n_ent} pair_table_dyn grad drift {gptd_err:.3e} >= {tol:.1e}"
+                    );
+                    assert!(
+                        gsw_max < tol,
+                        "Wave15B [{backend_tag}] {label} B={b_sz} N={n_ent} smolgen_w grad drift {gsw_max:.3e} >= {tol:.1e}"
+                    );
+                    assert!(
+                        gsb_max < tol,
+                        "Wave15B [{backend_tag}] {label} B={b_sz} N={n_ent} smolgen_b grad drift {gsb_max:.3e} >= {tol:.1e}"
+                    );
+                }
+                assert!(
+                    cpu_hl_err < tol,
+                    "Wave15B [{backend_tag}] {label} B={b_sz} N={n_ent} CpuV4Net hl_logits drift {cpu_hl_err:.3e} >= {tol:.1e}"
+                );
+                assert!(
+                    (cpu_tok_new - cpu_tok_old).abs() < tok_tol && cpu_tok_new < tok_tol * 1.5,
+                    "Wave15B [{backend_tag}] {label} B={b_sz} N={n_ent} CpuV4Net token drift old={cpu_tok_old:.3e} new={cpu_tok_new:.3e}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn wave15b_smolgen_factorized_parity_ndarray() {
+        use burn::backend::{Autodiff, NdArray};
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+        assert_wave15b_smolgen_parity::<B>(&device, 1e-4, "NdArray");
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn wave15b_smolgen_factorized_parity_cuda() {
+        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
+        type B = Autodiff<Cuda<f32>>;
+        let device = CudaDevice::default();
+        assert_wave15b_smolgen_parity::<B>(&device, 1e-3, "CUDA");
     }
 }
