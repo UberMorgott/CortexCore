@@ -513,3 +513,21 @@ Release Zen-5 interleaved A/B benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4
 | **`96×2` `N=16`** (`B=8`) | `21.06 / 23.66 µs` (`0.89×`) | `10.71 / 12.27 µs` (`0.87×`) | `17.21 / 19.90 µs` (`0.86×`) | `1.37 / 1.70 µs` (`587.4k/s`, `0.81×`) |
 | **`96×2` `N=32`** (`B=4`) | `37.75 / 42.57 µs` (`0.89×`) | `40.50 / 48.59 µs` (`0.83×`) | `44.30 / 50.90 µs` (`0.87×`) | `4.86 / 5.19 µs` (`192.5k/s`, `0.94×`) |
 | **`96×2` `N=64`** (`B=2`) | **`98.67 / 95.59 µs` (`1.03×`)** | `44.34 / 52.62 µs` (`0.84×`) | `43.89 / 49.11 µs` (`0.89×`) | **`7.94 / 7.33 µs` (`136.5k/s`, `1.08×`)** |
+
+---
+
+## 22. Wave 27A — Device-Resident Zero-Host-Sync Burn `V4MoeFfn<B>` (CUDA + NdArray)
+
+Eliminated the per-layer GPU→CPU→GPU router synchronization stall in `crates/cortex-nn/src/v4_moe_burn.rs` while keeping 100% backwards compatibility with `V4MoeFfn<B>`, `V4MoeExpertBurn<B>`, `to_cpu_moe_ffn`, and `to_cpu_vnni_moe_ffn`:
+- **Zero-host-sync API**: added `V4MoeFfn::forward_device(&self, x, entity_mask) -> (Tensor<B, 3>, Tensor<B, 1>)` (0 `.into_data()`/`.to_data()` calls, enforced by `v4_moe_forward_device_static_zero_host_sync_audit`) and `apply_routing_bias_update_device(&mut self, counts_device: &Tensor<B, 1>)` so multi-step GPU loops accumulate `[K]` load counts on-device and sync once per bias update. Existing `V4MoeFfn::forward` delegates to `forward_device` and transfers only the `[K]` count vector at the end.
+- **Exact deterministic device Top-`k` routing**: computes strict total-order pairwise ranks `(b_j > b_i) || (b_j == b_i && j < i)` in `O(1)` kernel depth for `K <= 32` (with an exact iterative `max_dim` + `min_dim` fallback for `K > 32`), guaranteeing smaller-index tie-breaking identical to `CpuV4MoeFfn` across NdArray & CUDA regardless of GPU warp reduction order, with `entity_mask <= 0.0` excluded from counts & routed output.
+- **Weight-split fused 2D expert GEMMs**: slices tiny `[d, 2*e_ff]` weights into `w_gate`/`w_up` (avoiding activation-slice backward buffers), concatenates experts along the feature axis, and folds the combine sum `Σ_e w_e * (h_e @ W_dn_e)` directly into a single `down` GEMM (`3` total 2D GEMMs for `shared + K` routed experts when `shared_d_ff == expert_d_ff`). A/B on RTX 5070 Ti showed pure 2D weight-split beat grouped-3D (`-9%..-14%` at `T=512`/`8192`) and per-expert dense loops (`1.48×–2.12×`), while avoiding a CubeCL 0.10 4D non-contiguous slice backward `CUDA_ERROR_ILLEGAL_ADDRESS`.
+- **Verification**: NdArray (`< 1e-4`) and CUDA (`< 1e-3`) parity vs `CpuV4MoeFfn` across skewed bias, zero-bias all-way tie-breaks (`top_k=1, 2`), masked tokens, `shared_d_ff != expert_d_ff`, finite non-zero gradients on router/shared/active experts/`x`, zero gradients on unselected experts, device count accumulation parity, and static zero-sync audit.
+
+Synced RTX 5070 Ti release benchmark (`wave27a_cuda_v4_moe_benchmark`, `K=8, top_k=2, d=192, ff=128/128`, `fwd+bwd`, `B::sync` pre/post, grads consumed, 2 release runs):
+
+| Shape (`T = B×N`, ms/step, r1 / r2) | Old host-sync `V4MoeFfn` | **Wave 27A `forward_device`** | **Speedup (r1 / r2)** |
+|---|---:|---:|---:|
+| **`T = 512` (`B=32×N=16`)** | `9.267 / 12.638 ms` | **`3.837 / 4.146 ms`** (`3.033 ms` idle) | **`2.42× / 3.05×`** |
+| **`T = 2048` (`B=128×N=16`)** | `11.638 / 9.063 ms` | **`3.964 / 3.905 ms`** (`3.054 ms` idle) | **`2.94× / 2.32×`** |
+| **`T = 8192` (`B=256×N=32`)** | `18.682 / 18.832 ms` | **`4.295 / 4.465 ms`** (`4.441 ms` idle) | **`4.35× / 4.22×`** |
