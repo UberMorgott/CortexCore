@@ -544,3 +544,29 @@ Synchronized (`AdCuda::sync` pre/post, grads consumed) RTX 5070 Ti release bench
 | **`smolgen` FP32 `N=16`** | `15.10 ms` (interleaved) / `17.06 ms` (idle W17) | **`13.60 ms`** (`37,647 s/s`) | **`1.11×`** (`1.25×` vs idle W17) | — |
 | **`smolgen` FP32 `N=64`** | `64.36 ms` (same-load) / `45.03 ms` (idle W17) | **`39.22 ms`** (`13,054 s/s`, 94% GPU) | **`1.15×`** vs idle W17 | `+4867 -> +3306 MiB` (**`-1,561 MiB` / `-1.52 GiB`**) |
 | **`smolgen` QAT `N=64`** | `73.23 ms` (interleaved) | **`63.21 ms`** (`8,100 s/s`) | **`1.16×`** (interleaved) | Suite peak: `+5253 -> +4396 MiB` (**`-857 MiB`**) |
+
+---
+
+## 23. Wave 29A — Fused `neg_gsum_x8` into `u7` Quantization + `Layer0DeltaCache` on `CpuV4W4Net` (`cortex-nn`)
+
+Built on Wave 26A (`CpuV4W4Net`) and Wave 25C (`Layer0DeltaCache<Sig>`) in `crates/cortex-nn/src/v4_w4_vnni.rs`:
+- **Part 1 — Inline `neg_gsum_x8` in `u7` quantization**:
+  - Because every `u7` byte is in `0..=127`, adding two 16-byte halves satisfies `a + b <= 254 <= 255` with **zero `u8` overflow** — a single 128-bit `vpaddb + vpsadbw` computes the exact 32-element group sum right while the quantized `XMM` registers are hot at store (`gsum2_store_128` stores 2 groups per `vmovq` with zero GPR transfers and zero L1 reloads).
+  - Stored into pre-allocated reusable `act_neg_gsum: Vec<i32>` on `CpuV4W4Scratch` and `CpuV4W4BatchScratch`, eliminating BOTH the extra `vpsadbw` activation pass inside `gemm_w4u7` AND the `GSUM_STACK_CAP = 768` row-chunking loop that previously split `M=128` `down_proj` into 3× weight-reread chunks.
+  - Added full SIMD min/max + fused `neg_gsum_x8` for non-32-aligned dims (`entity_dim = 80`, `goal_dim = 16`) and a register-resident 6-ZMM `d == 96` fast path alongside the 12-ZMM `d == 192` path in `rms_norm(_film)_batch_u7_gsum`.
+  - **Interleaved A/B microbench (Zen 5, `Avx512Vnni`, 2 runs)**: `enc_192_N32` (`32×80×192`) **`2.82 → 2.01 µs` (`1.404×`, `+28.8%`)**, `qkv_192_M128` **`38.06 → 35.92 µs` (`1.060×`, `+5.6%`)**, `down_192_M128` **`34.09 → 30.68 µs` (`1.111×`, `+10.0%`)**, `qkv_96_N32` `2.79 → 2.75 µs` (`+1.4%`).
+  - **Full-net `v4_wave26a_w4_native_bench` improvement vs W26A & W8**: `192×3` 1T batch W4 improved to **`51.75 / 103.79 / 221.39 µs`** (`0.89×–0.91×` of W8, up from `0.86×–0.88×` in W26A); `96×2` 1T batch W4 reached **`9.43 / 19.23 / 43.10 µs`** (**`0.92×–1.02×` of W8**), `96×2 N=32` 1T full **`39.69 µs` (`0.98×` of W8)**, `96×2 N=64` 16T batch **`7.03 µs/s` (`142.2k/s`, `0.94×` of W8)**.
+- **Part 2 — Exact `Layer0DeltaCache<Sig>` Incremental Evaluation on `CpuV4W4Net`**:
+  - Added `CpuV4W4Net::{forward_trunk_incremental, eval_value_incremental}` mirroring `CpuV4VnniNet`: on hit (`k < n`), skips `film_proj` and recomputes `enc_proj`, Layer-0 `norm1(±FiLM)->u7+gsum`, and Layer-0 `qkv` ONLY on the `k` dirty rows (direct fast path for `k == 1`, 100% skip for `k == 0`), compounding with Wave 22 final-layer `H[0]` pruning in `eval_value_incremental`.
+  - **Verification**: `wave29a_w4_fused_gsum_and_l0_delta_bit_exact_parity` proves **0 ULP bit-exact parity** (`to_bits()`) across all 4 `VnniBackend`s (`Scalar`, `Avx2`, `AvxVnni`, `Avx512Vnni`) × odd/tail/constant/NaN rows × `L=1,2,3` × static/Smolgen × `±FiLM` × cold/0-dirty/1-dirty/2-dirty/tok0-dirty/goal-change/`n`-change/full-dirty/invalidate/shared-cache; `cpu_v4_w4_l0_delta_incremental_zero_heap_allocations` proves **0 heap allocations** in `--release`.
+
+Release Zen-5 interleaved A/B incremental benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave29a_w4_delta_bench`, best of 2 independent runs, `Avx512Vnni`):
+
+| Model / `N` | W4 Trunk `full / k=1 / k=2` (µs) | W4 Val `full / k=1 / k=2` (µs) | W4 `val k=1` vs W4 full | W4 `val k=1` vs W8 `val k=1` |
+|---|---:|---:|---:|---:|
+| **`192×3` `N=16`** | `74.53 / 71.79 / 69.14` | `47.43 / 46.10 / 46.65` | `1.03×`–`1.06×` | `0.96×` (`46.10` vs `44.48 µs`) |
+| **`192×3` `N=32`** | `133.58 / 123.01 / 121.24` | `128.36 / 108.94 / 98.67` | **`1.18×`** (`k=2` `1.30×`) | `0.96×` (`108.94` vs `105.01 µs`) |
+| **`192×3` `N=64`** | `349.89 / 312.22 / 303.16` | `228.03 / 211.83 / 201.37` | **`1.08×`** (`k=2` `1.13×`) | `0.88×` (`211.83` vs `185.43 µs`) |
+| **`96×2` `N=16`** | `33.36 / 29.73 / 27.60` | `11.56 /` **`8.76`** `/ 10.56` | **`1.32×`** | **`1.10×`** (`8.76` vs `9.60 µs`) |
+| **`96×2` `N=32`** | `36.89 / 30.55 / 29.23` | `48.94 /` **`37.32`** `/ 45.25` | **`1.31×`**–**`1.33×`** | **`1.04×`** (`37.32` vs `38.80 µs`) |
+| **`96×2` `N=64`** | `87.54 / 82.69 / 71.44` | `46.44 /` **`36.50 / 35.98`** | **`1.27×`** (`k=2` **`1.29×`**) | **`1.10×`** (`36.50` vs `40.01 µs`) |

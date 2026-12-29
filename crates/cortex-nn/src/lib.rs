@@ -8846,4 +8846,778 @@ mod tests {
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Wave 29A: Fused neg_gsum_x8 in u7 quant + Layer0DeltaCache on CpuV4W4Net
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn wave29a_w4_fused_gsum_and_l0_delta_bit_exact_parity() {
+        let vnni_backends = wave8_supported_vnni_backends();
+
+        // 1. Direct 0-ULP bit-exact parity of fused quantize_activations_u7_gsum + gemm_w4u7_gsum
+        //    vs Wave 26A unfused quantize_activations_u7_pad32 + gemm_w4u7 across ALL 4 backends,
+        //    odd/tail dims, constant rows, and NaN rows.
+        let mut rng = SplitMix64::new(29_001);
+        for &(m, k, o) in &[
+            (1usize, 1usize, 7usize),
+            (2, 16, 16),
+            (3, 17, 16),
+            (4, 32, 32),
+            (5, 64, 32),
+            (7, 80, 48),
+            (6, 96, 64),
+            (9, 100, 73),
+            (8, 192, 64),
+            (4, 512, 192),
+        ] {
+            let w_f32: Vec<f32> = (0..k * o).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5).collect();
+            let b_f32: Vec<f32> = (0..o).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.1).collect();
+            let mut x_f32: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 4.0 - 2.0).collect();
+            if m >= 3 {
+                // Constant row (inv_scale == 0.0)
+                for v in &mut x_f32[k..2 * k] {
+                    *v = 1.25;
+                }
+            }
+            if m >= 4 {
+                // NaN row (inv_scale == 0.0)
+                x_f32[2 * k] = f32::NAN;
+            }
+            let mat = PackedW4Group32Matrix::from_f32(&w_f32, k, o);
+            let k_pad32 = mat.k_pad32();
+            let n_groups = mat.n_groups();
+
+            // Reference: Wave 26A unfused Scalar path
+            let mut ref_u7 = vec![0u8; m * k_pad32];
+            let mut ref_sc = vec![0.0f32; m];
+            let mut ref_mn = vec![0.0f32; m];
+            v4_w4_vnni::quantize_activations_u7_pad32(
+                VnniBackend::Scalar,
+                m,
+                k,
+                &x_f32,
+                &mut ref_u7,
+                &mut ref_sc,
+                &mut ref_mn,
+            );
+            let mut ref_out = vec![0.0f32; m * o];
+            v4_w4_vnni::gemm_w4u7(
+                VnniBackend::Scalar,
+                m,
+                &mat,
+                &ref_u7,
+                &ref_sc,
+                &ref_mn,
+                Some(&b_f32),
+                &mut ref_out,
+            );
+
+            for &backend in &vnni_backends {
+                let mut u7 = vec![0xAAu8; m * k_pad32];
+                let mut sc = vec![-1.0f32; m];
+                let mut mn = vec![-1.0f32; m];
+                let mut ng = vec![0x5555_5555i32; m * n_groups];
+                v4_w4_vnni::quantize_activations_u7_gsum(
+                    backend, m, k, &x_f32, &mut u7, &mut sc, &mut mn, &mut ng,
+                );
+                assert_eq!(u7, ref_u7, "fused u7 mismatch ({backend:?}, {m}x{k})");
+                for r in 0..m {
+                    assert_eq!(sc[r].to_bits(), ref_sc[r].to_bits());
+                    assert_eq!(mn[r].to_bits(), ref_mn[r].to_bits());
+                    for g in 0..n_groups {
+                        let exp_sum: i32 = ref_u7[r * k_pad32 + g * 32..r * k_pad32 + (g + 1) * 32]
+                            .iter()
+                            .map(|&b| b as i32)
+                            .sum();
+                        assert_eq!(
+                            ng[r * n_groups + g],
+                            -(exp_sum << 3),
+                            "fused neg_gsum mismatch ({backend:?}, {m}x{k}, r={r}, g={g})"
+                        );
+                    }
+                }
+                let mut got = vec![0.0f32; m * o];
+                v4_w4_vnni::gemm_w4u7_gsum(
+                    backend,
+                    m,
+                    &mat,
+                    &u7,
+                    &sc,
+                    &mn,
+                    &ng,
+                    Some(&b_f32),
+                    &mut got,
+                );
+                for (idx, (&a_f, &b_f)) in got.iter().zip(ref_out.iter()).enumerate() {
+                    assert_eq!(
+                        a_f.to_bits(),
+                        b_f.to_bits(),
+                        "W4 fused-gsum GEMM not 0-ULP bit-exact ({backend:?}, {m}x{k}x{o}, idx={idx}): {a_f} vs {b_f}"
+                    );
+                }
+            }
+        }
+
+        // 2. Full CpuV4W4Net Layer0DeltaCache 0-ULP bit-exact parity across:
+        //    L=1,2,3 x static/Smolgen x +/-FiLM x all 4 VnniBackends x
+        //    cold / 0-dirty / 1-dirty / 2-dirty / tok0-dirty / goal-change / n-change / full-dirty / invalidate / shared-cache!
+        let mut cfg_l1_film = V4Config::student_96x2();
+        cfg_l1_film.n_layers = 1;
+        let mut cfg_l1_nofilm = cfg_l1_film;
+        cfg_l1_nofilm.goal_dim = 0;
+
+        let cases: Vec<(&str, CpuV4Net)> = vec![
+            ("L1_static_film", make_v4_net_with_active_film(cfg_l1_film, 29_101)),
+            (
+                "L1_smolgen_film",
+                make_v4_net_with_active_smolgen(cfg_l1_film.with_smolgen(true), 29_102),
+            ),
+            (
+                "L1_static_nofilm",
+                CpuV4Net::deterministic_init(cfg_l1_nofilm, 29_103).expect("init L1 nofilm"),
+            ),
+            (
+                "L1_smolgen_nofilm",
+                make_v4_net_with_active_smolgen(cfg_l1_nofilm.with_smolgen(true), 29_104),
+            ),
+            (
+                "L2_96_static_film",
+                make_v4_net_with_active_film(V4Config::student_96x2(), 29_105),
+            ),
+            (
+                "L2_128_smolgen_film",
+                make_v4_net_with_active_smolgen(V4Config::student_128x2().with_smolgen(true), 29_106),
+            ),
+            (
+                "L3_192_static_film",
+                make_v4_net_with_active_film(V4Config::tactical_192x3(), 29_107),
+            ),
+            (
+                "L3_192_smolgen_film",
+                make_v4_net_with_active_smolgen(
+                    V4Config::tactical_192x3().with_smolgen(true),
+                    29_108,
+                ),
+            ),
+        ];
+
+        for (label, base_fp32) in &cases {
+            let cfg = *base_fp32.config();
+            let n0 = 16usize;
+            let a = 8usize;
+            let (mut ent, mask, mut pairs, mut goal, acts, ai, ti) =
+                make_v4_inputs(&cfg, n0, a, 29_200);
+            let mut rng = SplitMix64::new(29_300);
+
+            struct Step {
+                tag: &'static str,
+                ent: Vec<f32>,
+                mask: Vec<f32>,
+                pairs: Vec<u32>,
+                goal: Vec<f32>,
+                goal_hash: u64,
+                sigs: Vec<u64>,
+                invalidate_before: bool,
+                expect_hit: bool,
+                expect_dirty: usize,
+            }
+
+            let mut sigs: Vec<u64> = (0..n0 as u64).map(|i| 100 + i).collect();
+            let mut steps = Vec::new();
+            let mut push_step = |tag: &'static str,
+                                 ent: &[f32],
+                                 mask: &[f32],
+                                 pairs: &[u32],
+                                 goal: &[f32],
+                                 goal_hash: u64,
+                                 sigs: &[u64],
+                                 invalidate_before: bool,
+                                 expect_hit: bool,
+                                 expect_dirty: usize| {
+                steps.push(Step {
+                    tag,
+                    ent: ent.to_vec(),
+                    mask: mask.to_vec(),
+                    pairs: pairs.to_vec(),
+                    goal: goal.to_vec(),
+                    goal_hash,
+                    sigs: sigs.to_vec(),
+                    invalidate_before,
+                    expect_hit,
+                    expect_dirty,
+                });
+            };
+            let mutate_row = |ent: &mut [f32], sigs: &mut [u64], row: usize, rng: &mut SplitMix64| {
+                let ed = cfg.entity_dim;
+                for v in &mut ent[row * ed..(row + 1) * ed] {
+                    *v = rng.next_f32() * 2.0 - 1.0;
+                }
+                sigs[row] = sigs[row].wrapping_add(1000 + row as u64);
+            };
+
+            push_step("cold", &ent, &mask, &pairs, &goal, 1, &sigs, false, false, 0);
+            pairs[3] = (pairs[3] + 17) % (cfg.pair_lut_entries() as u32);
+            push_step("0-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 0);
+            mutate_row(&mut ent, &mut sigs, 5, &mut rng);
+            push_step("1-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 1);
+            mutate_row(&mut ent, &mut sigs, 2, &mut rng);
+            mutate_row(&mut ent, &mut sigs, 11, &mut rng);
+            push_step("2-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 2);
+            mutate_row(&mut ent, &mut sigs, 0, &mut rng);
+            push_step("tok0-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 1);
+            for g in &mut goal {
+                *g = rng.next_f32() * 2.0 - 1.0;
+            }
+            push_step("goal-change", &ent, &mask, &pairs, &goal, 2, &sigs, false, false, 0);
+            let n1 = 11usize;
+            let (mut ent1, mask1, pairs1, _, _, _, _) = make_v4_inputs(&cfg, n1, a, 29_400);
+            let mut sigs1: Vec<u64> = (0..n1 as u64).map(|i| 500 + i).collect();
+            push_step("n-change", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, false, false, 0);
+            for r in 0..n1 {
+                mutate_row(&mut ent1, &mut sigs1, r, &mut rng);
+            }
+            push_step("full-dirty", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, false, false, 0);
+            mutate_row(&mut ent1, &mut sigs1, 0, &mut rng);
+            push_step("post-full-1dirty", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, false, true, 1);
+            push_step("post-invalidate", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, true, false, 0);
+
+            let w4_base = CpuV4W4Net::from_v4_net(base_fp32);
+            let w4_scalar = w4_base.clone().with_backend(VnniBackend::Scalar);
+            let mut sc_sref = CpuV4W4Scratch::for_config(&cfg, n0, a, 2);
+            let mut ref_toks = Vec::with_capacity(steps.len());
+            let mut ref_val = Vec::with_capacity(steps.len());
+            let mut ref_vo = Vec::with_capacity(steps.len());
+            let mut ref_pol = Vec::with_capacity(steps.len());
+            let mut ref_q = Vec::with_capacity(steps.len());
+            for st in &steps {
+                w4_scalar.forward_trunk(&st.ent, &st.mask, &st.pairs, &st.goal, &mut sc_sref);
+                ref_toks.push(sc_sref.active_tokens().to_vec());
+                ref_val.push(w4_scalar.forward_value(&mut sc_sref));
+                let (p, q) = w4_scalar.forward_policy_q(&acts, &ai, &ti, &mut sc_sref);
+                ref_pol.push(p.to_vec());
+                ref_q.push(q.to_vec());
+                ref_vo.push(w4_scalar.eval_value_only(
+                    &st.ent,
+                    &st.mask,
+                    &st.pairs,
+                    &st.goal,
+                    &mut sc_sref,
+                ));
+            }
+
+            for &backend in &vnni_backends {
+                let net = w4_base.clone().with_backend(backend);
+                let mut sc_inc = CpuV4W4Scratch::for_config(&cfg, n0, a, 2);
+                let mut delta_trunk: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+                let mut delta_val: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+                let mut delta_shared: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+                let mut exp_hits = 0u64;
+                let mut exp_full = 0u64;
+
+                for (si, st) in steps.iter().enumerate() {
+                    if st.invalidate_before {
+                        delta_trunk.invalidate();
+                        delta_val.invalidate();
+                        delta_shared.invalidate();
+                    }
+                    if st.expect_hit {
+                        exp_hits += 1;
+                    } else {
+                        exp_full += 1;
+                    }
+
+                    net.forward_trunk_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_trunk,
+                        &mut sc_inc,
+                    );
+                    assert_eq!(delta_trunk.stats().hits, exp_hits, "{label} {backend:?} {}", st.tag);
+                    assert_eq!(
+                        delta_trunk.stats().full_recomputes,
+                        exp_full,
+                        "{label} {backend:?} {}",
+                        st.tag
+                    );
+                    if st.expect_hit {
+                        assert_eq!(delta_trunk.dirty_indices().len(), st.expect_dirty);
+                    }
+                    let got_toks = sc_inc.active_tokens();
+                    assert_eq!(got_toks.len(), ref_toks[si].len());
+                    for (k, (&a_f, &b_f)) in got_toks.iter().zip(ref_toks[si].iter()).enumerate() {
+                        assert_eq!(
+                            a_f.to_bits(),
+                            b_f.to_bits(),
+                            "W4 trunk incremental not 0-ULP bit-exact {label} {backend:?} {} idx={k}: {a_f} vs {b_f}",
+                            st.tag
+                        );
+                    }
+                    let got_v = net.forward_value(&mut sc_inc);
+                    assert_eq!(
+                        got_v.value_unit.to_bits(),
+                        ref_val[si].value_unit.to_bits(),
+                        "W4 forward_value incremental not 0-ULP bit-exact {label} {backend:?} {}",
+                        st.tag
+                    );
+                    let (got_p, got_q) = net.forward_policy_q(&acts, &ai, &ti, &mut sc_inc);
+                    for i in 0..a {
+                        assert_eq!(got_p[i].to_bits(), ref_pol[si][i].to_bits());
+                        assert_eq!(got_q[i].to_bits(), ref_q[si][i].to_bits());
+                    }
+
+                    let got_vo = net.eval_value_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_val,
+                        &mut sc_inc,
+                    );
+                    assert_eq!(
+                        got_vo.value_unit.to_bits(),
+                        ref_vo[si].value_unit.to_bits(),
+                        "W4 eval_value_incremental not 0-ULP bit-exact {label} {backend:?} {}",
+                        st.tag
+                    );
+                    for i in 0..cfg.aux_probs {
+                        assert_eq!(
+                            got_vo.aux_probs[i].to_bits(),
+                            ref_vo[si].aux_probs[i].to_bits()
+                        );
+                    }
+                    for i in 0..cfg.aux_scalars {
+                        assert_eq!(
+                            got_vo.aux_scalars[i].to_bits(),
+                            ref_vo[si].aux_scalars[i].to_bits()
+                        );
+                    }
+
+                    // Interleaved shared cache (critical for L=1!)
+                    let shared_vo = net.eval_value_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_shared,
+                        &mut sc_inc,
+                    );
+                    assert_eq!(
+                        shared_vo.value_unit.to_bits(),
+                        ref_vo[si].value_unit.to_bits()
+                    );
+                    net.forward_trunk_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_shared,
+                        &mut sc_inc,
+                    );
+                    let shared_v = net.forward_value(&mut sc_inc);
+                    assert_eq!(
+                        shared_v.value_unit.to_bits(),
+                        ref_val[si].value_unit.to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[ignore = "Run on idle CPU: RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn v4_wave29a_w4_delta_bench -- --ignored --nocapture"]
+    #[test]
+    fn v4_wave29a_w4_delta_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1. Interleaved A/B microbench: Wave 26A unfused (quant + vpsadbw in GEMM) vs
+        //    Wave 29A fused (quant+gsum -> precomputed-gsum GEMM) across representative V4 shapes.
+        {
+            let backend = active_vnni_backend();
+            let mut rng = SplitMix64::new(29_800);
+            for &(label, m, k, o) in &[
+                ("enc_192_N32", 32usize, 80usize, 192usize),
+                ("qkv_192_N32", 32, 192, 576),
+                ("down_192_N32", 32, 512, 192),
+                ("qkv_96_N32", 32, 96, 288),
+                ("down_96_N32", 32, 256, 96),
+                ("qkv_192_M128", 128, 192, 576),
+                ("down_192_M128", 128, 512, 192),
+            ] {
+                let w_f32: Vec<f32> = (0..k * o).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5).collect();
+                let x_f32: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 4.0 - 2.0).collect();
+                let mat = PackedW4Group32Matrix::from_f32(&w_f32, k, o);
+                let k_pad32 = mat.k_pad32();
+                let n_groups = mat.n_groups();
+                let mut u7 = vec![0u8; m * k_pad32];
+                let mut sc = vec![0.0f32; m];
+                let mut mn = vec![0.0f32; m];
+                let mut ng = vec![0i32; m * n_groups];
+                let mut out = vec![0.0f32; m * o];
+                let iters = if m >= 128 { 600usize } else { 2000 };
+                let rounds = 15usize;
+                let mut best_old = f64::INFINITY;
+                let mut best_new = f64::INFINITY;
+                for _ in 0..rounds {
+                    let t0 = Instant::now();
+                    let mut s0 = 0.0f32;
+                    for _ in 0..iters {
+                        v4_w4_vnni::quantize_activations_u7_pad32(
+                            backend,
+                            m,
+                            k,
+                            black_box(&x_f32),
+                            &mut u7,
+                            &mut sc,
+                            &mut mn,
+                        );
+                        v4_w4_vnni::gemm_w4u7(backend, m, &mat, &u7, &sc, &mn, None, &mut out);
+                        s0 += out[0];
+                    }
+                    let u0 = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    let _ = black_box(s0);
+
+                    let t1 = Instant::now();
+                    let mut s1 = 0.0f32;
+                    for _ in 0..iters {
+                        v4_w4_vnni::quantize_activations_u7_gsum(
+                            backend,
+                            m,
+                            k,
+                            black_box(&x_f32),
+                            &mut u7,
+                            &mut sc,
+                            &mut mn,
+                            &mut ng,
+                        );
+                        v4_w4_vnni::gemm_w4u7_gsum(
+                            backend, m, &mat, &u7, &sc, &mn, &ng, None, &mut out,
+                        );
+                        s1 += out[0];
+                    }
+                    let u1 = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    let _ = black_box(s1);
+
+                    best_old = best_old.min(u0);
+                    best_new = best_new.min(u1);
+                }
+                eprintln!(
+                    "[wave29a GSUM {label:14}] unfused={best_old:6.2}us fused={best_new:6.2}us ({:.3}x, {:+.1}%)",
+                    best_old / best_new,
+                    (best_old - best_new) / best_old * 100.0
+                );
+            }
+        }
+
+        // 2. Interleaved A/B: W4 full vs W4 inc(k=1/2) vs W8 full vs W8 inc(k=1/2)
+        #[allow(clippy::too_many_arguments)]
+        fn bench_interleaved_6(
+            iters: usize,
+            rounds: usize,
+            mut f0: impl FnMut(usize) -> f32,
+            mut f1: impl FnMut(usize) -> f32,
+            mut f2: impl FnMut(usize) -> f32,
+            mut f3: impl FnMut(usize) -> f32,
+            mut f4: impl FnMut(usize) -> f32,
+            mut f5: impl FnMut(usize) -> f32,
+        ) -> [f64; 6] {
+            let mut warm = 0.0f32;
+            for i in 0..16 {
+                warm += f0(i) + f1(i) + f2(i) + f3(i) + f4(i) + f5(i);
+            }
+            let _ = black_box(warm);
+            let mut best = [f64::INFINITY; 6];
+            for _ in 0..rounds {
+                macro_rules! measure {
+                    ($idx:expr, $f:ident) => {{
+                        let t = Instant::now();
+                        let mut s = 0.0f32;
+                        for i in 0..iters {
+                            s += $f(i);
+                        }
+                        let us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                        let _ = black_box(s);
+                        best[$idx] = best[$idx].min(us);
+                    }};
+                }
+                measure!(0, f0);
+                measure!(1, f1);
+                measure!(2, f2);
+                measure!(3, f3);
+                measure!(4, f4);
+                measure!(5, f5);
+            }
+            best
+        }
+
+        let models = [
+            ("192x3", V4Config::tactical_192x3()),
+            ("96x2", V4Config::student_96x2()),
+        ];
+
+        for &(m_name, cfg) in &models {
+            let fp32 = make_v4_net_with_active_film(cfg, 202629);
+            let net_w4 = CpuV4W4Net::from_v4_net(&fp32);
+            let net_w8 = CpuV4VnniNet::from_cpu_v4(fp32);
+            let ed = cfg.entity_dim;
+
+            for &n_ent in &[16usize, 32, 64] {
+                let (ent_a, mask, pairs, goal, _, _, _) =
+                    make_v4_inputs(&cfg, n_ent, 4, 29_900 + n_ent as u64);
+                let mut ent_b = ent_a.clone();
+                for j in 0..ed {
+                    ent_b[ed + j] = -ent_a[ed + j] * 0.75 + 0.1;
+                    ent_b[2 * ed + j] = -ent_a[2 * ed + j] * 0.75 - 0.1;
+                }
+                let sigs_a: Vec<u64> = (0..n_ent as u64).collect();
+                let mut sigs_b1 = sigs_a.clone();
+                sigs_b1[1] = 1_000_001;
+                let mut sigs_b2 = sigs_a.clone();
+                sigs_b2[1] = 1_000_001;
+                sigs_b2[2] = 1_000_002;
+
+                let iters = match (m_name, n_ent) {
+                    ("96x2", 16) => 1200usize,
+                    ("96x2", 32) => 600,
+                    ("96x2", _) => 300,
+                    (_, 16) => 400,
+                    (_, 32) => 200,
+                    _ => 100,
+                };
+                let rounds = 15usize;
+
+                let mut sc_w4_0 = CpuV4W4Scratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_w4_1 = CpuV4W4Scratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_w4_2 = CpuV4W4Scratch::for_config(&cfg, n_ent, 4, 2);
+                let mut d_w4_1: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+                let mut d_w4_2: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+
+                let mut sc_w8_0 = CpuV4VnniScratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_w8_1 = CpuV4VnniScratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_w8_2 = CpuV4VnniScratch::for_config(&cfg, n_ent, 4, 2);
+                let mut d_w8_1: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+                let mut d_w8_2: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+
+                let tr = bench_interleaved_6(
+                    iters,
+                    rounds,
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_w4.forward_trunk(black_box(e), &mask, &pairs, &goal, &mut sc_w4_0);
+                        sc_w4_0.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_w4.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut d_w4_1,
+                            &mut sc_w4_1,
+                        );
+                        sc_w4_1.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_w4.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut d_w4_2,
+                            &mut sc_w4_2,
+                        );
+                        sc_w4_2.active_tokens()[0]
+                    },
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_w8.forward_trunk(black_box(e), &mask, &pairs, &goal, &mut sc_w8_0);
+                        sc_w8_0.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_w8.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut d_w8_1,
+                            &mut sc_w8_1,
+                        );
+                        sc_w8_1.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_w8.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut d_w8_2,
+                            &mut sc_w8_2,
+                        );
+                        sc_w8_2.active_tokens()[0]
+                    },
+                );
+
+                d_w4_1.invalidate();
+                d_w4_2.invalidate();
+                d_w8_1.invalidate();
+                d_w8_2.invalidate();
+
+                let va = bench_interleaved_6(
+                    iters,
+                    rounds,
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_w4
+                            .eval_value_only(black_box(e), &mask, &pairs, &goal, &mut sc_w4_0)
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_w4
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut d_w4_1,
+                                &mut sc_w4_1,
+                            )
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_w4
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut d_w4_2,
+                                &mut sc_w4_2,
+                            )
+                            .value_unit
+                    },
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_w8
+                            .eval_value_only(black_box(e), &mask, &pairs, &goal, &mut sc_w8_0)
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_w8
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut d_w8_1,
+                                &mut sc_w8_1,
+                            )
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_w8
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut d_w8_2,
+                                &mut sc_w8_2,
+                            )
+                            .value_unit
+                    },
+                );
+
+                eprintln!(
+                    "[wave29a TRUNK {m_name:5} N={n_ent:2}] W4 full={:6.2}us k1={:6.2}us ({:.2}x) k2={:6.2}us ({:.2}x) | W8 full={:6.2}us k1={:6.2}us k2={:6.2}us | W4k1/W8k1={:.2}x",
+                    tr[0],
+                    tr[1],
+                    tr[0] / tr[1],
+                    tr[2],
+                    tr[0] / tr[2],
+                    tr[3],
+                    tr[4],
+                    tr[5],
+                    tr[4] / tr[1],
+                );
+                eprintln!(
+                    "[wave29a VAL   {m_name:5} N={n_ent:2}] W4 full={:6.2}us k1={:6.2}us ({:.2}x) k2={:6.2}us ({:.2}x) | W8 full={:6.2}us k1={:6.2}us k2={:6.2}us | W4k1/W8k1={:.2}x",
+                    va[0],
+                    va[1],
+                    va[0] / va[1],
+                    va[2],
+                    va[0] / va[2],
+                    va[3],
+                    va[4],
+                    va[5],
+                    va[4] / va[1],
+                );
+            }
+        }
+    }
 }

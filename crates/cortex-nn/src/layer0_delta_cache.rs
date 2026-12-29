@@ -22,8 +22,8 @@ pub struct Layer0DeltaCacheStats {
     pub entities_reused: u64,
 }
 
-/// Zero-allocation NNUE-style Layer-0 entity + QKV delta cache for [`crate::CpuV4Net`] and
-/// [`crate::CpuV4VnniNet`].
+/// Zero-allocation NNUE-style Layer-0 entity + QKV delta cache for [`crate::CpuV4Net`],
+/// [`crate::CpuV4VnniNet`], and [`crate::CpuV4W4Net`].
 ///
 /// `Sig` is a lightweight caller-defined per-entity signature (`Copy + Eq`) that changes
 /// whenever any feature of entity slot `i` changes. Call [`Self::invalidate`] after
