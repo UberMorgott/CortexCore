@@ -657,3 +657,33 @@ Synced RTX 5070 Ti (`sm_120`) release benchmarks (`v4_wave23b_bf16_bench`, subpr
 | **`smolgen B=1024 N=32`** | `13.87 / 13.88 ms` | **`7.84 / 7.30 ms`** | **`1.77× / 1.90×`** | **`140.3k s/s`** | `1827 → 1574 MiB` (`-14%`) |
 | **`smolgen B=512 N=64`** | `16.69 / 16.09 ms` | **`8.92 / 9.30 ms`** | **`1.87× / 1.73×`** | **`57.4k s/s`** | `4591 → 1490 MiB` (**`-3.1 GiB, -68%`**) |
 | **`smolgen B=1024 N=64`** | `49.43 / 35.29 ms` | **`26.37 / 17.81 ms`** | **`1.88× / 1.98×`** | **`57.5k s/s`** | `5989 → 1405 MiB` (**`-4.6 GiB, -77%`**) |
+
+---
+
+## 27. Wave 24 — Single-Block XOR-Swizzled FlashAttention-with-PairBias (`v4_cuda_kernels.rs`, `v4_burn.rs`)
+
+Implemented fused single-block CubeCL `#[cube]` CUDA forward + backward FlashAttention-with-PairBias kernels (`N <= 64, head_dim == 32`, covering 100% of `tactical_192x3` & `student_96x2` production shapes, with automatic fallback to Wave 20 explicit attention for `!cuda || head_dim != 32 || n > 64`) via `burn-fusion` (`OperationIr::Custom`), exact analytic `burn-autodiff` `Backward<Cuda, 4>` / `Backward<Cuda, 3>`, and zero-overhead `TypeId::of::<B>()` dispatch (0 new Cargo dependencies):
+
+- **Zero-transpose `[B, N, H*32]` layout (`try_fused_flash_pair_attn_bnhd`) + `[BH, N, 32]` API (`try_fused_flash_pair_attn`)**:
+  - Reads/writes `Q, K, V, O, dQ, dK, dV, dO` directly in `[B, N, D]` (`128 B`/warp coalesced cache-line stride `H*32`), eliminating **24 transpose kernels per step** (`4 fwd + 4 bwd × 3 layers`) and **never materializing `[BH, N, N]` `P`, `scores`, or `dP` in global VRAM**.
+  - 2D grid `(n_heads, batch, 1)` eliminates runtime integer division and shares `pad_penalty[b, :]` across heads in L1/L2.
+- **Bank-conflict-free XOR-swizzled SMEM & Blackwell `sm_120` tuning (`v1 -> v2 -> v3`)**:
+  - `swiz32(r, c) = (r << 5) | (c ^ (r & 31))` on `s_k, s_v` (fwd) and reused `s_a, s_b` (bwd: `K, V` in Phase 1 overwritten with `Q, dO` in Phase 2, 3 `sync_cube()`, 0 `atomicAdd`).
+  - 3 comptime tile tiers (`N <= 16`: `5 KB` fwd / `6 KB` bwd; `N <= 32`: `10 KB` / `16 KB`; `N <= 64`: `20 KB` / `48.0 KB` exact), `CubeDim::new_2d(32, 8)` (8 warps/CTA, zero register spills), native 32-bit `u32` block-local indexing, 2-row forward / 2-col backward Phase 2 register tiling, and 4×-unrolled linear `s_p`/`s_ds` `LDS` broadcast (A/B proved `LDS` broadcast + 8 warps beat 16-warp `SHFL.SYNC` register broadcast by `-0.57 ms` at `N=48` and `-0.24 ms` at `N=64` by avoiding MIO `SHFL` bottlenecks and register spilling).
+- **Exact `(m, inv_l)` checkpointing (`[BH, N, 2]`)**:
+  - Stores per-row `(m, inv_l)` instead of `m + ln(l)`, saving `ln()` in forward and guaranteeing bit-exact `P` recomputation even on all-masked `-1e9f32` rows (where `1 ULP(-1e9) = 128.0` would swallow `ln(l)` in single precision).
+  - Achieves **true IEEE FP32 accuracy** vs exact FP64 (`fwd=2.09e-7, dQ=2.02e-7, dK=1.98e-7, dV=2.68e-7, dBias=9.54e-7`, central finite-diff `max_fd=5.00e-5`, full `V4Model` FP32 `worst_grad=3.71e-5`), **~3,000× more accurate** than Burn's TF32 Tensor-Core `cubek-matmul` (`6.56e-4`).
+
+Synchronized (`AdCuda::sync` pre/post, grads consumed, 2 release runs on idle RTX 5070 Ti `1594 MiB / 0%` pre) benchmarks (`192×3, B=512, A=16`):
+
+| Benchmark (`B=512, 192×3`) | Wave 20 (TF32 GEMM + Fused Softmax) | **Wave 24 (`v3` FlashAttn FP32)** | Speedup / Notes |
+|---|---:|---:|---|
+| **Isolated Attn `N=16`** | `0.713 / 0.834 ms` | **`0.664 / 0.751 ms`** | **`1.07×` min / `1.11×` med** |
+| **Isolated Attn `N=32`** | `1.061 / 1.173 ms` | `1.160 / 1.250 ms` | `0.91–0.94×` (FP32 CUDA cores vs TF32 TC) |
+| **Isolated Attn `N=48`** | `1.988 / 2.093 ms` | `2.170 / 2.337 ms` | `0.89–0.92×` (`-0.57 ms` vs `v2`) |
+| **Isolated Attn `N=64`** | `2.670 / 2.755 ms` | `2.835 / 3.086 ms` | `0.94×` (`-0.42 ms` vs `v1`; pure FP32 `~2e-7`) |
+| **Full `smolgen` FP32 `N=16`** | `13.59 ms` | **`12.98 ms`** (`39,447 s/s`) | **`1.05×`** (`1.09×` at `B=256`: `10.69->9.78 ms`) |
+| **Full `static` FP32 `N=64`** | `48.04 ms` (sep) / `48.16 ms` (R1) | **`47.24 ms`** (`10,838 s/s`) | **`1.02×`** (`49.69->48.11 ms` med = `1.03×`) |
+| **Full `smolgen` FP32 `N=64`** | `41.62 ms` (`6,183 MiB` sep) | **`41.29 ms`** (`12,399 s/s`, `5,063 MiB`) | **`1.01×`**, **`-1,120 MiB` (`-1.09 GiB`) VRAM** |
+| **Full `smolgen` QAT `N=16`** | `19.58 ms` | **`18.96 ms`** (`27,006 s/s`) | **`1.03×`** |
+| **Full `smolgen` QAT `N=64`** | `48.07 ms` | **`47.18 ms`** (`10,853 s/s`) | **`1.02×`** |

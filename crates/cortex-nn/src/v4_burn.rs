@@ -800,23 +800,23 @@ impl<B: Backend> V4TransformerBlock<B> {
         let [q_raw, k_raw, v_raw] =
             linear_split_3d_impl::<B, 3>(&self.qkv, h, qat, use_bf16, use_bf16, d);
         let bh = b * n_heads;
-        let q = q_raw
-            .reshape([b, n, n_heads, head_dim])
-            .swap_dims(1, 2)
-            .reshape([bh, n, head_dim]);
-        let k_t = k_raw
-            .reshape([b, n, n_heads, head_dim])
-            .swap_dims(1, 2)
-            .reshape([bh, n, head_dim])
-            .swap_dims(1, 2);
-        let v = v_raw
-            .reshape([b, n, n_heads, head_dim])
-            .swap_dims(1, 2)
-            .reshape([bh, n, head_dim]);
 
         // Explicit attention (never flash_attention — Burn 0.21 drops attn_bias in flash).
         // scores + pair_bias + pad_penalty -> softmax always executes in FP32.
         let ctx = if use_bf16 {
+            let q = q_raw
+                .reshape([b, n, n_heads, head_dim])
+                .swap_dims(1, 2)
+                .reshape([bh, n, head_dim]);
+            let k_t = k_raw
+                .reshape([b, n, n_heads, head_dim])
+                .swap_dims(1, 2)
+                .reshape([bh, n, head_dim])
+                .swap_dims(1, 2);
+            let v = v_raw
+                .reshape([b, n, n_heads, head_dim])
+                .swap_dims(1, 2)
+                .reshape([bh, n, head_dim]);
             let qk_f32 = q.matmul(k_t).cast(FloatDType::F32);
             #[cfg(feature = "gpu-cuda")]
             let attn_f32 = match crate::v4_cuda_kernels::try_fused_scale_bias_mask_softmax(
@@ -846,37 +846,97 @@ impl<B: Backend> V4TransformerBlock<B> {
                 .swap_dims(1, 2)
                 .reshape([b, n, d])
         } else {
-            let qk = q.matmul(k_t);
             #[cfg(feature = "gpu-cuda")]
-            let attn = if qk.dtype() == DType::F32 {
-                match crate::v4_cuda_kernels::try_fused_scale_bias_mask_softmax(
-                    qk,
-                    eff_pair_bias.reshape([bh, n, n]),
+            let flash_res = if q_raw.dtype() == DType::F32 {
+                crate::v4_cuda_kernels::try_fused_flash_pair_attn_bnhd(
+                    q_raw,
+                    k_raw,
+                    v_raw,
+                    Some(eff_pair_bias.reshape([bh, n, n])),
                     pad_penalty.reshape([b, n]),
                     scale,
-                    n_heads * n,
-                ) {
-                    Ok(p) => p,
-                    Err((qk, pb, pad)) => {
+                    n_heads,
+                )
+            } else {
+                Err((
+                    q_raw,
+                    k_raw,
+                    v_raw,
+                    Some(eff_pair_bias.reshape([bh, n, n])),
+                    pad_penalty.reshape([b, n]),
+                ))
+            };
+            #[cfg(feature = "gpu-cuda")]
+            let ctx = match flash_res {
+                Ok(out) => out,
+                Err((q_raw, k_raw, v_raw, pb_opt, pad_2d)) => {
+                    let q = q_raw
+                        .reshape([b, n, n_heads, head_dim])
+                        .swap_dims(1, 2)
+                        .reshape([bh, n, head_dim]);
+                    let k_t = k_raw
+                        .reshape([b, n, n_heads, head_dim])
+                        .swap_dims(1, 2)
+                        .reshape([bh, n, head_dim])
+                        .swap_dims(1, 2);
+                    let v = v_raw
+                        .reshape([b, n, n_heads, head_dim])
+                        .swap_dims(1, 2)
+                        .reshape([bh, n, head_dim]);
+                    let qk = q.matmul(k_t);
+                    let pb = pb_opt.unwrap();
+                    let attn = if qk.dtype() == DType::F32 {
+                        match crate::v4_cuda_kernels::try_fused_scale_bias_mask_softmax(
+                            qk,
+                            pb,
+                            pad_2d,
+                            scale,
+                            n_heads * n,
+                        ) {
+                            Ok(p) => p,
+                            Err((qk, pb, pad)) => {
+                                let scores = qk.reshape([b, n_heads, n, n]) * scale
+                                    + pb.reshape([b, n_heads, n, n])
+                                    + pad.reshape([b, 1, 1, n]);
+                                softmax_f32(scores, 3).reshape([bh, n, n])
+                            }
+                        }
+                    } else {
                         let scores = qk.reshape([b, n_heads, n, n]) * scale
                             + pb.reshape([b, n_heads, n, n])
-                            + pad.reshape([b, 1, 1, n]);
+                            + pad_2d.reshape([b, 1, 1, n]);
                         softmax_f32(scores, 3).reshape([bh, n, n])
-                    }
+                    };
+                    attn.matmul(v)
+                        .reshape([b, n_heads, n, head_dim])
+                        .swap_dims(1, 2)
+                        .reshape([b, n, d])
                 }
-            } else {
-                let scores = qk.reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
-                softmax_f32(scores, 3).reshape([bh, n, n])
             };
             #[cfg(not(feature = "gpu-cuda"))]
-            let attn = {
+            let ctx = {
+                let q = q_raw
+                    .reshape([b, n, n_heads, head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([bh, n, head_dim]);
+                let k_t = k_raw
+                    .reshape([b, n, n_heads, head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([bh, n, head_dim])
+                    .swap_dims(1, 2);
+                let v = v_raw
+                    .reshape([b, n, n_heads, head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([bh, n, head_dim]);
+                let qk = q.matmul(k_t);
                 let scores = qk.reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
-                softmax_f32(scores, 3).reshape([bh, n, n])
+                let attn = softmax_f32(scores, 3).reshape([bh, n, n]);
+                attn.matmul(v)
+                    .reshape([b, n_heads, n, head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([b, n, d])
             };
-            attn.matmul(v)
-                .reshape([b, n_heads, n, head_dim])
-                .swap_dims(1, 2)
-                .reshape([b, n, d])
+            ctx
         };
         let x = x + linear_forward_3d(&self.o_proj, ctx, qat, use_bf16);
 

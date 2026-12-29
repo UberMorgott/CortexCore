@@ -38,12 +38,40 @@ static ENABLE_FUSED_SOFTMAX: AtomicBool = AtomicBool::new(true);
 static ENABLE_FUSED_RMSNORM: AtomicBool = AtomicBool::new(true);
 #[cfg(test)]
 static ENABLE_FUSED_SWIGLU: AtomicBool = AtomicBool::new(true);
+#[cfg(test)]
+static ENABLE_FLASH_ATTN: AtomicBool = AtomicBool::new(true);
 
 #[cfg(test)]
 pub(crate) fn set_kernel_switches(softmax: bool, rmsnorm: bool, swiglu: bool) {
     ENABLE_FUSED_SOFTMAX.store(softmax, Ordering::Relaxed);
     ENABLE_FUSED_RMSNORM.store(rmsnorm, Ordering::Relaxed);
     ENABLE_FUSED_SWIGLU.store(swiglu, Ordering::Relaxed);
+    ENABLE_FLASH_ATTN.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn set_all_kernel_switches(
+    softmax: bool,
+    rmsnorm: bool,
+    swiglu: bool,
+    flash_attn: bool,
+) {
+    ENABLE_FUSED_SOFTMAX.store(softmax, Ordering::Relaxed);
+    ENABLE_FUSED_RMSNORM.store(rmsnorm, Ordering::Relaxed);
+    ENABLE_FUSED_SWIGLU.store(swiglu, Ordering::Relaxed);
+    ENABLE_FLASH_ATTN.store(flash_attn, Ordering::Relaxed);
+}
+
+#[inline]
+fn flash_attn_enabled() -> bool {
+    #[cfg(test)]
+    {
+        ENABLE_FLASH_ATTN.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 #[inline]
@@ -1735,6 +1763,1554 @@ pub(crate) fn try_fused_swiglu<B: Backend>(
     }
 }
 
+// ============================================================================
+// Kernel #4 (Wave 24): Single-Block XOR-Swizzled Bank-Conflict-Free
+// FlashAttention-with-PairBias (N <= 64, head_dim == 32, fwd + bwd)
+//   - Native 32-bit u32 block-local indexing, 8 warps/CTA (zero register spills)
+//   - Forward: 2-row register tiling (2x s_k & s_v reuse) + linear s_p LDS broadcast (4x unroll)
+//   - Backward: 1-row Phase 1 + 2-col Phase 2 (2x Q/dO reuse) + linear s_p/s_ds LDS broadcast (4x unroll)
+//   - 3 tile tiers: N<=16 (5KB fwd / 6KB bwd), N<=32 (10KB / 16KB), N<=64 (20KB / 48KB exact)
+// ============================================================================
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn flash_pair_attn_fwd_v3_kernel(
+    q: &Array<f32>,
+    k: &Array<f32>,
+    v: &Array<f32>,
+    pair_bias: &Array<f32>,
+    pad_penalty: &Array<f32>,
+    out: &mut Array<f32>,
+    lse_out: &mut Array<f32>,
+    scale: f32,
+    n_u32: u32,
+    n_heads_u32: u32,
+    #[comptime] has_bias: bool,
+    #[comptime] save_lse: bool,
+    #[comptime] n_tile: u32,
+    #[comptime] bnhd_layout: bool,
+) {
+    let lane = UNIT_POS_X;
+    let warp_id = UNIT_POS_Y;
+    let head_idx = CUBE_POS_X;
+    let batch_idx = CUBE_POS_Y;
+    let bh_idx = batch_idx * n_heads_u32 + head_idx;
+
+    let mut s_k = SharedMemory::<f32>::new(comptime!(if n_tile == 0 {
+        512usize
+    } else if n_tile == 1 {
+        1024usize
+    } else {
+        2048usize
+    }));
+    let mut s_v = SharedMemory::<f32>::new(comptime!(if n_tile == 0 {
+        512usize
+    } else if n_tile == 1 {
+        1024usize
+    } else {
+        2048usize
+    }));
+    // 2 rows per warp x 8 warps = 16 rows of tile_n -> 256 / 512 / 1024 f32 (1 / 2 / 4 KB)
+    let mut s_p = SharedMemory::<f32>::new(comptime!(if n_tile == 0 {
+        256usize
+    } else if n_tile == 1 {
+        512usize
+    } else {
+        1024usize
+    }));
+
+    let n = n_u32 as usize;
+    let n_heads = n_heads_u32 as usize;
+    let qkv_row_stride = if comptime!(bnhd_layout) {
+        n_heads * 32usize
+    } else {
+        usize::new(32i64)
+    };
+    let qkv_base = if comptime!(bnhd_layout) {
+        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    } else {
+        (bh_idx as usize) * n * 32usize
+    };
+    let bias_base = (bh_idx as usize) * n * n;
+    let pad_base = (batch_idx as usize) * n;
+    let lse_base = (bh_idx as usize) * n * 2usize;
+
+    let zero = f32::new(0.0_f32);
+    let neg_inf = f32::new(-3.4028234e38_f32);
+
+    // Step 1: Cooperative coalesced load of K & V into XOR-swizzled SMEM (8 warps, 0 bank conflicts).
+    if comptime!(n_tile == 0) {
+        #[unroll]
+        for step in 0u32..2u32 {
+            let r = warp_id + step * 8u32;
+            let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
+            if r < n_u32 {
+                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+                s_k[sm_idx] = k[g_idx];
+                s_v[sm_idx] = v[g_idx];
+            } else {
+                s_k[sm_idx] = zero;
+                s_v[sm_idx] = zero;
+            }
+        }
+    } else if comptime!(n_tile == 1) {
+        #[unroll]
+        for step in 0u32..4u32 {
+            let r = warp_id + step * 8u32;
+            let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
+            if r < n_u32 {
+                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+                s_k[sm_idx] = k[g_idx];
+                s_v[sm_idx] = v[g_idx];
+            } else {
+                s_k[sm_idx] = zero;
+                s_v[sm_idx] = zero;
+            }
+        }
+    } else {
+        #[unroll]
+        for step in 0u32..8u32 {
+            let r = warp_id + step * 8u32;
+            let sm_idx = ((r << 5u32) | (lane ^ (r & 31u32))) as usize;
+            if r < n_u32 {
+                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+                s_k[sm_idx] = k[g_idx];
+                s_v[sm_idx] = v[g_idx];
+            } else {
+                s_k[sm_idx] = zero;
+                s_v[sm_idx] = zero;
+            }
+        }
+    }
+
+    // Preload pad_penalty[batch_idx, lane / lane+32] once into registers.
+    let b0 = lane < n_u32;
+    let mut pad0 = zero;
+    if b0 {
+        pad0 = pad_penalty[pad_base + (lane as usize)];
+    }
+    let c1 = lane + 32u32;
+    let b1 = comptime!(n_tile == 2) && (c1 < n_u32);
+    let mut pad1 = zero;
+    if b1 {
+        pad1 = pad_penalty[pad_base + (c1 as usize)];
+    }
+
+    sync_cube();
+
+    let tile_n = comptime!(if n_tile == 0 {
+        16u32
+    } else if n_tile == 1 {
+        32u32
+    } else {
+        64u32
+    });
+    let sp_row0 = (warp_id * 2u32) * tile_n;
+    let sp_row1 = sp_row0 + tile_n;
+    let k_lane = if comptime!(n_tile == 0) {
+        lane & 15u32
+    } else {
+        lane
+    };
+    let k_row0 = k_lane << 5u32;
+    let k_row1 = (lane + 32u32) << 5u32;
+
+    // 2-row register-tiled loop: i0 = warp_id + 16*t, i1 = i0 + 8.
+    let mut i0 = warp_id;
+    while i0 < n_u32 {
+        let i1 = i0 + 8u32;
+        let has_i1 = i1 < n_u32;
+
+        let row_g0 = qkv_base + (i0 as usize) * qkv_row_stride + (lane as usize);
+        let q0_d = q[row_g0] * scale;
+        let row_g1 = qkv_base + (i1 as usize) * qkv_row_stride + (lane as usize);
+        let mut q1_d = zero;
+        if has_i1 {
+            q1_d = q[row_g1] * scale;
+        }
+
+        // Step 2: 2-row Q @ K^T (2x SMEM reuse on s_k).
+        let mut acc0_0 = zero;
+        let mut acc1_0 = zero;
+        let mut acc0_1 = zero;
+        let mut acc1_1 = zero;
+        #[unroll]
+        for d in 0u32..32u32 {
+            let q0_val = plane_broadcast(q0_d, d);
+            let q1_val = plane_broadcast(q1_d, d);
+            let c_swiz = d ^ k_lane;
+            let k0 = s_k[(k_row0 | c_swiz) as usize];
+            acc0_0 += q0_val * k0;
+            acc1_0 += q1_val * k0;
+            if comptime!(n_tile == 2) {
+                let k1 = s_k[(k_row1 | c_swiz) as usize];
+                acc0_1 += q0_val * k1;
+                acc1_1 += q1_val * k1;
+            }
+        }
+
+        // Step 3: Fused pair_bias + pad_penalty + softmax -> store into linear s_p.
+        let b_row0 = bias_base + (i0 as usize) * n;
+        let mut s0_0 = neg_inf;
+        if b0 {
+            let mut s = acc0_0 + pad0;
+            if comptime!(has_bias) {
+                s += pair_bias[b_row0 + (lane as usize)];
+            }
+            s0_0 = s;
+        }
+        if comptime!(n_tile < 2) {
+            let m0 = plane_max(s0_0);
+            let mut e0 = zero;
+            if b0 {
+                e0 = (s0_0 - m0).exp();
+            }
+            let l0 = plane_sum(e0);
+            let inv_l0 = if l0 > zero {
+                f32::new(1.0_f32) / l0
+            } else {
+                zero
+            };
+            let p0_0 = e0 * inv_l0;
+            if comptime!(save_lse) {
+                if lane == 0u32 {
+                    let lse_idx = lse_base + (i0 as usize) * 2usize;
+                    lse_out[lse_idx] = m0;
+                    lse_out[lse_idx + 1usize] = inv_l0;
+                }
+            }
+            if comptime!(n_tile == 0) {
+                if lane < 16u32 {
+                    s_p[(sp_row0 + lane) as usize] = p0_0;
+                }
+            } else {
+                s_p[(sp_row0 + lane) as usize] = p0_0;
+            }
+        } else {
+            let mut s0_1 = neg_inf;
+            if b1 {
+                let mut s = acc0_1 + pad1;
+                if comptime!(has_bias) {
+                    s += pair_bias[b_row0 + (c1 as usize)];
+                }
+                s0_1 = s;
+            }
+            let m0 = plane_max(s0_0.max(s0_1));
+            let mut e0 = zero;
+            if b0 {
+                e0 = (s0_0 - m0).exp();
+            }
+            let mut e1 = zero;
+            if b1 {
+                e1 = (s0_1 - m0).exp();
+            }
+            let l0 = plane_sum(e0 + e1);
+            let inv_l0 = if l0 > zero {
+                f32::new(1.0_f32) / l0
+            } else {
+                zero
+            };
+            if comptime!(save_lse) {
+                if lane == 0u32 {
+                    let lse_idx = lse_base + (i0 as usize) * 2usize;
+                    lse_out[lse_idx] = m0;
+                    lse_out[lse_idx + 1usize] = inv_l0;
+                }
+            }
+            s_p[(sp_row0 + lane) as usize] = e0 * inv_l0;
+            s_p[(sp_row0 + c1) as usize] = e1 * inv_l0;
+        }
+
+        if has_i1 {
+            let b_row1 = bias_base + (i1 as usize) * n;
+            let mut s1_0 = neg_inf;
+            if b0 {
+                let mut s = acc1_0 + pad0;
+                if comptime!(has_bias) {
+                    s += pair_bias[b_row1 + (lane as usize)];
+                }
+                s1_0 = s;
+            }
+            if comptime!(n_tile < 2) {
+                let m1 = plane_max(s1_0);
+                let mut e0 = zero;
+                if b0 {
+                    e0 = (s1_0 - m1).exp();
+                }
+                let l1 = plane_sum(e0);
+                let inv_l1 = if l1 > zero {
+                    f32::new(1.0_f32) / l1
+                } else {
+                    zero
+                };
+                let p1_0 = e0 * inv_l1;
+                if comptime!(save_lse) {
+                    if lane == 0u32 {
+                        let lse_idx = lse_base + (i1 as usize) * 2usize;
+                        lse_out[lse_idx] = m1;
+                        lse_out[lse_idx + 1usize] = inv_l1;
+                    }
+                }
+                if comptime!(n_tile == 0) {
+                    if lane < 16u32 {
+                        s_p[(sp_row1 + lane) as usize] = p1_0;
+                    }
+                } else {
+                    s_p[(sp_row1 + lane) as usize] = p1_0;
+                }
+            } else {
+                let mut s1_1 = neg_inf;
+                if b1 {
+                    let mut s = acc1_1 + pad1;
+                    if comptime!(has_bias) {
+                        s += pair_bias[b_row1 + (c1 as usize)];
+                    }
+                    s1_1 = s;
+                }
+                let m1 = plane_max(s1_0.max(s1_1));
+                let mut e0 = zero;
+                if b0 {
+                    e0 = (s1_0 - m1).exp();
+                }
+                let mut e1 = zero;
+                if b1 {
+                    e1 = (s1_1 - m1).exp();
+                }
+                let l1 = plane_sum(e0 + e1);
+                let inv_l1 = if l1 > zero {
+                    f32::new(1.0_f32) / l1
+                } else {
+                    zero
+                };
+                if comptime!(save_lse) {
+                    if lane == 0u32 {
+                        let lse_idx = lse_base + (i1 as usize) * 2usize;
+                        lse_out[lse_idx] = m1;
+                        lse_out[lse_idx + 1usize] = inv_l1;
+                    }
+                }
+                s_p[(sp_row1 + lane) as usize] = e0 * inv_l1;
+                s_p[(sp_row1 + c1) as usize] = e1 * inv_l1;
+            }
+        }
+
+        sync_plane();
+
+        // Step 4: 2-row P @ V via 4x-unrolled LDS broadcast (0 SHFL.SYNC, 2x s_v reuse!).
+        let mut o0_d = zero;
+        let mut o1_d = zero;
+        let mut j = 0u32;
+        while j + 4u32 <= n_u32 {
+            #[unroll]
+            for u in 0u32..4u32 {
+                let ju = j + u;
+                let v_jd = s_v[((ju << 5u32) | (lane ^ (ju & 31u32))) as usize];
+                o0_d += s_p[(sp_row0 + ju) as usize] * v_jd;
+                if has_i1 {
+                    o1_d += s_p[(sp_row1 + ju) as usize] * v_jd;
+                }
+            }
+            j += 4u32;
+        }
+        while j < n_u32 {
+            let v_jd = s_v[((j << 5u32) | (lane ^ (j & 31u32))) as usize];
+            o0_d += s_p[(sp_row0 + j) as usize] * v_jd;
+            if has_i1 {
+                o1_d += s_p[(sp_row1 + j) as usize] * v_jd;
+            }
+            j += 1u32;
+        }
+
+        out[row_g0] = o0_d;
+        if has_i1 {
+            out[row_g1] = o1_d;
+        }
+
+        i0 += 16u32;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn flash_pair_attn_bwd_v3_kernel(
+    q: &Array<f32>,
+    k: &Array<f32>,
+    v: &Array<f32>,
+    pair_bias: &Array<f32>,
+    pad_penalty: &Array<f32>,
+    out: &Array<f32>,
+    lse: &Array<f32>,
+    d_out: &Array<f32>,
+    d_q: &mut Array<f32>,
+    d_k: &mut Array<f32>,
+    d_v: &mut Array<f32>,
+    d_bias: &mut Array<f32>,
+    scale: f32,
+    n_u32: u32,
+    n_heads_u32: u32,
+    write_qkv_mask: u32,
+    #[comptime] has_bias: bool,
+    #[comptime] write_dbias: bool,
+    #[comptime] n_tile: u32,
+    #[comptime] bnhd_layout: bool,
+) {
+    let lane = UNIT_POS_X;
+    let warp_id = UNIT_POS_Y;
+    let head_idx = CUBE_POS_X;
+    let batch_idx = CUBE_POS_Y;
+    let bh_idx = batch_idx * n_heads_u32 + head_idx;
+
+    // 6 KB for N<=16, 16 KB for N<=32, 48.0 KB exact (49,152 B) for N<=64 (8 warps = 0 spills).
+    let mut s_a = SharedMemory::<f32>::new(comptime!(if n_tile == 0 {
+        512usize
+    } else if n_tile == 1 {
+        1024usize
+    } else {
+        2048usize
+    }));
+    let mut s_b = SharedMemory::<f32>::new(comptime!(if n_tile == 0 {
+        512usize
+    } else if n_tile == 1 {
+        1024usize
+    } else {
+        2048usize
+    }));
+    let mut s_p = SharedMemory::<f32>::new(comptime!(if n_tile == 0 {
+        256usize
+    } else if n_tile == 1 {
+        1024usize
+    } else {
+        4096usize
+    }));
+    let mut s_ds = SharedMemory::<f32>::new(comptime!(if n_tile == 0 {
+        256usize
+    } else if n_tile == 1 {
+        1024usize
+    } else {
+        4096usize
+    }));
+
+    let n = n_u32 as usize;
+    let n_heads = n_heads_u32 as usize;
+    let qkv_row_stride = if comptime!(bnhd_layout) {
+        n_heads * 32usize
+    } else {
+        usize::new(32i64)
+    };
+    let qkv_base = if comptime!(bnhd_layout) {
+        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    } else {
+        (bh_idx as usize) * n * 32usize
+    };
+    let bias_base = (bh_idx as usize) * n * n;
+    let pad_base = (batch_idx as usize) * n;
+    let lse_base = (bh_idx as usize) * n * 2usize;
+
+    let zero = f32::new(0.0_f32);
+
+    // Phase 1 load: K -> s_a, V -> s_b (XOR-swizzled, 8 warps).
+    if comptime!(n_tile == 0) {
+        #[unroll]
+        for step in 0u32..2u32 {
+            let r = warp_id + step * 8u32;
+            let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
+            if r < n_u32 {
+                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+                s_a[sm_idx] = k[g_idx];
+                s_b[sm_idx] = v[g_idx];
+            } else {
+                s_a[sm_idx] = zero;
+                s_b[sm_idx] = zero;
+            }
+        }
+    } else if comptime!(n_tile == 1) {
+        #[unroll]
+        for step in 0u32..4u32 {
+            let r = warp_id + step * 8u32;
+            let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
+            if r < n_u32 {
+                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+                s_a[sm_idx] = k[g_idx];
+                s_b[sm_idx] = v[g_idx];
+            } else {
+                s_a[sm_idx] = zero;
+                s_b[sm_idx] = zero;
+            }
+        }
+    } else {
+        #[unroll]
+        for step in 0u32..8u32 {
+            let r = warp_id + step * 8u32;
+            let sm_idx = ((r << 5u32) | (lane ^ (r & 31u32))) as usize;
+            if r < n_u32 {
+                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+                s_a[sm_idx] = k[g_idx];
+                s_b[sm_idx] = v[g_idx];
+            } else {
+                s_a[sm_idx] = zero;
+                s_b[sm_idx] = zero;
+            }
+        }
+    }
+
+    let b0 = lane < n_u32;
+    let mut pad0 = zero;
+    if b0 {
+        pad0 = pad_penalty[pad_base + (lane as usize)];
+    }
+    let c1 = lane + 32u32;
+    let b1 = comptime!(n_tile == 2) && (c1 < n_u32);
+    let mut pad1 = zero;
+    if b1 {
+        pad1 = pad_penalty[pad_base + (c1 as usize)];
+    }
+
+    // Sync #1: K, V ready in s_a, s_b.
+    sync_cube();
+
+    let tile_shift = comptime!(if n_tile == 0 {
+        4u32
+    } else if n_tile == 1 {
+        5u32
+    } else {
+        6u32
+    });
+    let tile_stride = comptime!(if n_tile == 0 {
+        16u32
+    } else if n_tile == 1 {
+        32u32
+    } else {
+        64u32
+    });
+    let write_dq = (write_qkv_mask & 1u32) != 0u32;
+    let kv_lane = if comptime!(n_tile == 0) {
+        lane & 15u32
+    } else {
+        lane
+    };
+    let kv_row0 = kv_lane << 5u32;
+    let kv_row1 = (lane + 32u32) << 5u32;
+
+    // Phase 1: 1-row low-register pass -> linear s_p, s_ds, optional dBias, and 4x-unrolled LDS dQ.
+    let mut i = warp_id;
+    while i < n_u32 {
+        let row_g = qkv_base + (i as usize) * qkv_row_stride + (lane as usize);
+        let q_d = q[row_g] * scale;
+        let o_d = out[row_g];
+        let do_d = d_out[row_g];
+        let d_i = plane_sum(o_d * do_d);
+        let lse_idx = lse_base + (i as usize) * 2usize;
+        let m_i = lse[lse_idx];
+        let inv_l_i = lse[lse_idx + 1usize];
+
+        let mut s0 = zero;
+        let mut dp0 = zero;
+        let mut s1 = zero;
+        let mut dp1 = zero;
+        #[unroll]
+        for d in 0u32..32u32 {
+            let q_val = plane_broadcast(q_d, d);
+            let do_val = plane_broadcast(do_d, d);
+            let c_swiz = d ^ kv_lane;
+            let idx0 = (kv_row0 | c_swiz) as usize;
+            s0 += q_val * s_a[idx0];
+            dp0 += do_val * s_b[idx0];
+            if comptime!(n_tile == 2) {
+                let idx1 = (kv_row1 | c_swiz) as usize;
+                s1 += q_val * s_a[idx1];
+                dp1 += do_val * s_b[idx1];
+            }
+        }
+
+        let b_row = bias_base + (i as usize) * n;
+        let mat_row = i << tile_shift;
+        let mut p0 = zero;
+        let mut ds0 = zero;
+        if b0 {
+            let mut sc = s0 + pad0;
+            if comptime!(has_bias) {
+                sc += pair_bias[b_row + (lane as usize)];
+            }
+            p0 = (sc - m_i).exp() * inv_l_i;
+            ds0 = p0 * (dp0 - d_i);
+            if comptime!(write_dbias) {
+                d_bias[b_row + (lane as usize)] = ds0;
+            }
+        }
+        if comptime!(n_tile == 0) {
+            if lane < 16u32 {
+                let sm = (mat_row + lane) as usize;
+                s_p[sm] = p0;
+                s_ds[sm] = ds0;
+            }
+        } else {
+            let sm = (mat_row + lane) as usize;
+            s_p[sm] = p0;
+            s_ds[sm] = ds0;
+        }
+
+        if comptime!(n_tile == 2) {
+            let mut p1 = zero;
+            let mut ds1 = zero;
+            if b1 {
+                let mut sc = s1 + pad1;
+                if comptime!(has_bias) {
+                    sc += pair_bias[b_row + (c1 as usize)];
+                }
+                p1 = (sc - m_i).exp() * inv_l_i;
+                ds1 = p1 * (dp1 - d_i);
+                if comptime!(write_dbias) {
+                    d_bias[b_row + (c1 as usize)] = ds1;
+                }
+            }
+            let sm1 = (mat_row + c1) as usize;
+            s_p[sm1] = p1;
+            s_ds[sm1] = ds1;
+        }
+
+        sync_plane();
+
+        if write_dq {
+            let mut dq_d = zero;
+            let mut j = 0u32;
+            while j + 4u32 <= n_u32 {
+                #[unroll]
+                for u in 0u32..4u32 {
+                    let ju = j + u;
+                    let ds_ij = s_ds[(mat_row + ju) as usize];
+                    let k_jd = s_a[((ju << 5u32) | (lane ^ (ju & 31u32))) as usize];
+                    dq_d += ds_ij * k_jd;
+                }
+                j += 4u32;
+            }
+            while j < n_u32 {
+                let ds_ij = s_ds[(mat_row + j) as usize];
+                let k_jd = s_a[((j << 5u32) | (lane ^ (j & 31u32))) as usize];
+                dq_d += ds_ij * k_jd;
+                j += 1u32;
+            }
+            d_q[row_g] = dq_d * scale;
+        }
+
+        i += 8u32;
+    }
+
+    // Phase 2: overwrite s_a, s_b with Q, dO -> 2-col register-tiled dK, dV (4x unroll, 0 atomicAdd).
+    let write_dk = (write_qkv_mask & 2u32) != 0u32;
+    let write_dv = (write_qkv_mask & 4u32) != 0u32;
+    if write_dk || write_dv {
+        // Sync #2: Phase 1 finished reading s_a (K) and writing s_p, s_ds.
+        sync_cube();
+
+        if comptime!(n_tile == 0) {
+            #[unroll]
+            for step in 0u32..2u32 {
+                let r = warp_id + step * 8u32;
+                if r < n_u32 {
+                    let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
+                    let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+                    s_a[sm_idx] = q[g_idx];
+                    s_b[sm_idx] = d_out[g_idx];
+                }
+            }
+        } else if comptime!(n_tile == 1) {
+            #[unroll]
+            for step in 0u32..4u32 {
+                let r = warp_id + step * 8u32;
+                if r < n_u32 {
+                    let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
+                    let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+                    s_a[sm_idx] = q[g_idx];
+                    s_b[sm_idx] = d_out[g_idx];
+                }
+            }
+        } else {
+            #[unroll]
+            for step in 0u32..8u32 {
+                let r = warp_id + step * 8u32;
+                if r < n_u32 {
+                    let sm_idx = ((r << 5u32) | (lane ^ (r & 31u32))) as usize;
+                    let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+                    s_a[sm_idx] = q[g_idx];
+                    s_b[sm_idx] = d_out[g_idx];
+                }
+            }
+        }
+
+        // Sync #3: Q, dO ready in s_a, s_b.
+        sync_cube();
+
+        let mut j0 = warp_id;
+        while j0 < n_u32 {
+            let j1 = j0 + 8u32;
+            let has_j1 = j1 < n_u32;
+            let mut dk0_d = zero;
+            let mut dv0_d = zero;
+            let mut dk1_d = zero;
+            let mut dv1_d = zero;
+
+            let mut r = 0u32;
+            let mut mat_base = 0u32;
+            while r + 4u32 <= n_u32 {
+                #[unroll]
+                for u in 0u32..4u32 {
+                    let ru = r + u;
+                    let sm_rd = ((ru << 5u32) | (lane ^ (ru & 31u32))) as usize;
+                    let q_rd = s_a[sm_rd];
+                    let do_rd = s_b[sm_rd];
+                    let mb = mat_base + u * tile_stride;
+                    let idx0 = (mb + j0) as usize;
+                    dk0_d += s_ds[idx0] * q_rd;
+                    dv0_d += s_p[idx0] * do_rd;
+                    if has_j1 {
+                        let idx1 = (mb + j1) as usize;
+                        dk1_d += s_ds[idx1] * q_rd;
+                        dv1_d += s_p[idx1] * do_rd;
+                    }
+                }
+                r += 4u32;
+                mat_base += tile_stride * 4u32;
+            }
+            while r < n_u32 {
+                let sm_rd = ((r << 5u32) | (lane ^ (r & 31u32))) as usize;
+                let q_rd = s_a[sm_rd];
+                let do_rd = s_b[sm_rd];
+                let idx0 = (mat_base + j0) as usize;
+                dk0_d += s_ds[idx0] * q_rd;
+                dv0_d += s_p[idx0] * do_rd;
+                if has_j1 {
+                    let idx1 = (mat_base + j1) as usize;
+                    dk1_d += s_ds[idx1] * q_rd;
+                    dv1_d += s_p[idx1] * do_rd;
+                }
+                r += 1u32;
+                mat_base += tile_stride;
+            }
+
+            let col_g0 = qkv_base + (j0 as usize) * qkv_row_stride + (lane as usize);
+            if write_dk {
+                d_k[col_g0] = dk0_d * scale;
+            }
+            if write_dv {
+                d_v[col_g0] = dv0_d;
+            }
+            if has_j1 {
+                let col_g1 = qkv_base + (j1 as usize) * qkv_row_stride + (lane as usize);
+                if write_dk {
+                    d_k[col_g1] = dk1_d * scale;
+                }
+                if write_dv {
+                    d_v[col_g1] = dv1_d;
+                }
+            }
+
+            j0 += 16u32;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FlashAttnFwdOp {
+    q: TensorIr,
+    k: TensorIr,
+    v: TensorIr,
+    pair_bias: Option<TensorIr>,
+    pad_penalty: TensorIr,
+    out: TensorIr,
+    lse: Option<TensorIr>,
+    scale: f32,
+    n_heads: usize,
+    bnhd_layout: bool,
+}
+
+impl Operation<CudaRt> for FlashAttnFwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let q = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.q));
+        let k = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.k));
+        let v = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.v));
+        let pad = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.pad_penalty));
+        let bias = self
+            .pair_bias
+            .as_ref()
+            .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCuda>(ir)));
+
+        let out_shape = self.out.shape.clone();
+        let n = out_shape[1];
+        let batch = if self.bnhd_layout {
+            out_shape[0]
+        } else {
+            out_shape[0] / self.n_heads
+        };
+
+        let out = empty_device_contiguous_dtype(
+            q.client.clone(),
+            q.device.clone(),
+            out_shape,
+            DType::F32,
+        );
+        let lse_tensor = self.lse.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                q.client.clone(),
+                q.device.clone(),
+                ir.shape.clone(),
+                DType::F32,
+            )
+        });
+
+        if batch > 0 && self.n_heads > 0 && n > 0 {
+            let has_bias = bias.is_some();
+            let save_lse = lse_tensor.is_some();
+            let n_tile: u32 = if n <= 16 {
+                0
+            } else if n <= 32 {
+                1
+            } else {
+                2
+            };
+            let bias_arg = match bias {
+                Some(b) => b.into_array_arg(),
+                None => q.clone().into_array_arg(),
+            };
+            let lse_arg = match lse_tensor {
+                Some(ref l) => l.clone().into_array_arg(),
+                None => empty_device_contiguous_dtype(
+                    q.client.clone(),
+                    q.device.clone(),
+                    Shape::from([1]),
+                    DType::F32,
+                )
+                .into_array_arg(),
+            };
+            let cube_dim = CubeDim::new_2d(32, 8);
+            let cube_count = CubeCount::Static(self.n_heads as u32, batch as u32, 1);
+            unsafe {
+                flash_pair_attn_fwd_v3_kernel::launch_unchecked(
+                    &out.client,
+                    cube_count,
+                    cube_dim,
+                    q.into_array_arg(),
+                    k.into_array_arg(),
+                    v.into_array_arg(),
+                    bias_arg,
+                    pad.into_array_arg(),
+                    out.clone().into_array_arg(),
+                    lse_arg,
+                    self.scale,
+                    n as u32,
+                    self.n_heads as u32,
+                    has_bias,
+                    save_lse,
+                    n_tile,
+                    self.bnhd_layout,
+                );
+            }
+        }
+
+        handles.register_float_tensor::<InnerCuda>(&self.out.id, out);
+        if let (Some(lse_ir), Some(lse_t)) = (&self.lse, lse_tensor) {
+            handles.register_float_tensor::<InnerCuda>(&lse_ir.id, lse_t);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FlashAttnBwdOp {
+    q: TensorIr,
+    k: TensorIr,
+    v: TensorIr,
+    pair_bias: Option<TensorIr>,
+    pad_penalty: TensorIr,
+    out: TensorIr,
+    lse: TensorIr,
+    d_out: TensorIr,
+    d_q: Option<TensorIr>,
+    d_k: Option<TensorIr>,
+    d_v: Option<TensorIr>,
+    d_bias: Option<TensorIr>,
+    scale: f32,
+    n_heads: usize,
+    bnhd_layout: bool,
+}
+
+impl Operation<CudaRt> for FlashAttnBwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let q = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.q));
+        let k = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.k));
+        let v = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.v));
+        let pad = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.pad_penalty));
+        let out = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.out));
+        let lse = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.lse));
+        let d_out = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.d_out));
+        let bias = self
+            .pair_bias
+            .as_ref()
+            .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCuda>(ir)));
+
+        let q_shape = self.q.shape.clone();
+        let n = q_shape[1];
+        let batch = if self.bnhd_layout {
+            q_shape[0]
+        } else {
+            q_shape[0] / self.n_heads
+        };
+
+        let make_out = |ir: &Option<TensorIr>| {
+            ir.as_ref().map(|t| {
+                empty_device_contiguous_dtype(
+                    q.client.clone(),
+                    q.device.clone(),
+                    t.shape.clone(),
+                    DType::F32,
+                )
+            })
+        };
+        let dq_t = make_out(&self.d_q);
+        let dk_t = make_out(&self.d_k);
+        let dv_t = make_out(&self.d_v);
+        let dbias_t = make_out(&self.d_bias);
+
+        let dummy = || {
+            empty_device_contiguous_dtype(
+                q.client.clone(),
+                q.device.clone(),
+                Shape::from([1]),
+                DType::F32,
+            )
+        };
+
+        if batch > 0 && self.n_heads > 0 && n > 0 {
+            let has_bias = bias.is_some();
+            let write_dbias = dbias_t.is_some();
+            let n_tile: u32 = if n <= 16 {
+                0
+            } else if n <= 32 {
+                1
+            } else {
+                2
+            };
+            let write_qkv_mask = u32::from(dq_t.is_some())
+                | (u32::from(dk_t.is_some()) << 1)
+                | (u32::from(dv_t.is_some()) << 2);
+
+            let bias_arg = match bias {
+                Some(b) => b.into_array_arg(),
+                None => q.clone().into_array_arg(),
+            };
+            let dq_arg = dq_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy().into_array_arg());
+            let dk_arg = dk_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy().into_array_arg());
+            let dv_arg = dv_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy().into_array_arg());
+            let dbias_arg = dbias_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy().into_array_arg());
+
+            let cube_dim = CubeDim::new_2d(32, 8);
+            let cube_count = CubeCount::Static(self.n_heads as u32, batch as u32, 1);
+            unsafe {
+                flash_pair_attn_bwd_v3_kernel::launch_unchecked(
+                    &q.client,
+                    cube_count,
+                    cube_dim,
+                    q.clone().into_array_arg(),
+                    k.into_array_arg(),
+                    v.into_array_arg(),
+                    bias_arg,
+                    pad.into_array_arg(),
+                    out.into_array_arg(),
+                    lse.into_array_arg(),
+                    d_out.into_array_arg(),
+                    dq_arg,
+                    dk_arg,
+                    dv_arg,
+                    dbias_arg,
+                    self.scale,
+                    n as u32,
+                    self.n_heads as u32,
+                    write_qkv_mask,
+                    has_bias,
+                    write_dbias,
+                    n_tile,
+                    self.bnhd_layout,
+                );
+            }
+        }
+
+        if let (Some(ir), Some(t)) = (&self.d_q, dq_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+        if let (Some(ir), Some(t)) = (&self.d_k, dk_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+        if let (Some(ir), Some(t)) = (&self.d_v, dv_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+        if let (Some(ir), Some(t)) = (&self.d_bias, dbias_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cuda_flash_attn_fwd(
+    q: FusionTensor<CudaRt>,
+    k: FusionTensor<CudaRt>,
+    v: FusionTensor<CudaRt>,
+    pair_bias: Option<FusionTensor<CudaRt>>,
+    pad_penalty: FusionTensor<CudaRt>,
+    scale: f32,
+    n_heads: usize,
+    bnhd_layout: bool,
+    save_lse: bool,
+) -> (FusionTensor<CudaRt>, Option<FusionTensor<CudaRt>>) {
+    let client = q.client.clone();
+    let out_shape = q.shape.clone();
+    let n = out_shape[1];
+    let bh = if bnhd_layout {
+        out_shape[0] * n_heads
+    } else {
+        out_shape[0]
+    };
+
+    let mut streams = OperationStreams::default();
+    streams.tensor(&q);
+    streams.tensor(&k);
+    streams.tensor(&v);
+    streams.tensor(&pad_penalty);
+    if let Some(ref b) = pair_bias {
+        streams.tensor(b);
+    }
+
+    let q_ir = q.into_ir();
+    let k_ir = k.into_ir();
+    let v_ir = v.into_ir();
+    let pad_ir = pad_penalty.into_ir();
+    let bias_ir = pair_bias.map(|b| b.into_ir());
+    let out_ir = TensorIr::uninit(client.create_empty_handle(), out_shape, DType::F32);
+    let lse_ir = save_lse.then(|| {
+        TensorIr::uninit(client.create_empty_handle(), Shape::from([bh, n, 2]), DType::F32)
+    });
+
+    let mut inputs = Vec::with_capacity(5);
+    inputs.push(q_ir.clone());
+    inputs.push(k_ir.clone());
+    inputs.push(v_ir.clone());
+    inputs.push(pad_ir.clone());
+    if let Some(ref b) = bias_ir {
+        inputs.push(b.clone());
+    }
+    let mut outputs = Vec::with_capacity(2);
+    outputs.push(out_ir.clone());
+    if let Some(ref l) = lse_ir {
+        outputs.push(l.clone());
+    }
+
+    let ir = OperationIr::Custom(CustomOpIr::new("v4_flash_pair_attn_fwd", &inputs, &outputs));
+    let op = FlashAttnFwdOp {
+        q: q_ir,
+        k: k_ir,
+        v: v_ir,
+        pair_bias: bias_ir,
+        pad_penalty: pad_ir,
+        out: out_ir,
+        lse: lse_ir,
+        scale,
+        n_heads,
+        bnhd_layout,
+    };
+    let mut outs = client.register(streams, ir, op).into_iter();
+    let out = outs.next().unwrap();
+    let lse = if save_lse { outs.next() } else { None };
+    (out, lse)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn cuda_flash_attn_bwd(
+    q: FusionTensor<CudaRt>,
+    k: FusionTensor<CudaRt>,
+    v: FusionTensor<CudaRt>,
+    pair_bias: Option<FusionTensor<CudaRt>>,
+    pad_penalty: FusionTensor<CudaRt>,
+    out: FusionTensor<CudaRt>,
+    lse: FusionTensor<CudaRt>,
+    d_out: FusionTensor<CudaRt>,
+    scale: f32,
+    n_heads: usize,
+    bnhd_layout: bool,
+    need_dq: bool,
+    need_dk: bool,
+    need_dv: bool,
+    need_dbias: bool,
+) -> (
+    Option<FusionTensor<CudaRt>>,
+    Option<FusionTensor<CudaRt>>,
+    Option<FusionTensor<CudaRt>>,
+    Option<FusionTensor<CudaRt>>,
+) {
+    let client = q.client.clone();
+    let q_shape = q.shape.clone();
+    let bias_shape = pair_bias.as_ref().map(|b| b.shape.clone());
+
+    let mut streams = OperationStreams::default();
+    streams.tensor(&q);
+    streams.tensor(&k);
+    streams.tensor(&v);
+    streams.tensor(&pad_penalty);
+    streams.tensor(&out);
+    streams.tensor(&lse);
+    streams.tensor(&d_out);
+    if let Some(ref b) = pair_bias {
+        streams.tensor(b);
+    }
+
+    let q_ir = q.into_ir();
+    let k_ir = k.into_ir();
+    let v_ir = v.into_ir();
+    let pad_ir = pad_penalty.into_ir();
+    let out_ir = out.into_ir();
+    let lse_ir = lse.into_ir();
+    let do_ir = d_out.into_ir();
+    let bias_ir = pair_bias.map(|b| b.into_ir());
+
+    let dq_ir =
+        need_dq.then(|| TensorIr::uninit(client.create_empty_handle(), q_shape.clone(), DType::F32));
+    let dk_ir =
+        need_dk.then(|| TensorIr::uninit(client.create_empty_handle(), q_shape.clone(), DType::F32));
+    let dv_ir = need_dv.then(|| TensorIr::uninit(client.create_empty_handle(), q_shape, DType::F32));
+    let dbias_ir = if need_dbias {
+        bias_shape.map(|s| TensorIr::uninit(client.create_empty_handle(), s, DType::F32))
+    } else {
+        None
+    };
+
+    let mut inputs = Vec::with_capacity(8);
+    inputs.push(q_ir.clone());
+    inputs.push(k_ir.clone());
+    inputs.push(v_ir.clone());
+    inputs.push(pad_ir.clone());
+    inputs.push(out_ir.clone());
+    inputs.push(lse_ir.clone());
+    inputs.push(do_ir.clone());
+    if let Some(ref b) = bias_ir {
+        inputs.push(b.clone());
+    }
+
+    let mut outputs = Vec::with_capacity(4);
+    if let Some(ref d) = dq_ir {
+        outputs.push(d.clone());
+    }
+    if let Some(ref d) = dk_ir {
+        outputs.push(d.clone());
+    }
+    if let Some(ref d) = dv_ir {
+        outputs.push(d.clone());
+    }
+    if let Some(ref d) = dbias_ir {
+        outputs.push(d.clone());
+    }
+
+    let ir = OperationIr::Custom(CustomOpIr::new("v4_flash_pair_attn_bwd", &inputs, &outputs));
+    let op = FlashAttnBwdOp {
+        q: q_ir,
+        k: k_ir,
+        v: v_ir,
+        pair_bias: bias_ir,
+        pad_penalty: pad_ir,
+        out: out_ir,
+        lse: lse_ir,
+        d_out: do_ir,
+        d_q: dq_ir,
+        d_k: dk_ir,
+        d_v: dv_ir,
+        d_bias: dbias_ir,
+        scale,
+        n_heads,
+        bnhd_layout,
+    };
+    let mut outs = client.register(streams, ir, op).into_iter();
+    let dq = if need_dq { outs.next() } else { None };
+    let dk = if need_dk { outs.next() } else { None };
+    let dv = if need_dv { outs.next() } else { None };
+    let dbias = if need_dbias { outs.next() } else { None };
+    (dq, dk, dv, dbias)
+}
+
+#[derive(Clone, Debug)]
+struct FlashAttnBiasState {
+    q: FusionTensor<CudaRt>,
+    k: FusionTensor<CudaRt>,
+    v: FusionTensor<CudaRt>,
+    pair_bias: FusionTensor<CudaRt>,
+    pad_penalty: FusionTensor<CudaRt>,
+    out: FusionTensor<CudaRt>,
+    lse: FusionTensor<CudaRt>,
+    scale: f32,
+    n_heads: usize,
+    bnhd_layout: bool,
+}
+
+#[derive(Debug)]
+struct FlashAttnBiasBwd;
+
+impl Backward<Cuda, 4> for FlashAttnBiasBwd {
+    type State = FlashAttnBiasState;
+
+    fn backward(
+        self,
+        ops: Ops<Self::State, 4>,
+        grads: &mut Gradients,
+        _checkpointer: &mut Checkpointer,
+    ) {
+        let st = ops.state;
+        let d_out = grads.consume::<Cuda>(&ops.node);
+        let [parent_q, parent_k, parent_v, parent_bias] = ops.parents;
+        let need_dq = parent_q.is_some();
+        let need_dk = parent_k.is_some();
+        let need_dv = parent_v.is_some();
+        let need_dbias = parent_bias.is_some();
+        if !need_dq && !need_dk && !need_dv && !need_dbias {
+            return;
+        }
+        let (dq, dk, dv, dbias) = cuda_flash_attn_bwd(
+            st.q,
+            st.k,
+            st.v,
+            Some(st.pair_bias),
+            st.pad_penalty,
+            st.out,
+            st.lse,
+            d_out,
+            st.scale,
+            st.n_heads,
+            st.bnhd_layout,
+            need_dq,
+            need_dk,
+            need_dv,
+            need_dbias,
+        );
+        if let (Some(n), Some(g)) = (parent_q, dq) {
+            grads.register::<Cuda>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_k, dk) {
+            grads.register::<Cuda>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_v, dv) {
+            grads.register::<Cuda>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_bias, dbias) {
+            grads.register::<Cuda>(n.id, g);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FlashAttnNoBiasState {
+    q: FusionTensor<CudaRt>,
+    k: FusionTensor<CudaRt>,
+    v: FusionTensor<CudaRt>,
+    pad_penalty: FusionTensor<CudaRt>,
+    out: FusionTensor<CudaRt>,
+    lse: FusionTensor<CudaRt>,
+    scale: f32,
+    n_heads: usize,
+    bnhd_layout: bool,
+}
+
+#[derive(Debug)]
+struct FlashAttnNoBiasBwd;
+
+impl Backward<Cuda, 3> for FlashAttnNoBiasBwd {
+    type State = FlashAttnNoBiasState;
+
+    fn backward(
+        self,
+        ops: Ops<Self::State, 3>,
+        grads: &mut Gradients,
+        _checkpointer: &mut Checkpointer,
+    ) {
+        let st = ops.state;
+        let d_out = grads.consume::<Cuda>(&ops.node);
+        let [parent_q, parent_k, parent_v] = ops.parents;
+        let need_dq = parent_q.is_some();
+        let need_dk = parent_k.is_some();
+        let need_dv = parent_v.is_some();
+        if !need_dq && !need_dk && !need_dv {
+            return;
+        }
+        let (dq, dk, dv, _) = cuda_flash_attn_bwd(
+            st.q,
+            st.k,
+            st.v,
+            None,
+            st.pad_penalty,
+            st.out,
+            st.lse,
+            d_out,
+            st.scale,
+            st.n_heads,
+            st.bnhd_layout,
+            need_dq,
+            need_dk,
+            need_dv,
+            false,
+        );
+        if let (Some(n), Some(g)) = (parent_q, dq) {
+            grads.register::<Cuda>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_k, dk) {
+            grads.register::<Cuda>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_v, dv) {
+            grads.register::<Cuda>(n.id, g);
+        }
+    }
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn dispatch_flash_pair_attn<B: Backend>(
+    q: Tensor<B, 3>,
+    k: Tensor<B, 3>,
+    v: Tensor<B, 3>,
+    pair_bias: Option<Tensor<B, 3>>,
+    pad_penalty: Tensor<B, 2>,
+    scale: f32,
+    n_heads: usize,
+    bnhd_layout: bool,
+) -> Result<
+    Tensor<B, 3>,
+    (
+        Tensor<B, 3>,
+        Tensor<B, 3>,
+        Tensor<B, 3>,
+        Option<Tensor<B, 3>>,
+        Tensor<B, 2>,
+    ),
+> {
+    if !flash_attn_enabled() {
+        return Err((q, k, v, pair_bias, pad_penalty));
+    }
+    let [dim0, n, dim2] = q.dims();
+    let (batch, head_dim) = if bnhd_layout {
+        (dim0, dim2 / n_heads.max(1))
+    } else {
+        (dim0 / n_heads.max(1), dim2)
+    };
+    let valid_shape = head_dim == 32
+        && (1..=64).contains(&n)
+        && (1..=65_535).contains(&batch)
+        && (1..=65_535).contains(&n_heads)
+        && (!bnhd_layout || dim2 == n_heads * 32)
+        && (bnhd_layout || dim0 == batch * n_heads);
+    if !valid_shape {
+        return Err((q, k, v, pair_bias, pad_penalty));
+    }
+
+    if TypeId::of::<B>() == TypeId::of::<AdCuda>() {
+        let q_c: Tensor<AdCuda, 3> = try_cast(q).ok().unwrap();
+        let k_c: Tensor<AdCuda, 3> = try_cast(k).ok().unwrap();
+        let v_c: Tensor<AdCuda, 3> = try_cast(v).ok().unwrap();
+        let pad_c: Tensor<AdCuda, 2> = try_cast(pad_penalty).ok().unwrap();
+        let pb_c: Option<Tensor<AdCuda, 3>> = pair_bias.map(|b| try_cast(b).ok().unwrap());
+
+        let q_ad = q_c.into_primitive().tensor();
+        let k_ad = k_c.into_primitive().tensor();
+        let v_ad = v_c.into_primitive().tensor();
+        let pad_prim = pad_c.into_primitive().tensor().primitive;
+
+        let out_ad = if let Some(pb_t) = pb_c {
+            let pb_ad = pb_t.into_primitive().tensor();
+            match FlashAttnBiasBwd
+                .prepare::<NoCheckpointing>([
+                    q_ad.node.clone(),
+                    k_ad.node.clone(),
+                    v_ad.node.clone(),
+                    pb_ad.node.clone(),
+                ])
+                .compute_bound()
+                .stateful()
+            {
+                OpsKind::Tracked(prep) => {
+                    let q_p = q_ad.primitive;
+                    let k_p = k_ad.primitive;
+                    let v_p = v_ad.primitive;
+                    let pb_p = pb_ad.primitive;
+                    let (out, lse) = cuda_flash_attn_fwd(
+                        q_p.clone(),
+                        k_p.clone(),
+                        v_p.clone(),
+                        Some(pb_p.clone()),
+                        pad_prim.clone(),
+                        scale,
+                        n_heads,
+                        bnhd_layout,
+                        true,
+                    );
+                    let state = FlashAttnBiasState {
+                        q: q_p,
+                        k: k_p,
+                        v: v_p,
+                        pair_bias: pb_p,
+                        pad_penalty: pad_prim,
+                        out: out.clone(),
+                        lse: lse.unwrap(),
+                        scale,
+                        n_heads,
+                        bnhd_layout,
+                    };
+                    prep.finish(state, out)
+                }
+                OpsKind::UnTracked(prep) => {
+                    let (out, _) = cuda_flash_attn_fwd(
+                        q_ad.primitive,
+                        k_ad.primitive,
+                        v_ad.primitive,
+                        Some(pb_ad.primitive),
+                        pad_prim,
+                        scale,
+                        n_heads,
+                        bnhd_layout,
+                        false,
+                    );
+                    prep.finish(out)
+                }
+            }
+        } else {
+            match FlashAttnNoBiasBwd
+                .prepare::<NoCheckpointing>([
+                    q_ad.node.clone(),
+                    k_ad.node.clone(),
+                    v_ad.node.clone(),
+                ])
+                .compute_bound()
+                .stateful()
+            {
+                OpsKind::Tracked(prep) => {
+                    let q_p = q_ad.primitive;
+                    let k_p = k_ad.primitive;
+                    let v_p = v_ad.primitive;
+                    let (out, lse) = cuda_flash_attn_fwd(
+                        q_p.clone(),
+                        k_p.clone(),
+                        v_p.clone(),
+                        None,
+                        pad_prim.clone(),
+                        scale,
+                        n_heads,
+                        bnhd_layout,
+                        true,
+                    );
+                    let state = FlashAttnNoBiasState {
+                        q: q_p,
+                        k: k_p,
+                        v: v_p,
+                        pad_penalty: pad_prim,
+                        out: out.clone(),
+                        lse: lse.unwrap(),
+                        scale,
+                        n_heads,
+                        bnhd_layout,
+                    };
+                    prep.finish(state, out)
+                }
+                OpsKind::UnTracked(prep) => {
+                    let (out, _) = cuda_flash_attn_fwd(
+                        q_ad.primitive,
+                        k_ad.primitive,
+                        v_ad.primitive,
+                        None,
+                        pad_prim,
+                        scale,
+                        n_heads,
+                        bnhd_layout,
+                        false,
+                    );
+                    prep.finish(out)
+                }
+            }
+        };
+        let out_t = Tensor::<AdCuda, 3>::from_primitive(TensorPrimitive::Float(out_ad));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<Cuda>() {
+        let q_c: Tensor<Cuda, 3> = try_cast(q).ok().unwrap();
+        let k_c: Tensor<Cuda, 3> = try_cast(k).ok().unwrap();
+        let v_c: Tensor<Cuda, 3> = try_cast(v).ok().unwrap();
+        let pad_c: Tensor<Cuda, 2> = try_cast(pad_penalty).ok().unwrap();
+        let pb_c: Option<Tensor<Cuda, 3>> = pair_bias.map(|b| try_cast(b).ok().unwrap());
+        let (out, _) = cuda_flash_attn_fwd(
+            q_c.into_primitive().tensor(),
+            k_c.into_primitive().tensor(),
+            v_c.into_primitive().tensor(),
+            pb_c.map(|b| b.into_primitive().tensor()),
+            pad_c.into_primitive().tensor(),
+            scale,
+            n_heads,
+            bnhd_layout,
+            false,
+        );
+        let out_t = Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(out));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else {
+        Err((q, k, v, pair_bias, pad_penalty))
+    }
+}
+
+/// Wave 24 fused FlashAttention-with-PairBias for `[B*H, N, 32]` layout (`N <= 64, hd == 32`).
+#[inline]
+#[allow(dead_code, clippy::type_complexity)]
+pub(crate) fn try_fused_flash_pair_attn<B: Backend>(
+    q: Tensor<B, 3>,
+    k: Tensor<B, 3>,
+    v: Tensor<B, 3>,
+    pair_bias: Option<Tensor<B, 3>>,
+    pad_penalty: Tensor<B, 2>,
+    scale: f32,
+    n_heads: usize,
+) -> Result<
+    Tensor<B, 3>,
+    (
+        Tensor<B, 3>,
+        Tensor<B, 3>,
+        Tensor<B, 3>,
+        Option<Tensor<B, 3>>,
+        Tensor<B, 2>,
+    ),
+> {
+    dispatch_flash_pair_attn(q, k, v, pair_bias, pad_penalty, scale, n_heads, false)
+}
+
+/// Wave 24 zero-transpose fused FlashAttention-with-PairBias directly on `[B, N, H*32]`
+/// (`N <= 64, hd == 32`), eliminating Q/K/V/O `swap_dims` materializations in both fwd & bwd.
+#[inline]
+#[allow(clippy::type_complexity)]
+pub(crate) fn try_fused_flash_pair_attn_bnhd<B: Backend>(
+    q: Tensor<B, 3>,
+    k: Tensor<B, 3>,
+    v: Tensor<B, 3>,
+    pair_bias: Option<Tensor<B, 3>>,
+    pad_penalty: Tensor<B, 2>,
+    scale: f32,
+    n_heads: usize,
+) -> Result<
+    Tensor<B, 3>,
+    (
+        Tensor<B, 3>,
+        Tensor<B, 3>,
+        Tensor<B, 3>,
+        Option<Tensor<B, 3>>,
+        Tensor<B, 2>,
+    ),
+> {
+    dispatch_flash_pair_attn(q, k, v, pair_bias, pad_penalty, scale, n_heads, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1754,13 +3330,13 @@ mod tests {
     impl SwitchGuard {
         fn new() -> Self {
             let g = SWITCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            set_kernel_switches(true, true, true);
+            set_all_kernel_switches(true, true, true, true);
             Self(g)
         }
     }
     impl Drop for SwitchGuard {
         fn drop(&mut self) {
-            set_kernel_switches(true, true, true);
+            set_all_kernel_switches(true, true, true, true);
         }
     }
 
@@ -2500,6 +4076,914 @@ mod tests {
                 "[Micro SwiGLU  N={n:2} B={b}] burn={:.3}/{:.3}ms -> cube={:.3}/{:.3}ms (min {:.2}x, x3={:+.2}ms)",
                 old_v[0], old_v[rounds / 2], new_v[0], new_v[rounds / 2], old_v[0] / new_v[0], 3.0 * (new_v[0] - old_v[0])
             );
+        }
+    }
+
+    #[test]
+    fn wave24_flash_attn_fwd_bwd_valid_and_finitediff_parity() {
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+        let hd = 32usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        // Verify fallback triggers cleanly on N > 64 or hd != 32.
+        {
+            let q65 = Tensor::<Cuda, 3>::zeros([2, 65, 32], &device);
+            let k65 = Tensor::<Cuda, 3>::zeros([2, 65, 32], &device);
+            let v65 = Tensor::<Cuda, 3>::zeros([2, 65, 32], &device);
+            let pad65 = Tensor::<Cuda, 2>::zeros([1, 65], &device);
+            assert!(try_fused_flash_pair_attn(q65, k65, v65, None, pad65, scale, 2).is_err());
+
+            let q16 = Tensor::<Cuda, 3>::zeros([2, 16, 16], &device);
+            let k16 = Tensor::<Cuda, 3>::zeros([2, 16, 16], &device);
+            let v16 = Tensor::<Cuda, 3>::zeros([2, 16, 16], &device);
+            let pad16 = Tensor::<Cuda, 2>::zeros([1, 16], &device);
+            assert!(try_fused_flash_pair_attn(q16, k16, v16, None, pad16, scale, 2).is_err());
+        }
+
+        type CpuAttnRefOut = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Option<Vec<f32>>);
+        // Exact FP64 CPU reference for attention fwd+bwd so we distinguish true IEEE FP32 accuracy
+        // from cubek TF32 matmul rounding (~2e-4) in Burn's CUDA matmul.
+        let cpu_fp64_attn_ref = |b: usize,
+                                 h: usize,
+                                 n: usize,
+                                 q: &[f32],
+                                 k: &[f32],
+                                 v: &[f32],
+                                 bias_t: Option<&[f32]>, // transposed [bh, j, i] if swapped
+                                 pad: &[f32],
+                                 w: &[f32],
+                                 sc: f32|
+         -> CpuAttnRefOut {
+            let bh = b * h;
+            let mut o_out = vec![0.0f32; bh * n * hd];
+            let mut dq_out = vec![0.0f32; bh * n * hd];
+            let mut dk_out = vec![0.0f32; bh * n * hd];
+            let mut dv_out = vec![0.0f32; bh * n * hd];
+            let mut db_out = bias_t.map(|_| vec![0.0f32; bh * n * n]);
+            let sc64 = sc as f64;
+            for bi in 0..b {
+                for hi in 0..h {
+                    let bhi = bi * h + hi;
+                    let qkv_off = bhi * n * hd;
+                    let bias_off = bhi * n * n;
+                    let pad_off = bi * n;
+                    let mut p_mat = vec![0.0f64; n * n];
+                    let mut ds_mat = vec![0.0f64; n * n];
+                    for i in 0..n {
+                        let mut s_row = vec![0.0f64; n];
+                        let mut m = f64::NEG_INFINITY;
+                        for j in 0..n {
+                            let mut dot = 0.0f64;
+                            for d in 0..hd {
+                                dot += (q[qkv_off + i * hd + d] as f64)
+                                    * (k[qkv_off + j * hd + d] as f64);
+                            }
+                            let mut s_f32 = (dot * sc64) as f32 + pad[pad_off + j];
+                            if let Some(bt) = bias_t {
+                                // bias was passed as pb.swap_dims(1, 2), so element (i, j) is bt[j * n + i]
+                                s_f32 += bt[bias_off + j * n + i];
+                            }
+                            let s = s_f32 as f64;
+                            s_row[j] = s;
+                            if s > m {
+                                m = s;
+                            }
+                        }
+                        let mut l = 0.0f64;
+                        for j in 0..n {
+                            let e = (s_row[j] - m).exp();
+                            p_mat[i * n + j] = e;
+                            l += e;
+                        }
+                        for j in 0..n {
+                            p_mat[i * n + j] /= l;
+                        }
+                        let mut d_i = 0.0f64;
+                        for d in 0..hd {
+                            let mut ov = 0.0f64;
+                            for j in 0..n {
+                                ov += p_mat[i * n + j] * (v[qkv_off + j * hd + d] as f64);
+                            }
+                            o_out[qkv_off + i * hd + d] = ov as f32;
+                            d_i += ov * (w[qkv_off + i * hd + d] as f64);
+                        }
+                        for j in 0..n {
+                            let mut dp = 0.0f64;
+                            for d in 0..hd {
+                                dp += (w[qkv_off + i * hd + d] as f64)
+                                    * (v[qkv_off + j * hd + d] as f64);
+                            }
+                            let ds = p_mat[i * n + j] * (dp - d_i);
+                            ds_mat[i * n + j] = ds;
+                            if let Some(ref mut db) = db_out {
+                                // pb_ref was swapped (1, 2), so d(pb)[j, i] = ds[i, j]
+                                db[bias_off + j * n + i] = ds as f32;
+                            }
+                        }
+                        for d in 0..hd {
+                            let mut dq = 0.0f64;
+                            for j in 0..n {
+                                dq += ds_mat[i * n + j] * (k[qkv_off + j * hd + d] as f64);
+                            }
+                            dq_out[qkv_off + i * hd + d] = (dq * sc64) as f32;
+                        }
+                    }
+                    for j in 0..n {
+                        for d in 0..hd {
+                            let mut dk = 0.0f64;
+                            let mut dv = 0.0f64;
+                            for i in 0..n {
+                                dk += ds_mat[i * n + j] * (q[qkv_off + i * hd + d] as f64);
+                                dv += p_mat[i * n + j] * (w[qkv_off + i * hd + d] as f64);
+                            }
+                            dk_out[qkv_off + j * hd + d] = (dk * sc64) as f32;
+                            dv_out[qkv_off + j * hd + d] = dv as f32;
+                        }
+                    }
+                }
+            }
+            (o_out, dq_out, dk_out, dv_out, db_out)
+        };
+
+        // Sweep N in [1, 7, 16, 17, 32, 48, 64] and H in [1, 4, 6], with & without pair_bias,
+        // masked padding rows (including an all-masked batch row), non-contiguous inputs,
+        // untracked bias, both [BH, N, 32] and zero-transpose [B, N, H*32] layouts, and .valid().
+        let mut max_fwd_err = 0.0f32;
+        let mut max_dq_err = 0.0f32;
+        let mut max_dk_err = 0.0f32;
+        let mut max_dv_err = 0.0f32;
+        let mut max_db_err = 0.0f32;
+        let mut max_burn_diff = 0.0f32;
+
+        for &n in &[1usize, 7, 16, 17, 32, 48, 64] {
+            for &h in &[1usize, 4, 6] {
+                let b = 3usize;
+                let bh = b * h;
+                let seed_base = (n as u64) * 100 + (h as u64) * 10;
+                let q_d = rand_vec(bh * n * hd, 24_000 + seed_base, 1.2);
+                let k_d = rand_vec(bh * n * hd, 24_100 + seed_base, 1.2);
+                let v_d = rand_vec(bh * n * hd, 24_200 + seed_base, 1.2);
+                let pb_d = rand_vec(bh * n * n, 24_300 + seed_base, 1.0);
+                let w_d = rand_vec(bh * n * hd, 24_400 + seed_base, 1.0);
+
+                // Batch 0: valid + tail mask; Batch 1: half masked; Batch 2: ALL masked (-1e9)
+                let mut pad_d = vec![0.0f32; b * n];
+                if n >= 2 {
+                    pad_d[n - 1] = -1e9;
+                    for j in (n / 2)..n {
+                        pad_d[n + j] = -1e9;
+                    }
+                }
+                for j in 0..n {
+                    pad_d[2 * n + j] = -1e9;
+                }
+
+                for &with_bias in &[true, false] {
+                    let (o_ref_v, dq_ref_v, dk_ref_v, dv_ref_v, db_ref_v) = cpu_fp64_attn_ref(
+                        b,
+                        h,
+                        n,
+                        &q_d,
+                        &k_d,
+                        &v_d,
+                        with_bias.then_some(pb_d.as_slice()),
+                        &pad_d,
+                        &w_d,
+                        scale,
+                    );
+
+                    // Wave 24 FlashAttention ([BH, N, 32], non-contiguous bias via swap_dims)
+                    let q_f = Tensor::<AdCuda, 3>::from_data(TensorData::new(q_d.clone(), [bh, n, hd]), &device).require_grad();
+                    let k_f = Tensor::<AdCuda, 3>::from_data(TensorData::new(k_d.clone(), [bh, n, hd]), &device).require_grad();
+                    let v_f = Tensor::<AdCuda, 3>::from_data(TensorData::new(v_d.clone(), [bh, n, hd]), &device).require_grad();
+                    let pad_f = Tensor::<AdCuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+                    let w_f = Tensor::<AdCuda, 3>::from_data(TensorData::new(w_d.clone(), [bh, n, hd]), &device);
+                    let pb_f = with_bias.then(|| {
+                        Tensor::<AdCuda, 3>::from_data(TensorData::new(pb_d.clone(), [bh, n, n]), &device).require_grad()
+                    });
+
+                    let o_f = try_fused_flash_pair_attn(
+                        q_f.clone(),
+                        k_f.clone(),
+                        v_f.clone(),
+                        pb_f.as_ref().map(|p| p.clone().swap_dims(1, 2)),
+                        pad_f,
+                        scale,
+                        h,
+                    )
+                    .expect("flash attn");
+                    let g_f = (o_f.clone() * w_f).sum().backward();
+
+                    let o_f_v = o_f.into_data().to_vec::<f32>().unwrap();
+                    let dq_f_v = q_f.grad(&g_f).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let dk_f_v = k_f.grad(&g_f).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let dv_f_v = v_f.grad(&g_f).unwrap().into_data().to_vec::<f32>().unwrap();
+
+                    let fwd_err = max_abs_diff(&o_ref_v, &o_f_v);
+                    let dq_err = max_abs_diff(&dq_ref_v, &dq_f_v);
+                    let dk_err = max_abs_diff(&dk_ref_v, &dk_f_v);
+                    let dv_err = max_abs_diff(&dv_ref_v, &dv_f_v);
+                    max_fwd_err = max_fwd_err.max(fwd_err);
+                    max_dq_err = max_dq_err.max(dq_err);
+                    max_dk_err = max_dk_err.max(dk_err);
+                    max_dv_err = max_dv_err.max(dv_err);
+                    assert!(fwd_err < 1e-4, "flash vs fp64 N={n} H={h} bias={with_bias} fwd_err={fwd_err:.3e}");
+                    assert!(dq_err < 1e-4, "flash vs fp64 N={n} H={h} bias={with_bias} dq_err={dq_err:.3e}");
+                    assert!(dk_err < 1e-4, "flash vs fp64 N={n} H={h} bias={with_bias} dk_err={dk_err:.3e}");
+                    assert!(dv_err < 1e-4, "flash vs fp64 N={n} H={h} bias={with_bias} dv_err={dv_err:.3e}");
+                    if let (Some(dbr), Some(pf)) = (&db_ref_v, &pb_f) {
+                        let db_f_v = pf.grad(&g_f).unwrap().into_data().to_vec::<f32>().unwrap();
+                        let db_err = max_abs_diff(dbr, &db_f_v);
+                        max_db_err = max_db_err.max(db_err);
+                        assert!(db_err < 1e-4, "flash vs fp64 N={n} H={h} db_err={db_err:.3e}");
+                    }
+
+                    // Cross-check against explicit Burn CUDA attention on H=6 (all N) and H=1 (N=7,32)
+                    if (h == 6 || (h == 1 && (n == 7 || n == 32))) && with_bias {
+                        let q_ref = Tensor::<AdCuda, 3>::from_data(TensorData::new(q_d.clone(), [bh, n, hd]), &device).require_grad();
+                        let k_ref = Tensor::<AdCuda, 3>::from_data(TensorData::new(k_d.clone(), [bh, n, hd]), &device).require_grad();
+                        let v_ref = Tensor::<AdCuda, 3>::from_data(TensorData::new(v_d.clone(), [bh, n, hd]), &device).require_grad();
+                        let pad_ref = Tensor::<AdCuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+                        let w_ref = Tensor::<AdCuda, 3>::from_data(TensorData::new(w_d.clone(), [bh, n, hd]), &device);
+                        let pb_ref = Tensor::<AdCuda, 3>::from_data(TensorData::new(pb_d.clone(), [bh, n, n]), &device).require_grad();
+                        let scores_ref = q_ref.clone().matmul(k_ref.clone().swap_dims(1, 2)).reshape([b, h, n, n]) * scale
+                            + pad_ref.reshape([b, 1, 1, n])
+                            + pb_ref.clone().swap_dims(1, 2).reshape([b, h, n, n]);
+                        let o_ref = softmax(scores_ref, 3).reshape([bh, n, n]).matmul(v_ref.clone());
+                        let g_ref = (o_ref.clone() * w_ref).sum().backward();
+
+                        let bo = max_abs_diff(&o_ref.into_data().to_vec::<f32>().unwrap(), &o_f_v);
+                        let bq = max_abs_diff(&q_ref.grad(&g_ref).unwrap().into_data().to_vec::<f32>().unwrap(), &dq_f_v);
+                        let bk = max_abs_diff(&k_ref.grad(&g_ref).unwrap().into_data().to_vec::<f32>().unwrap(), &dk_f_v);
+                        let bv = max_abs_diff(&v_ref.grad(&g_ref).unwrap().into_data().to_vec::<f32>().unwrap(), &dv_f_v);
+                        let bb = max_abs_diff(
+                            &pb_ref.grad(&g_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                            &pb_f.as_ref().unwrap().grad(&g_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        );
+                        max_burn_diff = max_burn_diff.max(bo).max(bq).max(bk).max(bv).max(bb);
+                        // Burn CUDA matmul may use TF32 (~1e-3); exact FP64 check above is < 1e-4.
+                        assert!(bo < 1e-3 && bq < 1e-3 && bk < 1e-3 && bv < 1e-3 && bb < 1e-3,
+                            "flash vs burn-cuda N={n} H={h}: o={bo:.2e} dq={bq:.2e} dk={bk:.2e} dv={bv:.2e} db={bb:.2e}");
+                    }
+
+                    // Also test untracked bias (write_dbias == false) & zero-transpose [B, N, H*32]
+                    if with_bias && h == 6 {
+                        let d_model = h * hd;
+                        let q_bnhd = Tensor::<AdCuda, 4>::from_data(TensorData::new(q_d.clone(), [b, h, n, hd]), &device)
+                            .swap_dims(1, 2)
+                            .reshape([b, n, d_model])
+                            .detach()
+                            .require_grad();
+                        let k_bnhd = Tensor::<AdCuda, 4>::from_data(TensorData::new(k_d.clone(), [b, h, n, hd]), &device)
+                            .swap_dims(1, 2)
+                            .reshape([b, n, d_model])
+                            .detach()
+                            .require_grad();
+                        let v_bnhd = Tensor::<AdCuda, 4>::from_data(TensorData::new(v_d.clone(), [b, h, n, hd]), &device)
+                            .swap_dims(1, 2)
+                            .reshape([b, n, d_model])
+                            .detach()
+                            .require_grad();
+                        let pb_untracked = Tensor::<AdCuda, 3>::from_data(TensorData::new(pb_d.clone(), [bh, n, n]), &device)
+                            .swap_dims(1, 2);
+                        let pad_bnhd = Tensor::<AdCuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+                        let w_bnhd = Tensor::<AdCuda, 4>::from_data(TensorData::new(w_d.clone(), [b, h, n, hd]), &device)
+                            .swap_dims(1, 2)
+                            .reshape([b, n, d_model]);
+                        let o_bnhd = try_fused_flash_pair_attn_bnhd(
+                            q_bnhd.clone(),
+                            k_bnhd.clone(),
+                            v_bnhd.clone(),
+                            Some(pb_untracked),
+                            pad_bnhd,
+                            scale,
+                            h,
+                        )
+                        .expect("flash bnhd");
+                        let g_bnhd = (o_bnhd.clone() * w_bnhd).sum().backward();
+                        let o_bnhd_bh = o_bnhd
+                            .reshape([b, n, h, hd])
+                            .swap_dims(1, 2)
+                            .reshape([bh, n, hd])
+                            .into_data()
+                            .to_vec::<f32>()
+                            .unwrap();
+                        let bnhd_err = max_abs_diff(&o_ref_v, &o_bnhd_bh);
+                        assert!(bnhd_err < 1e-4, "flash bnhd N={n} fwd_err={bnhd_err:.3e}");
+                        let dq_bnhd = q_bnhd
+                            .grad(&g_bnhd)
+                            .unwrap()
+                            .reshape([b, n, h, hd])
+                            .swap_dims(1, 2)
+                            .reshape([bh, n, hd])
+                            .into_data()
+                            .to_vec::<f32>()
+                            .unwrap();
+                        let dq_bnhd_err = max_abs_diff(&dq_ref_v, &dq_bnhd);
+                        assert!(dq_bnhd_err < 1e-4, "flash bnhd N={n} dq_err={dq_bnhd_err:.3e}");
+                    }
+
+                    // .valid() (non-autodiff Cuda) inference parity
+                    if h == 4 {
+                        let q_v = Tensor::<Cuda, 3>::from_data(TensorData::new(q_d.clone(), [bh, n, hd]), &device);
+                        let k_v = Tensor::<Cuda, 3>::from_data(TensorData::new(k_d.clone(), [bh, n, hd]), &device);
+                        let v_v = Tensor::<Cuda, 3>::from_data(TensorData::new(v_d.clone(), [bh, n, hd]), &device);
+                        let pad_v = Tensor::<Cuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+                        let pb_v = with_bias.then(|| {
+                            Tensor::<Cuda, 3>::from_data(TensorData::new(pb_d.clone(), [bh, n, n]), &device).swap_dims(1, 2)
+                        });
+                        let o_v = try_fused_flash_pair_attn(q_v, k_v, v_v, pb_v, pad_v, scale, h)
+                            .expect("valid flash");
+                        let v_err = max_abs_diff(&o_ref_v, &o_v.into_data().to_vec::<f32>().unwrap());
+                        assert!(v_err < 1e-4, "flash valid N={n} bias={with_bias} err={v_err:.3e}");
+                    }
+                }
+            }
+        }
+
+        // Numerical central finite-difference gradient check for both N <= 32 (N=7) and N > 32 (N=35).
+        let mut max_fd_err = 0.0f32;
+        for &n in &[7usize, 35usize] {
+            let b = 1usize;
+            let h = 2usize;
+            let bh = b * h;
+            let q_d = rand_vec(bh * n * hd, 24_900 + n as u64, 0.5);
+            let k_d = rand_vec(bh * n * hd, 24_910 + n as u64, 0.5);
+            let v_d = rand_vec(bh * n * hd, 24_920 + n as u64, 0.5);
+            let pb_d = rand_vec(bh * n * n, 24_930 + n as u64, 0.5);
+            let w_d = rand_vec(bh * n * hd, 24_940 + n as u64, 0.5);
+            let mut pad_d = vec![0.0f32; b * n];
+            pad_d[n - 1] = -1e9;
+
+            let q_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(q_d.clone(), [bh, n, hd]), &device).require_grad();
+            let k_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(k_d.clone(), [bh, n, hd]), &device).require_grad();
+            let v_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(v_d.clone(), [bh, n, hd]), &device).require_grad();
+            let pb_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(pb_d.clone(), [bh, n, n]), &device).require_grad();
+            let pad_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+            let w_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(w_d.clone(), [bh, n, hd]), &device);
+            let o = try_fused_flash_pair_attn(q_t.clone(), k_t.clone(), v_t.clone(), Some(pb_t.clone()), pad_t, scale, h).unwrap();
+            let g = (o * w_t).sum().backward();
+            let dq = q_t.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
+            let dk = k_t.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
+            let dv = v_t.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
+            let db = pb_t.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
+
+            let eval_loss = |qv: &[f32], kv: &[f32], vv: &[f32], pbv: &[f32]| -> f64 {
+                let qt = Tensor::<Cuda, 3>::from_data(TensorData::new(qv.to_vec(), [bh, n, hd]), &device);
+                let kt = Tensor::<Cuda, 3>::from_data(TensorData::new(kv.to_vec(), [bh, n, hd]), &device);
+                let vt = Tensor::<Cuda, 3>::from_data(TensorData::new(vv.to_vec(), [bh, n, hd]), &device);
+                let pbt = Tensor::<Cuda, 3>::from_data(TensorData::new(pbv.to_vec(), [bh, n, n]), &device);
+                let padt = Tensor::<Cuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+                let ov = try_fused_flash_pair_attn(qt, kt, vt, Some(pbt), padt, scale, h)
+                    .unwrap()
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap();
+                ov.iter().zip(w_d.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
+            };
+
+            let eps = 2e-3f32;
+            let sample_idxs: &[usize] = &[0, 5, 31, 33, bh * n * hd - 33, bh * n * hd - 1];
+            for &idx in sample_idxs {
+                if idx < q_d.len() {
+                    let mut qp = q_d.clone();
+                    let mut qm = q_d.clone();
+                    qp[idx] += eps;
+                    qm[idx] -= eps;
+                    let fd = ((eval_loss(&qp, &k_d, &v_d, &pb_d) - eval_loss(&qm, &k_d, &v_d, &pb_d))
+                        / (2.0 * eps as f64)) as f32;
+                    let err = (dq[idx] - fd).abs();
+                    max_fd_err = max_fd_err.max(err);
+                    assert!(err < 5e-4, "fd dQ N={n} idx={idx}: analytic={} fd={} err={err}", dq[idx], fd);
+
+                    let mut kp = k_d.clone();
+                    let mut km = k_d.clone();
+                    kp[idx] += eps;
+                    km[idx] -= eps;
+                    let fd = ((eval_loss(&q_d, &kp, &v_d, &pb_d) - eval_loss(&q_d, &km, &v_d, &pb_d))
+                        / (2.0 * eps as f64)) as f32;
+                    let err = (dk[idx] - fd).abs();
+                    max_fd_err = max_fd_err.max(err);
+                    assert!(err < 5e-4, "fd dK N={n} idx={idx}: analytic={} fd={} err={err}", dk[idx], fd);
+
+                    let mut vp = v_d.clone();
+                    let mut vm = v_d.clone();
+                    vp[idx] += eps;
+                    vm[idx] -= eps;
+                    let fd = ((eval_loss(&q_d, &k_d, &vp, &pb_d) - eval_loss(&q_d, &k_d, &vm, &pb_d))
+                        / (2.0 * eps as f64)) as f32;
+                    let err = (dv[idx] - fd).abs();
+                    max_fd_err = max_fd_err.max(err);
+                    assert!(err < 5e-4, "fd dV N={n} idx={idx}: analytic={} fd={} err={err}", dv[idx], fd);
+                }
+            }
+            for &idx in &[0usize, 1, n - 1, n + 2, bh * n * n - 2, bh * n * n - 1] {
+                if idx < pb_d.len() {
+                    let mut pp = pb_d.clone();
+                    let mut pm = pb_d.clone();
+                    pp[idx] += eps;
+                    pm[idx] -= eps;
+                    let fd = ((eval_loss(&q_d, &k_d, &v_d, &pp) - eval_loss(&q_d, &k_d, &v_d, &pm))
+                        / (2.0 * eps as f64)) as f32;
+                    let err = (db[idx] - fd).abs();
+                    max_fd_err = max_fd_err.max(err);
+                    assert!(err < 5e-4, "fd dBias N={n} idx={idx}: analytic={} fd={} err={err}", db[idx], fd);
+                }
+            }
+        }
+        eprintln!(
+            "[Wave24 isolated parity] vs_fp64: fwd={max_fwd_err:.2e} dQ={max_dq_err:.2e} dK={max_dk_err:.2e} dV={max_dv_err:.2e} dBias={max_db_err:.2e} | vs_burn_cuda={max_burn_diff:.2e} | max_fd={max_fd_err:.2e}"
+        );
+    }
+
+    #[test]
+    fn wave24_full_v4_model_parity_across_modes_and_seq_lens() {
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+
+        let cases: &[(bool, bool, &[usize])] = &[
+            (false, false, &[1, 16, 32, 48, 64, 70]),
+            (true, false, &[1, 16, 32, 48, 64, 70]),
+            (false, true, &[16, 32, 64]),
+            (true, true, &[16, 48, 70]),
+        ];
+
+        let mut worst_fp32_fwd = 0.0f32;
+        let mut worst_fp32_grad = 0.0f32;
+
+        for &(has_smolgen, qat, ns) in cases {
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+            let cpu = CpuV4Net::deterministic_init(cfg, 24_2026 + if has_smolgen { 11 } else { 0 })
+                .expect("deterministic v4 init");
+            let model = V4Model::<AdCuda>::new(cfg, &device)
+                .load_weights_from_flat(cpu.weights(), &device)
+                .expect("load weights")
+                .with_qat(qat);
+
+            for &n in ns {
+                let b = 2usize;
+                let a = 8usize;
+                let mut rng = SplitMix64::new(24_500 + n as u64 + if has_smolgen { 200 } else { 0 });
+                let ent_d: Vec<f32> = (0..b * n * cfg.entity_dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let mut mask_d = vec![1.0f32; b * n];
+                if n >= 4 {
+                    mask_d[n - 1] = 0.0;
+                    mask_d[n + n - 1] = 0.0;
+                    mask_d[n + n - 2] = 0.0;
+                }
+                let codes_d: Vec<i32> = (0..b * n * n)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let goal_d: Vec<f32> = (0..b * cfg.goal_dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let act_d: Vec<f32> = (0..b * a * cfg.action_dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let ai_d: Vec<i32> = (0..b * a).map(|k| if k % 5 == 0 { -1 } else { (k % n) as i32 }).collect();
+                let ti_d: Vec<i32> = (0..b * a).map(|k| if k % 4 == 0 { -1 } else { ((k + 1) % n) as i32 }).collect();
+                let t_pol_d = vec![1.0f32 / a as f32; b * a];
+                let a_mask_d = vec![1.0f32; b * a];
+
+                let make_inputs = || {
+                    (
+                        Tensor::<AdCuda, 3>::from_data(TensorData::new(ent_d.clone(), [b, n, cfg.entity_dim]), &device),
+                        Tensor::<AdCuda, 2>::from_data(TensorData::new(mask_d.clone(), [b, n]), &device),
+                        Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device),
+                        Some(Tensor::<AdCuda, 2>::from_data(TensorData::new(goal_d.clone(), [b, cfg.goal_dim]), &device)),
+                        Tensor::<AdCuda, 3>::from_data(TensorData::new(act_d.clone(), [b, a, cfg.action_dim]), &device),
+                        Tensor::<AdCuda, 2, Int>::from_data(TensorData::new(ai_d.clone(), [b, a]), &device),
+                        Tensor::<AdCuda, 2, Int>::from_data(TensorData::new(ti_d.clone(), [b, a]), &device),
+                        Tensor::<AdCuda, 2>::from_data(TensorData::new(t_pol_d.clone(), [b, a]), &device),
+                        Tensor::<AdCuda, 2>::from_data(TensorData::new(a_mask_d.clone(), [b, a]), &device),
+                    )
+                };
+
+                // Wave 20 explicit attention baseline
+                set_all_kernel_switches(true, true, true, false);
+                let (e, m, c, g, ac, ai, ti, tp, am) = make_inputs();
+                let out_ref = model.forward(e, m, c, g, ac, ai, ti);
+                let loss_ref = masked_t2_kl_loss(out_ref.policy_q.policy_logits.clone(), tp, am, 2.0)
+                    + out_ref.value.hl_logits.clone().mean()
+                    + out_ref.policy_q.sibling_q.clone().mean();
+                let grads_ref = loss_ref.backward();
+
+                // Wave 24 FlashAttention
+                set_all_kernel_switches(true, true, true, true);
+                let (e, m, c, g, ac, ai, ti, tp, am) = make_inputs();
+                let out_f = model.forward(e, m, c, g, ac, ai, ti);
+                let loss_f = masked_t2_kl_loss(out_f.policy_q.policy_logits.clone(), tp, am, 2.0)
+                    + out_f.value.hl_logits.clone().mean()
+                    + out_f.policy_q.sibling_q.clone().mean();
+                let grads_f = loss_f.backward();
+
+                let mut check_vec = |name: &str, is_grad: bool, r: &[f32], f: &[f32]| {
+                    let max_err = max_abs_diff(r, f);
+                    let max_mag = r.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    if !qat {
+                        if is_grad {
+                            worst_fp32_grad = worst_fp32_grad.max(max_err);
+                        } else {
+                            worst_fp32_fwd = worst_fp32_fwd.max(max_err);
+                        }
+                        let eff_tol = 1e-3f32 * (1.0 + max_mag * 0.25);
+                        assert!(
+                            max_err < eff_tol,
+                            "wave24 smolgen={has_smolgen} qat={qat} N={n} {name} max_err={max_err:.3e} >= {eff_tol:.3e}"
+                        );
+                    } else {
+                        let mean_err: f32 = r.iter().zip(f.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>()
+                            / r.len().max(1) as f32;
+                        let mae_tol = 2e-2f32 * (1.0 + max_mag);
+                        assert!(
+                            mean_err < mae_tol,
+                            "wave24 smolgen={has_smolgen} qat={qat} N={n} {name} mean_err={mean_err:.3e} >= {mae_tol:.3e}"
+                        );
+                    }
+                };
+
+                check_vec(
+                    "tokens",
+                    false,
+                    &out_ref.tokens.into_data().to_vec::<f32>().unwrap(),
+                    &out_f.tokens.into_data().to_vec::<f32>().unwrap(),
+                );
+                check_vec(
+                    "policy_logits",
+                    false,
+                    &out_ref.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap(),
+                    &out_f.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap(),
+                );
+                check_vec(
+                    "hl_logits",
+                    false,
+                    &out_ref.value.hl_logits.into_data().to_vec::<f32>().unwrap(),
+                    &out_f.value.hl_logits.into_data().to_vec::<f32>().unwrap(),
+                );
+
+                check_vec(
+                    "grad.pair_table",
+                    true,
+                    &model.pair_table.grad(&grads_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    &model.pair_table.grad(&grads_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                );
+                check_vec(
+                    "grad.enc_linear",
+                    true,
+                    &model.enc_linear.weight.grad(&grads_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    &model.enc_linear.weight.grad(&grads_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                );
+                for (l, layer) in model.layers.iter().enumerate().take(cfg.n_layers) {
+                    check_vec(
+                        &format!("grad.L{l}.qkv"),
+                        true,
+                        &layer.qkv.weight.grad(&grads_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        &layer.qkv.weight.grad(&grads_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    );
+                    check_vec(
+                        &format!("grad.L{l}.o_proj"),
+                        true,
+                        &layer.o_proj.weight.grad(&grads_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        &layer.o_proj.weight.grad(&grads_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    );
+                    if has_smolgen {
+                        let sg = layer.smolgen_proj.as_ref().unwrap();
+                        check_vec(
+                            &format!("grad.L{l}.smolgen_proj"),
+                            true,
+                            &sg.weight.grad(&grads_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                            &sg.weight.grad(&grads_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        );
+                    }
+                }
+                if has_smolgen {
+                    let pt_dyn = model.pair_table_dyn.as_ref().unwrap();
+                    check_vec(
+                        "grad.pair_table_dyn",
+                        true,
+                        &pt_dyn.grad(&grads_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        &pt_dyn.grad(&grads_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    );
+                }
+
+                // .valid() inference parity (covering both FlashAttention N<=64 and fallback N=70)
+                if !qat && (n == 16 || n == 64 || n == 70) {
+                    let vmodel = model.valid();
+                    let make_v = || {
+                        (
+                            Tensor::<Cuda, 3>::from_data(TensorData::new(ent_d.clone(), [b, n, cfg.entity_dim]), &device),
+                            Tensor::<Cuda, 2>::from_data(TensorData::new(mask_d.clone(), [b, n]), &device),
+                            Tensor::<Cuda, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device),
+                            Some(Tensor::<Cuda, 2>::from_data(TensorData::new(goal_d.clone(), [b, cfg.goal_dim]), &device)),
+                            Tensor::<Cuda, 3>::from_data(TensorData::new(act_d.clone(), [b, a, cfg.action_dim]), &device),
+                            Tensor::<Cuda, 2, Int>::from_data(TensorData::new(ai_d.clone(), [b, a]), &device),
+                            Tensor::<Cuda, 2, Int>::from_data(TensorData::new(ti_d.clone(), [b, a]), &device),
+                        )
+                    };
+                    set_all_kernel_switches(true, true, true, false);
+                    let (e, m, c, g, ac, ai, ti) = make_v();
+                    let ov_ref = vmodel.forward(e, m, c, g, ac, ai, ti);
+                    set_all_kernel_switches(true, true, true, true);
+                    let (e, m, c, g, ac, ai, ti) = make_v();
+                    let ov_f = vmodel.forward(e, m, c, g, ac, ai, ti);
+                    let verr = max_abs_diff(
+                        &ov_ref.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap(),
+                        &ov_f.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap(),
+                    );
+                    assert!(verr < 1e-3, "wave24 valid smolgen={has_smolgen} N={n} err={verr:.3e}");
+                }
+            }
+        }
+        eprintln!(
+            "[Wave24 full V4Model parity] worst_fp32_fwd={worst_fp32_fwd:.2e} worst_fp32_grad={worst_fp32_grad:.2e}"
+        );
+    }
+
+    #[ignore = "Wave 24 isolated FlashAttention-with-PairBias RTX 5070 Ti microbenchmark"]
+    #[test]
+    fn wave24_isolated_flash_attn_microbench() {
+        use std::time::Instant;
+
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+        let bs: usize = std::env::var("CORTEX_W24_BS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(512);
+        let h = 6usize;
+        let hd = 32usize;
+        let d_model = h * hd;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let rounds = 10usize;
+        let inner = 6usize;
+
+        let vram = || -> String {
+            std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=memory.used,utilization.gpu", "--format=csv,noheader"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+
+        for &n in &[16usize, 32, 48, 64] {
+            let bh = bs * h;
+            let q_raw_d = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.12f32; bs * n * d_model], [bs, n, d_model]), &device);
+            let k_raw_d = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.11f32; bs * n * d_model], [bs, n, d_model]), &device);
+            let v_raw_d = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.09f32; bs * n * d_model], [bs, n, d_model]), &device);
+            let pb_d = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.05f32; bh * n * n], [bh, n, n]), &device);
+            let pad_d = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.0f32; bs * n], [bs, n]), &device);
+            let dy_d = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.02f32; bs * n * d_model], [bs, n, d_model]), &device);
+
+            // Mode 0: Wave 20 explicit Q@K^T -> fused softmax -> P@V (with BNHD->BHND transposes)
+            // Mode 1: Wave 24 FlashAttention on [BH, N, 32] (still with BNHD->BHND transposes)
+            // Mode 2: Wave 24 FlashAttention zero-transpose directly on [B, N, H*32]
+            let run_batch = |mode: usize, reps: usize| {
+                let mut last = None;
+                for _ in 0..reps {
+                    let qr = q_raw_d.clone().require_grad();
+                    let kr = k_raw_d.clone().require_grad();
+                    let vr = v_raw_d.clone().require_grad();
+                    let pb = pb_d.clone().require_grad();
+                    let out = match mode {
+                        0 => {
+                            let q = qr.clone().reshape([bs, n, h, hd]).swap_dims(1, 2).reshape([bh, n, hd]);
+                            let k_t = kr.clone().reshape([bs, n, h, hd]).swap_dims(1, 2).reshape([bh, n, hd]).swap_dims(1, 2);
+                            let v = vr.clone().reshape([bs, n, h, hd]).swap_dims(1, 2).reshape([bh, n, hd]);
+                            let qk = q.matmul(k_t);
+                            let p = try_fused_scale_bias_mask_softmax(qk, pb.clone(), pad_d.clone(), scale, h * n).unwrap();
+                            p.matmul(v).reshape([bs, h, n, hd]).swap_dims(1, 2).reshape([bs, n, d_model])
+                        }
+                        1 => {
+                            let q = qr.clone().reshape([bs, n, h, hd]).swap_dims(1, 2).reshape([bh, n, hd]);
+                            let k = kr.clone().reshape([bs, n, h, hd]).swap_dims(1, 2).reshape([bh, n, hd]);
+                            let v = vr.clone().reshape([bs, n, h, hd]).swap_dims(1, 2).reshape([bh, n, hd]);
+                            try_fused_flash_pair_attn(q, k, v, Some(pb.clone()), pad_d.clone(), scale, h)
+                                .unwrap()
+                                .reshape([bs, h, n, hd])
+                                .swap_dims(1, 2)
+                                .reshape([bs, n, d_model])
+                        }
+                        _ => try_fused_flash_pair_attn_bnhd(
+                            qr.clone(),
+                            kr.clone(),
+                            vr.clone(),
+                            Some(pb.clone()),
+                            pad_d.clone(),
+                            scale,
+                            h,
+                        )
+                        .unwrap(),
+                    };
+                    let g = (out * dy_d.clone()).sum().backward();
+                    last = Some(
+                        qr.grad(&g).unwrap().sum()
+                            + kr.grad(&g).unwrap().sum()
+                            + vr.grad(&g).unwrap().sum()
+                            + pb.grad(&g).unwrap().sum(),
+                    );
+                }
+                let chk = last.unwrap().into_data().to_vec::<f32>().unwrap()[0];
+                assert!(chk.is_finite());
+            };
+
+            for m in 0..3 {
+                run_batch(m, 2);
+            }
+            let mut times = [Vec::with_capacity(rounds), Vec::with_capacity(rounds), Vec::with_capacity(rounds)];
+            for _ in 0..rounds {
+                for (m, tm) in times.iter_mut().enumerate() {
+                    AdCuda::sync(&device).unwrap();
+                    let t0 = Instant::now();
+                    run_batch(m, inner);
+                    AdCuda::sync(&device).unwrap();
+                    tm.push(t0.elapsed().as_secs_f64() * 1e3 / inner as f64);
+                }
+            }
+            for t in &mut times {
+                t.sort_by(|a, b| a.total_cmp(b));
+            }
+            let w20_min = times[0][0];
+            let w20_med = times[0][rounds / 2];
+            let bh_min = times[1][0];
+            let bh_med = times[1][rounds / 2];
+            let bnhd_min = times[2][0];
+            let bnhd_med = times[2][rounds / 2];
+            eprintln!(
+                "[Wave24 Micro Attn B={bs} N={n:2}] w20={w20_min:.3}/{w20_med:.3}ms | flash_bh={bh_min:.3}/{bh_med:.3}ms ({:.2}x) | flash_bnhd={bnhd_min:.3}/{bnhd_med:.3}ms ({:.2}x, x3={:+.2}ms) | gpu={}",
+                w20_min / bh_min,
+                w20_min / bnhd_min,
+                3.0 * (bnhd_min - w20_min),
+                vram()
+            );
+        }
+    }
+
+    #[ignore = "Wave 24 full V4Model RTX 5070 Ti A/B benchmark (Wave 20 vs Wave 24)"]
+    #[test]
+    fn wave24_full_v4_model_ab_benchmark() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+        let bs: usize = std::env::var("CORTEX_W24_BS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(512);
+        let ba = 16usize;
+        let mode_env = std::env::var("CORTEX_W24_MODE").unwrap_or_else(|_| "ab".to_string());
+        let configs: Vec<(&str, bool)> = match mode_env.as_str() {
+            "w20_only" => vec![("wave20", false)],
+            "w24_only" => vec![("wave24", true)],
+            _ => vec![("wave20", false), ("wave24", true)],
+        };
+
+        let vram = || -> String {
+            std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=memory.used,utilization.gpu", "--format=csv,noheader"])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+
+        let only_n: Option<usize> = std::env::var("CORTEX_W24_N").ok().and_then(|s| s.parse().ok());
+        let only_tag = std::env::var("CORTEX_W24_TAG").ok();
+
+        for &(has_smolgen, qat) in &[(false, false), (true, false), (false, true), (true, true)] {
+            let tag = format!(
+                "{}_{}",
+                if has_smolgen { "smolgen" } else { "static" },
+                if qat { "qat" } else { "fp32" }
+            );
+            if let Some(ref want) = only_tag
+                && want != &tag
+            {
+                continue;
+            }
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+            let model = V4Model::<AdCuda>::new(cfg, &device).with_qat(qat);
+
+            for &bn in &[16usize, 32, 64] {
+                if let Some(wn) = only_n
+                    && wn != bn
+                {
+                    continue;
+                }
+                let mut rng = SplitMix64::new(24_800 + bn as u64);
+                let codes: Vec<i32> = (0..bs * bn * bn)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let pair_t = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+                let ent_t = Tensor::<AdCuda, 3>::from_data(
+                    TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]),
+                    &device,
+                );
+                let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+                let goal_t = Tensor::<AdCuda, 2>::from_data(
+                    TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]),
+                    &device,
+                );
+                let act_t = Tensor::<AdCuda, 3>::from_data(
+                    TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]),
+                    &device,
+                );
+                let ai_t = Tensor::<AdCuda, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    &device,
+                );
+                let ti_t = Tensor::<AdCuda, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    &device,
+                );
+                let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), &device);
+                let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &device);
+
+                let steps = if bn >= 64 { 10usize } else { 14usize };
+                let mut per_cfg_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(steps); configs.len()];
+
+                for &(_name, flash_on) in &configs {
+                    set_all_kernel_switches(true, true, true, flash_on);
+                    for _ in 0..2 {
+                        let o = model.forward(
+                            ent_t.clone(),
+                            mask_t.clone(),
+                            pair_t.clone(),
+                            Some(goal_t.clone()),
+                            act_t.clone(),
+                            ai_t.clone(),
+                            ti_t.clone(),
+                        );
+                        let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + o.value.hl_logits.mean()
+                            + o.policy_q.sibling_q.mean();
+                        let grads = l.backward();
+                        let chk = (model.pair_table.grad(&grads).unwrap().sum()
+                            + model.enc_linear.weight.grad(&grads).unwrap().sum()
+                            + model.layers[0].qkv.weight.grad(&grads).unwrap().sum()
+                            + model.layers[0].gate_up.weight.grad(&grads).unwrap().sum()
+                            + model.layers[0].norm1.gamma.grad(&grads).unwrap().sum()
+                            + model.pol_fc2.weight.grad(&grads).unwrap().sum())
+                        .into_data()
+                        .to_vec::<f32>()
+                        .unwrap()[0];
+                        assert!(chk.is_finite());
+                    }
+                }
+
+                for _round in 0..steps {
+                    for (ci, &(_name, flash_on)) in configs.iter().enumerate() {
+                        set_all_kernel_switches(true, true, true, flash_on);
+                        AdCuda::sync(&device).expect("sync pre");
+                        let t0 = Instant::now();
+                        let o = model.forward(
+                            ent_t.clone(),
+                            mask_t.clone(),
+                            pair_t.clone(),
+                            Some(goal_t.clone()),
+                            act_t.clone(),
+                            ai_t.clone(),
+                            ti_t.clone(),
+                        );
+                        let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + o.value.hl_logits.mean()
+                            + o.policy_q.sibling_q.mean();
+                        let grads = l.backward();
+                        let s = model.pair_table.grad(&grads).unwrap().sum()
+                            + model.enc_linear.weight.grad(&grads).unwrap().sum()
+                            + model.layers[0].qkv.weight.grad(&grads).unwrap().sum()
+                            + model.layers[0].gate_up.weight.grad(&grads).unwrap().sum()
+                            + model.layers[0].norm1.gamma.grad(&grads).unwrap().sum()
+                            + model.pol_fc2.weight.grad(&grads).unwrap().sum();
+                        let chk = s.into_data().to_vec::<f32>().unwrap()[0];
+                        assert!(chk.is_finite());
+                        AdCuda::sync(&device).expect("sync post");
+                        per_cfg_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+
+                let mut line = format!("[Wave24 AB B={bs} {tag:12} N={bn:2}]");
+                for (ci, &(name, _)) in configs.iter().enumerate() {
+                    let mut v = per_cfg_ms[ci].clone();
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let min_ms = v[0];
+                    let med_ms = v[v.len() / 2];
+                    let sps = bs as f64 / (min_ms * 1e-3);
+                    let _ = write!(line, " {name}={min_ms:5.2}/{med_ms:5.2}ms ({sps:7.0} s/s)");
+                }
+                if configs.len() == 2 {
+                    let mut v0 = per_cfg_ms[0].clone();
+                    let mut v1 = per_cfg_ms[1].clone();
+                    v0.sort_by(|a, b| a.total_cmp(b));
+                    v1.sort_by(|a, b| a.total_cmp(b));
+                    let _ = write!(
+                        line,
+                        " | speedup={:.2}x (med {:.2}x)",
+                        v0[0] / v1[0],
+                        v0[v0.len() / 2] / v1[v1.len() / 2]
+                    );
+                }
+                let _ = write!(line, " | gpu={}", vram());
+                eprintln!("{line}");
+            }
         }
     }
 }
