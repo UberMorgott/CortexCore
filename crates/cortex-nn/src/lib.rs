@@ -6,12 +6,16 @@ pub mod config;
 pub mod cpu_net;
 pub mod dirty_pair_cache;
 pub mod ffi;
+pub mod layer0_delta_cache;
 pub mod legacy;
 pub mod math;
 pub mod simd;
 pub mod v4_config;
 pub mod v4_cpu;
+pub mod v4_moe;
+pub mod v4_prune;
 pub mod v4_vnni;
+pub mod v4_w4_vnni;
 
 #[cfg(feature = "burn-backend")]
 pub mod burn_model;
@@ -22,6 +26,9 @@ pub mod v4_burn;
 #[cfg(feature = "gpu-cuda")]
 pub(crate) mod v4_cuda_kernels;
 
+#[cfg(feature = "burn-backend")]
+pub mod v4_moe_burn;
+
 pub use config::{
     CBIN_MAGIC, CBIN_VERSION, CbinDtype, CbinHeader, HL_VMAX, HL_VMIN, LAYER_NORM_EPS, ModelConfig,
     OutputSchema, WeightLayout, bf16_to_f32, f32_to_bf16, load_cbin, load_cbin_with_header,
@@ -29,6 +36,7 @@ pub use config::{
 };
 pub use cpu_net::{CpuNet, CpuScratch, CpuValueDecoded};
 pub use dirty_pair_cache::{DirtyPairCache, DirtyPairCacheStats};
+pub use layer0_delta_cache::{Layer0DeltaCache, Layer0DeltaCacheStats};
 pub use ffi::{
     CORTEX_NN_ERR_ARGS, CORTEX_NN_ERR_IO, CORTEX_NN_ERR_NULL, CORTEX_NN_ERR_PANIC,
     CORTEX_NN_ERR_SCHEMA, CORTEX_NN_OK, CortexNnHandle, cortex_nn_eval_tensors, cortex_nn_free,
@@ -55,10 +63,20 @@ pub use v4_cpu::{
     CpuV4BatchScratch, CpuV4Net, CpuV4Scratch, CpuV4Value, DEFAULT_FP32_BATCH_CHUNK_TOKENS,
     V4StateRef,
 };
+pub use v4_moe::{
+    CBIN_V6_MOE_MAGIC, CBIN_V6_MOE_ROUTING_DSV3, CBIN_V6_MOE_VERSION, CbinV6MoeHeader,
+    CpuV4MoeFfn, CpuV4MoeScratch, CpuV4VnniMoeFfn, DEFAULT_MOE_BIAS_UPDATE_RATE, V4MoeConfig,
+    read_cbin_v6_moe_header, update_routing_bias,
+};
+pub use v4_prune::{compact_v4_ffn_weights, mask_v4_ffn_weights};
 pub use v4_vnni::{
     CpuV4VnniBatchScratch, CpuV4VnniNet, CpuV4VnniScratch, DEFAULT_VNNI_BATCH_CHUNK_TOKENS,
     VnniBackend, active_vnni_backend, has_avx2_u7, has_avx512_vnni, has_avx_vnni,
     load_cbin_v5_vnni, save_cbin_v5_compressed,
+};
+pub use v4_w4_vnni::{
+    CpuV4W4BatchScratch, CpuV4W4Net, CpuV4W4Scratch, DEFAULT_W4_BATCH_CHUNK_TOKENS,
+    PackedW4Group32Matrix, load_cbin_v5_w4_native,
 };
 
 #[cfg(feature = "burn-backend")]
@@ -73,6 +91,9 @@ pub use v4_burn::{
     V4GpuEma, V4Model, V4Output, V4PolicyQOutput, V4RmsNorm, V4TransformerBlock, V4ValueOutput,
     masked_t2_kl_loss,
 };
+
+#[cfg(feature = "burn-backend")]
+pub use v4_moe_burn::{V4MoeExpertBurn, V4MoeFfn};
 
 #[cfg(test)]
 mod tests {
@@ -649,6 +670,7 @@ mod tests {
 
     /// Generates synthetic v4 test inputs with masked padding, rich non-zero 2D pair codes,
     /// and actions with valid and `-1` (missing) actor/target indices.
+    #[allow(clippy::type_complexity)]
     fn make_v4_inputs(
         cfg: &V4Config,
         n_ent: usize,
@@ -2631,9 +2653,7 @@ mod tests {
                     // Row 0: force max-range values (quantize to 0 and 127) to stress AVX2 vpmaddubsw.
                     if k >= 2 {
                         x[0] = -10.0;
-                        for kk in 1..k {
-                            x[kk] = 10.0;
-                        }
+                        x[1..k].fill(10.0);
                     }
                     if n >= 3 {
                         for v in &mut x[k..2 * k] {
@@ -3560,8 +3580,8 @@ mod tests {
                         .map(|_| rng.next_f32() * 4.0 - 2.0)
                         .collect();
                     // Row 0: exact .5 tie stress (scale = 1.0 -> half-integers hit round_ties_even)
-                    for kk in 0..k {
-                        x[kk] = match kk {
+                    for (kk, slot) in x.iter_mut().enumerate().take(k) {
+                        *slot = match kk {
                             0 => 0.0,
                             1 => 127.0,
                             _ => ((kk % 126) as f32) + 0.5,
@@ -4947,12 +4967,12 @@ mod tests {
                     net.forward_trunk_batch(sub, &mut b_scratch);
                     assert_eq!(b_scratch.batch_len(), b);
                     assert_eq!(b_scratch.offsets().len(), b + 1);
-                    for i in 0..b {
+                    for (i, ref_tok) in ref_tokens.iter().enumerate().take(b) {
                         let got_toks = b_scratch.state_tokens(i);
-                        assert_eq!(got_toks.len(), ref_tokens[i].len());
+                        assert_eq!(got_toks.len(), ref_tok.len());
                         let max_tok_d = got_toks
                             .iter()
-                            .zip(ref_tokens[i].iter())
+                            .zip(ref_tok.iter())
                             .map(|(a, c)| (a - c).abs())
                             .fold(0.0f32, f32::max);
                         assert!(
@@ -4963,11 +4983,14 @@ mod tests {
                 }
             }
 
-            // 2. CpuV4VnniNet BIT-EXACT parity vs single-state AND across ALL supported VnniBackends!
+            // 2. CpuV4VnniNet parity: bit-exact across ALL VnniBackends & vs eval_value_only,
+            // < 1e-5 vs full forward_trunk+forward_value (final-layer query-0 pruning), and
+            // BIT-EXACT forward_trunk_batch vs forward_trunk!
             let vnni_base = CpuV4VnniNet::from_cpu_v4(base_fp32.clone());
             let vnni_scalar = vnni_base.clone().with_backend(VnniBackend::Scalar);
             let mut sc_v_single = CpuV4VnniScratch::for_config(&cfg, 32, 4, 2);
             let mut v_ref_vals = Vec::with_capacity(state_refs.len());
+            let mut v_ref_val_only = Vec::with_capacity(state_refs.len());
             let mut v_ref_tokens = Vec::with_capacity(state_refs.len());
             for s in &state_refs {
                 vnni_scalar.forward_trunk(
@@ -4979,6 +5002,13 @@ mod tests {
                 );
                 v_ref_vals.push(vnni_scalar.forward_value(&mut sc_v_single));
                 v_ref_tokens.push(sc_v_single.active_tokens().to_vec());
+                v_ref_val_only.push(vnni_scalar.eval_value_only(
+                    s.entities_flat,
+                    s.entity_mask,
+                    s.pair_codes,
+                    s.goal,
+                    &mut sc_v_single,
+                ));
             }
 
             for &backend in &vnni_backends {
@@ -5000,35 +5030,52 @@ mod tests {
                     ];
                     vnni.eval_batch(sub, &mut vb_scratch, &mut out);
                     for i in 0..b {
+                        // Bit-exact across all VnniBackends and vs single-state eval_value_only!
                         assert_eq!(
                             out[i].value_unit.to_bits(),
-                            v_ref_vals[i].value_unit.to_bits(),
-                            "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i}: value not bit-exact ({} vs {})",
+                            v_ref_val_only[i].value_unit.to_bits(),
+                            "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i}: value not bit-exact vs Scalar eval_value_only ({} vs {})",
                             out[i].value_unit,
-                            v_ref_vals[i].value_unit
+                            v_ref_val_only[i].value_unit
+                        );
+                        // Tight <1e-5 parity vs full-token forward_trunk + forward_value.
+                        let d_val = (out[i].value_unit - v_ref_vals[i].value_unit).abs();
+                        assert!(
+                            d_val < 1e-5,
+                            "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i}: value diff vs full trunk {d_val:.3e}"
                         );
                         for k in 0..out[i].aux_probs_len as usize {
                             assert_eq!(
                                 out[i].aux_probs[k].to_bits(),
-                                v_ref_vals[i].aux_probs[k].to_bits(),
+                                v_ref_val_only[i].aux_probs[k].to_bits(),
                                 "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i} aux_p[{k}] not bit-exact"
+                            );
+                            let d_p = (out[i].aux_probs[k] - v_ref_vals[i].aux_probs[k]).abs();
+                            assert!(
+                                d_p < 1e-5,
+                                "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i} aux_p[{k}] diff {d_p:.3e}"
                             );
                         }
                         for k in 0..out[i].aux_scalars_len as usize {
                             assert_eq!(
                                 out[i].aux_scalars[k].to_bits(),
-                                v_ref_vals[i].aux_scalars[k].to_bits(),
+                                v_ref_val_only[i].aux_scalars[k].to_bits(),
                                 "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i} aux_s[{k}] not bit-exact"
+                            );
+                            let d_s = (out[i].aux_scalars[k] - v_ref_vals[i].aux_scalars[k]).abs();
+                            assert!(
+                                d_s < 1e-5,
+                                "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i} aux_s[{k}] diff {d_s:.3e}"
                             );
                         }
                     }
 
                     vnni.forward_trunk_batch(sub, &mut vb_scratch);
                     assert_eq!(vb_scratch.batch_len(), b);
-                    for i in 0..b {
+                    for (i, ref_tok) in v_ref_tokens.iter().enumerate().take(b) {
                         let got_toks = vb_scratch.state_tokens(i);
-                        assert_eq!(got_toks.len(), v_ref_tokens[i].len());
-                        for (idx_t, (a, c)) in got_toks.iter().zip(v_ref_tokens[i].iter()).enumerate() {
+                        assert_eq!(got_toks.len(), ref_tok.len());
+                        for (idx_t, (a, c)) in got_toks.iter().zip(ref_tok.iter()).enumerate() {
                             assert_eq!(
                                 a.to_bits(),
                                 c.to_bits(),
@@ -5640,9 +5687,7 @@ mod tests {
                 pairs[0] = u32::MAX; // unsigned clamp test for _mm512_min_epu32
             }
             let mut mask_bias = vec![0.0f32; n_pad];
-            for j in n..n_pad {
-                mask_bias[j] = -1e9;
-            }
+            mask_bias[n..n_pad].fill(-1e9);
             if n > 2 {
                 mask_bias[n - 1] = -1e9;
             }
@@ -6543,7 +6588,8 @@ mod tests {
         }
 
         // VNNI: bit-exact across batch->seed vs single-state AND bit-exact across all VnniBackends!
-        let mut ref_vnni_results: Option<Vec<(u32, Vec<u32>, Vec<u32>)>> = None;
+        type VnniSeedResult = (u32, Vec<u32>, Vec<u32>);
+        let mut ref_vnni_results: Option<Vec<VnniSeedResult>> = None;
         for &bk in &backends {
             let net_vnni = net_vnni_base.clone().with_backend(bk);
             let mut batch_vn = CpuV4VnniBatchScratch::for_net(&net_vnni, refs.len(), 48);
@@ -6677,6 +6723,2127 @@ mod tests {
                 net_vnni.backend(),
                 vn_cold_us - vn_warm_us,
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 22 — Final-layer H[0] pruning, ACCUMULATE_RESIDUAL & D=192 reg-RMSNorm parity
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn wave22_query0_attention_parity_and_edge_cases() {
+        let tiers = v4_supported_tiers();
+        let mut rng = SplitMix64::new(22_001);
+
+        // 1. Parity vs full self_attend_v4 row 0 across shapes, head_dims, static & Smolgen.
+        for &(n_heads, hd) in &[(6usize, 32usize), (4, 16), (3, 48)] {
+            let d = n_heads * hd;
+            let lut_entries = 64usize;
+            let lut1: Vec<f32> = (0..n_heads * lut_entries)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                .collect();
+            let lut2: Vec<f32> = (0..n_heads * lut_entries)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                .collect();
+            let g1: Vec<f32> = (0..n_heads).map(|i| 0.7 + 0.1 * i as f32).collect();
+            let g2: Vec<f32> = (0..n_heads).map(|i| -0.3 + 0.12 * i as f32).collect();
+
+            for &n in &[1usize, 7, 15, 16, 17, 32, 48, 64, 70] {
+                let n_pad16 = n.div_ceil(16) * 16;
+                let qkv: Vec<f32> = (0..n * 3 * d)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.8)
+                    .collect();
+                let pair_codes: Vec<u32> = (0..n * n).map(|k| ((k * 13) % 80) as u32).collect();
+                let mut mask_bias = vec![-1e9f32; n_pad16];
+                for (j, slot) in mask_bias.iter_mut().take(n).enumerate() {
+                    *slot = if j == 0 || j % 5 != 4 { 0.0 } else { -1e9 };
+                }
+
+                let mut kt = vec![0.0f32; hd * n_pad16];
+                let mut vh = vec![0.0f32; n * hd];
+                let mut probs = vec![0.0f32; 4 * n_pad16];
+                let mut full_ctx = vec![0.0f32; n * d];
+                let mut q0_ctx = vec![0.0f32; d];
+
+                for &smolgen in &[false, true] {
+                    let l2 = smolgen.then_some((lut2.as_slice(), g1.as_slice(), g2.as_slice()));
+                    for &tier in &tiers {
+                        simd::self_attend_v4(
+                            tier,
+                            n,
+                            n_heads,
+                            hd,
+                            &qkv,
+                            &pair_codes,
+                            &lut1,
+                            l2,
+                            lut_entries,
+                            &mask_bias,
+                            &mut kt,
+                            &mut vh,
+                            &mut probs,
+                            &mut full_ctx,
+                        );
+                        simd::self_attend_v4_query0(
+                            tier,
+                            n,
+                            n_heads,
+                            hd,
+                            &qkv,
+                            &pair_codes[..n],
+                            &lut1,
+                            l2,
+                            lut_entries,
+                            &mask_bias,
+                            &mut probs,
+                            &mut q0_ctx,
+                        );
+                        let max_diff = full_ctx[..d]
+                            .iter()
+                            .zip(q0_ctx.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_diff < 1e-5,
+                            "self_attend_v4_query0 mismatch {tier:?} H={n_heads} hd={hd} N={n} smolgen={smolgen}: max_diff={max_diff:.3e}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Extreme underflow (< -88.0 -> exact 0.0) & NaN propagation across all tiers.
+        let n_heads = 2usize;
+        let hd = 32usize;
+        let d = n_heads * hd;
+        let n = 19usize;
+        let n_pad16 = n.div_ceil(16) * 16;
+        let mut qkv = vec![0.0f32; n * 3 * d];
+        for j in 0..n {
+            for c in 0..d {
+                qkv[j * 3 * d + 2 * d + c] = if j == 0 { 1.0 } else { 100.0 };
+            }
+        }
+        let pair_codes_row0 = vec![0u32; n];
+        let mut lut1 = vec![0.0f32; n_heads * 2];
+        lut1[0] = 0.0;
+        let mut mask_bias = vec![-1e9f32; n_pad16];
+        mask_bias[0] = 0.0;
+        for slot in mask_bias.iter_mut().take(n).skip(1) {
+            *slot = -200.0; // diff = -200 < -88.0 -> exact 0 weight!
+        }
+        let mut probs = vec![0.0f32; n_pad16];
+        let mut out0 = vec![0.0f32; d];
+        for &tier in &tiers {
+            simd::self_attend_v4_query0(
+                tier,
+                n,
+                n_heads,
+                hd,
+                &qkv,
+                &pair_codes_row0,
+                &lut1,
+                None,
+                2,
+                &mask_bias,
+                &mut probs,
+                &mut out0,
+            );
+            for (c, &v) in out0.iter().enumerate() {
+                assert!(
+                    (v - 1.0).abs() < 1e-6,
+                    "query0 underflow {tier:?} c={c}: got {v}, expected 1.0"
+                );
+            }
+        }
+
+        // Inject NaN in key 17 and verify NaN propagates across all tiers.
+        let mut qkv_nan = qkv.clone();
+        qkv_nan[17 * 3 * d + d] = f32::NAN;
+        mask_bias[17] = 0.0;
+        for &tier in &tiers {
+            simd::self_attend_v4_query0(
+                tier,
+                n,
+                n_heads,
+                hd,
+                &qkv_nan,
+                &pair_codes_row0,
+                &lut1,
+                None,
+                2,
+                &mask_bias,
+                &mut probs,
+                &mut out0,
+            );
+            assert!(
+                out0[..hd].iter().all(|v| v.is_nan()),
+                "query0 NaN did not propagate for head 0 on {tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave22_accumulate_residual_and_d192_rmsnorm_bit_exact() {
+        use crate::v4_vnni::{
+            PackedI8Matrix, gemm_w8u7, gemm_w8u7_add_residual, quantize_activations_u7,
+            rms_norm_batch_u7, rms_norm_film_batch_u7,
+        };
+
+        let backends = wave8_supported_vnni_backends();
+        let tiers = v4_supported_tiers();
+        let mut rng = SplitMix64::new(22_002);
+
+        // 1. ACCUMULATE_RESIDUAL bit-exact across all backends & vs separate gemm_w8u7 + add.
+        for &d_in in &[16usize, 23, 192] {
+            let k_pad4 = d_in.div_ceil(4) * 4;
+            for &d_out in &[13usize, 16, 24, 32, 48, 64, 77, 192] {
+                let w_f32: Vec<f32> = (0..d_in * d_out)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.4)
+                    .collect();
+                let w_q = PackedI8Matrix::from_f32(&w_f32, d_in, d_out);
+                let bias: Vec<f32> = (0..d_out)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.25)
+                    .collect();
+
+                for &n in &[1usize, 2, 3, 4, 5, 6, 7, 13] {
+                    let x_f32: Vec<f32> = (0..n * d_in)
+                        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 2.0)
+                        .collect();
+                    let init_res: Vec<f32> = (0..n * d_out)
+                        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 3.0)
+                        .collect();
+                    let mut x_u7 = vec![0u8; n * k_pad4];
+                    let mut x_scales = vec![0.0f32; n];
+                    let mut x_mins = vec![0.0f32; n];
+                    quantize_activations_u7(
+                        VnniBackend::Scalar,
+                        n,
+                        d_in,
+                        &x_f32,
+                        &mut x_u7,
+                        &mut x_scales,
+                        &mut x_mins,
+                    );
+
+                    for use_bias in [false, true] {
+                        let b_opt = use_bias.then_some(bias.as_slice());
+                        let mut ref_tmp = vec![0.0f32; n * d_out];
+                        gemm_w8u7(
+                            VnniBackend::Scalar,
+                            n,
+                            &w_q,
+                            &x_u7,
+                            &x_scales,
+                            &x_mins,
+                            b_opt,
+                            &mut ref_tmp,
+                        );
+                        let mut ref_res = init_res.clone();
+                        for (a, b) in ref_res.iter_mut().zip(ref_tmp.iter()) {
+                            *a += *b;
+                        }
+
+                        for &backend in &backends {
+                            let mut got = init_res.clone();
+                            gemm_w8u7_add_residual(
+                                backend,
+                                n,
+                                &w_q,
+                                &x_u7,
+                                &x_scales,
+                                &x_mins,
+                                b_opt,
+                                &mut got,
+                            );
+                            for (idx, (g, r)) in got.iter().zip(ref_res.iter()).enumerate() {
+                                assert_eq!(
+                                    g.to_bits(),
+                                    r.to_bits(),
+                                    "ACCUMULATE_RESIDUAL mismatch {backend:?} n={n} k={d_in} o={d_out} bias={use_bias} idx={idx}: {g} vs {r}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. D == 192 register-resident RMSNorm(±FiLM) -> u7 bit-exact across ALL VnniBackends
+        //    (including constant, +0.0, -0.0, NaN, +Inf, -Inf, subnormal, and extreme rows!).
+        let d = 192usize;
+        let n_rows = 11usize;
+        let mut x = vec![0.0f32; n_rows * d];
+        // Row 0: normal random
+        for v in &mut x[0..d] {
+            *v = (rng.next_f32() * 2.0 - 1.0) * 5.0;
+        }
+        // Row 1: all +0.0
+        x[d..2 * d].fill(0.0);
+        // Row 2: all -0.0
+        x[2 * d..3 * d].fill(-0.0);
+        // Row 3: constant positive
+        x[3 * d..4 * d].fill(3.5);
+        // Row 4: constant negative
+        x[4 * d..5 * d].fill(-2.25);
+        // Row 5: single NaN at lane 177
+        for v in &mut x[5 * d..6 * d] {
+            *v = rng.next_f32() - 0.5;
+        }
+        x[5 * d + 177] = f32::NAN;
+        // Row 6: +Inf at lane 13
+        for v in &mut x[6 * d..7 * d] {
+            *v = rng.next_f32() - 0.5;
+        }
+        x[6 * d + 13] = f32::INFINITY;
+        // Row 7: -Inf at lane 95
+        for v in &mut x[7 * d..8 * d] {
+            *v = rng.next_f32() - 0.5;
+        }
+        x[7 * d + 95] = f32::NEG_INFINITY;
+        // Row 8: subnormal tiny values (range <= 1e-12)
+        for (j, v) in x[8 * d..9 * d].iter_mut().enumerate() {
+            *v = if j % 2 == 0 { 1e-40 } else { -1e-40 };
+        }
+        // Row 9: extreme ±1e38 values (overflows sum_sq to Inf)
+        for (j, v) in x[9 * d..10 * d].iter_mut().enumerate() {
+            *v = if j % 2 == 0 { 1e38 } else { -1e38 };
+        }
+        // Row 10: alternating large finite values near 1e10
+        for (j, v) in x[10 * d..11 * d].iter_mut().enumerate() {
+            *v = if j % 3 == 0 { 1e9 } else { -5e8 + j as f32 };
+        }
+
+        let gamma: Vec<f32> = (0..d).map(|_| 0.5 + rng.next_f32()).collect();
+        let film_g: Vec<f32> = (0..d).map(|_| (rng.next_f32() - 0.5) * 0.4).collect();
+        let film_b: Vec<f32> = (0..d).map(|_| (rng.next_f32() - 0.5) * 0.2).collect();
+
+        for &tier in &tiers {
+            let mut row_buf = vec![0.0f32; d];
+            let mut ref_u7 = vec![0u8; n_rows * d];
+            let mut ref_s = vec![0.0f32; n_rows];
+            let mut ref_m = vec![0.0f32; n_rows];
+            rms_norm_batch_u7(
+                tier,
+                VnniBackend::Scalar,
+                n_rows,
+                d,
+                d,
+                &x,
+                &gamma,
+                RMS_NORM_EPS,
+                &mut row_buf,
+                &mut ref_u7,
+                &mut ref_s,
+                &mut ref_m,
+            );
+
+            let mut ref_fu7 = vec![0u8; n_rows * d];
+            let mut ref_fs = vec![0.0f32; n_rows];
+            let mut ref_fm = vec![0.0f32; n_rows];
+            rms_norm_film_batch_u7(
+                tier,
+                VnniBackend::Scalar,
+                n_rows,
+                d,
+                d,
+                &x,
+                &gamma,
+                &film_g,
+                &film_b,
+                RMS_NORM_EPS,
+                &mut row_buf,
+                &mut ref_fu7,
+                &mut ref_fs,
+                &mut ref_fm,
+            );
+
+            for &backend in &backends {
+                let mut got_u7 = vec![0u8; n_rows * d];
+                let mut got_s = vec![0.0f32; n_rows];
+                let mut got_m = vec![0.0f32; n_rows];
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    n_rows,
+                    d,
+                    d,
+                    &x,
+                    &gamma,
+                    RMS_NORM_EPS,
+                    &mut row_buf,
+                    &mut got_u7,
+                    &mut got_s,
+                    &mut got_m,
+                );
+                assert_eq!(got_u7, ref_u7, "D=192 rms_norm_batch_u7 u7 mismatch {tier:?}/{backend:?}");
+                for r in 0..n_rows {
+                    assert_eq!(
+                        got_s[r].to_bits(),
+                        ref_s[r].to_bits(),
+                        "D=192 rms_norm scale mismatch {tier:?}/{backend:?} row={r}"
+                    );
+                    assert_eq!(
+                        got_m[r].to_bits(),
+                        ref_m[r].to_bits(),
+                        "D=192 rms_norm min mismatch {tier:?}/{backend:?} row={r}"
+                    );
+                }
+
+                let mut got_fu7 = vec![0u8; n_rows * d];
+                let mut got_fs = vec![0.0f32; n_rows];
+                let mut got_fm = vec![0.0f32; n_rows];
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    n_rows,
+                    d,
+                    d,
+                    &x,
+                    &gamma,
+                    &film_g,
+                    &film_b,
+                    RMS_NORM_EPS,
+                    &mut row_buf,
+                    &mut got_fu7,
+                    &mut got_fs,
+                    &mut got_fm,
+                );
+                assert_eq!(
+                    got_fu7, ref_fu7,
+                    "D=192 rms_norm_film_batch_u7 u7 mismatch {tier:?}/{backend:?}"
+                );
+                for r in 0..n_rows {
+                    assert_eq!(
+                        got_fs[r].to_bits(),
+                        ref_fs[r].to_bits(),
+                        "D=192 rms_norm_film scale mismatch {tier:?}/{backend:?} row={r}"
+                    );
+                    assert_eq!(
+                        got_fm[r].to_bits(),
+                        ref_fm[r].to_bits(),
+                        "D=192 rms_norm_film min mismatch {tier:?}/{backend:?} row={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave22_single_layer_and_value_only_parity() {
+        let tiers = v4_supported_tiers();
+        let vnni_backends = wave8_supported_vnni_backends();
+
+        // Cover L = 1 (single-layer edge case!), L = 2, L = 3 × static/Smolgen × ±FiLM.
+        let mut cfg_l1_film = V4Config::student_96x2();
+        cfg_l1_film.n_layers = 1;
+        let mut cfg_l1_nofilm = cfg_l1_film;
+        cfg_l1_nofilm.goal_dim = 0;
+
+        let cases: Vec<(&str, CpuV4Net)> = vec![
+            ("L1_static_film", make_v4_net_with_active_film(cfg_l1_film, 22_101)),
+            (
+                "L1_smolgen_film",
+                make_v4_net_with_active_smolgen(cfg_l1_film.with_smolgen(true), 22_102),
+            ),
+            (
+                "L1_static_nofilm",
+                CpuV4Net::deterministic_init(cfg_l1_nofilm, 22_103).expect("init L1 nofilm"),
+            ),
+            (
+                "L1_smolgen_nofilm",
+                make_v4_net_with_active_smolgen(cfg_l1_nofilm.with_smolgen(true), 22_104),
+            ),
+            (
+                "L2_smolgen_film",
+                make_v4_net_with_active_smolgen(V4Config::student_128x2().with_smolgen(true), 22_105),
+            ),
+            (
+                "L3_192_smolgen_film",
+                make_v4_net_with_active_smolgen(
+                    V4Config::tactical_192x3().with_smolgen(true),
+                    22_106,
+                ),
+            ),
+        ];
+
+        let mixed_ns = [1usize, 7, 16, 24, 32, 13, 19, 8];
+        for (label, base_fp32) in &cases {
+            let cfg = *base_fp32.config();
+            let states_owned: Vec<_> = mixed_ns
+                .iter()
+                .enumerate()
+                .map(|(i, &n_e)| make_v4_inputs(&cfg, n_e, 4, 22_200 + i as u64))
+                .collect();
+            let refs: Vec<V4StateRef<'_>> = states_owned
+                .iter()
+                .map(|(ent, mask, pairs, goal, _, _, _)| V4StateRef {
+                    entities_flat: ent,
+                    entity_mask: mask,
+                    pair_codes: pairs,
+                    goal,
+                })
+                .collect();
+
+            // FP32: eval_value_only & eval_batch vs forward_trunk + forward_value (< 1e-5)
+            for &tier in &tiers {
+                let net = base_fp32.clone().with_tier(tier);
+                let mut sc = CpuV4Scratch::for_config(&cfg, 32, 4, 2);
+                let mut b_sc = CpuV4BatchScratch::for_net(&net, 4, 32);
+                let mut out_batch = vec![
+                    CpuV4Value {
+                        value_unit: f32::NAN,
+                        aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                        aux_probs_len: 0,
+                        aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                        aux_scalars_len: 0,
+                    };
+                    refs.len()
+                ];
+                net.eval_batch(&refs, &mut b_sc, &mut out_batch);
+
+                for (i, s) in refs.iter().enumerate() {
+                    net.forward_trunk(s.entities_flat, s.entity_mask, s.pair_codes, s.goal, &mut sc);
+                    let v_full = net.forward_value(&mut sc);
+                    let v_only = net.eval_value_only(
+                        s.entities_flat,
+                        s.entity_mask,
+                        s.pair_codes,
+                        s.goal,
+                        &mut sc,
+                    );
+                    assert!(
+                        (v_only.value_unit - v_full.value_unit).abs() < 1e-5,
+                        "Wave22 FP32 eval_value_only {label} {tier:?} i={i}: {} vs {}",
+                        v_only.value_unit,
+                        v_full.value_unit
+                    );
+                    assert!(
+                        (out_batch[i].value_unit - v_full.value_unit).abs() < 1e-5,
+                        "Wave22 FP32 eval_batch {label} {tier:?} i={i}: {} vs {}",
+                        out_batch[i].value_unit,
+                        v_full.value_unit
+                    );
+                }
+            }
+
+            // VNNI: bit-exact across ALL VnniBackends & between eval_batch and eval_value_only,
+            // plus < 1e-5 vs full forward_trunk + forward_value.
+            let vnni_base = CpuV4VnniNet::from_cpu_v4(base_fp32.clone());
+            let vnni_scalar = vnni_base.clone().with_backend(VnniBackend::Scalar);
+            let mut sc_v = CpuV4VnniScratch::for_config(&cfg, 32, 4, 2);
+            let mut ref_full = Vec::with_capacity(refs.len());
+            let mut ref_only = Vec::with_capacity(refs.len());
+            for s in &refs {
+                vnni_scalar.forward_trunk(
+                    s.entities_flat,
+                    s.entity_mask,
+                    s.pair_codes,
+                    s.goal,
+                    &mut sc_v,
+                );
+                ref_full.push(vnni_scalar.forward_value(&mut sc_v));
+                ref_only.push(vnni_scalar.eval_value_only(
+                    s.entities_flat,
+                    s.entity_mask,
+                    s.pair_codes,
+                    s.goal,
+                    &mut sc_v,
+                ));
+            }
+
+            for &backend in &vnni_backends {
+                let vnni = vnni_base.clone().with_backend(backend);
+                let mut vb_sc = CpuV4VnniBatchScratch::for_net(&vnni, 4, 32).with_max_chunk_tokens(48);
+                let mut out_batch = vec![
+                    CpuV4Value {
+                        value_unit: f32::NAN,
+                        aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                        aux_probs_len: 0,
+                        aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                        aux_scalars_len: 0,
+                    };
+                    refs.len()
+                ];
+                vnni.eval_batch(&refs, &mut vb_sc, &mut out_batch);
+                for (i, s) in refs.iter().enumerate() {
+                    let v_only = vnni.eval_value_only(
+                        s.entities_flat,
+                        s.entity_mask,
+                        s.pair_codes,
+                        s.goal,
+                        &mut sc_v,
+                    );
+                    assert_eq!(
+                        v_only.value_unit.to_bits(),
+                        ref_only[i].value_unit.to_bits(),
+                        "Wave22 VNNI eval_value_only {label} {backend:?} i={i} not bit-exact"
+                    );
+                    assert_eq!(
+                        out_batch[i].value_unit.to_bits(),
+                        ref_only[i].value_unit.to_bits(),
+                        "Wave22 VNNI eval_batch {label} {backend:?} i={i} not bit-exact"
+                    );
+                    assert!(
+                        (out_batch[i].value_unit - ref_full[i].value_unit).abs() < 1e-5,
+                        "Wave22 VNNI eval_batch vs full trunk {label} {backend:?} i={i}: {} vs {}",
+                        out_batch[i].value_unit,
+                        ref_full[i].value_unit
+                    );
+                }
+            }
+        }
+    }
+
+    #[ignore = "Run on idle CPU: RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn v4_wave22_16t_bench -- --ignored --nocapture"]
+    #[test]
+    fn v4_wave22_16t_bench() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let cfg = V4Config::tactical_192x3();
+        let base = make_v4_net_with_active_film(cfg, 202622);
+        let net_vnni = Arc::new(CpuV4VnniNet::from_cpu_v4(base));
+        let n_threads = 16usize;
+
+        for &(n_ent, b_sz) in &[(16usize, 8usize), (32usize, 4usize), (32usize, 8usize)] {
+            let owned: Vec<_> = (0..b_sz)
+                .map(|i| make_v4_inputs(&cfg, n_ent, 4, 22_500 + (n_ent as u64) * 100 + i as u64))
+                .collect();
+            let owned = Arc::new(owned);
+            let iters_per_thread = if n_ent <= 16 { 250usize } else { 120usize };
+            let total_states = n_threads * iters_per_thread * b_sz;
+
+            let barrier = Arc::new(std::sync::Barrier::new(n_threads + 1));
+            let mut best_us = f64::INFINITY;
+            for _round in 0..3 {
+                let mut handles = Vec::with_capacity(n_threads);
+                for _t in 0..n_threads {
+                    let net = Arc::clone(&net_vnni);
+                    let st = Arc::clone(&owned);
+                    let bar = Arc::clone(&barrier);
+                    handles.push(std::thread::spawn(move || {
+                        let refs: Vec<V4StateRef<'_>> = st
+                            .iter()
+                            .map(|(ent, mask, pairs, goal, _, _, _)| V4StateRef {
+                                entities_flat: ent,
+                                entity_mask: mask,
+                                pair_codes: pairs,
+                                goal,
+                            })
+                            .collect();
+                        let mut sc = CpuV4VnniBatchScratch::for_net(&net, b_sz, n_ent);
+                        let mut out = vec![
+                            CpuV4Value {
+                                value_unit: 0.0,
+                                aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                                aux_probs_len: 0,
+                                aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                                aux_scalars_len: 0,
+                            };
+                            b_sz
+                        ];
+                        for _ in 0..4 {
+                            net.eval_batch(&refs, &mut sc, &mut out);
+                        }
+                        bar.wait();
+                        let mut sink = 0.0f32;
+                        for _ in 0..iters_per_thread {
+                            net.eval_batch(&refs, &mut sc, &mut out);
+                            sink += out[0].value_unit;
+                        }
+                        assert!(sink.is_finite());
+                    }));
+                }
+                barrier.wait();
+                let t0 = Instant::now();
+                for h in handles {
+                    h.join().expect("16T worker join");
+                }
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                let us_per_state = elapsed_s * 1e6 / total_states as f64;
+                if us_per_state < best_us {
+                    best_us = us_per_state;
+                }
+            }
+            let states_per_s = 1e6 / best_us;
+            eprintln!(
+                "[v4_wave22_16t_bench 192x3 16T N={n_ent:2} B={b_sz}] VNNI eval_batch: {best_us:.2} us/state ({states_per_s:.0} states/s)"
+            );
+        }
+    }
+
+    #[test]
+    fn wave25c_l0_delta_cache_parity_fp32_and_vnni() {
+        let tiers = v4_supported_tiers();
+        let vnni_backends = wave8_supported_vnni_backends();
+
+        let mut cfg_l1_film = V4Config::student_96x2();
+        cfg_l1_film.n_layers = 1;
+        let mut cfg_l1_nofilm = cfg_l1_film;
+        cfg_l1_nofilm.goal_dim = 0;
+
+        let cases: Vec<(&str, CpuV4Net)> = vec![
+            ("L1_static_film", make_v4_net_with_active_film(cfg_l1_film, 25_101)),
+            (
+                "L1_smolgen_film",
+                make_v4_net_with_active_smolgen(cfg_l1_film.with_smolgen(true), 25_102),
+            ),
+            (
+                "L1_static_nofilm",
+                CpuV4Net::deterministic_init(cfg_l1_nofilm, 25_103).expect("init L1 nofilm"),
+            ),
+            (
+                "L1_smolgen_nofilm",
+                make_v4_net_with_active_smolgen(cfg_l1_nofilm.with_smolgen(true), 25_104),
+            ),
+            (
+                "L2_96_static_film",
+                make_v4_net_with_active_film(V4Config::student_96x2(), 25_105),
+            ),
+            (
+                "L2_128_smolgen_film",
+                make_v4_net_with_active_smolgen(V4Config::student_128x2().with_smolgen(true), 25_106),
+            ),
+            (
+                "L3_192_static_film",
+                make_v4_net_with_active_film(V4Config::tactical_192x3(), 25_107),
+            ),
+            (
+                "L3_192_smolgen_film",
+                make_v4_net_with_active_smolgen(
+                    V4Config::tactical_192x3().with_smolgen(true),
+                    25_108,
+                ),
+            ),
+        ];
+
+        // Build a deterministic transition sequence covering:
+        // 0: cold, 1: 0-dirty, 2: 1-dirty, 3: 2-dirty, 4: token-0-dirty (Smolgen!),
+        // 5: goal-change, 6: n_entities-change, 7: full-dirty, 8: post-invalidate.
+        for (label, base_fp32) in &cases {
+            let cfg = *base_fp32.config();
+            let n0 = 16usize;
+            let a = 8usize;
+            let (mut ent, mask, mut pairs, mut goal, acts, ai, ti) =
+                make_v4_inputs(&cfg, n0, a, 25_200);
+            let mut rng = SplitMix64::new(25_300);
+
+            struct Step {
+                tag: &'static str,
+                ent: Vec<f32>,
+                mask: Vec<f32>,
+                pairs: Vec<u32>,
+                goal: Vec<f32>,
+                goal_hash: u64,
+                sigs: Vec<u64>,
+                invalidate_before: bool,
+                expect_hit: bool,
+                expect_dirty: usize,
+            }
+
+            let mut sigs: Vec<u64> = (0..n0 as u64).map(|i| 100 + i).collect();
+            let mut steps = Vec::new();
+            let mut push_step = |tag: &'static str,
+                                 ent: &[f32],
+                                 mask: &[f32],
+                                 pairs: &[u32],
+                                 goal: &[f32],
+                                 goal_hash: u64,
+                                 sigs: &[u64],
+                                 invalidate_before: bool,
+                                 expect_hit: bool,
+                                 expect_dirty: usize| {
+                steps.push(Step {
+                    tag,
+                    ent: ent.to_vec(),
+                    mask: mask.to_vec(),
+                    pairs: pairs.to_vec(),
+                    goal: goal.to_vec(),
+                    goal_hash,
+                    sigs: sigs.to_vec(),
+                    invalidate_before,
+                    expect_hit,
+                    expect_dirty,
+                });
+            };
+
+            let mutate_row = |ent: &mut [f32], sigs: &mut [u64], row: usize, rng: &mut SplitMix64| {
+                let ed = cfg.entity_dim;
+                for v in &mut ent[row * ed..(row + 1) * ed] {
+                    *v = rng.next_f32() * 2.0 - 1.0;
+                }
+                sigs[row] = sigs[row].wrapping_add(1000 + row as u64);
+            };
+
+            // Step 0: cold
+            push_step("cold", &ent, &mask, &pairs, &goal, 1, &sigs, false, false, 0);
+            // Step 1: 0-dirty (same entities & goal, mutated pair_codes to ensure attention runs fresh)
+            pairs[3] = (pairs[3] + 17) % (cfg.pair_lut_entries() as u32);
+            push_step("0-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 0);
+            // Step 2: 1-dirty
+            mutate_row(&mut ent, &mut sigs, 5, &mut rng);
+            push_step("1-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 1);
+            // Step 3: 2-dirty
+            mutate_row(&mut ent, &mut sigs, 2, &mut rng);
+            mutate_row(&mut ent, &mut sigs, 11, &mut rng);
+            push_step("2-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 2);
+            // Step 4: token-0-dirty (Smolgen reads H0[0]!)
+            mutate_row(&mut ent, &mut sigs, 0, &mut rng);
+            push_step("tok0-dirty", &ent, &mask, &pairs, &goal, 1, &sigs, false, true, 1);
+            // Step 5: goal-change
+            for g in &mut goal {
+                *g = rng.next_f32() * 2.0 - 1.0;
+            }
+            push_step("goal-change", &ent, &mask, &pairs, &goal, 2, &sigs, false, false, 0);
+            // Step 6: n_entities-change (16 -> 11)
+            let n1 = 11usize;
+            let (mut ent1, mask1, pairs1, _, _, _, _) = make_v4_inputs(&cfg, n1, a, 25_400);
+            let mut sigs1: Vec<u64> = (0..n1 as u64).map(|i| 500 + i).collect();
+            push_step("n-change", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, false, false, 0);
+            // Step 7: full-dirty (all n1 rows changed -> full recompute)
+            for r in 0..n1 {
+                mutate_row(&mut ent1, &mut sigs1, r, &mut rng);
+            }
+            push_step("full-dirty", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, false, false, 0);
+            // Step 8: 1-dirty after full-dirty, then invalidate -> full recompute
+            mutate_row(&mut ent1, &mut sigs1, 0, &mut rng);
+            push_step("post-full-1dirty", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, false, true, 1);
+            push_step("post-invalidate", &ent1, &mask1, &pairs1, &goal, 2, &sigs1, true, false, 0);
+
+            // 1. FP32 parity across all supported SimdTiers
+            for &tier in &tiers {
+                let net = base_fp32.clone().with_tier(tier);
+                let mut sc_ref = CpuV4Scratch::for_config(&cfg, n0, a, 2);
+                let mut sc_inc = CpuV4Scratch::for_config(&cfg, n0, a, 2);
+                let mut delta_trunk: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+                let mut delta_val: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+                let mut delta_shared: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+
+                let mut exp_hits = 0u64;
+                let mut exp_full = 0u64;
+                for st in &steps {
+                    if st.invalidate_before {
+                        delta_trunk.invalidate();
+                        delta_val.invalidate();
+                        delta_shared.invalidate();
+                    }
+                    if st.expect_hit {
+                        exp_hits += 1;
+                    } else {
+                        exp_full += 1;
+                    }
+
+                    net.forward_trunk(&st.ent, &st.mask, &st.pairs, &st.goal, &mut sc_ref);
+                    let ref_toks = sc_ref.active_tokens().to_vec();
+                    let ref_v = net.forward_value(&mut sc_ref);
+                    let (ref_p, ref_q) = net.forward_policy_q(&acts, &ai, &ti, &mut sc_ref);
+                    let ref_p = ref_p.to_vec();
+                    let ref_q = ref_q.to_vec();
+
+                    net.forward_trunk_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_trunk,
+                        &mut sc_inc,
+                    );
+                    assert_eq!(delta_trunk.stats().hits, exp_hits, "{label} {tier:?} {}", st.tag);
+                    assert_eq!(
+                        delta_trunk.stats().full_recomputes,
+                        exp_full,
+                        "{label} {tier:?} {}",
+                        st.tag
+                    );
+                    if st.expect_hit {
+                        assert_eq!(delta_trunk.dirty_indices().len(), st.expect_dirty);
+                    }
+                    let inc_toks = sc_inc.active_tokens();
+                    assert_eq!(inc_toks.len(), ref_toks.len());
+                    let max_tok_diff = inc_toks
+                        .iter()
+                        .zip(ref_toks.iter())
+                        .map(|(x, y)| (x - y).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_tok_diff < 1e-5,
+                        "FP32 trunk token diff {label} {tier:?} {}: {max_tok_diff}",
+                        st.tag
+                    );
+                    let inc_v = net.forward_value(&mut sc_inc);
+                    assert!(
+                        (inc_v.value_unit - ref_v.value_unit).abs() < 1e-5,
+                        "FP32 forward_value diff {label} {tier:?} {}: {} vs {}",
+                        st.tag,
+                        inc_v.value_unit,
+                        ref_v.value_unit
+                    );
+                    let (inc_p, inc_q) = net.forward_policy_q(&acts, &ai, &ti, &mut sc_inc);
+                    for i in 0..a {
+                        assert!((inc_p[i] - ref_p[i]).abs() < 1e-5);
+                        assert!((inc_q[i] - ref_q[i]).abs() < 1e-5);
+                    }
+
+                    // eval_value_incremental vs eval_value_only
+                    let ref_vo = net.eval_value_only(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        &mut sc_ref,
+                    );
+                    let inc_vo = net.eval_value_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_val,
+                        &mut sc_inc,
+                    );
+                    assert!(
+                        (inc_vo.value_unit - ref_vo.value_unit).abs() < 1e-5,
+                        "FP32 eval_value_incremental diff {label} {tier:?} {}: {} vs {}",
+                        st.tag,
+                        inc_vo.value_unit,
+                        ref_vo.value_unit
+                    );
+                    for i in 0..cfg.aux_probs {
+                        assert!((inc_vo.aux_probs[i] - ref_vo.aux_probs[i]).abs() < 1e-5);
+                    }
+                    for i in 0..cfg.aux_scalars {
+                        assert!((inc_vo.aux_scalars[i] - ref_vo.aux_scalars[i]).abs() < 1e-5);
+                    }
+
+                    // Interleaved eval_value_incremental -> forward_trunk_incremental sharing one cache (critical for L=1!)
+                    let shared_vo = net.eval_value_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_shared,
+                        &mut sc_inc,
+                    );
+                    assert!((shared_vo.value_unit - ref_vo.value_unit).abs() < 1e-5);
+                    net.forward_trunk_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_shared,
+                        &mut sc_inc,
+                    );
+                    let shared_v = net.forward_value(&mut sc_inc);
+                    assert!((shared_v.value_unit - ref_v.value_unit).abs() < 1e-5);
+                }
+            }
+
+            // 2. VNNI 0-ULP bit-exact parity across ALL supported VnniBackends!
+            let vnni_base = CpuV4VnniNet::from_cpu_v4(base_fp32.clone());
+            let vnni_scalar = vnni_base.clone().with_backend(VnniBackend::Scalar);
+            let mut sc_sref = CpuV4VnniScratch::for_config(&cfg, n0, a, 2);
+            let mut ref_scalar_toks = Vec::with_capacity(steps.len());
+            let mut ref_scalar_val = Vec::with_capacity(steps.len());
+            let mut ref_scalar_vo = Vec::with_capacity(steps.len());
+            for st in &steps {
+                vnni_scalar.forward_trunk(&st.ent, &st.mask, &st.pairs, &st.goal, &mut sc_sref);
+                ref_scalar_toks.push(sc_sref.active_tokens().to_vec());
+                ref_scalar_val.push(vnni_scalar.forward_value(&mut sc_sref));
+                ref_scalar_vo.push(vnni_scalar.eval_value_only(
+                    &st.ent,
+                    &st.mask,
+                    &st.pairs,
+                    &st.goal,
+                    &mut sc_sref,
+                ));
+            }
+
+            for &backend in &vnni_backends {
+                let vnni = vnni_base.clone().with_backend(backend);
+                let mut sc_vinc = CpuV4VnniScratch::for_config(&cfg, n0, a, 2);
+                let mut delta_trunk: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+                let mut delta_val: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+                let mut delta_shared: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n0);
+
+                for (si, st) in steps.iter().enumerate() {
+                    if st.invalidate_before {
+                        delta_trunk.invalidate();
+                        delta_val.invalidate();
+                        delta_shared.invalidate();
+                    }
+                    vnni.forward_trunk_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_trunk,
+                        &mut sc_vinc,
+                    );
+                    let got_toks = sc_vinc.active_tokens();
+                    assert_eq!(got_toks.len(), ref_scalar_toks[si].len());
+                    for (k, (&a_f, &b_f)) in
+                        got_toks.iter().zip(ref_scalar_toks[si].iter()).enumerate()
+                    {
+                        assert_eq!(
+                            a_f.to_bits(),
+                            b_f.to_bits(),
+                            "VNNI trunk incremental not 0-ULP bit-exact {label} {backend:?} {} idx={k}: {a_f} vs {b_f}",
+                            st.tag
+                        );
+                    }
+                    let got_v = vnni.forward_value(&mut sc_vinc);
+                    assert_eq!(
+                        got_v.value_unit.to_bits(),
+                        ref_scalar_val[si].value_unit.to_bits(),
+                        "VNNI forward_value incremental not 0-ULP bit-exact {label} {backend:?} {}",
+                        st.tag
+                    );
+
+                    let got_vo = vnni.eval_value_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_val,
+                        &mut sc_vinc,
+                    );
+                    assert_eq!(
+                        got_vo.value_unit.to_bits(),
+                        ref_scalar_vo[si].value_unit.to_bits(),
+                        "VNNI eval_value_incremental not 0-ULP bit-exact {label} {backend:?} {}",
+                        st.tag
+                    );
+                    for i in 0..cfg.aux_probs {
+                        assert_eq!(
+                            got_vo.aux_probs[i].to_bits(),
+                            ref_scalar_vo[si].aux_probs[i].to_bits()
+                        );
+                    }
+                    for i in 0..cfg.aux_scalars {
+                        assert_eq!(
+                            got_vo.aux_scalars[i].to_bits(),
+                            ref_scalar_vo[si].aux_scalars[i].to_bits()
+                        );
+                    }
+
+                    // Interleaved shared cache parity (0 ULP even on L=1!)
+                    let shared_vo = vnni.eval_value_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_shared,
+                        &mut sc_vinc,
+                    );
+                    assert_eq!(
+                        shared_vo.value_unit.to_bits(),
+                        ref_scalar_vo[si].value_unit.to_bits()
+                    );
+                    vnni.forward_trunk_incremental(
+                        &st.ent,
+                        &st.mask,
+                        &st.pairs,
+                        &st.goal,
+                        st.goal_hash,
+                        &st.sigs,
+                        &mut delta_shared,
+                        &mut sc_vinc,
+                    );
+                    let shared_v = vnni.forward_value(&mut sc_vinc);
+                    assert_eq!(
+                        shared_v.value_unit.to_bits(),
+                        ref_scalar_val[si].value_unit.to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[ignore = "Run on idle CPU: RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn v4_wave25c_l0_delta_bench -- --ignored --nocapture"]
+    #[test]
+    fn v4_wave25c_l0_delta_bench() {
+        use std::hint::black_box;
+
+        let models = [
+            ("192x3", V4Config::tactical_192x3()),
+            ("96x2", V4Config::student_96x2()),
+        ];
+
+        for &(m_name, cfg) in &models {
+            let net_fp32 = make_v4_net_with_active_film(cfg, 202625);
+            let net_vnni = CpuV4VnniNet::from_cpu_v4(net_fp32.clone());
+            let ed = cfg.entity_dim;
+
+            for &n_ent in &[16usize, 32, 64] {
+                let (ent_a, mask, pairs, goal, _, _, _) =
+                    make_v4_inputs(&cfg, n_ent, 4, 25_900 + n_ent as u64);
+                let mut ent_b = ent_a.clone();
+                for j in 0..ed {
+                    ent_b[ed + j] = -ent_a[ed + j] * 0.75 + 0.1;
+                    ent_b[2 * ed + j] = -ent_a[2 * ed + j] * 0.75 - 0.1;
+                }
+                let sigs_a: Vec<u64> = (0..n_ent as u64).collect();
+                let mut sigs_b1 = sigs_a.clone();
+                sigs_b1[1] = 1_000_001;
+                let mut sigs_b2 = sigs_a.clone();
+                sigs_b2[1] = 1_000_001;
+                sigs_b2[2] = 1_000_002;
+
+                let iters = match (m_name, n_ent) {
+                    ("96x2", 16) => 1200usize,
+                    ("96x2", 32) => 600,
+                    ("96x2", _) => 300,
+                    (_, 16) => 400,
+                    (_, 32) => 200,
+                    _ => 100,
+                };
+                let rounds = 15usize;
+
+                fn bench_interleaved_3(
+                    iters: usize,
+                    rounds: usize,
+                    mut f0: impl FnMut(usize) -> f32,
+                    mut f1: impl FnMut(usize) -> f32,
+                    mut f2: impl FnMut(usize) -> f32,
+                ) -> (f64, f64, f64) {
+                    use std::hint::black_box;
+                    use std::time::Instant;
+                    let mut sink = 0.0f32;
+                    for i in 0..16 {
+                        sink += f0(i) + f1(i) + f2(i);
+                    }
+                    let _ = black_box(sink);
+                    let mut best = [f64::INFINITY; 3];
+                    for _ in 0..rounds {
+                        let t0 = Instant::now();
+                        let mut s0 = 0.0f32;
+                        for i in 0..iters {
+                            s0 += f0(i);
+                        }
+                        let u0 = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                        let _ = black_box(s0);
+
+                        let t1 = Instant::now();
+                        let mut s1 = 0.0f32;
+                        for i in 0..iters {
+                            s1 += f1(i);
+                        }
+                        let u1 = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                        let _ = black_box(s1);
+
+                        let t2 = Instant::now();
+                        let mut s2 = 0.0f32;
+                        for i in 0..iters {
+                            s2 += f2(i);
+                        }
+                        let u2 = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                        let _ = black_box(s2);
+
+                        best[0] = best[0].min(u0);
+                        best[1] = best[1].min(u1);
+                        best[2] = best[2].min(u2);
+                    }
+                    (best[0], best[1], best[2])
+                }
+
+                // VNNI interleaved A/B benchmarks (separate caches so k1 & k2 stay warmed across rounds!)
+                let mut sc_v0 = CpuV4VnniScratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_v1 = CpuV4VnniScratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_v2 = CpuV4VnniScratch::for_config(&cfg, n_ent, 4, 2);
+                let mut delta_v1: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+                let mut delta_v2: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+
+                let (vnni_trunk_full, vnni_trunk_k1, vnni_trunk_k2) = bench_interleaved_3(
+                    iters,
+                    rounds,
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_vnni.forward_trunk(black_box(e), &mask, &pairs, &goal, &mut sc_v0);
+                        sc_v0.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_vnni.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut delta_v1,
+                            &mut sc_v1,
+                        );
+                        sc_v1.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_vnni.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut delta_v2,
+                            &mut sc_v2,
+                        );
+                        sc_v2.active_tokens()[0]
+                    },
+                );
+
+                delta_v1.invalidate();
+                delta_v2.invalidate();
+                let (vnni_val_full, vnni_val_k1, vnni_val_k2) = bench_interleaved_3(
+                    iters,
+                    rounds,
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_vnni
+                            .eval_value_only(black_box(e), &mask, &pairs, &goal, &mut sc_v0)
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_vnni
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut delta_v1,
+                                &mut sc_v1,
+                            )
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_vnni
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut delta_v2,
+                                &mut sc_v2,
+                            )
+                            .value_unit
+                    },
+                );
+
+                // FP32 interleaved A/B benchmarks
+                let mut sc_f0 = CpuV4Scratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_f1 = CpuV4Scratch::for_config(&cfg, n_ent, 4, 2);
+                let mut sc_f2 = CpuV4Scratch::for_config(&cfg, n_ent, 4, 2);
+                let mut delta_f1: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+                let mut delta_f2: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n_ent);
+
+                let (fp32_trunk_full, fp32_trunk_k1, fp32_trunk_k2) = bench_interleaved_3(
+                    iters,
+                    rounds,
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_fp32.forward_trunk(black_box(e), &mask, &pairs, &goal, &mut sc_f0);
+                        sc_f0.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_fp32.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut delta_f1,
+                            &mut sc_f1,
+                        );
+                        sc_f1.active_tokens()[0]
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_fp32.forward_trunk_incremental(
+                            black_box(e),
+                            &mask,
+                            &pairs,
+                            &goal,
+                            42,
+                            s,
+                            &mut delta_f2,
+                            &mut sc_f2,
+                        );
+                        sc_f2.active_tokens()[0]
+                    },
+                );
+
+                delta_f1.invalidate();
+                delta_f2.invalidate();
+                let (fp32_val_full, fp32_val_k1, fp32_val_k2) = bench_interleaved_3(
+                    iters,
+                    rounds,
+                    |i| {
+                        let e = if (i & 1) == 0 { &ent_a } else { &ent_b };
+                        net_fp32
+                            .eval_value_only(black_box(e), &mask, &pairs, &goal, &mut sc_f0)
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b1)
+                        };
+                        net_fp32
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut delta_f1,
+                                &mut sc_f1,
+                            )
+                            .value_unit
+                    },
+                    |i| {
+                        let (e, s) = if (i & 1) == 0 {
+                            (&ent_a, &sigs_a)
+                        } else {
+                            (&ent_b, &sigs_b2)
+                        };
+                        net_fp32
+                            .eval_value_incremental(
+                                black_box(e),
+                                &mask,
+                                &pairs,
+                                &goal,
+                                42,
+                                s,
+                                &mut delta_f2,
+                                &mut sc_f2,
+                            )
+                            .value_unit
+                    },
+                );
+
+                eprintln!(
+                    "[wave25c {m_name:5} N={n_ent:2} VNNI] trunk: full={vnni_trunk_full:6.2}us k1={vnni_trunk_k1:6.2}us ({:.2}x) k2={vnni_trunk_k2:6.2}us ({:.2}x) | val: full={vnni_val_full:6.2}us k1={vnni_val_k1:6.2}us ({:.2}x) k2={vnni_val_k2:6.2}us ({:.2}x)",
+                    vnni_trunk_full / vnni_trunk_k1,
+                    vnni_trunk_full / vnni_trunk_k2,
+                    vnni_val_full / vnni_val_k1,
+                    vnni_val_full / vnni_val_k2,
+                );
+                eprintln!(
+                    "[wave25c {m_name:5} N={n_ent:2} FP32] trunk: full={fp32_trunk_full:6.2}us k1={fp32_trunk_k1:6.2}us ({:.2}x) k2={fp32_trunk_k2:6.2}us ({:.2}x) | val: full={fp32_val_full:6.2}us k1={fp32_val_k1:6.2}us ({:.2}x) k2={fp32_val_k2:6.2}us ({:.2}x)",
+                    fp32_trunk_full / fp32_trunk_k1,
+                    fp32_trunk_full / fp32_trunk_k2,
+                    fp32_val_full / fp32_val_k1,
+                    fp32_val_full / fp32_val_k2,
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 26A: Native W4Group32 Direct Nibble-VNNI Microkernel tests & bench
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn v4_w4_native_simd_parity_and_cbin_v5_roundtrip() {
+        let mut backends = vec![VnniBackend::Scalar];
+        if has_avx2_u7() {
+            backends.push(VnniBackend::Avx2);
+        }
+        if has_avx_vnni() {
+            backends.push(VnniBackend::AvxVnni);
+        }
+        if has_avx512_vnni() {
+            backends.push(VnniBackend::Avx512Vnni);
+        }
+
+        // 1. Direct matrix GEMM parity across odd/tail dimensions (M=1,2,3,5,7,13, K=17,32,80,192, O=7,16,32,64,73).
+        let mut rng = SplitMix64::new(26_001);
+        for &(m, k, o) in &[
+            (1usize, 17usize, 7usize),
+            (2, 32, 16),
+            (3, 80, 32),
+            (5, 96, 48),
+            (7, 192, 64),
+            (13, 100, 73),
+        ] {
+            let w_f32: Vec<f32> = (0..k * o).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5).collect();
+            let b_f32: Vec<f32> = (0..o).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.1).collect();
+            let x_f32: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 4.0 - 2.0).collect();
+            let mat = PackedW4Group32Matrix::from_f32(&w_f32, k, o);
+
+            let k_pad32 = mat.k_pad32();
+            let mut x_u7 = vec![0u8; m * k_pad32];
+            let mut x_sc = vec![0.0f32; m];
+            let mut x_mn = vec![0.0f32; m];
+            v4_w4_vnni::quantize_activations_u7_pad32(
+                VnniBackend::Scalar,
+                m,
+                k,
+                &x_f32,
+                &mut x_u7,
+                &mut x_sc,
+                &mut x_mn,
+            );
+
+            let mut ref_out = vec![0.0f32; m * o];
+            v4_w4_vnni::gemm_w4u7(
+                VnniBackend::Scalar,
+                m,
+                &mat,
+                &x_u7,
+                &x_sc,
+                &x_mn,
+                Some(&b_f32),
+                &mut ref_out,
+            );
+
+            let mut ref_res = vec![0.25f32; m * o];
+            v4_w4_vnni::gemm_w4u7_add_residual(
+                VnniBackend::Scalar,
+                m,
+                &mat,
+                &x_u7,
+                &x_sc,
+                &x_mn,
+                Some(&b_f32),
+                &mut ref_res,
+            );
+
+            for &backend in &backends {
+                let mut got = vec![0.0f32; m * o];
+                v4_w4_vnni::gemm_w4u7(
+                    backend,
+                    m,
+                    &mat,
+                    &x_u7,
+                    &x_sc,
+                    &x_mn,
+                    Some(&b_f32),
+                    &mut got,
+                );
+                let max_diff = got
+                    .iter()
+                    .zip(ref_out.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-5,
+                    "W4 GEMM parity fail ({backend:?}, {m}x{k}x{o}): max_diff={max_diff}"
+                );
+
+                let mut got_res = vec![0.25f32; m * o];
+                v4_w4_vnni::gemm_w4u7_add_residual(
+                    backend,
+                    m,
+                    &mat,
+                    &x_u7,
+                    &x_sc,
+                    &x_mn,
+                    Some(&b_f32),
+                    &mut got_res,
+                );
+                let max_res_diff = got_res
+                    .iter()
+                    .zip(ref_res.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_res_diff < 1e-5,
+                    "W4 GEMM residual parity fail ({backend:?}, {m}x{k}x{o}): max_diff={max_res_diff}"
+                );
+            }
+        }
+
+        // 2. Full-network SIMD parity + .cbin v5 W4Group32 native load bit-exactness + eval_batch/eval_value_only parity.
+        for &(label, cfg) in &[
+            ("192x3_static", V4Config::tactical_192x3()),
+            ("192x3_smolgen", V4Config::tactical_192x3().with_smolgen(true)),
+            ("96x2_smolgen", V4Config::student_96x2().with_smolgen(true)),
+        ] {
+            let fp32 = make_v4_net_with_active_film(cfg, 26_100);
+            let w4_from_net = CpuV4W4Net::from_v4_net(&fp32);
+
+            // Save .cbin v5 W4Group32 and load via load_cbin_v5_w4_native -> bit-exact with from_v4_net!
+            let path = std::env::temp_dir().join(format!("cortex_wave26a_{label}.cbin"));
+            fp32.save_cbin_v5_compressed(&path, CbinFormat::W4Group32)
+                .expect("save w4g32");
+            let w4_loaded = load_cbin_v5_w4_native(&path, Some(cfg.schema_hash))
+                .expect("load_cbin_v5_w4_native");
+            // Schema mismatch must fail closed.
+            assert!(load_cbin_v5_w4_native(&path, Some(cfg.schema_hash ^ 1)).is_err());
+            let _ = std::fs::remove_file(&path);
+
+            // Non-W4Group32 (.cbin v5 W8) must fail closed in load_cbin_v5_w4_native.
+            let path_w8 = std::env::temp_dir().join(format!("cortex_wave26a_{label}_w8.cbin"));
+            fp32.save_cbin_v5_compressed(&path_w8, CbinFormat::W8)
+                .expect("save w8");
+            assert!(load_cbin_v5_w4_native(&path_w8, Some(cfg.schema_hash)).is_err());
+            let _ = std::fs::remove_file(&path_w8);
+
+            let (ent, mask, pairs, goal, acts, ai, ti) = make_v4_inputs(&cfg, 19, 13, 26_200);
+            let mut sc_ref = CpuV4W4Scratch::for_config(&cfg, 19, 13, 4);
+            let net_ref = w4_from_net.clone().with_backend(VnniBackend::Scalar);
+            net_ref.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_ref);
+            let ref_toks = sc_ref.active_tokens().to_vec();
+            let ref_val = net_ref.forward_value(&mut sc_ref);
+            let (ref_pol, ref_q) = net_ref.forward_policy_q(&acts, &ai, &ti, &mut sc_ref);
+            let ref_pol = ref_pol.to_vec();
+            let ref_q = ref_q.to_vec();
+
+            // Verify loaded checkpoint matches from_v4_net bit-for-bit.
+            let mut sc_ld = CpuV4W4Scratch::for_config(&cfg, 19, 13, 4);
+            let ld_scalar = w4_loaded.clone().with_backend(VnniBackend::Scalar);
+            ld_scalar.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_ld);
+            assert_eq!(sc_ld.active_tokens(), ref_toks.as_slice());
+            let ld_val = ld_scalar.forward_value(&mut sc_ld);
+            assert_eq!(ld_val.value_unit.to_bits(), ref_val.value_unit.to_bits());
+
+            // Verify every supported SIMD backend matches Scalar reference (< 1e-5, targeting 0 ULP).
+            for &backend in &backends {
+                let net_b = w4_loaded.clone().with_backend(backend);
+                let mut sc_b = CpuV4W4Scratch::for_config(&cfg, 19, 13, 4);
+                net_b.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_b);
+                let max_tok = sc_b
+                    .active_tokens()
+                    .iter()
+                    .zip(ref_toks.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_tok < 1e-5,
+                    "W4 trunk SIMD parity fail ({label} {backend:?}): max_tok={max_tok}"
+                );
+                let vb = net_b.forward_value(&mut sc_b);
+                assert!(
+                    (vb.value_unit - ref_val.value_unit).abs() < 1e-5,
+                    "W4 val parity fail ({label} {backend:?}): {} vs {}",
+                    vb.value_unit,
+                    ref_val.value_unit
+                );
+                let mut pol_b = vec![0.0f32; 13];
+                let mut q_b = vec![0.0f32; 13];
+                net_b.forward_policy_q_into(&acts, &ai, &ti, &mut sc_b, &mut pol_b, &mut q_b);
+                for i in 0..13 {
+                    assert!(
+                        (pol_b[i] - ref_pol[i]).abs() < 1e-5,
+                        "W4 pol parity fail ({label} {backend:?})[{i}]: {} vs {}",
+                        pol_b[i],
+                        ref_pol[i]
+                    );
+                    assert!(
+                        (q_b[i] - ref_q[i]).abs() < 1e-5,
+                        "W4 q parity fail ({label} {backend:?})[{i}]: {} vs {}",
+                        q_b[i],
+                        ref_q[i]
+                    );
+                }
+
+                // eval_value_only parity vs forward_trunk + forward_value
+                let vo = net_b.eval_value_only(&ent, &mask, &pairs, &goal, &mut sc_b);
+                assert!(
+                    (vo.value_unit - ref_val.value_unit).abs() < 1e-5,
+                    "W4 eval_value_only parity fail ({label} {backend:?}): {} vs {}",
+                    vo.value_unit,
+                    ref_val.value_unit
+                );
+
+                // eval_batch + forward_trunk_batch parity across mixed-N states
+                let (e2, m2, p2, g2, _, _, _) = make_v4_inputs(&cfg, 12, 4, 26_201);
+                let refs = [
+                    V4StateRef {
+                        entities_flat: &ent,
+                        entity_mask: &mask,
+                        pair_codes: &pairs,
+                        goal: &goal,
+                    },
+                    V4StateRef {
+                        entities_flat: &e2,
+                        entity_mask: &m2,
+                        pair_codes: &p2,
+                        goal: &g2,
+                    },
+                ];
+                let mut bsc = CpuV4W4BatchScratch::for_net(&net_b, 2, 19);
+                let mut bout = vec![vo; 2];
+                net_b.eval_batch(&refs, &mut bsc, &mut bout);
+                assert!(
+                    (bout[0].value_unit - ref_val.value_unit).abs() < 1e-5,
+                    "W4 eval_batch[0] parity fail ({label} {backend:?}): {} vs {}",
+                    bout[0].value_unit,
+                    ref_val.value_unit
+                );
+                let vo2 = net_b.eval_value_only(&e2, &m2, &p2, &g2, &mut sc_b);
+                assert!(
+                    (bout[1].value_unit - vo2.value_unit).abs() < 1e-5,
+                    "W4 eval_batch[1] parity fail ({label} {backend:?}): {} vs {}",
+                    bout[1].value_unit,
+                    vo2.value_unit
+                );
+                net_b.forward_trunk_batch(&refs, &mut bsc);
+                let b_tok_diff = bsc
+                    .state_tokens(0)
+                    .iter()
+                    .zip(ref_toks.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    b_tok_diff < 1e-5,
+                    "W4 forward_trunk_batch[0] parity fail ({label} {backend:?}): {b_tok_diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v4_w4_native_accuracy_vs_w4_expanded_and_ram() {
+        fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            if na > 0.0 && nb > 0.0 {
+                dot / (na.sqrt() * nb.sqrt())
+            } else {
+                1.0
+            }
+        }
+
+        fn spearman_corr(a: &[f32], b: &[f32]) -> f64 {
+            let rank = |xs: &[f32]| -> Vec<f64> {
+                let mut idx: Vec<usize> = (0..xs.len()).collect();
+                idx.sort_by(|&i, &j| xs[i].total_cmp(&xs[j]));
+                let mut r = vec![0.0f64; xs.len()];
+                for (pos, &i) in idx.iter().enumerate() {
+                    r[i] = pos as f64;
+                }
+                r
+            };
+            let ra = rank(a);
+            let rb = rank(b);
+            let ma = ra.iter().sum::<f64>() / ra.len() as f64;
+            let mb = rb.iter().sum::<f64>() / rb.len() as f64;
+            let mut num = 0.0f64;
+            let mut da = 0.0f64;
+            let mut db = 0.0f64;
+            for i in 0..ra.len() {
+                let xa = ra[i] - ma;
+                let xb = rb[i] - mb;
+                num += xa * xb;
+                da += xa * xa;
+                db += xb * xb;
+            }
+            if da > 0.0 && db > 0.0 {
+                num / (da.sqrt() * db.sqrt())
+            } else {
+                1.0
+            }
+        }
+
+        // 1. Standard deterministic_init 192x3 accuracy (honest comparison: W8 vs native W4 vs W4->W8 expanded).
+        let cfg = V4Config::tactical_192x3();
+        let fp32_std = make_v4_net_with_active_film(cfg, 26_300);
+        let path_std = std::env::temp_dir().join("cortex_wave26a_acc_std_192x3.cbin");
+        fp32_std
+            .save_cbin_v5_compressed(&path_std, CbinFormat::W4Group32)
+            .expect("save std w4g32");
+        let w4_std = load_cbin_v5_w4_native(&path_std, Some(cfg.schema_hash)).expect("w4 std");
+        let ex_std = load_cbin_v5_vnni(&path_std, Some(cfg.schema_hash)).expect("ex std");
+        let _ = std::fs::remove_file(&path_std);
+
+        // Resident RAM check: native W4Group32 must be substantially smaller than W8 expanded.
+        let ram_w4 = w4_std.resident_weight_bytes();
+        let ram_w8 = ex_std.resident_bytes();
+        let mat_w4 = w4_std.quantized_matrix_bytes();
+        eprintln!(
+            "[wave26a RAM 192x3] native W4 total={ram_w4} B (matrices={mat_w4} B) vs W8 expanded={ram_w8} B (ratio={:.2}x)",
+            ram_w8 as f64 / ram_w4 as f64
+        );
+        assert!(
+            ram_w4 < ram_w8 * 70 / 100,
+            "expected native W4 RAM ({ram_w4}) < 70% of W8 ({ram_w8})"
+        );
+        assert!(
+            mat_w4 < 1_048_576,
+            "expected 192x3 native W4 matrices ({mat_w4} B) to fit inside 1 MiB L2"
+        );
+
+        // Also check 96x2 student RAM.
+        let cfg96 = V4Config::student_96x2();
+        let fp96 = CpuV4Net::deterministic_init(cfg96, 26_301).expect("96x2");
+        let w4_96 = CpuV4W4Net::from_v4_net(&fp96);
+        let w8_96 = CpuV4VnniNet::from_cpu_v4(fp96);
+        eprintln!(
+            "[wave26a RAM 96x2 ] native W4 total={} B (matrices={} B) vs W8={} B (ratio={:.2}x)",
+            w4_96.resident_weight_bytes(),
+            w4_96.quantized_matrix_bytes(),
+            w8_96.resident_bytes(),
+            w8_96.resident_bytes() as f64 / w4_96.resident_weight_bytes() as f64
+        );
+
+        let eval_acc = |tag: &str, fp32: &CpuV4Net, w4_nat: &CpuV4W4Net, w4_exp: &CpuV4VnniNet| {
+            let mut sc_fp = CpuV4Scratch::for_config(&cfg, 24, 16, 2);
+            let mut sc_w4 = CpuV4W4Scratch::for_config(&cfg, 24, 16, 2);
+            let mut sc_ex = CpuV4VnniScratch::for_config(&cfg, 24, 16, 2);
+            let samples = 16usize;
+            let (mut ve_w4, mut ve_ex) = (0.0f64, 0.0f64);
+            let (mut pc_w4, mut pc_ex) = (0.0f64, 0.0f64);
+            let (mut qs_w4, mut qs_ex) = (0.0f64, 0.0f64);
+            let (mut tm_w4, mut tm_ex) = (0.0f64, 0.0f64);
+            for s in 0..samples {
+                let (ent, mask, pairs, goal, acts, ai, ti) =
+                    make_v4_inputs(&cfg, 24, 16, 26_400 + s as u64);
+                fp32.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_fp);
+                let vf = fp32.forward_value(&mut sc_fp);
+                let (pf, qf) = fp32.forward_policy_q(&acts, &ai, &ti, &mut sc_fp);
+
+                w4_nat.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_w4);
+                let vw = w4_nat.forward_value(&mut sc_w4);
+                let (pw, qw) = w4_nat.forward_policy_q(&acts, &ai, &ti, &mut sc_w4);
+
+                w4_exp.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_ex);
+                let ve = w4_exp.forward_value(&mut sc_ex);
+                let (pe, qe) = w4_exp.forward_policy_q(&acts, &ai, &ti, &mut sc_ex);
+
+                ve_w4 += (vw.value_unit - vf.value_unit).abs() as f64;
+                ve_ex += (ve.value_unit - vf.value_unit).abs() as f64;
+                pc_w4 += cosine_sim(pw, pf);
+                pc_ex += cosine_sim(pe, pf);
+                qs_w4 += spearman_corr(qw, qf);
+                qs_ex += spearman_corr(qe, qf);
+
+                let ft = sc_fp.active_tokens();
+                tm_w4 += sc_w4
+                    .active_tokens()
+                    .iter()
+                    .zip(ft.iter())
+                    .map(|(a, b)| (a - b).abs() as f64)
+                    .sum::<f64>()
+                    / ft.len() as f64;
+                tm_ex += sc_ex
+                    .active_tokens()
+                    .iter()
+                    .zip(ft.iter())
+                    .map(|(a, b)| (a - b).abs() as f64)
+                    .sum::<f64>()
+                    / ft.len() as f64;
+            }
+            let n = samples as f64;
+            let (vm_w4, vm_ex) = (ve_w4 / n, ve_ex / n);
+            let (pc_w4, pc_ex) = (pc_w4 / n, pc_ex / n);
+            let (qs_w4, qs_ex) = (qs_w4 / n, qs_ex / n);
+            let (tm_w4, tm_ex) = (tm_w4 / n, tm_ex / n);
+            eprintln!(
+                "[wave26a ACC {tag:8}] native W4: val_mae={vm_w4:.5} pol_cos={pc_w4:.5} q_spearman={qs_w4:.5} tok_mae={tm_w4:.5}"
+            );
+            eprintln!(
+                "[wave26a ACC {tag:8}] W4->W8 ex: val_mae={vm_ex:.5} pol_cos={pc_ex:.5} q_spearman={qs_ex:.5} tok_mae={tm_ex:.5}"
+            );
+            (vm_w4, vm_ex, pc_w4, pc_ex, qs_w4, qs_ex, tm_w4, tm_ex)
+        };
+
+        let (vm_w4_s, _vm_ex_s, pc_w4_s, _pc_ex_s, _qs_w4_s, _qs_ex_s, _tm_w4_s, _tm_ex_s) =
+            eval_acc("std", &fp32_std, &w4_std, &ex_std);
+        assert!(pc_w4_s > 0.96, "std native W4 pol_cos too low: {pc_w4_s}");
+        assert!(vm_w4_s < 0.02, "std native W4 val_mae too high: {vm_w4_s}");
+
+        // 2. Multi-scale entity/channel feature test: enc_proj has 1 small-scale entity group
+        //    (e.g. coordinates/HP scaled 30x higher in input, weights 30x smaller) alongside a
+        //    high-weight group (e.g. 1-hot flags). Per-column W4->W8 expansion collapses the
+        //    30x-smaller weight group into ~2 W8 levels, while native W4Group32 preserves exact
+        //    per-32-group 4-bit precision across every group!
+        let mut w_out = fp32_std.weights().to_vec();
+        let layout = cfg.layout();
+        {
+            for (w_off, d_in, d_out) in [
+                (layout.enc_proj.w_off, layout.enc_proj.d_in, layout.enc_proj.d_out),
+                (layout.act_proj.w_off, layout.act_proj.d_in, layout.act_proj.d_out),
+            ] {
+                let mat = &mut w_out[w_off..w_off + d_in * d_out];
+                for k in 0..d_in {
+                    let scale = if k < 32 { 30.0f32 } else { 0.5f32 };
+                    for o in 0..d_out {
+                        mat[k * d_out + o] *= scale;
+                    }
+                }
+            }
+        }
+        let fp32_out = CpuV4Net::from_weights(cfg, w_out).expect("from_weights multiscale");
+        let path_out = std::env::temp_dir().join("cortex_wave26a_acc_out_192x3.cbin");
+        fp32_out
+            .save_cbin_v5_compressed(&path_out, CbinFormat::W4Group32)
+            .expect("save out w4g32");
+        let w4_out = load_cbin_v5_w4_native(&path_out, Some(cfg.schema_hash)).expect("w4 out");
+        let ex_out = load_cbin_v5_vnni(&path_out, Some(cfg.schema_hash)).expect("ex out");
+        let _ = std::fs::remove_file(&path_out);
+
+        let mut sc_fp = CpuV4Scratch::for_config(&cfg, 24, 16, 2);
+        let mut sc_w4 = CpuV4W4Scratch::for_config(&cfg, 24, 16, 2);
+        let mut sc_ex = CpuV4VnniScratch::for_config(&cfg, 24, 16, 2);
+        let samples = 16usize;
+        let (mut ve_w4, mut ve_ex) = (0.0f64, 0.0f64);
+        let (mut pc_w4, mut pc_ex) = (0.0f64, 0.0f64);
+        let (mut qs_w4, mut qs_ex) = (0.0f64, 0.0f64);
+        let (mut tm_w4, mut tm_ex) = (0.0f64, 0.0f64);
+        for s in 0..samples {
+            let (mut ent, mask, pairs, goal, mut acts, ai, ti) =
+                make_v4_inputs(&cfg, 24, 16, 26_500 + s as u64);
+            // Balance input amplitude inversely with group weight scale so all groups contribute equally.
+            for t in 0..24 {
+                for k in 0..32 {
+                    ent[t * cfg.entity_dim + k] *= 1.0 / 30.0;
+                }
+            }
+            for a in 0..16 {
+                for k in 0..32 {
+                    acts[a * cfg.action_dim + k] *= 1.0 / 30.0;
+                }
+            }
+            fp32_out.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_fp);
+            let vf = fp32_out.forward_value(&mut sc_fp);
+            let (pf, qf) = fp32_out.forward_policy_q(&acts, &ai, &ti, &mut sc_fp);
+
+            w4_out.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_w4);
+            let vw = w4_out.forward_value(&mut sc_w4);
+            let (pw, qw) = w4_out.forward_policy_q(&acts, &ai, &ti, &mut sc_w4);
+
+            ex_out.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc_ex);
+            let ve = ex_out.forward_value(&mut sc_ex);
+            let (pe, qe) = ex_out.forward_policy_q(&acts, &ai, &ti, &mut sc_ex);
+
+            ve_w4 += (vw.value_unit - vf.value_unit).abs() as f64;
+            ve_ex += (ve.value_unit - vf.value_unit).abs() as f64;
+            pc_w4 += cosine_sim(pw, pf);
+            pc_ex += cosine_sim(pe, pf);
+            qs_w4 += spearman_corr(qw, qf);
+            qs_ex += spearman_corr(qe, qf);
+
+            let ft = sc_fp.active_tokens();
+            tm_w4 += sc_w4
+                .active_tokens()
+                .iter()
+                .zip(ft.iter())
+                .map(|(a, b)| (a - b).abs() as f64)
+                .sum::<f64>()
+                / ft.len() as f64;
+            tm_ex += sc_ex
+                .active_tokens()
+                .iter()
+                .zip(ft.iter())
+                .map(|(a, b)| (a - b).abs() as f64)
+                .sum::<f64>()
+                / ft.len() as f64;
+        }
+        let n = samples as f64;
+        let (vm_w4_o, vm_ex_o) = (ve_w4 / n, ve_ex / n);
+        let (pc_w4_o, pc_ex_o) = (pc_w4 / n, pc_ex / n);
+        let (qs_w4_o, qs_ex_o) = (qs_w4 / n, qs_ex / n);
+        let (tm_w4_o, tm_ex_o) = (tm_w4 / n, tm_ex / n);
+        eprintln!(
+            "[wave26a ACC mscale  ] native W4: val_mae={vm_w4_o:.5} pol_cos={pc_w4_o:.5} q_spearman={qs_w4_o:.5} tok_mae={tm_w4_o:.5}"
+        );
+        eprintln!(
+            "[wave26a ACC mscale  ] W4->W8 ex: val_mae={vm_ex_o:.5} pol_cos={pc_ex_o:.5} q_spearman={qs_ex_o:.5} tok_mae={tm_ex_o:.5}"
+        );
+        assert!(
+            tm_w4_o < tm_ex_o,
+            "multiscale native W4Group32 must have strictly lower trunk error than W4->W8 ({tm_w4_o} vs {tm_ex_o})"
+        );
+        assert!(
+            pc_w4_o > pc_ex_o,
+            "multiscale native W4Group32 must have strictly higher policy cosine than W4->W8 ({pc_w4_o} vs {pc_ex_o})"
+        );
+        assert!(
+            vm_w4_o < vm_ex_o,
+            "multiscale native W4Group32 must have strictly lower val_mae than W4->W8 ({vm_w4_o} vs {vm_ex_o})"
+        );
+    }
+
+    #[ignore = "Run on idle CPU: RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn v4_wave26a_w4_native_bench -- --ignored --nocapture"]
+    #[test]
+    fn v4_wave26a_w4_native_bench() {
+        use std::hint::black_box;
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+
+        fn bench_ab(
+            iters: usize,
+            rounds: usize,
+            mut fa: impl FnMut() -> f32,
+            mut fb: impl FnMut() -> f32,
+        ) -> (f64, f64) {
+            let mut warm = 0.0f32;
+            for _ in 0..8 {
+                warm += fa() + fb();
+            }
+            let _ = black_box(warm);
+            let mut best_a = f64::INFINITY;
+            let mut best_b = f64::INFINITY;
+            for _ in 0..rounds {
+                let t0 = Instant::now();
+                let mut sa = 0.0f32;
+                for _ in 0..iters {
+                    sa += fa();
+                }
+                let ua = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let _ = black_box(sa);
+
+                let t1 = Instant::now();
+                let mut sb = 0.0f32;
+                for _ in 0..iters {
+                    sb += fb();
+                }
+                let ub = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                let _ = black_box(sb);
+
+                best_a = best_a.min(ua);
+                best_b = best_b.min(ub);
+            }
+            (best_a, best_b)
+        }
+
+        let models = [
+            ("192x3", V4Config::tactical_192x3()),
+            ("96x2", V4Config::student_96x2()),
+        ];
+
+        for &(m_name, cfg) in &models {
+            let fp32 = make_v4_net_with_active_film(cfg, 26_900);
+            let net_w4 = Arc::new(CpuV4W4Net::from_v4_net(&fp32));
+            let net_w8 = Arc::new(CpuV4VnniNet::from_cpu_v4(fp32));
+
+            eprintln!(
+                "[wave26a RAM {m_name:5}] W4 total={} B (mat={} B) | W8 total={} B | ratio={:.2}x | backend={:?}",
+                net_w4.resident_weight_bytes(),
+                net_w4.quantized_matrix_bytes(),
+                net_w8.resident_bytes(),
+                net_w8.resident_bytes() as f64 / net_w4.resident_weight_bytes() as f64,
+                net_w4.backend()
+            );
+
+            for &n_ent in &[16usize, 32, 64] {
+                let a = 16usize;
+                let (ent, mask, pairs, goal, acts, ai, ti) =
+                    make_v4_inputs(&cfg, n_ent, a, 26_950 + n_ent as u64);
+
+                let iters_1t = match (m_name, n_ent) {
+                    ("96x2", 16) => 1200usize,
+                    ("96x2", 32) => 600,
+                    ("96x2", _) => 300,
+                    (_, 16) => 400,
+                    (_, 32) => 200,
+                    _ => 100,
+                };
+                let rounds = 15usize;
+
+                let mut sc_w4 = CpuV4W4Scratch::for_config(&cfg, n_ent, a, 2);
+                let mut sc_w8 = CpuV4VnniScratch::for_config(&cfg, n_ent, a, 2);
+                let mut pol_w8 = vec![0.0f32; a];
+                let mut qv_w8 = vec![0.0f32; a];
+                let mut pol_w4 = vec![0.0f32; a];
+                let mut qv_w4 = vec![0.0f32; a];
+
+                // 1. 1T full trunk + value + policy/Q
+                let (w8_full, w4_full) = bench_ab(
+                    iters_1t,
+                    rounds,
+                    || {
+                        net_w8.forward_trunk(black_box(&ent), &mask, &pairs, &goal, &mut sc_w8);
+                        let v = net_w8.forward_value(&mut sc_w8);
+                        net_w8.forward_policy_q_into(&acts, &ai, &ti, &mut sc_w8, &mut pol_w8, &mut qv_w8);
+                        v.value_unit + pol_w8[0] + qv_w8[0]
+                    },
+                    || {
+                        net_w4.forward_trunk(black_box(&ent), &mask, &pairs, &goal, &mut sc_w4);
+                        let v = net_w4.forward_value(&mut sc_w4);
+                        net_w4.forward_policy_q_into(&acts, &ai, &ti, &mut sc_w4, &mut pol_w4, &mut qv_w4);
+                        v.value_unit + pol_w4[0] + qv_w4[0]
+                    },
+                );
+
+                // 2. 1T eval_value_only
+                let (w8_vo, w4_vo) = bench_ab(
+                    iters_1t,
+                    rounds,
+                    || {
+                        net_w8
+                            .eval_value_only(black_box(&ent), &mask, &pairs, &goal, &mut sc_w8)
+                            .value_unit
+                    },
+                    || {
+                        net_w4
+                            .eval_value_only(black_box(&ent), &mask, &pairs, &goal, &mut sc_w4)
+                            .value_unit
+                    },
+                );
+
+                // 3. 1T eval_batch (B=8 for N=16, B=4 for N=32, B=2 for N=64 -> M=128)
+                let batch_b = (128 / n_ent).max(2);
+                let refs: Vec<V4StateRef<'_>> = (0..batch_b)
+                    .map(|_| V4StateRef {
+                        entities_flat: &ent,
+                        entity_mask: &mask,
+                        pair_codes: &pairs,
+                        goal: &goal,
+                    })
+                    .collect();
+                let mut bsc_w4 = CpuV4W4BatchScratch::for_net(&net_w4, batch_b, n_ent);
+                let mut bsc_w8 = CpuV4VnniBatchScratch::for_net(&net_w8, batch_b, n_ent);
+                let dummy = CpuV4Value {
+                    value_unit: 0.0,
+                    aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                    aux_probs_len: 0,
+                    aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                    aux_scalars_len: 0,
+                };
+                let mut bout_w8 = vec![dummy; batch_b];
+                let mut bout_w4 = vec![dummy; batch_b];
+                let iters_b = (iters_1t / batch_b).max(30);
+                let (w8_bat_tot, w4_bat_tot) = bench_ab(
+                    iters_b,
+                    rounds,
+                    || {
+                        net_w8.eval_batch(black_box(&refs), &mut bsc_w8, &mut bout_w8);
+                        bout_w8[0].value_unit
+                    },
+                    || {
+                        net_w4.eval_batch(black_box(&refs), &mut bsc_w4, &mut bout_w4);
+                        bout_w4[0].value_unit
+                    },
+                );
+                let w8_bat = w8_bat_tot / batch_b as f64;
+                let w4_bat = w4_bat_tot / batch_b as f64;
+
+                // 4. 16T multi-core eval_batch throughput (interleaved rounds for fair A/B under load)
+                let n_threads = 16usize;
+                let iters_16t = (iters_b * 2).max(60);
+                let run_16t_once = |use_w4: bool| -> f64 {
+                    let barrier = Arc::new(Barrier::new(n_threads));
+                    let t_start = Arc::new(std::sync::Mutex::new(None::<Instant>));
+                    std::thread::scope(|scope| {
+                        for tid in 0..n_threads {
+                            let bar = Arc::clone(&barrier);
+                            let ts = Arc::clone(&t_start);
+                            let nw4 = Arc::clone(&net_w4);
+                            let nw8 = Arc::clone(&net_w8);
+                            let ent_r = &ent;
+                            let mask_r = &mask;
+                            let pairs_r = &pairs;
+                            let goal_r = &goal;
+                            scope.spawn(move || {
+                                let lrefs: Vec<V4StateRef<'_>> = (0..batch_b)
+                                    .map(|_| V4StateRef {
+                                        entities_flat: ent_r,
+                                        entity_mask: mask_r,
+                                        pair_codes: pairs_r,
+                                        goal: goal_r,
+                                    })
+                                    .collect();
+                                let mut lbout = vec![dummy; batch_b];
+                                if use_w4 {
+                                    let mut lsc = CpuV4W4BatchScratch::for_net(&nw4, batch_b, n_ent);
+                                    nw4.eval_batch(&lrefs, &mut lsc, &mut lbout);
+                                    bar.wait();
+                                    if tid == 0 {
+                                        *ts.lock().unwrap() = Some(Instant::now());
+                                    }
+                                    bar.wait();
+                                    let mut s = 0.0f32;
+                                    for _ in 0..iters_16t {
+                                        nw4.eval_batch(black_box(&lrefs), &mut lsc, &mut lbout);
+                                        s += lbout[0].value_unit;
+                                    }
+                                    let _ = black_box(s);
+                                } else {
+                                    let mut lsc = CpuV4VnniBatchScratch::for_net(&nw8, batch_b, n_ent);
+                                    nw8.eval_batch(&lrefs, &mut lsc, &mut lbout);
+                                    bar.wait();
+                                    if tid == 0 {
+                                        *ts.lock().unwrap() = Some(Instant::now());
+                                    }
+                                    bar.wait();
+                                    let mut s = 0.0f32;
+                                    for _ in 0..iters_16t {
+                                        nw8.eval_batch(black_box(&lrefs), &mut lsc, &mut lbout);
+                                        s += lbout[0].value_unit;
+                                    }
+                                    let _ = black_box(s);
+                                }
+                            });
+                        }
+                    });
+                    let elapsed_us = t_start.lock().unwrap().unwrap().elapsed().as_secs_f64() * 1e6;
+                    let total_states = (n_threads * iters_16t * batch_b) as f64;
+                    elapsed_us / total_states
+                };
+
+                let mut w8_16t = f64::INFINITY;
+                let mut w4_16t = f64::INFINITY;
+                for _ in 0..5 {
+                    w8_16t = w8_16t.min(run_16t_once(false));
+                    w4_16t = w4_16t.min(run_16t_once(true));
+                }
+
+                eprintln!(
+                    "[wave26a {m_name:5} N={n_ent:2}] 1T full: W8={w8_full:6.2}us W4={w4_full:6.2}us ({:.2}x) | 1T val: W8={w8_vo:6.2}us W4={w4_vo:6.2}us ({:.2}x) | 1T bat(B={batch_b}): W8={w8_bat:6.2}us W4={w4_bat:6.2}us ({:.2}x) | 16T bat: W8={w8_16t:5.2}us/s ({:.1}k/s) W4={w4_16t:5.2}us/s ({:.1}k/s, {:.2}x)",
+                    w8_full / w4_full,
+                    w8_vo / w4_vo,
+                    w8_bat / w4_bat,
+                    1e3 / w8_16t,
+                    1e3 / w4_16t,
+                    w8_16t / w4_16t,
+                );
+            }
         }
     }
 }

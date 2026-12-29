@@ -1,7 +1,6 @@
 //! Overlapped Rayon CPU self-play + async trainer pipeline, CPU↔GPU load balancer,
 //! and `CpuNet` micro-benchmark harness.
 
-use std::collections::HashMap;
 use std::time::Instant;
 
 use cortex_env::{Env, Evaluator, FeatureEncoder, SplitMix64};
@@ -141,7 +140,8 @@ where
     Mk: Fn(u64) -> E + Send + Sync,
 {
     let t0 = Instant::now();
-    let per_ep: Vec<(Vec<Transition>, Vec<SiblingPair>, bool, f32, usize, usize)> = seeds
+    type EpisodeRollout = (Vec<Transition>, Vec<SiblingPair>, bool, f32, usize, usize);
+    let per_ep: Vec<EpisodeRollout> = seeds
         .par_iter()
         .map(|&seed| run_single_episode(seed, make_env, encoder, evaluator, beam_cfg, sp_cfg))
         .collect();
@@ -208,6 +208,7 @@ where
     let mut ent_buf = Vec::new();
     let mut goal_buf = Vec::new();
     let mut act_buf = Vec::new();
+    let mut act_list: Vec<E::Action> = Vec::new();
     let mut good_ent_buf = Vec::new();
     let mut bad_ent_buf = Vec::new();
     let mut tmp_goal_buf = Vec::new();
@@ -240,10 +241,8 @@ where
         let (actions, num_actions, root_probs, prior_weight) = if search_res.used_full_beam {
             full_beam_steps += 1;
             let k = search_res.root_policy.len().min(sp_cfg.max_recorded_actions);
-            let act_list: Vec<E::Action> = search_res.root_policy[..k]
-                .iter()
-                .map(|r| r.action.clone())
-                .collect();
+            act_list.clear();
+            act_list.extend(search_res.root_policy[..k].iter().map(|r| r.action.clone()));
             let probs: Vec<f32> = search_res.root_policy[..k].iter().map(|r| r.prob).collect();
             encoder.encode_actions(&state, &act_list, &mut act_buf);
 
@@ -640,7 +639,7 @@ pub struct LoadBalancer {
     cpu_ema_ms: f32,
     gpu_ema_ms: f32,
     pub policy: DispatchPolicyConfig,
-    buckets: HashMap<DispatchKey, BucketStats>,
+    buckets: Vec<(DispatchKey, BucketStats)>,
 }
 
 impl LoadBalancer {
@@ -662,7 +661,17 @@ impl LoadBalancer {
             cpu_ema_ms: 0.0,
             gpu_ema_ms: 0.0,
             policy: DispatchPolicyConfig::default(),
-            buckets: HashMap::new(),
+            buckets: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn bucket_mut(&mut self, key: DispatchKey) -> &mut BucketStats {
+        if let Some(pos) = self.buckets.iter().position(|(k, _)| *k == key) {
+            &mut self.buckets[pos].1
+        } else {
+            self.buckets.push((key, BucketStats::default()));
+            &mut self.buckets.last_mut().unwrap().1
         }
     }
 
@@ -704,7 +713,7 @@ impl LoadBalancer {
     pub fn record_cpu_us(&mut self, key: DispatchKey, cpu_simd_us: f32) {
         let us = cpu_simd_us.max(0.01);
         let alpha = self.policy.ewma_alpha.clamp(0.01, 1.0);
-        let st = self.buckets.entry(key).or_default();
+        let st = self.bucket_mut(key);
         if st.cpu_samples == 0 {
             st.cpu_ewma_us = us;
         } else {
@@ -717,7 +726,7 @@ impl LoadBalancer {
     pub fn record_gpu_timing(&mut self, key: DispatchKey, timing: GpuTiming) {
         let us = timing.total_us().max(0.01);
         let alpha = self.policy.ewma_alpha.clamp(0.01, 1.0);
-        let st = self.buckets.entry(key).or_default();
+        let st = self.bucket_mut(key);
         if st.gpu_samples == 0 {
             st.gpu_ewma_us = us;
         } else {
@@ -729,13 +738,13 @@ impl LoadBalancer {
     /// Forces immediate `CpuSimd` fallback and sets a cooldown after a GPU timeout/error.
     pub fn record_gpu_fallback(&mut self, key: DispatchKey) {
         let cd = self.policy.gpu_cooldown_calls;
-        let st = self.buckets.entry(key).or_default();
+        let st = self.bucket_mut(key);
         st.target = DeviceTarget::CpuSimd;
         st.cooldown_remaining = cd;
     }
 
     pub fn bucket_stats(&self, key: DispatchKey) -> Option<&BucketStats> {
-        self.buckets.get(&key)
+        self.buckets.iter().find(|(k, _)| *k == key).map(|(_, st)| st)
     }
 
     /// Selects `DeviceTarget::CpuSimd` or `DeviceTarget::Gpu` for `key` using EWMA latency,
@@ -751,7 +760,7 @@ impl LoadBalancer {
         }
 
         let policy = self.policy;
-        let st = self.buckets.entry(key).or_default();
+        let st = self.bucket_mut(key);
 
         if st.cooldown_remaining > 0 {
             st.cooldown_remaining -= 1;

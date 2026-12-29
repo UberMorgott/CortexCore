@@ -3,7 +3,11 @@ name = "cortex-search"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 cortex-env = { path = "../cortex-env" }
 cortex-nn = { path = "../cortex-nn" }
+
+[lints]
+workspace = true

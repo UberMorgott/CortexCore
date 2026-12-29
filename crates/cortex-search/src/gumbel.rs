@@ -435,11 +435,15 @@ fn run_gumbel_halving_into<FS, FQ>(
     {
         let gumbel = &sc.gumbel;
         let log_pi = &sc.log_pi;
-        sc.order.sort_unstable_by(|&a, &b| {
+        let cmp_order = |&a: &usize, &b: &usize| {
             (gumbel[b] + log_pi[b])
                 .total_cmp(&(gumbel[a] + log_pi[a]))
                 .then_with(|| a.cmp(&b))
-        });
+        };
+        if m_eff < k {
+            sc.order.select_nth_unstable_by(m_eff - 1, cmp_order);
+        }
+        sc.order[..m_eff].sort_unstable_by(cmp_order);
     }
 
     sc.survivors.clear();
@@ -453,20 +457,37 @@ fn run_gumbel_halving_into<FS, FQ>(
         .count();
 
     if cur_safety < target_safety {
-        let mut extra_safety = sc.order[m_eff..]
-            .iter()
-            .copied()
-            .filter(|&a| sc.safety_flags[a]);
-        for slot in sc.survivors.iter_mut().rev() {
-            if cur_safety >= target_safety {
-                break;
+        let need = target_safety - cur_safety;
+        let rest = &mut sc.order[m_eff..];
+        let mut n_saf = 0usize;
+        for i in 0..rest.len() {
+            if sc.safety_flags[rest[i]] {
+                rest.swap(i, n_saf);
+                n_saf += 1;
             }
-            if !sc.safety_flags[*slot] {
-                if let Some(sa) = extra_safety.next() {
-                    *slot = sa;
-                    cur_safety += 1;
-                } else {
+        }
+        let take = need.min(n_saf);
+        if take > 0 {
+            let gumbel = &sc.gumbel;
+            let log_pi = &sc.log_pi;
+            let cmp_order = |&a: &usize, &b: &usize| {
+                (gumbel[b] + log_pi[b])
+                    .total_cmp(&(gumbel[a] + log_pi[a]))
+                    .then_with(|| a.cmp(&b))
+            };
+            if take < n_saf {
+                rest[..n_saf].select_nth_unstable_by(take - 1, cmp_order);
+            }
+            rest[..take].sort_unstable_by(cmp_order);
+            let mut extra_idx = 0usize;
+            for slot in sc.survivors.iter_mut().rev() {
+                if cur_safety >= target_safety || extra_idx >= take {
                     break;
+                }
+                if !sc.safety_flags[*slot] {
+                    *slot = rest[extra_idx];
+                    extra_idx += 1;
+                    cur_safety += 1;
                 }
             }
         }
@@ -846,9 +867,7 @@ mod tests {
     fn safety_slots_preserved_even_under_hostile_priors() {
         // 32 legal actions; indices 28, 29, 30, 31 are safety actions with terrible raw logits.
         let mut raw_logits = vec![2.0f32; 32];
-        for i in 28..32 {
-            raw_logits[i] = -20.0;
-        }
+        raw_logits[28..32].fill(-20.0);
         let cfg = GumbelConfig {
             max_considered_actions: 16,
             num_simulations: 48,

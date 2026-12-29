@@ -625,6 +625,129 @@ pub(crate) fn self_attend_v4(
     }
 }
 
+/// Single-query (GlobalSummary token `0` only) multi-head self-attention for final-layer
+/// value-only inference (`O(N)` instead of `O(N^2)`, zero `K_t`/`V_h` packing).
+///
+/// Expects `mask_bias` precomputed as `(1.0 - entity_mask[j]) * -1e9` for `j < n` and `-1e9` for
+/// `n <= j < n_pad16`, `pair_codes_row0.len() >= n`, and `probs_buf.len() >= n_pad16`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn self_attend_v4_query0(
+    tier: SimdTier,
+    n: usize,
+    n_heads: usize,
+    head_dim: usize,
+    qkv: &[f32],
+    pair_codes_row0: &[u32],
+    lut_layer1: &[f32],
+    lut_layer2: Option<(&[f32], &[f32], &[f32])>,
+    lut_entries: usize,
+    mask_bias: &[f32],
+    probs_buf: &mut [f32],
+    attn_ctx_row0: &mut [f32],
+) {
+    let d = n_heads * head_dim;
+    let n_pad16 = n.div_ceil(16) * 16;
+    assert!(qkv.len() >= n * 3 * d, "self_attend_v4_query0: qkv buffer too short");
+    assert!(
+        pair_codes_row0.len() >= n,
+        "self_attend_v4_query0: pair_codes_row0 buffer too short"
+    );
+    assert!(
+        lut_layer1.len() >= n_heads * lut_entries,
+        "self_attend_v4_query0: lut_layer1 buffer too short"
+    );
+    if let Some((l2, g1s, g2s)) = lut_layer2 {
+        assert!(
+            l2.len() >= n_heads * lut_entries,
+            "self_attend_v4_query0: lut_layer2 buffer too short"
+        );
+        assert!(
+            g1s.len() >= n_heads && g2s.len() >= n_heads,
+            "self_attend_v4_query0: smolgen gate buffers too short"
+        );
+    }
+    assert!(
+        mask_bias.len() >= n_pad16,
+        "self_attend_v4_query0: mask_bias buffer too short"
+    );
+    assert!(
+        probs_buf.len() >= n_pad16,
+        "self_attend_v4_query0: probs_buf buffer too short"
+    );
+    assert!(
+        attn_ctx_row0.len() >= d,
+        "self_attend_v4_query0: attn_ctx_row0 buffer too short"
+    );
+    if n == 0 {
+        return;
+    }
+    assert!(lut_entries > 0, "self_attend_v4_query0: lut_entries must be > 0");
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe {
+            avx512::self_attend_v4_query0(
+                n,
+                n_heads,
+                head_dim,
+                qkv,
+                pair_codes_row0,
+                lut_layer1,
+                lut_layer2,
+                lut_entries,
+                mask_bias,
+                probs_buf,
+                attn_ctx_row0,
+            )
+        },
+        SimdTier::Avx2 => unsafe {
+            avx2::self_attend_v4_query0(
+                n,
+                n_heads,
+                head_dim,
+                qkv,
+                pair_codes_row0,
+                lut_layer1,
+                lut_layer2,
+                lut_entries,
+                mask_bias,
+                probs_buf,
+                attn_ctx_row0,
+            )
+        },
+        SimdTier::Scalar => scalar::self_attend_v4_query0(
+            n,
+            n_heads,
+            head_dim,
+            qkv,
+            pair_codes_row0,
+            lut_layer1,
+            lut_layer2,
+            lut_entries,
+            mask_bias,
+            probs_buf,
+            attn_ctx_row0,
+        ),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::self_attend_v4_query0(
+            n,
+            n_heads,
+            head_dim,
+            qkv,
+            pair_codes_row0,
+            lut_layer1,
+            lut_layer2,
+            lut_entries,
+            mask_bias,
+            probs_buf,
+            attn_ctx_row0,
+        );
+    }
+}
+
 /// Batched multi-head cross-attention over shared entity K/V (`n_queries` queries × `n_keys` keys).
 ///
 /// Scratch buffers must satisfy (`n_pad16 = n_keys.div_ceil(16) * 16`):
@@ -1070,6 +1193,7 @@ pub(crate) fn rms_norm_into(
 }
 
 /// In-place RMSNorm: `buf[j] = buf[j] * inv_rms * gamma[j]` (`len % 16 == 0`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) fn rms_norm_inplace(tier: SimdTier, buf: &mut [f32], gamma: &[f32], eps: f32) {
     debug_assert_eq!(buf.len() % 16, 0);
@@ -1088,6 +1212,7 @@ pub(crate) fn rms_norm_inplace(tier: SimdTier, buf: &mut [f32], gamma: &[f32], e
 }
 
 /// Fused RMSNorm + FiLM: `out[j] = (1.0 + film_g[j]) * (x[j] * inv_rms * gamma[j]) + film_b[j]`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn rms_norm_film_into(
@@ -1134,6 +1259,7 @@ pub(crate) fn silu_inplace(tier: SimdTier, buf: &mut [f32]) {
 }
 
 /// SwiGLU activation: `out[j] = silu(gate_up[j]) * gate_up[d_ff + j]` (`d_ff % 16 == 0`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) fn swiglu_into(tier: SimdTier, gate_up: &[f32], out: &mut [f32]) {
     let d_ff = out.len();
@@ -1149,6 +1275,169 @@ pub(crate) fn swiglu_into(tier: SimdTier, gate_up: &[f32], out: &mut [f32]) {
     {
         let _ = tier;
         scalar::swiglu_into(gate_up, out);
+    }
+}
+
+/// Batched RMSNorm over `n` contiguous rows of width `d` (`d % 16 == 0`), dispatching once.
+#[inline]
+pub(crate) fn rms_norm_batch_into(
+    tier: SimdTier,
+    n: usize,
+    d: usize,
+    x: &[f32],
+    gamma: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) {
+    debug_assert_eq!(d % 16, 0);
+    debug_assert!(x.len() >= n * d && out.len() >= n * d && gamma.len() >= d);
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { avx512::rms_norm_batch_into(n, d, x, gamma, eps, out) },
+        SimdTier::Avx2 => unsafe { avx2::rms_norm_batch_into(n, d, x, gamma, eps, out) },
+        SimdTier::Scalar => scalar::rms_norm_batch_into(n, d, x, gamma, eps, out),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::rms_norm_batch_into(n, d, x, gamma, eps, out);
+    }
+}
+
+/// Batched in-place RMSNorm over `n` contiguous rows of width `d` (`d % 16 == 0`), dispatching once.
+#[inline]
+pub(crate) fn rms_norm_batch_inplace(
+    tier: SimdTier,
+    n: usize,
+    d: usize,
+    buf: &mut [f32],
+    gamma: &[f32],
+    eps: f32,
+) {
+    debug_assert_eq!(d % 16, 0);
+    debug_assert!(buf.len() >= n * d && gamma.len() >= d);
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { avx512::rms_norm_batch_inplace(n, d, buf, gamma, eps) },
+        SimdTier::Avx2 => unsafe { avx2::rms_norm_batch_inplace(n, d, buf, gamma, eps) },
+        SimdTier::Scalar => scalar::rms_norm_batch_inplace(n, d, buf, gamma, eps),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::rms_norm_batch_inplace(n, d, buf, gamma, eps);
+    }
+}
+
+/// Batched fused RMSNorm + FiLM over `n` contiguous rows of width `d` (`d % 16 == 0`), dispatching once.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn rms_norm_film_batch_into(
+    tier: SimdTier,
+    n: usize,
+    d: usize,
+    x: &[f32],
+    gamma: &[f32],
+    film_g: &[f32],
+    film_b: &[f32],
+    eps: f32,
+    out: &mut [f32],
+) {
+    debug_assert_eq!(d % 16, 0);
+    debug_assert!(
+        x.len() >= n * d
+            && out.len() >= n * d
+            && gamma.len() >= d
+            && film_g.len() >= d
+            && film_b.len() >= d
+    );
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe {
+            avx512::rms_norm_film_batch_into(n, d, x, gamma, film_g, film_b, eps, out)
+        },
+        SimdTier::Avx2 => unsafe {
+            avx2::rms_norm_film_batch_into(n, d, x, gamma, film_g, film_b, eps, out)
+        },
+        SimdTier::Scalar => {
+            scalar::rms_norm_film_batch_into(n, d, x, gamma, film_g, film_b, eps, out)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::rms_norm_film_batch_into(n, d, x, gamma, film_g, film_b, eps, out);
+    }
+}
+
+/// Batched SwiGLU over `n` rows (`gate_up[n, 2*d_ff] -> out[n, d_ff]`, `d_ff % 16 == 0`), dispatching once.
+#[inline]
+pub(crate) fn swiglu_batch_into(
+    tier: SimdTier,
+    n: usize,
+    d_ff: usize,
+    gate_up: &[f32],
+    out: &mut [f32],
+) {
+    debug_assert_eq!(d_ff % 16, 0);
+    debug_assert!(gate_up.len() >= n * 2 * d_ff && out.len() >= n * d_ff);
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { avx512::swiglu_batch_into(n, d_ff, gate_up, out) },
+        SimdTier::Avx2 => unsafe { avx2::swiglu_batch_into(n, d_ff, gate_up, out) },
+        SimdTier::Scalar => scalar::swiglu_batch_into(n, d_ff, gate_up, out),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::swiglu_batch_into(n, d_ff, gate_up, out);
+    }
+}
+
+/// Batched 2-output dot product + bias over `n` rows of width `d`, dispatching once.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn dot2_batch_bias(
+    tier: SimdTier,
+    n: usize,
+    d: usize,
+    x: &[f32],
+    w0: &[f32],
+    w1: &[f32],
+    b0: f32,
+    b1: f32,
+    out0: &mut [f32],
+    out1: &mut [f32],
+) {
+    debug_assert!(x.len() >= n * d && w0.len() >= d && w1.len() >= d);
+    debug_assert!(out0.len() >= n && out1.len() >= n);
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe {
+            avx512::dot2_batch_bias(n, d, x, w0, w1, b0, b1, out0, out1)
+        },
+        SimdTier::Avx2 => unsafe { avx2::dot2_batch_bias(n, d, x, w0, w1, b0, b1, out0, out1) },
+        SimdTier::Scalar => scalar::dot2_batch_bias(n, d, x, w0, w1, b0, b1, out0, out1),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        scalar::dot2_batch_bias(n, d, x, w0, w1, b0, b1, out0, out1);
     }
 }
 
@@ -1246,7 +1535,8 @@ pub(crate) mod avx512 {
     use super::*;
 
     /// Exact GELU(x) in 16-wide AVX-512F (A&S 7.1.26 + Cody-Waite expf, max err < 5e-7).
-    #[inline]
+    #[allow(clippy::excessive_precision)]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
     pub(crate) unsafe fn gelu_zmm(x: __m512) -> __m512 {
         let inv_sqrt_2 = _mm512_set1_ps(core::f32::consts::FRAC_1_SQRT_2);
@@ -1327,8 +1617,9 @@ pub(crate) mod avx512 {
         sum
     }
 
+    #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
-    pub(crate) unsafe fn dot2_f32(x: &[f32], w0: &[f32], w1: &[f32]) -> (f32, f32) {
+    unsafe fn dot2_row_inline(x: &[f32], w0: &[f32], w1: &[f32]) -> (f32, f32) {
         let n = x.len();
         let mut i = 0usize;
         let mut acc0 = _mm512_setzero_ps();
@@ -1353,6 +1644,33 @@ pub(crate) mod avx512 {
             i += 1;
         }
         (s0, s1)
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn dot2_f32(x: &[f32], w0: &[f32], w1: &[f32]) -> (f32, f32) {
+        unsafe { dot2_row_inline(x, w0, w1) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn dot2_batch_bias(
+        n: usize,
+        d: usize,
+        x: &[f32],
+        w0: &[f32],
+        w1: &[f32],
+        b0: f32,
+        b1: f32,
+        out0: &mut [f32],
+        out1: &mut [f32],
+    ) {
+        let w0 = &w0[..d];
+        let w1 = &w1[..d];
+        for i in 0..n {
+            let (d0, d1) = unsafe { dot2_row_inline(&x[i * d..(i + 1) * d], w0, w1) };
+            out0[i] = d0 + b0;
+            out1[i] = d1 + b1;
+        }
     }
 
     #[target_feature(enable = "avx512f,fma")]
@@ -2313,7 +2631,8 @@ pub(crate) mod avx512 {
 
     /// Vectorized Cody-Waite degree-5 `exp(z)` for `z <= 0` (exact `0.0` for `z < -88.0`,
     /// preserves `NaN`, max err < 5e-7).
-    #[inline]
+    #[allow(clippy::excessive_precision)]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
     unsafe fn exp_neg_zmm(z: __m512) -> __m512 {
         let one = _mm512_set1_ps(1.0);
@@ -2337,7 +2656,8 @@ pub(crate) mod avx512 {
         _mm512_maskz_mov_ps(keep, _mm512_scalef_ps(e, k))
     }
 
-    #[inline]
+    #[allow(clippy::excessive_precision)]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
     unsafe fn silu_zmm_x2(x0: __m512, x1: __m512) -> (__m512, __m512) {
         let one = _mm512_set1_ps(1.0);
@@ -2396,7 +2716,7 @@ pub(crate) mod avx512 {
         )
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
     unsafe fn silu_zmm(x: __m512) -> __m512 {
         let one = _mm512_set1_ps(1.0);
@@ -2431,7 +2751,7 @@ pub(crate) mod avx512 {
 
     /// 4x unrolled sum-of-squares breaking Zen-5's 4-cycle FMA chain (shared by all AVX-512
     /// RMSNorm entrypoints so `*_into` and `*_row_with_minmax` stay bit-for-bit identical).
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
     unsafe fn sum_sq_zmm(xp: *const f32, d: usize) -> f32 {
         unsafe {
@@ -2458,8 +2778,9 @@ pub(crate) mod avx512 {
         }
     }
 
+    #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
-    pub(crate) unsafe fn swiglu_into(gate_up: &[f32], out: &mut [f32]) {
+    unsafe fn swiglu_row_inline(gate_up: &[f32], out: &mut [f32]) {
         let d_ff = out.len();
         unsafe {
             let gp = gate_up.as_ptr();
@@ -2483,8 +2804,27 @@ pub(crate) mod avx512 {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[target_feature(enable = "avx512f,fma")]
-    pub(crate) unsafe fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
+    pub(crate) unsafe fn swiglu_into(gate_up: &[f32], out: &mut [f32]) {
+        unsafe { swiglu_row_inline(gate_up, out) }
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn swiglu_batch_into(n: usize, d_ff: usize, gate_up: &[f32], out: &mut [f32]) {
+        for i in 0..n {
+            unsafe {
+                swiglu_row_inline(
+                    &gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
+                    &mut out[i * d_ff..(i + 1) * d_ff],
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn rms_norm_row_inline(x: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
         let d = x.len();
         unsafe {
             let xp = x.as_ptr();
@@ -2511,7 +2851,34 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,fma")]
-    pub(crate) unsafe fn rms_norm_inplace(buf: &mut [f32], gamma: &[f32], eps: f32) {
+    pub(crate) unsafe fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
+        unsafe { rms_norm_row_inline(x, gamma, eps, out) }
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn rms_norm_batch_into(
+        n: usize,
+        d: usize,
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        for i in 0..n {
+            unsafe {
+                rms_norm_row_inline(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    eps,
+                    &mut out[i * d..(i + 1) * d],
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn rms_norm_inplace_row_inline(buf: &mut [f32], gamma: &[f32], eps: f32) {
         let d = buf.len();
         unsafe {
             let bp = buf.as_mut_ptr();
@@ -2527,8 +2894,30 @@ pub(crate) mod avx512 {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[target_feature(enable = "avx512f,fma")]
-    pub(crate) unsafe fn rms_norm_film_into(
+    pub(crate) unsafe fn rms_norm_inplace(buf: &mut [f32], gamma: &[f32], eps: f32) {
+        unsafe { rms_norm_inplace_row_inline(buf, gamma, eps) }
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn rms_norm_batch_inplace(
+        n: usize,
+        d: usize,
+        buf: &mut [f32],
+        gamma: &[f32],
+        eps: f32,
+    ) {
+        for i in 0..n {
+            unsafe {
+                rms_norm_inplace_row_inline(&mut buf[i * d..(i + 1) * d], gamma, eps);
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn rms_norm_film_row_inline(
         x: &[f32],
         gamma: &[f32],
         film_g: &[f32],
@@ -2557,8 +2946,48 @@ pub(crate) mod avx512 {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[target_feature(enable = "avx512f,fma")]
-    pub(crate) unsafe fn rms_norm_row_with_minmax(
+    pub(crate) unsafe fn rms_norm_film_into(
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        unsafe { rms_norm_film_row_inline(x, gamma, film_g, film_b, eps, out) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn rms_norm_film_batch_into(
+        n: usize,
+        d: usize,
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        for i in 0..n {
+            unsafe {
+                rms_norm_film_row_inline(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    film_g,
+                    film_b,
+                    eps,
+                    &mut out[i * d..(i + 1) * d],
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn rms_norm_row_with_minmax_inline(
         x: &[f32],
         gamma: &[f32],
         eps: f32,
@@ -2621,7 +3050,18 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,fma")]
-    pub(crate) unsafe fn rms_norm_film_row_with_minmax(
+    pub(crate) unsafe fn rms_norm_row_with_minmax(
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) -> (f32, f32) {
+        unsafe { rms_norm_row_with_minmax_inline(x, gamma, eps, out) }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn rms_norm_film_row_with_minmax_inline(
         x: &[f32],
         gamma: &[f32],
         film_g: &[f32],
@@ -2698,7 +3138,20 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,fma")]
-    pub(crate) unsafe fn swiglu_row_with_minmax(gate_up: &[f32], out: &mut [f32]) -> (f32, f32) {
+    pub(crate) unsafe fn rms_norm_film_row_with_minmax(
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) -> (f32, f32) {
+        unsafe { rms_norm_film_row_with_minmax_inline(x, gamma, film_g, film_b, eps, out) }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn swiglu_row_with_minmax_inline(gate_up: &[f32], out: &mut [f32]) -> (f32, f32) {
         let d_ff = out.len();
         if d_ff == 0 {
             return (0.0, 0.0);
@@ -2754,6 +3207,11 @@ pub(crate) mod avx512 {
             vmax0 = _mm512_max_ps(_mm512_max_ps(vmax0, vmax1), _mm512_max_ps(vmax2, vmax3));
             (_mm512_reduce_min_ps(vmin0), _mm512_reduce_max_ps(vmax0))
         }
+    }
+
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn swiglu_row_with_minmax(gate_up: &[f32], out: &mut [f32]) -> (f32, f32) {
+        unsafe { swiglu_row_with_minmax_inline(gate_up, out) }
     }
 
     /// Packs one head's `K[n_k, hd]` transposed into `kt[hd, n_pad]` (zero-padded to `n_pad`)
@@ -2854,7 +3312,7 @@ pub(crate) mod avx512 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
     unsafe fn load_bias_16<const BIAS_MODE: u8>(
         pair_row: *const u32,
@@ -2928,7 +3386,7 @@ pub(crate) mod avx512 {
     /// Register-resident 4-query tiled AVX-512 attention core for `n_k <= 64` (`N_CHUNKS in 1..=4`):
     /// computes Q@K^T, max, exp_neg, sum, and normalization in ZMM registers, storing normalized `P`
     /// to `probs_ptr` ONCE before `P@V` (eliminating 2 full scratch round-trips).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     #[target_feature(enable = "avx512f,fma")]
     unsafe fn attend_head_core_reg<const BIAS_MODE: u8, const N_CHUNKS: usize>(
         n_q: usize,
@@ -3767,6 +4225,358 @@ pub(crate) mod avx512 {
         }
     }
 
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn fold512_to_128(v: __m512) -> __m128 {
+        let a0 = _mm512_castps512_ps128(v);
+        let a1 = _mm512_extractf32x4_ps::<1>(v);
+        let a2 = _mm512_extractf32x4_ps::<2>(v);
+        let a3 = _mm512_extractf32x4_ps::<3>(v);
+        _mm_add_ps(_mm_add_ps(a0, a1), _mm_add_ps(a2, a3))
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn dot4_hd32_zmm(
+        q_lo: __m512,
+        q_hi: __m512,
+        k0: *const f32,
+        k1: *const f32,
+        k2: *const f32,
+        k3: *const f32,
+    ) -> __m128 {
+        unsafe {
+            let p0 = _mm512_fmadd_ps(
+                q_hi,
+                _mm512_loadu_ps(k0.add(16)),
+                _mm512_mul_ps(q_lo, _mm512_loadu_ps(k0)),
+            );
+            let p1 = _mm512_fmadd_ps(
+                q_hi,
+                _mm512_loadu_ps(k1.add(16)),
+                _mm512_mul_ps(q_lo, _mm512_loadu_ps(k1)),
+            );
+            let p2 = _mm512_fmadd_ps(
+                q_hi,
+                _mm512_loadu_ps(k2.add(16)),
+                _mm512_mul_ps(q_lo, _mm512_loadu_ps(k2)),
+            );
+            let p3 = _mm512_fmadd_ps(
+                q_hi,
+                _mm512_loadu_ps(k3.add(16)),
+                _mm512_mul_ps(q_lo, _mm512_loadu_ps(k3)),
+            );
+            let x0 = fold512_to_128(p0);
+            let x1 = fold512_to_128(p1);
+            let x2 = fold512_to_128(p2);
+            let x3 = fold512_to_128(p3);
+            let t0 = _mm_unpacklo_ps(x0, x1);
+            let t1 = _mm_unpackhi_ps(x0, x1);
+            let t2 = _mm_unpacklo_ps(x2, x3);
+            let t3 = _mm_unpackhi_ps(x2, x3);
+            let r0 = _mm_movelh_ps(t0, t2);
+            let r1 = _mm_movehl_ps(t2, t0);
+            let r2 = _mm_movelh_ps(t1, t3);
+            let r3 = _mm_movehl_ps(t3, t1);
+            _mm_add_ps(_mm_add_ps(r0, r1), _mm_add_ps(r2, r3))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn attend_query0_head<const BIAS_MODE: u8>(
+        n: usize,
+        hd: usize,
+        q0: *const f32,
+        k_base: *const f32,
+        v_base: *const f32,
+        qkv_stride: usize,
+        pair_row0: *const u32,
+        lut1: *const f32,
+        lut2: *const f32,
+        max_code: usize,
+        g1: f32,
+        g2: f32,
+        mask_bias: *const f32,
+        probs_ptr: *mut f32,
+        out0: *mut f32,
+    ) {
+        let n_pad = n.div_ceil(16) * 16;
+        let v_scale = _mm512_set1_ps(1.0f32 / (hd as f32).sqrt());
+        let v_neg_inf = _mm512_set1_ps(f32::NEG_INFINITY);
+
+        unsafe {
+            let mut vmax0 = v_neg_inf;
+            if hd == 32 {
+                let q_lo = _mm512_loadu_ps(q0);
+                let q_hi = _mm512_loadu_ps(q0.add(16));
+                let mut jb = 0usize;
+                while jb < n_pad {
+                    let valid = (n - jb).min(16);
+                    let mut s0 = if valid == 16 {
+                        let kb = k_base.add(jb * qkv_stride);
+                        let d0 = dot4_hd32_zmm(
+                            q_lo,
+                            q_hi,
+                            kb,
+                            kb.add(qkv_stride),
+                            kb.add(2 * qkv_stride),
+                            kb.add(3 * qkv_stride),
+                        );
+                        let kb4 = kb.add(4 * qkv_stride);
+                        let d1 = dot4_hd32_zmm(
+                            q_lo,
+                            q_hi,
+                            kb4,
+                            kb4.add(qkv_stride),
+                            kb4.add(2 * qkv_stride),
+                            kb4.add(3 * qkv_stride),
+                        );
+                        let kb8 = kb.add(8 * qkv_stride);
+                        let d2 = dot4_hd32_zmm(
+                            q_lo,
+                            q_hi,
+                            kb8,
+                            kb8.add(qkv_stride),
+                            kb8.add(2 * qkv_stride),
+                            kb8.add(3 * qkv_stride),
+                        );
+                        let kb12 = kb.add(12 * qkv_stride);
+                        let d3 = dot4_hd32_zmm(
+                            q_lo,
+                            q_hi,
+                            kb12,
+                            kb12.add(qkv_stride),
+                            kb12.add(2 * qkv_stride),
+                            kb12.add(3 * qkv_stride),
+                        );
+                        let v = _mm512_castps128_ps512(d0);
+                        let v = _mm512_insertf32x4::<1>(v, d1);
+                        let v = _mm512_insertf32x4::<2>(v, d2);
+                        _mm512_insertf32x4::<3>(v, d3)
+                    } else {
+                        let mut tmp = [0.0f32; 16];
+                        let mut jj = 0usize;
+                        while jj + 4 <= valid {
+                            let kb = k_base.add((jb + jj) * qkv_stride);
+                            let d4 = dot4_hd32_zmm(
+                                q_lo,
+                                q_hi,
+                                kb,
+                                kb.add(qkv_stride),
+                                kb.add(2 * qkv_stride),
+                                kb.add(3 * qkv_stride),
+                            );
+                            _mm_storeu_ps(tmp.as_mut_ptr().add(jj), d4);
+                            jj += 4;
+                        }
+                        while jj < valid {
+                            let kj = k_base.add((jb + jj) * qkv_stride);
+                            let p = _mm512_fmadd_ps(
+                                q_hi,
+                                _mm512_loadu_ps(kj.add(16)),
+                                _mm512_mul_ps(q_lo, _mm512_loadu_ps(kj)),
+                            );
+                            *tmp.get_unchecked_mut(jj) = _mm512_reduce_add_ps(p);
+                            jj += 1;
+                        }
+                        _mm512_loadu_ps(tmp.as_ptr())
+                    };
+                    let b0 = load_bias_16::<BIAS_MODE>(
+                        pair_row0, jb, valid, lut1, lut2, max_code, g1, g2,
+                    );
+                    let mb = _mm512_loadu_ps(mask_bias.add(jb));
+                    s0 = _mm512_add_ps(_mm512_fmadd_ps(s0, v_scale, b0), mb);
+                    if valid < 16 {
+                        let kmask: __mmask16 = (1u16 << valid) - 1;
+                        s0 = _mm512_mask_blend_ps(kmask, v_neg_inf, s0);
+                    }
+                    _mm512_storeu_ps(probs_ptr.add(jb), s0);
+                    vmax0 = _mm512_max_ps(vmax0, s0);
+                    jb += 16;
+                }
+            } else {
+                let mut jb = 0usize;
+                while jb < n_pad {
+                    let valid = (n - jb).min(16);
+                    let mut tmp = [0.0f32; 16];
+                    for jj in 0..valid {
+                        let kj = k_base.add((jb + jj) * qkv_stride);
+                        let mut acc = _mm512_setzero_ps();
+                        let mut c = 0usize;
+                        while c + 16 <= hd {
+                            acc = _mm512_fmadd_ps(
+                                _mm512_loadu_ps(q0.add(c)),
+                                _mm512_loadu_ps(kj.add(c)),
+                                acc,
+                            );
+                            c += 16;
+                        }
+                        let mut dot = _mm512_reduce_add_ps(acc);
+                        while c < hd {
+                            dot += *q0.add(c) * *kj.add(c);
+                            c += 1;
+                        }
+                        *tmp.get_unchecked_mut(jj) = dot;
+                    }
+                    let mut s0 = _mm512_loadu_ps(tmp.as_ptr());
+                    let b0 = load_bias_16::<BIAS_MODE>(
+                        pair_row0, jb, valid, lut1, lut2, max_code, g1, g2,
+                    );
+                    let mb = _mm512_loadu_ps(mask_bias.add(jb));
+                    s0 = _mm512_add_ps(_mm512_fmadd_ps(s0, v_scale, b0), mb);
+                    if valid < 16 {
+                        let kmask: __mmask16 = (1u16 << valid) - 1;
+                        s0 = _mm512_mask_blend_ps(kmask, v_neg_inf, s0);
+                    }
+                    _mm512_storeu_ps(probs_ptr.add(jb), s0);
+                    vmax0 = _mm512_max_ps(vmax0, s0);
+                    jb += 16;
+                }
+            }
+
+            let vm0 = _mm512_set1_ps(_mm512_reduce_max_ps(vmax0));
+            let mut vsum0 = _mm512_setzero_ps();
+            let mut jb = 0usize;
+            while jb < n_pad {
+                let valid = (n - jb).min(16);
+                let mut e0 = exp_neg_zmm(_mm512_sub_ps(_mm512_loadu_ps(probs_ptr.add(jb)), vm0));
+                if valid < 16 {
+                    let kmask: __mmask16 = (1u16 << valid) - 1;
+                    e0 = _mm512_maskz_mov_ps(kmask, e0);
+                }
+                vsum0 = _mm512_add_ps(vsum0, e0);
+                _mm512_storeu_ps(probs_ptr.add(jb), e0);
+                jb += 16;
+            }
+            let sum0 = _mm512_reduce_add_ps(vsum0);
+            let inv0 = 1.0 / if sum0 < 1e-20 { 1e-20 } else { sum0 };
+            let vinv0 = _mm512_set1_ps(inv0);
+            jb = 0;
+            while jb < n_pad {
+                _mm512_storeu_ps(
+                    probs_ptr.add(jb),
+                    _mm512_mul_ps(_mm512_loadu_ps(probs_ptr.add(jb)), vinv0),
+                );
+                jb += 16;
+            }
+
+            if hd == 32 {
+                let mut o0l = _mm512_setzero_ps();
+                let mut o0h = _mm512_setzero_ps();
+                let mut o1l = _mm512_setzero_ps();
+                let mut o1h = _mm512_setzero_ps();
+                let mut j = 0usize;
+                while j + 2 <= n {
+                    let vp0 = v_base.add(j * qkv_stride);
+                    let vp1 = vp0.add(qkv_stride);
+                    let w0 = _mm512_set1_ps(*probs_ptr.add(j));
+                    let w1 = _mm512_set1_ps(*probs_ptr.add(j + 1));
+                    o0l = _mm512_fmadd_ps(w0, _mm512_loadu_ps(vp0), o0l);
+                    o0h = _mm512_fmadd_ps(w0, _mm512_loadu_ps(vp0.add(16)), o0h);
+                    o1l = _mm512_fmadd_ps(w1, _mm512_loadu_ps(vp1), o1l);
+                    o1h = _mm512_fmadd_ps(w1, _mm512_loadu_ps(vp1.add(16)), o1h);
+                    j += 2;
+                }
+                if j < n {
+                    let vp = v_base.add(j * qkv_stride);
+                    let w = _mm512_set1_ps(*probs_ptr.add(j));
+                    o0l = _mm512_fmadd_ps(w, _mm512_loadu_ps(vp), o0l);
+                    o0h = _mm512_fmadd_ps(w, _mm512_loadu_ps(vp.add(16)), o0h);
+                }
+                _mm512_storeu_ps(out0, _mm512_add_ps(o0l, o1l));
+                _mm512_storeu_ps(out0.add(16), _mm512_add_ps(o0h, o1h));
+            } else {
+                let mut c = 0usize;
+                while c + 16 <= hd {
+                    let mut o0 = _mm512_setzero_ps();
+                    for j in 0..n {
+                        let w0 = _mm512_set1_ps(*probs_ptr.add(j));
+                        o0 = _mm512_fmadd_ps(
+                            w0,
+                            _mm512_loadu_ps(v_base.add(j * qkv_stride + c)),
+                            o0,
+                        );
+                    }
+                    _mm512_storeu_ps(out0.add(c), o0);
+                    c += 16;
+                }
+                while c < hd {
+                    let mut o0 = 0.0f32;
+                    for j in 0..n {
+                        o0 += *probs_ptr.add(j) * *v_base.add(j * qkv_stride + c);
+                    }
+                    *out0.add(c) = o0;
+                    c += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(crate) unsafe fn self_attend_v4_query0(
+        n: usize,
+        n_heads: usize,
+        head_dim: usize,
+        qkv: &[f32],
+        pair_codes_row0: &[u32],
+        lut_layer1: &[f32],
+        lut_layer2: Option<(&[f32], &[f32], &[f32])>,
+        lut_entries: usize,
+        mask_bias: &[f32],
+        probs_buf: &mut [f32],
+        attn_ctx_row0: &mut [f32],
+    ) {
+        let d = n_heads * head_dim;
+        let qkv_stride = 3 * d;
+        let max_code = lut_entries - 1;
+        unsafe {
+            for head in 0..n_heads {
+                let h_off = head * head_dim;
+                let lut1 = lut_layer1.as_ptr().add(head * lut_entries);
+                if let Some((l2, g1s, g2s)) = lut_layer2 {
+                    attend_query0_head::<BIAS_SMOLGEN>(
+                        n,
+                        head_dim,
+                        qkv.as_ptr().add(h_off),
+                        qkv.as_ptr().add(d + h_off),
+                        qkv.as_ptr().add(2 * d + h_off),
+                        qkv_stride,
+                        pair_codes_row0.as_ptr(),
+                        lut1,
+                        l2.as_ptr().add(head * lut_entries),
+                        max_code,
+                        g1s[head],
+                        g2s[head],
+                        mask_bias.as_ptr(),
+                        probs_buf.as_mut_ptr(),
+                        attn_ctx_row0.as_mut_ptr().add(h_off),
+                    );
+                } else {
+                    attend_query0_head::<BIAS_STATIC>(
+                        n,
+                        head_dim,
+                        qkv.as_ptr().add(h_off),
+                        qkv.as_ptr().add(d + h_off),
+                        qkv.as_ptr().add(2 * d + h_off),
+                        qkv_stride,
+                        pair_codes_row0.as_ptr(),
+                        lut1,
+                        lut1,
+                        max_code,
+                        1.0,
+                        0.0,
+                        mask_bias.as_ptr(),
+                        probs_buf.as_mut_ptr(),
+                        attn_ctx_row0.as_mut_ptr().add(h_off),
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,fma")]
@@ -3911,7 +4721,7 @@ pub(crate) mod avx512 {
 pub(crate) mod avx2 {
     use super::*;
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn hsum256(v: __m256) -> f32 {
         let hi = _mm256_extractf128_ps::<1>(v);
@@ -3923,7 +4733,7 @@ pub(crate) mod avx2 {
         _mm_cvtss_f32(s1)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn hmax256(v: __m256) -> f32 {
         let hi = _mm256_extractf128_ps::<1>(v);
@@ -3935,7 +4745,7 @@ pub(crate) mod avx2 {
         _mm_cvtss_f32(m1)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn hmin256(v: __m256) -> f32 {
         let hi = _mm256_extractf128_ps::<1>(v);
@@ -3947,7 +4757,8 @@ pub(crate) mod avx2 {
         _mm_cvtss_f32(m1)
     }
 
-    #[inline]
+    #[allow(clippy::excessive_precision)]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub(crate) unsafe fn gelu_ymm(x: __m256) -> __m256 {
         let inv_sqrt_2 = _mm256_set1_ps(core::f32::consts::FRAC_1_SQRT_2);
@@ -4033,8 +4844,9 @@ pub(crate) mod avx2 {
         sum
     }
 
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn dot2_f32(x: &[f32], w0: &[f32], w1: &[f32]) -> (f32, f32) {
+    unsafe fn dot2_row_inline(x: &[f32], w0: &[f32], w1: &[f32]) -> (f32, f32) {
         let n = x.len();
         let mut i = 0usize;
         let mut acc0 = _mm256_setzero_ps();
@@ -4059,6 +4871,33 @@ pub(crate) mod avx2 {
             i += 1;
         }
         (s0, s1)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn dot2_f32(x: &[f32], w0: &[f32], w1: &[f32]) -> (f32, f32) {
+        unsafe { dot2_row_inline(x, w0, w1) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn dot2_batch_bias(
+        n: usize,
+        d: usize,
+        x: &[f32],
+        w0: &[f32],
+        w1: &[f32],
+        b0: f32,
+        b1: f32,
+        out0: &mut [f32],
+        out1: &mut [f32],
+    ) {
+        let w0 = &w0[..d];
+        let w1 = &w1[..d];
+        for i in 0..n {
+            let (d0, d1) = unsafe { dot2_row_inline(&x[i * d..(i + 1) * d], w0, w1) };
+            out0[i] = d0 + b0;
+            out1[i] = d1 + b1;
+        }
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -4450,7 +5289,7 @@ pub(crate) mod avx2 {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     #[target_feature(enable = "avx2,fma")]
     pub(crate) unsafe fn score_priors_batch(
         n_actions: usize,
@@ -4657,7 +5496,8 @@ pub(crate) mod avx2 {
 
     /// Vectorized Cody-Waite degree-5 `exp(z)` for `z <= 0` (exact `0.0` for `z < -88.0`,
     /// preserves `NaN`, max err < 5e-7).
-    #[inline]
+    #[allow(clippy::excessive_precision)]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn exp_neg_ymm(z: __m256) -> __m256 {
         let one = _mm256_set1_ps(1.0);
@@ -4687,7 +5527,7 @@ pub(crate) mod avx2 {
         _mm256_and_ps(_mm256_mul_ps(e, pow2), keep)
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn silu_ymm(x: __m256) -> __m256 {
         let one = _mm256_set1_ps(1.0);
@@ -4718,7 +5558,7 @@ pub(crate) mod avx2 {
 
     /// 2x unrolled sum-of-squares breaking FMA latency chains (shared by all AVX2 RMSNorm
     /// entrypoints so `*_into` and `*_row_with_minmax` stay bit-for-bit identical).
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn sum_sq_ymm(xp: *const f32, d: usize) -> f32 {
         unsafe {
@@ -4740,8 +5580,9 @@ pub(crate) mod avx2 {
         }
     }
 
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn swiglu_into(gate_up: &[f32], out: &mut [f32]) {
+    unsafe fn swiglu_row_inline(gate_up: &[f32], out: &mut [f32]) {
         let d_ff = out.len();
         unsafe {
             let gp = gate_up.as_ptr();
@@ -4764,7 +5605,25 @@ pub(crate) mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
+    pub(crate) unsafe fn swiglu_into(gate_up: &[f32], out: &mut [f32]) {
+        unsafe { swiglu_row_inline(gate_up, out) }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn swiglu_batch_into(n: usize, d_ff: usize, gate_up: &[f32], out: &mut [f32]) {
+        for i in 0..n {
+            unsafe {
+                swiglu_row_inline(
+                    &gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
+                    &mut out[i * d_ff..(i + 1) * d_ff],
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn rms_norm_row_inline(x: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
         let d = x.len();
         unsafe {
             let xp = x.as_ptr();
@@ -4782,7 +5641,34 @@ pub(crate) mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn rms_norm_inplace(buf: &mut [f32], gamma: &[f32], eps: f32) {
+    pub(crate) unsafe fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
+        unsafe { rms_norm_row_inline(x, gamma, eps, out) }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn rms_norm_batch_into(
+        n: usize,
+        d: usize,
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        for i in 0..n {
+            unsafe {
+                rms_norm_row_inline(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    eps,
+                    &mut out[i * d..(i + 1) * d],
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn rms_norm_inplace_row_inline(buf: &mut [f32], gamma: &[f32], eps: f32) {
         let d = buf.len();
         unsafe {
             let bp = buf.as_mut_ptr();
@@ -4799,7 +5685,28 @@ pub(crate) mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn rms_norm_film_into(
+    pub(crate) unsafe fn rms_norm_inplace(buf: &mut [f32], gamma: &[f32], eps: f32) {
+        unsafe { rms_norm_inplace_row_inline(buf, gamma, eps) }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn rms_norm_batch_inplace(
+        n: usize,
+        d: usize,
+        buf: &mut [f32],
+        gamma: &[f32],
+        eps: f32,
+    ) {
+        for i in 0..n {
+            unsafe {
+                rms_norm_inplace_row_inline(&mut buf[i * d..(i + 1) * d], gamma, eps);
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn rms_norm_film_row_inline(
         x: &[f32],
         gamma: &[f32],
         film_g: &[f32],
@@ -4829,7 +5736,46 @@ pub(crate) mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn rms_norm_row_with_minmax(
+    pub(crate) unsafe fn rms_norm_film_into(
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        unsafe { rms_norm_film_row_inline(x, gamma, film_g, film_b, eps, out) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn rms_norm_film_batch_into(
+        n: usize,
+        d: usize,
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        for i in 0..n {
+            unsafe {
+                rms_norm_film_row_inline(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    film_g,
+                    film_b,
+                    eps,
+                    &mut out[i * d..(i + 1) * d],
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn rms_norm_row_with_minmax_inline(
         x: &[f32],
         gamma: &[f32],
         eps: f32,
@@ -4878,7 +5824,18 @@ pub(crate) mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn rms_norm_film_row_with_minmax(
+    pub(crate) unsafe fn rms_norm_row_with_minmax(
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) -> (f32, f32) {
+        unsafe { rms_norm_row_with_minmax_inline(x, gamma, eps, out) }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn rms_norm_film_row_with_minmax_inline(
         x: &[f32],
         gamma: &[f32],
         film_g: &[f32],
@@ -4939,7 +5896,20 @@ pub(crate) mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn swiglu_row_with_minmax(gate_up: &[f32], out: &mut [f32]) -> (f32, f32) {
+    pub(crate) unsafe fn rms_norm_film_row_with_minmax(
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) -> (f32, f32) {
+        unsafe { rms_norm_film_row_with_minmax_inline(x, gamma, film_g, film_b, eps, out) }
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn swiglu_row_with_minmax_inline(gate_up: &[f32], out: &mut [f32]) -> (f32, f32) {
         let d_ff = out.len();
         if d_ff == 0 {
             return (0.0, 0.0);
@@ -4981,6 +5951,11 @@ pub(crate) mod avx2 {
             }
             (hmin256(_mm256_min_ps(vmin0, vmin1)), hmax256(_mm256_max_ps(vmax0, vmax1)))
         }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn swiglu_row_with_minmax(gate_up: &[f32], out: &mut [f32]) -> (f32, f32) {
+        unsafe { swiglu_row_with_minmax_inline(gate_up, out) }
     }
 
     static AVX2_TAIL_MASK: [i32; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -5081,7 +6056,7 @@ pub(crate) mod avx2 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn load_bias_8<const BIAS_MODE: u8>(
         pair_row: *const u32,
@@ -5583,6 +6558,228 @@ pub(crate) mod avx2 {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn attend_query0_head<const BIAS_MODE: u8>(
+        n: usize,
+        hd: usize,
+        q0: *const f32,
+        k_base: *const f32,
+        v_base: *const f32,
+        qkv_stride: usize,
+        pair_row0: *const u32,
+        lut1: *const f32,
+        lut2: *const f32,
+        max_code: usize,
+        g1: f32,
+        g2: f32,
+        mask_bias: *const f32,
+        probs_ptr: *mut f32,
+        out0: *mut f32,
+    ) {
+        let n_pad = n.div_ceil(8) * 8;
+        let v_scale = _mm256_set1_ps(1.0f32 / (hd as f32).sqrt());
+        let v_neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
+
+        unsafe {
+            let mut vmax0 = v_neg_inf;
+            let mut jb = 0usize;
+            while jb < n_pad {
+                let valid = (n - jb).min(8);
+                let mut tmp = [0.0f32; 8];
+                if hd == 32 {
+                    let q0v = _mm256_loadu_ps(q0);
+                    let q1v = _mm256_loadu_ps(q0.add(8));
+                    let q2v = _mm256_loadu_ps(q0.add(16));
+                    let q3v = _mm256_loadu_ps(q0.add(24));
+                    for jj in 0..valid {
+                        let kj = k_base.add((jb + jj) * qkv_stride);
+                        let p0 = _mm256_fmadd_ps(
+                            q1v,
+                            _mm256_loadu_ps(kj.add(8)),
+                            _mm256_mul_ps(q0v, _mm256_loadu_ps(kj)),
+                        );
+                        let p1 = _mm256_fmadd_ps(
+                            q3v,
+                            _mm256_loadu_ps(kj.add(24)),
+                            _mm256_mul_ps(q2v, _mm256_loadu_ps(kj.add(16))),
+                        );
+                        *tmp.get_unchecked_mut(jj) = hsum256(_mm256_add_ps(p0, p1));
+                    }
+                } else {
+                    for jj in 0..valid {
+                        let kj = k_base.add((jb + jj) * qkv_stride);
+                        let mut acc = _mm256_setzero_ps();
+                        let mut c = 0usize;
+                        while c + 8 <= hd {
+                            acc = _mm256_fmadd_ps(
+                                _mm256_loadu_ps(q0.add(c)),
+                                _mm256_loadu_ps(kj.add(c)),
+                                acc,
+                            );
+                            c += 8;
+                        }
+                        let mut dot = hsum256(acc);
+                        while c < hd {
+                            dot += *q0.add(c) * *kj.add(c);
+                            c += 1;
+                        }
+                        *tmp.get_unchecked_mut(jj) = dot;
+                    }
+                }
+                let mut s0 = _mm256_loadu_ps(tmp.as_ptr());
+                let b0 = load_bias_8::<BIAS_MODE>(
+                    pair_row0, jb, valid, lut1, lut2, max_code, g1, g2,
+                );
+                let mb = _mm256_loadu_ps(mask_bias.add(jb));
+                s0 = _mm256_add_ps(_mm256_fmadd_ps(s0, v_scale, b0), mb);
+                if valid < 8 {
+                    let lane_mask = _mm256_castsi256_ps(_mm256_loadu_si256(
+                        AVX2_TAIL_MASK.as_ptr().add(8 - valid).cast::<__m256i>(),
+                    ));
+                    s0 = _mm256_blendv_ps(v_neg_inf, s0, lane_mask);
+                }
+                _mm256_storeu_ps(probs_ptr.add(jb), s0);
+                vmax0 = _mm256_max_ps(vmax0, s0);
+                jb += 8;
+            }
+
+            let vm0 = _mm256_set1_ps(hmax256(vmax0));
+            let mut vsum0 = _mm256_setzero_ps();
+            jb = 0;
+            while jb < n_pad {
+                let valid = (n - jb).min(8);
+                let mut e0 = exp_neg_ymm(_mm256_sub_ps(_mm256_loadu_ps(probs_ptr.add(jb)), vm0));
+                if valid < 8 {
+                    let lane_mask = _mm256_castsi256_ps(_mm256_loadu_si256(
+                        AVX2_TAIL_MASK.as_ptr().add(8 - valid).cast::<__m256i>(),
+                    ));
+                    e0 = _mm256_and_ps(e0, lane_mask);
+                }
+                vsum0 = _mm256_add_ps(vsum0, e0);
+                _mm256_storeu_ps(probs_ptr.add(jb), e0);
+                jb += 8;
+            }
+            let sum0 = hsum256(vsum0);
+            let inv0 = 1.0 / if sum0 < 1e-20 { 1e-20 } else { sum0 };
+            let vinv0 = _mm256_set1_ps(inv0);
+            jb = 0;
+            while jb < n_pad {
+                _mm256_storeu_ps(
+                    probs_ptr.add(jb),
+                    _mm256_mul_ps(_mm256_loadu_ps(probs_ptr.add(jb)), vinv0),
+                );
+                jb += 8;
+            }
+
+            if hd == 32 {
+                let mut o0 = _mm256_setzero_ps();
+                let mut o1 = _mm256_setzero_ps();
+                let mut o2 = _mm256_setzero_ps();
+                let mut o3 = _mm256_setzero_ps();
+                for j in 0..n {
+                    let vp = v_base.add(j * qkv_stride);
+                    let w0 = _mm256_set1_ps(*probs_ptr.add(j));
+                    o0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(vp), o0);
+                    o1 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(vp.add(8)), o1);
+                    o2 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(vp.add(16)), o2);
+                    o3 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(vp.add(24)), o3);
+                }
+                _mm256_storeu_ps(out0, o0);
+                _mm256_storeu_ps(out0.add(8), o1);
+                _mm256_storeu_ps(out0.add(16), o2);
+                _mm256_storeu_ps(out0.add(24), o3);
+            } else {
+                let mut c = 0usize;
+                while c + 8 <= hd {
+                    let mut o0 = _mm256_setzero_ps();
+                    for j in 0..n {
+                        let w0 = _mm256_set1_ps(*probs_ptr.add(j));
+                        o0 = _mm256_fmadd_ps(
+                            w0,
+                            _mm256_loadu_ps(v_base.add(j * qkv_stride + c)),
+                            o0,
+                        );
+                    }
+                    _mm256_storeu_ps(out0.add(c), o0);
+                    c += 8;
+                }
+                while c < hd {
+                    let mut o0 = 0.0f32;
+                    for j in 0..n {
+                        o0 += *probs_ptr.add(j) * *v_base.add(j * qkv_stride + c);
+                    }
+                    *out0.add(c) = o0;
+                    c += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn self_attend_v4_query0(
+        n: usize,
+        n_heads: usize,
+        head_dim: usize,
+        qkv: &[f32],
+        pair_codes_row0: &[u32],
+        lut_layer1: &[f32],
+        lut_layer2: Option<(&[f32], &[f32], &[f32])>,
+        lut_entries: usize,
+        mask_bias: &[f32],
+        probs_buf: &mut [f32],
+        attn_ctx_row0: &mut [f32],
+    ) {
+        let d = n_heads * head_dim;
+        let qkv_stride = 3 * d;
+        let max_code = lut_entries - 1;
+        unsafe {
+            for head in 0..n_heads {
+                let h_off = head * head_dim;
+                let lut1 = lut_layer1.as_ptr().add(head * lut_entries);
+                if let Some((l2, g1s, g2s)) = lut_layer2 {
+                    attend_query0_head::<BIAS_SMOLGEN>(
+                        n,
+                        head_dim,
+                        qkv.as_ptr().add(h_off),
+                        qkv.as_ptr().add(d + h_off),
+                        qkv.as_ptr().add(2 * d + h_off),
+                        qkv_stride,
+                        pair_codes_row0.as_ptr(),
+                        lut1,
+                        l2.as_ptr().add(head * lut_entries),
+                        max_code,
+                        g1s[head],
+                        g2s[head],
+                        mask_bias.as_ptr(),
+                        probs_buf.as_mut_ptr(),
+                        attn_ctx_row0.as_mut_ptr().add(h_off),
+                    );
+                } else {
+                    attend_query0_head::<BIAS_STATIC>(
+                        n,
+                        head_dim,
+                        qkv.as_ptr().add(h_off),
+                        qkv.as_ptr().add(d + h_off),
+                        qkv.as_ptr().add(2 * d + h_off),
+                        qkv_stride,
+                        pair_codes_row0.as_ptr(),
+                        lut1,
+                        lut1,
+                        max_code,
+                        1.0,
+                        0.0,
+                        mask_bias.as_ptr(),
+                        probs_buf.as_mut_ptr(),
+                        attn_ctx_row0.as_mut_ptr().add(h_off),
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma")]
@@ -5744,6 +6941,27 @@ pub(crate) mod scalar {
             s1 += xv * w1[i];
         }
         (s0, s1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dot2_batch_bias(
+        n: usize,
+        d: usize,
+        x: &[f32],
+        w0: &[f32],
+        w1: &[f32],
+        b0: f32,
+        b1: f32,
+        out0: &mut [f32],
+        out1: &mut [f32],
+    ) {
+        let w0 = &w0[..d];
+        let w1 = &w1[..d];
+        for i in 0..n {
+            let (d0, d1) = dot2_f32(&x[i * d..(i + 1) * d], w0, w1);
+            out0[i] = d0 + b0;
+            out1[i] = d1 + b1;
+        }
     }
 
     pub(crate) fn axpy_f32(scale: f32, x: &[f32], acc: &mut [f32]) {
@@ -5927,6 +7145,15 @@ pub(crate) mod scalar {
         }
     }
 
+    pub(crate) fn swiglu_batch_into(n: usize, d_ff: usize, gate_up: &[f32], out: &mut [f32]) {
+        for i in 0..n {
+            swiglu_into(
+                &gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
+                &mut out[i * d_ff..(i + 1) * d_ff],
+            );
+        }
+    }
+
     pub(crate) fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, out: &mut [f32]) {
         let d = x.len();
         let sum_sq: f32 = x.iter().map(|&v| v * v).sum();
@@ -5936,12 +7163,42 @@ pub(crate) mod scalar {
         }
     }
 
+    pub(crate) fn rms_norm_batch_into(
+        n: usize,
+        d: usize,
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        for i in 0..n {
+            rms_norm_into(
+                &x[i * d..(i + 1) * d],
+                gamma,
+                eps,
+                &mut out[i * d..(i + 1) * d],
+            );
+        }
+    }
+
     pub(crate) fn rms_norm_inplace(buf: &mut [f32], gamma: &[f32], eps: f32) {
         let d = buf.len();
         let sum_sq: f32 = buf.iter().map(|&v| v * v).sum();
         let inv_rms = 1.0 / (sum_sq / d as f32 + eps).sqrt();
         for j in 0..d {
             buf[j] = buf[j] * inv_rms * gamma[j];
+        }
+    }
+
+    pub(crate) fn rms_norm_batch_inplace(
+        n: usize,
+        d: usize,
+        buf: &mut [f32],
+        gamma: &[f32],
+        eps: f32,
+    ) {
+        for i in 0..n {
+            rms_norm_inplace(&mut buf[i * d..(i + 1) * d], gamma, eps);
         }
     }
 
@@ -5959,6 +7216,29 @@ pub(crate) mod scalar {
         for j in 0..d {
             let norm = x[j] * inv_rms * gamma[j];
             out[j] = (1.0 + film_g[j]) * norm + film_b[j];
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rms_norm_film_batch_into(
+        n: usize,
+        d: usize,
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        out: &mut [f32],
+    ) {
+        for i in 0..n {
+            rms_norm_film_into(
+                &x[i * d..(i + 1) * d],
+                gamma,
+                film_g,
+                film_b,
+                eps,
+                &mut out[i * d..(i + 1) * d],
+            );
         }
     }
 
@@ -6136,6 +7416,83 @@ pub(crate) mod scalar {
                     let vj = &qkv[v_off..v_off + head_dim];
                     axpy_f32(w, vj, ctx_ih);
                 }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn self_attend_v4_query0(
+        n: usize,
+        n_heads: usize,
+        head_dim: usize,
+        qkv: &[f32],
+        pair_codes_row0: &[u32],
+        lut_layer1: &[f32],
+        lut_layer2: Option<(&[f32], &[f32], &[f32])>,
+        lut_entries: usize,
+        mask_bias: &[f32],
+        probs_buf: &mut [f32],
+        attn_ctx_row0: &mut [f32],
+    ) {
+        let d = n_heads * head_dim;
+        let qkv_stride = 3 * d;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let scores = &mut probs_buf[..n];
+
+        for head in 0..n_heads {
+            let h_off = head * head_dim;
+            let lut_lh = &lut_layer1[head * lut_entries..(head + 1) * lut_entries];
+            let smol = lut_layer2.map(|(l2, g1s, g2s)| {
+                (
+                    &l2[head * lut_entries..(head + 1) * lut_entries],
+                    g1s[head],
+                    g2s[head],
+                )
+            });
+
+            let q0 = &qkv[h_off..h_off + head_dim];
+            let mut max_s = f32::NEG_INFINITY;
+            if let Some((lut2_lh, g1, g2)) = smol {
+                for j in 0..n {
+                    let k_off = j * qkv_stride + d + h_off;
+                    let kj = &qkv[k_off..k_off + head_dim];
+                    let code = (pair_codes_row0[j] as usize).min(lut_entries - 1);
+                    let bias = g1 * lut_lh[code] + g2 * lut2_lh[code];
+                    let s = dot_f32(q0, kj) * scale + bias + mask_bias[j];
+                    scores[j] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+            } else {
+                for j in 0..n {
+                    let k_off = j * qkv_stride + d + h_off;
+                    let kj = &qkv[k_off..k_off + head_dim];
+                    let code = (pair_codes_row0[j] as usize).min(lut_entries - 1);
+                    let s = dot_f32(q0, kj) * scale + lut_lh[code] + mask_bias[j];
+                    scores[j] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+            }
+
+            let mut sum_exp = 0.0f32;
+            for s in scores.iter_mut() {
+                let diff = *s - max_s;
+                let w = if diff < -88.0 { 0.0 } else { diff.exp() };
+                *s = w;
+                sum_exp += w;
+            }
+            let inv_sum = 1.0 / if sum_exp < 1e-20 { 1e-20 } else { sum_exp };
+
+            let ctx_0h = &mut attn_ctx_row0[h_off..h_off + head_dim];
+            ctx_0h.fill(0.0);
+            for (j, &w_raw) in scores.iter().enumerate() {
+                let w = w_raw * inv_sum;
+                let v_off = j * qkv_stride + 2 * d + h_off;
+                let vj = &qkv[v_off..v_off + head_dim];
+                axpy_f32(w, vj, ctx_0h);
             }
         }
     }

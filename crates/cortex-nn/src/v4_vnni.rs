@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+use crate::layer0_delta_cache::Layer0DeltaCache;
 use crate::simd::{self, AlignedBuf, SimdTier};
 use crate::v4_config::{
     CbinFormat, PairBiasSpec, RMS_NORM_EPS, V4Config, V4WeightLayout, f16_to_f32, f32_to_f16,
@@ -402,8 +403,8 @@ impl PackedI8Matrix {
         let mut raw_scales = vec![0u8; d_out * 4];
         r.read_exact(&mut raw_scales)?;
         let scales = mat.w_scale.as_mut_slice();
-        for (o, chunk) in raw_scales.chunks_exact(4).enumerate() {
-            scales[o] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (o, &chunk) in raw_scales.as_chunks::<4>().0.iter().enumerate() {
+            scales[o] = f32::from_le_bytes(chunk);
         }
 
         let k_groups = mat.k_pad4 / 4;
@@ -444,7 +445,7 @@ impl PackedI8Matrix {
         for o in 0..d_out {
             let s_row = &mut scales_h[o * n_groups..(o + 1) * n_groups];
             let p_row = &mut packed[o * packed_col_bytes..(o + 1) * packed_col_bytes];
-            for g in 0..n_groups {
+            for (g, s_slot) in s_row.iter_mut().enumerate() {
                 let k0 = g * 32;
                 let k1 = (k0 + 32).min(d_in);
                 let mut max_abs = 0.0f32;
@@ -456,7 +457,7 @@ impl PackedI8Matrix {
                 }
                 let raw_scale = if max_abs > 1e-12 { max_abs / 7.0 } else { 0.0 };
                 let sh = f32_to_f16(raw_scale);
-                s_row[g] = sh;
+                *s_slot = sh;
                 let eff_scale = f16_to_f32(sh);
                 let inv_scale = if eff_scale > 0.0 { 1.0 / eff_scale } else { 0.0 };
 
@@ -520,7 +521,7 @@ impl PackedI8Matrix {
 
             let s_row = &mut scales_h[ol * n_groups..(ol + 1) * n_groups];
             let p_row = &mut packed[ol * packed_col_bytes..(ol + 1) * packed_col_bytes];
-            for g in 0..n_groups {
+            for (g, s_slot) in s_row.iter_mut().enumerate() {
                 let k0 = g * 32;
                 let k1 = (k0 + 32).min(d_in);
                 let mut max_abs = 0.0f32;
@@ -532,7 +533,7 @@ impl PackedI8Matrix {
                 }
                 let raw_scale = if max_abs > 1e-12 { max_abs / 7.0 } else { 0.0 };
                 let sh = f32_to_f16(raw_scale);
-                s_row[g] = sh;
+                *s_slot = sh;
                 let eff_scale = f16_to_f32(sh);
                 let inv_scale = if eff_scale > 0.0 { 1.0 / eff_scale } else { 0.0 };
 
@@ -739,6 +740,977 @@ pub(crate) fn quantize_row_u7_with_extrema(
     }
 }
 
+/// Batched L1-fused RMSNorm -> `u7` quantization over `n` rows (`d % 16 == 0`), dispatching ONCE
+/// on `(fp32_tier, backend)` with 100% bit-exactness across all `VnniBackend`s for the same `fp32_tier`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn rms_norm_batch_u7(
+    tier: SimdTier,
+    backend: VnniBackend,
+    n: usize,
+    d: usize,
+    d_pad4: usize,
+    x: &[f32],
+    gamma: &[f32],
+    eps: f32,
+    row_buf: &mut [f32],
+    out_u7: &mut [u8],
+    out_scales: &mut [f32],
+    out_mins: &mut [f32],
+) {
+    debug_assert_eq!(d % 16, 0);
+    debug_assert!(x.len() >= n * d && gamma.len() >= d && row_buf.len() >= d);
+    debug_assert!(out_u7.len() >= n * d_pad4 && out_scales.len() >= n && out_mins.len() >= n);
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match (tier, backend) {
+        (SimdTier::Avx512, VnniBackend::Avx512Vnni) => unsafe {
+            fused_u7_batch::avx512_vnni_rms_norm(
+                n, d, d_pad4, x, gamma, eps, row_buf, out_u7, out_scales, out_mins,
+            )
+        },
+        (SimdTier::Avx512, VnniBackend::AvxVnni | VnniBackend::Avx2) => unsafe {
+            fused_u7_batch::avx512_avx2_rms_norm(
+                n, d, d_pad4, x, gamma, eps, row_buf, out_u7, out_scales, out_mins,
+            )
+        },
+        (SimdTier::Avx2, VnniBackend::AvxVnni | VnniBackend::Avx2) => unsafe {
+            fused_u7_batch::avx2_avx2_rms_norm(
+                n, d, d_pad4, x, gamma, eps, row_buf, out_u7, out_scales, out_mins,
+            )
+        },
+        (SimdTier::Scalar, VnniBackend::Scalar) => {
+            for i in 0..n {
+                let (mn, mx) = simd::scalar::rms_norm_row_with_minmax(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    eps,
+                    row_buf,
+                );
+                let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+                out_scales[i] = scale;
+                out_mins[i] = x_min;
+                let dst = &mut out_u7[i * d_pad4..(i + 1) * d_pad4];
+                if inv_scale == 0.0 {
+                    dst.fill(0);
+                } else {
+                    scalar_u7::quantize_row_u7_known_scale(d, d_pad4, row_buf, x_min, inv_scale, dst);
+                }
+            }
+        }
+        _ => {
+            for i in 0..n {
+                let (mn, mx) = simd::rms_norm_row_with_minmax(
+                    tier,
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    eps,
+                    row_buf,
+                );
+                quantize_row_u7_with_extrema(
+                    backend,
+                    d,
+                    d_pad4,
+                    row_buf,
+                    mn,
+                    mx,
+                    &mut out_u7[i * d_pad4..(i + 1) * d_pad4],
+                    &mut out_scales[i],
+                    &mut out_mins[i],
+                );
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (tier, backend);
+        for i in 0..n {
+            let (mn, mx) = simd::scalar::rms_norm_row_with_minmax(
+                &x[i * d..(i + 1) * d],
+                gamma,
+                eps,
+                row_buf,
+            );
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            let dst = &mut out_u7[i * d_pad4..(i + 1) * d_pad4];
+            if inv_scale == 0.0 {
+                dst.fill(0);
+            } else {
+                scalar_u7::quantize_row_u7_known_scale(d, d_pad4, row_buf, x_min, inv_scale, dst);
+            }
+        }
+    }
+}
+
+/// Batched L1-fused RMSNorm + FiLM -> `u7` quantization over `n` rows (`d % 16 == 0`), dispatching
+/// ONCE on `(fp32_tier, backend)` with 100% bit-exactness across all `VnniBackend`s.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn rms_norm_film_batch_u7(
+    tier: SimdTier,
+    backend: VnniBackend,
+    n: usize,
+    d: usize,
+    d_pad4: usize,
+    x: &[f32],
+    gamma: &[f32],
+    film_g: &[f32],
+    film_b: &[f32],
+    eps: f32,
+    row_buf: &mut [f32],
+    out_u7: &mut [u8],
+    out_scales: &mut [f32],
+    out_mins: &mut [f32],
+) {
+    debug_assert_eq!(d % 16, 0);
+    debug_assert!(
+        x.len() >= n * d
+            && gamma.len() >= d
+            && film_g.len() >= d
+            && film_b.len() >= d
+            && row_buf.len() >= d
+    );
+    debug_assert!(out_u7.len() >= n * d_pad4 && out_scales.len() >= n && out_mins.len() >= n);
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match (tier, backend) {
+        (SimdTier::Avx512, VnniBackend::Avx512Vnni) => unsafe {
+            fused_u7_batch::avx512_vnni_rms_norm_film(
+                n, d, d_pad4, x, gamma, film_g, film_b, eps, row_buf, out_u7, out_scales, out_mins,
+            )
+        },
+        (SimdTier::Avx512, VnniBackend::AvxVnni | VnniBackend::Avx2) => unsafe {
+            fused_u7_batch::avx512_avx2_rms_norm_film(
+                n, d, d_pad4, x, gamma, film_g, film_b, eps, row_buf, out_u7, out_scales, out_mins,
+            )
+        },
+        (SimdTier::Avx2, VnniBackend::AvxVnni | VnniBackend::Avx2) => unsafe {
+            fused_u7_batch::avx2_avx2_rms_norm_film(
+                n, d, d_pad4, x, gamma, film_g, film_b, eps, row_buf, out_u7, out_scales, out_mins,
+            )
+        },
+        (SimdTier::Scalar, VnniBackend::Scalar) => {
+            for i in 0..n {
+                let (mn, mx) = simd::scalar::rms_norm_film_row_with_minmax(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    film_g,
+                    film_b,
+                    eps,
+                    row_buf,
+                );
+                let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+                out_scales[i] = scale;
+                out_mins[i] = x_min;
+                let dst = &mut out_u7[i * d_pad4..(i + 1) * d_pad4];
+                if inv_scale == 0.0 {
+                    dst.fill(0);
+                } else {
+                    scalar_u7::quantize_row_u7_known_scale(d, d_pad4, row_buf, x_min, inv_scale, dst);
+                }
+            }
+        }
+        _ => {
+            for i in 0..n {
+                let (mn, mx) = simd::rms_norm_film_row_with_minmax(
+                    tier,
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    film_g,
+                    film_b,
+                    eps,
+                    row_buf,
+                );
+                quantize_row_u7_with_extrema(
+                    backend,
+                    d,
+                    d_pad4,
+                    row_buf,
+                    mn,
+                    mx,
+                    &mut out_u7[i * d_pad4..(i + 1) * d_pad4],
+                    &mut out_scales[i],
+                    &mut out_mins[i],
+                );
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (tier, backend);
+        for i in 0..n {
+            let (mn, mx) = simd::scalar::rms_norm_film_row_with_minmax(
+                &x[i * d..(i + 1) * d],
+                gamma,
+                film_g,
+                film_b,
+                eps,
+                row_buf,
+            );
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            let dst = &mut out_u7[i * d_pad4..(i + 1) * d_pad4];
+            if inv_scale == 0.0 {
+                dst.fill(0);
+            } else {
+                scalar_u7::quantize_row_u7_known_scale(d, d_pad4, row_buf, x_min, inv_scale, dst);
+            }
+        }
+    }
+}
+
+/// Batched L1-fused SwiGLU -> `u7` quantization over `n` rows (`d_ff % 16 == 0`), dispatching ONCE
+/// on `(fp32_tier, backend)` with 100% bit-exactness across all `VnniBackend`s.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn swiglu_batch_u7(
+    tier: SimdTier,
+    backend: VnniBackend,
+    n: usize,
+    d_ff: usize,
+    d_ff_pad4: usize,
+    gate_up: &[f32],
+    row_buf: &mut [f32],
+    out_u7: &mut [u8],
+    out_scales: &mut [f32],
+    out_mins: &mut [f32],
+) {
+    debug_assert_eq!(d_ff % 16, 0);
+    debug_assert!(gate_up.len() >= n * 2 * d_ff && row_buf.len() >= d_ff);
+    debug_assert!(out_u7.len() >= n * d_ff_pad4 && out_scales.len() >= n && out_mins.len() >= n);
+    if n == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match (tier, backend) {
+        (SimdTier::Avx512, VnniBackend::Avx512Vnni) => unsafe {
+            fused_u7_batch::avx512_vnni_swiglu(
+                n, d_ff, d_ff_pad4, gate_up, row_buf, out_u7, out_scales, out_mins,
+            )
+        },
+        (SimdTier::Avx512, VnniBackend::AvxVnni | VnniBackend::Avx2) => unsafe {
+            fused_u7_batch::avx512_avx2_swiglu(
+                n, d_ff, d_ff_pad4, gate_up, row_buf, out_u7, out_scales, out_mins,
+            )
+        },
+        (SimdTier::Avx2, VnniBackend::AvxVnni | VnniBackend::Avx2) => unsafe {
+            fused_u7_batch::avx2_avx2_swiglu(
+                n, d_ff, d_ff_pad4, gate_up, row_buf, out_u7, out_scales, out_mins,
+            )
+        },
+        (SimdTier::Scalar, VnniBackend::Scalar) => {
+            for i in 0..n {
+                let (mn, mx) = simd::scalar::swiglu_row_with_minmax(
+                    &gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
+                    row_buf,
+                );
+                let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+                out_scales[i] = scale;
+                out_mins[i] = x_min;
+                let dst = &mut out_u7[i * d_ff_pad4..(i + 1) * d_ff_pad4];
+                if inv_scale == 0.0 {
+                    dst.fill(0);
+                } else {
+                    scalar_u7::quantize_row_u7_known_scale(d_ff, d_ff_pad4, row_buf, x_min, inv_scale, dst);
+                }
+            }
+        }
+        _ => {
+            for i in 0..n {
+                let (mn, mx) = simd::swiglu_row_with_minmax(
+                    tier,
+                    &gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
+                    row_buf,
+                );
+                quantize_row_u7_with_extrema(
+                    backend,
+                    d_ff,
+                    d_ff_pad4,
+                    row_buf,
+                    mn,
+                    mx,
+                    &mut out_u7[i * d_ff_pad4..(i + 1) * d_ff_pad4],
+                    &mut out_scales[i],
+                    &mut out_mins[i],
+                );
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (tier, backend);
+        for i in 0..n {
+            let (mn, mx) = simd::scalar::swiglu_row_with_minmax(
+                &gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
+                row_buf,
+            );
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            let dst = &mut out_u7[i * d_ff_pad4..(i + 1) * d_ff_pad4];
+            if inv_scale == 0.0 {
+                dst.fill(0);
+            } else {
+                scalar_u7::quantize_row_u7_known_scale(d_ff, d_ff_pad4, row_buf, x_min, inv_scale, dst);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod fused_u7_batch {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma,avx512bw,avx512vl,avx512vnni")]
+    pub(super) unsafe fn avx512_vnni_rms_norm(
+        n: usize,
+        d: usize,
+        d_pad4: usize,
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+        row_buf: &mut [f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        // Register-resident 12-ZMM fast path for D == 192 (all 192x3 tactical models):
+        // single H load, exact 4-acc sum_sq order, exact gamma scale, min/max+NaN, direct u7 store
+        // with zero H reread and zero row_buf L1 round-trip. Bit-exact with Scalar/AVX2/AVX-VNNI.
+        if d == 192 {
+            let gp = gamma.as_ptr();
+            let z = _mm512_setzero_ps();
+            let v127 = _mm512_set1_ps(127.0);
+            unsafe {
+                for i in 0..n {
+                    let xp = x.as_ptr().add(i * 192);
+                    let x0 = _mm512_loadu_ps(xp);
+                    let x1 = _mm512_loadu_ps(xp.add(16));
+                    let x2 = _mm512_loadu_ps(xp.add(32));
+                    let x3 = _mm512_loadu_ps(xp.add(48));
+                    let x4 = _mm512_loadu_ps(xp.add(64));
+                    let x5 = _mm512_loadu_ps(xp.add(80));
+                    let x6 = _mm512_loadu_ps(xp.add(96));
+                    let x7 = _mm512_loadu_ps(xp.add(112));
+                    let x8 = _mm512_loadu_ps(xp.add(128));
+                    let x9 = _mm512_loadu_ps(xp.add(144));
+                    let x10 = _mm512_loadu_ps(xp.add(160));
+                    let x11 = _mm512_loadu_ps(xp.add(176));
+
+                    let sq0 = _mm512_fmadd_ps(x8, x8, _mm512_fmadd_ps(x4, x4, _mm512_fmadd_ps(x0, x0, z)));
+                    let sq1 = _mm512_fmadd_ps(x9, x9, _mm512_fmadd_ps(x5, x5, _mm512_fmadd_ps(x1, x1, z)));
+                    let sq2 = _mm512_fmadd_ps(x10, x10, _mm512_fmadd_ps(x6, x6, _mm512_fmadd_ps(x2, x2, z)));
+                    let sq3 = _mm512_fmadd_ps(x11, x11, _mm512_fmadd_ps(x7, x7, _mm512_fmadd_ps(x3, x3, z)));
+                    let sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(sq0, sq1), _mm512_add_ps(sq2, sq3)));
+                    let inv_rms = _mm512_set1_ps(1.0 / (sum_sq / 192.0f32 + eps).sqrt());
+
+                    let r0 = _mm512_mul_ps(_mm512_mul_ps(x0, inv_rms), _mm512_loadu_ps(gp));
+                    let r1 = _mm512_mul_ps(_mm512_mul_ps(x1, inv_rms), _mm512_loadu_ps(gp.add(16)));
+                    let r2 = _mm512_mul_ps(_mm512_mul_ps(x2, inv_rms), _mm512_loadu_ps(gp.add(32)));
+                    let r3 = _mm512_mul_ps(_mm512_mul_ps(x3, inv_rms), _mm512_loadu_ps(gp.add(48)));
+                    let r4 = _mm512_mul_ps(_mm512_mul_ps(x4, inv_rms), _mm512_loadu_ps(gp.add(64)));
+                    let r5 = _mm512_mul_ps(_mm512_mul_ps(x5, inv_rms), _mm512_loadu_ps(gp.add(80)));
+                    let r6 = _mm512_mul_ps(_mm512_mul_ps(x6, inv_rms), _mm512_loadu_ps(gp.add(96)));
+                    let r7 = _mm512_mul_ps(_mm512_mul_ps(x7, inv_rms), _mm512_loadu_ps(gp.add(112)));
+                    let r8 = _mm512_mul_ps(_mm512_mul_ps(x8, inv_rms), _mm512_loadu_ps(gp.add(128)));
+                    let r9 = _mm512_mul_ps(_mm512_mul_ps(x9, inv_rms), _mm512_loadu_ps(gp.add(144)));
+                    let r10 = _mm512_mul_ps(_mm512_mul_ps(x10, inv_rms), _mm512_loadu_ps(gp.add(160)));
+                    let r11 = _mm512_mul_ps(_mm512_mul_ps(x11, inv_rms), _mm512_loadu_ps(gp.add(176)));
+
+                    let nan_mask = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r0, r0)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r1, r1)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r2, r2)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r3, r3)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r4, r4)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r5, r5)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r6, r6)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r7, r7)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r8, r8)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r9, r9)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r10, r10)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r11, r11);
+                    let (mn, mx) = if nan_mask != 0 {
+                        (f32::NAN, f32::NAN)
+                    } else {
+                        let vmin0 = _mm512_min_ps(_mm512_min_ps(r0, r4), r8);
+                        let vmin1 = _mm512_min_ps(_mm512_min_ps(r1, r5), r9);
+                        let vmin2 = _mm512_min_ps(_mm512_min_ps(r2, r6), r10);
+                        let vmin3 = _mm512_min_ps(_mm512_min_ps(r3, r7), r11);
+                        let vmax0 = _mm512_max_ps(_mm512_max_ps(r0, r4), r8);
+                        let vmax1 = _mm512_max_ps(_mm512_max_ps(r1, r5), r9);
+                        let vmax2 = _mm512_max_ps(_mm512_max_ps(r2, r6), r10);
+                        let vmax3 = _mm512_max_ps(_mm512_max_ps(r3, r7), r11);
+                        let vmin = _mm512_min_ps(_mm512_min_ps(vmin0, vmin1), _mm512_min_ps(vmin2, vmin3));
+                        let vmax = _mm512_max_ps(_mm512_max_ps(vmax0, vmax1), _mm512_max_ps(vmax2, vmax3));
+                        (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
+                    };
+
+                    let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+                    out_scales[i] = scale;
+                    out_mins[i] = x_min;
+                    let dp = out_u7.as_mut_ptr().add(i * d_pad4);
+                    if inv_scale == 0.0 {
+                        core::ptr::write_bytes(dp, 0, d_pad4);
+                    } else {
+                        let vmin = _mm512_set1_ps(x_min);
+                        let vinv = _mm512_set1_ps(inv_scale);
+                        macro_rules! qstore {
+                            ($rv:expr, $off:expr) => {{
+                                let qf = _mm512_min_ps(
+                                    _mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv), z),
+                                    v127,
+                                );
+                                _mm_storeu_si128(
+                                    dp.add($off).cast::<__m128i>(),
+                                    _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf)),
+                                );
+                            }};
+                        }
+                        qstore!(r0, 0);
+                        qstore!(r1, 16);
+                        qstore!(r2, 32);
+                        qstore!(r3, 48);
+                        qstore!(r4, 64);
+                        qstore!(r5, 80);
+                        qstore!(r6, 96);
+                        qstore!(r7, 112);
+                        qstore!(r8, 128);
+                        qstore!(r9, 144);
+                        qstore!(r10, 160);
+                        qstore!(r11, 176);
+                        if d_pad4 > 192 {
+                            core::ptr::write_bytes(dp.add(192), 0, d_pad4 - 192);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let row_buf = &mut row_buf[..d];
+        for i in 0..n {
+            let (mn, mx) = unsafe {
+                simd::avx512::rms_norm_row_with_minmax_inline(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    eps,
+                    row_buf,
+                )
+            };
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            unsafe {
+                let dp = out_u7.as_mut_ptr().add(i * d_pad4);
+                if inv_scale == 0.0 {
+                    core::ptr::write_bytes(dp, 0, d_pad4);
+                } else {
+                    avx512_vnni::quantize_row_u7_known_scale_inline(
+                        d,
+                        d_pad4,
+                        row_buf.as_ptr(),
+                        x_min,
+                        inv_scale,
+                        dp,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma,avx512bw,avx512vl,avx512vnni")]
+    pub(super) unsafe fn avx512_vnni_rms_norm_film(
+        n: usize,
+        d: usize,
+        d_pad4: usize,
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        row_buf: &mut [f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        if d == 192 {
+            let gp = gamma.as_ptr();
+            let fgp = film_g.as_ptr();
+            let fbp = film_b.as_ptr();
+            let z = _mm512_setzero_ps();
+            let one = _mm512_set1_ps(1.0);
+            let v127 = _mm512_set1_ps(127.0);
+            unsafe {
+                for i in 0..n {
+                    let xp = x.as_ptr().add(i * 192);
+                    let x0 = _mm512_loadu_ps(xp);
+                    let x1 = _mm512_loadu_ps(xp.add(16));
+                    let x2 = _mm512_loadu_ps(xp.add(32));
+                    let x3 = _mm512_loadu_ps(xp.add(48));
+                    let x4 = _mm512_loadu_ps(xp.add(64));
+                    let x5 = _mm512_loadu_ps(xp.add(80));
+                    let x6 = _mm512_loadu_ps(xp.add(96));
+                    let x7 = _mm512_loadu_ps(xp.add(112));
+                    let x8 = _mm512_loadu_ps(xp.add(128));
+                    let x9 = _mm512_loadu_ps(xp.add(144));
+                    let x10 = _mm512_loadu_ps(xp.add(160));
+                    let x11 = _mm512_loadu_ps(xp.add(176));
+
+                    let sq0 = _mm512_fmadd_ps(x8, x8, _mm512_fmadd_ps(x4, x4, _mm512_fmadd_ps(x0, x0, z)));
+                    let sq1 = _mm512_fmadd_ps(x9, x9, _mm512_fmadd_ps(x5, x5, _mm512_fmadd_ps(x1, x1, z)));
+                    let sq2 = _mm512_fmadd_ps(x10, x10, _mm512_fmadd_ps(x6, x6, _mm512_fmadd_ps(x2, x2, z)));
+                    let sq3 = _mm512_fmadd_ps(x11, x11, _mm512_fmadd_ps(x7, x7, _mm512_fmadd_ps(x3, x3, z)));
+                    let sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(sq0, sq1), _mm512_add_ps(sq2, sq3)));
+                    let inv_rms = _mm512_set1_ps(1.0 / (sum_sq / 192.0f32 + eps).sqrt());
+
+                    macro_rules! norm_film {
+                        ($xv:expr, $off:expr) => {{
+                            let nrm = _mm512_mul_ps(
+                                _mm512_mul_ps($xv, inv_rms),
+                                _mm512_loadu_ps(gp.add($off)),
+                            );
+                            _mm512_fmadd_ps(
+                                _mm512_add_ps(one, _mm512_loadu_ps(fgp.add($off))),
+                                nrm,
+                                _mm512_loadu_ps(fbp.add($off)),
+                            )
+                        }};
+                    }
+                    let r0 = norm_film!(x0, 0);
+                    let r1 = norm_film!(x1, 16);
+                    let r2 = norm_film!(x2, 32);
+                    let r3 = norm_film!(x3, 48);
+                    let r4 = norm_film!(x4, 64);
+                    let r5 = norm_film!(x5, 80);
+                    let r6 = norm_film!(x6, 96);
+                    let r7 = norm_film!(x7, 112);
+                    let r8 = norm_film!(x8, 128);
+                    let r9 = norm_film!(x9, 144);
+                    let r10 = norm_film!(x10, 160);
+                    let r11 = norm_film!(x11, 176);
+
+                    let nan_mask = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r0, r0)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r1, r1)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r2, r2)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r3, r3)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r4, r4)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r5, r5)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r6, r6)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r7, r7)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r8, r8)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r9, r9)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r10, r10)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r11, r11);
+                    let (mn, mx) = if nan_mask != 0 {
+                        (f32::NAN, f32::NAN)
+                    } else {
+                        let vmin0 = _mm512_min_ps(_mm512_min_ps(r0, r4), r8);
+                        let vmin1 = _mm512_min_ps(_mm512_min_ps(r1, r5), r9);
+                        let vmin2 = _mm512_min_ps(_mm512_min_ps(r2, r6), r10);
+                        let vmin3 = _mm512_min_ps(_mm512_min_ps(r3, r7), r11);
+                        let vmax0 = _mm512_max_ps(_mm512_max_ps(r0, r4), r8);
+                        let vmax1 = _mm512_max_ps(_mm512_max_ps(r1, r5), r9);
+                        let vmax2 = _mm512_max_ps(_mm512_max_ps(r2, r6), r10);
+                        let vmax3 = _mm512_max_ps(_mm512_max_ps(r3, r7), r11);
+                        let vmin = _mm512_min_ps(_mm512_min_ps(vmin0, vmin1), _mm512_min_ps(vmin2, vmin3));
+                        let vmax = _mm512_max_ps(_mm512_max_ps(vmax0, vmax1), _mm512_max_ps(vmax2, vmax3));
+                        (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
+                    };
+
+                    let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+                    out_scales[i] = scale;
+                    out_mins[i] = x_min;
+                    let dp = out_u7.as_mut_ptr().add(i * d_pad4);
+                    if inv_scale == 0.0 {
+                        core::ptr::write_bytes(dp, 0, d_pad4);
+                    } else {
+                        let vmin = _mm512_set1_ps(x_min);
+                        let vinv = _mm512_set1_ps(inv_scale);
+                        macro_rules! qstore {
+                            ($rv:expr, $off:expr) => {{
+                                let qf = _mm512_min_ps(
+                                    _mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv), z),
+                                    v127,
+                                );
+                                _mm_storeu_si128(
+                                    dp.add($off).cast::<__m128i>(),
+                                    _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf)),
+                                );
+                            }};
+                        }
+                        qstore!(r0, 0);
+                        qstore!(r1, 16);
+                        qstore!(r2, 32);
+                        qstore!(r3, 48);
+                        qstore!(r4, 64);
+                        qstore!(r5, 80);
+                        qstore!(r6, 96);
+                        qstore!(r7, 112);
+                        qstore!(r8, 128);
+                        qstore!(r9, 144);
+                        qstore!(r10, 160);
+                        qstore!(r11, 176);
+                        if d_pad4 > 192 {
+                            core::ptr::write_bytes(dp.add(192), 0, d_pad4 - 192);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let row_buf = &mut row_buf[..d];
+        for i in 0..n {
+            let (mn, mx) = unsafe {
+                simd::avx512::rms_norm_film_row_with_minmax_inline(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    film_g,
+                    film_b,
+                    eps,
+                    row_buf,
+                )
+            };
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            unsafe {
+                let dp = out_u7.as_mut_ptr().add(i * d_pad4);
+                if inv_scale == 0.0 {
+                    core::ptr::write_bytes(dp, 0, d_pad4);
+                } else {
+                    avx512_vnni::quantize_row_u7_known_scale_inline(
+                        d,
+                        d_pad4,
+                        row_buf.as_ptr(),
+                        x_min,
+                        inv_scale,
+                        dp,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma,avx512bw,avx512vl,avx512vnni")]
+    pub(super) unsafe fn avx512_vnni_swiglu(
+        n: usize,
+        d_ff: usize,
+        d_ff_pad4: usize,
+        gate_up: &[f32],
+        row_buf: &mut [f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        let row_buf = &mut row_buf[..d_ff];
+        for i in 0..n {
+            let (mn, mx) = unsafe {
+                simd::avx512::swiglu_row_with_minmax_inline(
+                    &gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
+                    row_buf,
+                )
+            };
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            unsafe {
+                let dp = out_u7.as_mut_ptr().add(i * d_ff_pad4);
+                if inv_scale == 0.0 {
+                    core::ptr::write_bytes(dp, 0, d_ff_pad4);
+                } else {
+                    avx512_vnni::quantize_row_u7_known_scale_inline(
+                        d_ff,
+                        d_ff_pad4,
+                        row_buf.as_ptr(),
+                        x_min,
+                        inv_scale,
+                        dp,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma,avx2")]
+    pub(super) unsafe fn avx512_avx2_rms_norm(
+        n: usize,
+        d: usize,
+        d_pad4: usize,
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+        row_buf: &mut [f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        let row_buf = &mut row_buf[..d];
+        for i in 0..n {
+            let (mn, mx) = unsafe {
+                simd::avx512::rms_norm_row_with_minmax_inline(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    eps,
+                    row_buf,
+                )
+            };
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            unsafe {
+                let dp = out_u7.as_mut_ptr().add(i * d_pad4);
+                if inv_scale == 0.0 {
+                    core::ptr::write_bytes(dp, 0, d_pad4);
+                } else {
+                    avx2_u7::quantize_row_u7_known_scale_inline(
+                        d,
+                        d_pad4,
+                        row_buf.as_ptr(),
+                        x_min,
+                        inv_scale,
+                        dp,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma,avx2")]
+    pub(super) unsafe fn avx512_avx2_rms_norm_film(
+        n: usize,
+        d: usize,
+        d_pad4: usize,
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        row_buf: &mut [f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        let row_buf = &mut row_buf[..d];
+        for i in 0..n {
+            let (mn, mx) = unsafe {
+                simd::avx512::rms_norm_film_row_with_minmax_inline(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    film_g,
+                    film_b,
+                    eps,
+                    row_buf,
+                )
+            };
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            unsafe {
+                let dp = out_u7.as_mut_ptr().add(i * d_pad4);
+                if inv_scale == 0.0 {
+                    core::ptr::write_bytes(dp, 0, d_pad4);
+                } else {
+                    avx2_u7::quantize_row_u7_known_scale_inline(
+                        d,
+                        d_pad4,
+                        row_buf.as_ptr(),
+                        x_min,
+                        inv_scale,
+                        dp,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma,avx2")]
+    pub(super) unsafe fn avx512_avx2_swiglu(
+        n: usize,
+        d_ff: usize,
+        d_ff_pad4: usize,
+        gate_up: &[f32],
+        row_buf: &mut [f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        let row_buf = &mut row_buf[..d_ff];
+        for i in 0..n {
+            let (mn, mx) = unsafe {
+                simd::avx512::swiglu_row_with_minmax_inline(
+                    &gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
+                    row_buf,
+                )
+            };
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            unsafe {
+                let dp = out_u7.as_mut_ptr().add(i * d_ff_pad4);
+                if inv_scale == 0.0 {
+                    core::ptr::write_bytes(dp, 0, d_ff_pad4);
+                } else {
+                    avx2_u7::quantize_row_u7_known_scale_inline(
+                        d_ff,
+                        d_ff_pad4,
+                        row_buf.as_ptr(),
+                        x_min,
+                        inv_scale,
+                        dp,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn avx2_avx2_rms_norm(
+        n: usize,
+        d: usize,
+        d_pad4: usize,
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+        row_buf: &mut [f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        let row_buf = &mut row_buf[..d];
+        for i in 0..n {
+            let (mn, mx) = unsafe {
+                simd::avx2::rms_norm_row_with_minmax_inline(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    eps,
+                    row_buf,
+                )
+            };
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            unsafe {
+                let dp = out_u7.as_mut_ptr().add(i * d_pad4);
+                if inv_scale == 0.0 {
+                    core::ptr::write_bytes(dp, 0, d_pad4);
+                } else {
+                    avx2_u7::quantize_row_u7_known_scale_inline(
+                        d,
+                        d_pad4,
+                        row_buf.as_ptr(),
+                        x_min,
+                        inv_scale,
+                        dp,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn avx2_avx2_rms_norm_film(
+        n: usize,
+        d: usize,
+        d_pad4: usize,
+        x: &[f32],
+        gamma: &[f32],
+        film_g: &[f32],
+        film_b: &[f32],
+        eps: f32,
+        row_buf: &mut [f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        let row_buf = &mut row_buf[..d];
+        for i in 0..n {
+            let (mn, mx) = unsafe {
+                simd::avx2::rms_norm_film_row_with_minmax_inline(
+                    &x[i * d..(i + 1) * d],
+                    gamma,
+                    film_g,
+                    film_b,
+                    eps,
+                    row_buf,
+                )
+            };
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            unsafe {
+                let dp = out_u7.as_mut_ptr().add(i * d_pad4);
+                if inv_scale == 0.0 {
+                    core::ptr::write_bytes(dp, 0, d_pad4);
+                } else {
+                    avx2_u7::quantize_row_u7_known_scale_inline(
+                        d,
+                        d_pad4,
+                        row_buf.as_ptr(),
+                        x_min,
+                        inv_scale,
+                        dp,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn avx2_avx2_swiglu(
+        n: usize,
+        d_ff: usize,
+        d_ff_pad4: usize,
+        gate_up: &[f32],
+        row_buf: &mut [f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        let row_buf = &mut row_buf[..d_ff];
+        for i in 0..n {
+            let (mn, mx) = unsafe {
+                simd::avx2::swiglu_row_with_minmax_inline(
+                    &gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
+                    row_buf,
+                )
+            };
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            unsafe {
+                let dp = out_u7.as_mut_ptr().add(i * d_ff_pad4);
+                if inv_scale == 0.0 {
+                    core::ptr::write_bytes(dp, 0, d_ff_pad4);
+                } else {
+                    avx2_u7::quantize_row_u7_known_scale_inline(
+                        d_ff,
+                        d_ff_pad4,
+                        row_buf.as_ptr(),
+                        x_min,
+                        inv_scale,
+                        dp,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Quantizes `x_f32: [n, d_in]` per token into `x_u7: [n, k_pad4]` (`0..=127`) +
 /// `(x_scales[n], x_mins[n])`. Bit-exact across `Avx512Vnni`, `AvxVnni`, `Avx2`, and `Scalar`.
 pub(crate) fn quantize_activations_u7(
@@ -773,31 +1745,43 @@ pub(crate) fn quantize_activations_u7(
     }
 }
 
-/// Executes `W8 / u7` GEMM `out[n, d_out] = dequant(x_u7[n, k_pad4] @ w_q) (+ bias)`.
+/// Executes `W8 / u7` GEMM over output column blocks `ob_start..ob_end` (each block = 16 cols)
+/// with caller-supplied row stride `out_stride` (`col = ob * 16` written at `r * out_stride + col`).
 /// Bit-exact across `Avx512Vnni`, `AvxVnni`, `Avx2`, and `Scalar`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gemm_w8u7(
+#[inline]
+fn gemm_w8u7_dispatch<const ACCUMULATE_RESIDUAL: bool>(
     backend: VnniBackend,
     n: usize,
     w_q: &PackedI8Matrix,
+    ob_start: usize,
+    ob_end: usize,
+    out_stride: usize,
     x_u7: &[u8],
     x_scales: &[f32],
     x_mins: &[f32],
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
+    debug_assert!(ob_start <= ob_end && ob_end <= w_q.o_pad16 / 16);
     debug_assert!(x_u7.len() >= n * w_q.k_pad4);
     debug_assert!(x_scales.len() >= n && x_mins.len() >= n);
-    debug_assert!(out.len() >= n * w_q.d_out);
+    if n > 0 && ob_start < ob_end {
+        let last_col_end = (ob_end * 16).min(w_q.d_out);
+        debug_assert!(out.len() >= (n - 1) * out_stride + last_col_end);
+    }
     if let Some(b) = bias {
         debug_assert!(b.len() >= w_q.d_out);
     }
     #[cfg(target_arch = "x86_64")]
     match backend {
         VnniBackend::Avx512Vnni => unsafe {
-            avx512_vnni::gemm_w8u7_impl::<false>(
+            avx512_vnni::gemm_w8u7_impl::<false, ACCUMULATE_RESIDUAL>(
                 n,
                 w_q,
+                ob_start,
+                ob_end,
+                out_stride,
                 x_u7,
                 x_scales,
                 x_mins,
@@ -807,9 +1791,12 @@ pub(crate) fn gemm_w8u7(
             )
         },
         VnniBackend::AvxVnni => unsafe {
-            avx_vnni::gemm_w8u7_impl::<false>(
+            avx_vnni::gemm_w8u7_impl::<false, ACCUMULATE_RESIDUAL>(
                 n,
                 w_q,
+                ob_start,
+                ob_end,
+                out_stride,
                 x_u7,
                 x_scales,
                 x_mins,
@@ -819,9 +1806,12 @@ pub(crate) fn gemm_w8u7(
             )
         },
         VnniBackend::Avx2 => unsafe {
-            avx2_u7::gemm_w8u7_impl::<false>(
+            avx2_u7::gemm_w8u7_impl::<false, ACCUMULATE_RESIDUAL>(
                 n,
                 w_q,
+                ob_start,
+                ob_end,
+                out_stride,
                 x_u7,
                 x_scales,
                 x_mins,
@@ -830,9 +1820,12 @@ pub(crate) fn gemm_w8u7(
                 core::ptr::null_mut(),
             )
         },
-        VnniBackend::Scalar => scalar_u7::gemm_w8u7_impl::<false>(
+        VnniBackend::Scalar => scalar_u7::gemm_w8u7_impl::<false, ACCUMULATE_RESIDUAL>(
             n,
             w_q,
+            ob_start,
+            ob_end,
+            out_stride,
             x_u7,
             x_scales,
             x_mins,
@@ -844,9 +1837,12 @@ pub(crate) fn gemm_w8u7(
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = backend;
-        scalar_u7::gemm_w8u7_impl::<false>(
+        scalar_u7::gemm_w8u7_impl::<false, ACCUMULATE_RESIDUAL>(
             n,
             w_q,
+            ob_start,
+            ob_end,
+            out_stride,
             x_u7,
             x_scales,
             x_mins,
@@ -855,6 +1851,87 @@ pub(crate) fn gemm_w8u7(
             core::ptr::null_mut(),
         );
     }
+}
+
+/// Executes `W8 / u7` GEMM `out[n, d_out] = dequant(x_u7[n, k_pad4] @ w_q) (+ bias)`.
+/// Bit-exact across `Avx512Vnni`, `AvxVnni`, `Avx2`, and `Scalar`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn gemm_w8u7(
+    backend: VnniBackend,
+    n: usize,
+    w_q: &PackedI8Matrix,
+    x_u7: &[u8],
+    x_scales: &[f32],
+    x_mins: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    gemm_w8u7_dispatch::<false>(
+        backend,
+        n,
+        w_q,
+        0,
+        w_q.o_pad16 / 16,
+        w_q.d_out,
+        x_u7,
+        x_scales,
+        x_mins,
+        bias,
+        out,
+    );
+}
+
+/// Executes `W8 / u7` GEMM restricted to output 16-column blocks `ob_start..ob_end`
+/// (used in final-layer value-only pruning to compute `K,V` for all tokens and `Q` only for token 0).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn gemm_w8u7_ob_range(
+    backend: VnniBackend,
+    n: usize,
+    w_q: &PackedI8Matrix,
+    ob_start: usize,
+    ob_end: usize,
+    out_stride: usize,
+    x_u7: &[u8],
+    x_scales: &[f32],
+    x_mins: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    gemm_w8u7_dispatch::<false>(
+        backend, n, w_q, ob_start, ob_end, out_stride, x_u7, x_scales, x_mins, bias, out,
+    );
+}
+
+/// Executes residual-accumulating `W8 / u7` GEMM:
+/// `out[n, d_out] = out[n, d_out] + (dequant(x_u7[n, k_pad4] @ w_q) (+ bias))`.
+/// Bit-exact across `Avx512Vnni`, `AvxVnni`, `Avx2`, `Scalar`, and separate `gemm_w8u7 + add_inplace`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn gemm_w8u7_add_residual(
+    backend: VnniBackend,
+    n: usize,
+    w_q: &PackedI8Matrix,
+    x_u7: &[u8],
+    x_scales: &[f32],
+    x_mins: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    gemm_w8u7_dispatch::<true>(
+        backend,
+        n,
+        w_q,
+        0,
+        w_q.o_pad16 / 16,
+        w_q.d_out,
+        x_u7,
+        x_scales,
+        x_mins,
+        bias,
+        out,
+    );
 }
 
 /// Executes raw integer `W8 / u7` GEMM writing exact `i32` accumulators (`out_i32[n, d_out]`).
@@ -870,12 +1947,16 @@ pub(crate) fn gemm_w8u7_i32(
     debug_assert!(x_u7.len() >= n * w_q.k_pad4);
     debug_assert!(out_i32.len() >= n * w_q.d_out);
     let dummy = [0.0f32; 1];
+    let o_blocks = w_q.o_pad16 / 16;
     #[cfg(target_arch = "x86_64")]
     match backend {
         VnniBackend::Avx512Vnni => unsafe {
-            avx512_vnni::gemm_w8u7_impl::<true>(
+            avx512_vnni::gemm_w8u7_impl::<true, false>(
                 n,
                 w_q,
+                0,
+                o_blocks,
+                w_q.d_out,
                 x_u7,
                 &dummy,
                 &dummy,
@@ -885,9 +1966,12 @@ pub(crate) fn gemm_w8u7_i32(
             )
         },
         VnniBackend::AvxVnni => unsafe {
-            avx_vnni::gemm_w8u7_impl::<true>(
+            avx_vnni::gemm_w8u7_impl::<true, false>(
                 n,
                 w_q,
+                0,
+                o_blocks,
+                w_q.d_out,
                 x_u7,
                 &dummy,
                 &dummy,
@@ -897,9 +1981,12 @@ pub(crate) fn gemm_w8u7_i32(
             )
         },
         VnniBackend::Avx2 => unsafe {
-            avx2_u7::gemm_w8u7_impl::<true>(
+            avx2_u7::gemm_w8u7_impl::<true, false>(
                 n,
                 w_q,
+                0,
+                o_blocks,
+                w_q.d_out,
                 x_u7,
                 &dummy,
                 &dummy,
@@ -908,9 +1995,12 @@ pub(crate) fn gemm_w8u7_i32(
                 out_i32.as_mut_ptr(),
             )
         },
-        VnniBackend::Scalar => scalar_u7::gemm_w8u7_impl::<true>(
+        VnniBackend::Scalar => scalar_u7::gemm_w8u7_impl::<true, false>(
             n,
             w_q,
+            0,
+            o_blocks,
+            w_q.d_out,
             x_u7,
             &dummy,
             &dummy,
@@ -922,9 +2012,12 @@ pub(crate) fn gemm_w8u7_i32(
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = backend;
-        scalar_u7::gemm_w8u7_impl::<true>(
+        scalar_u7::gemm_w8u7_impl::<true, false>(
             n,
             w_q,
+            0,
+            o_blocks,
+            w_q.d_out,
             x_u7,
             &dummy,
             &dummy,
@@ -939,9 +2032,9 @@ pub(crate) fn gemm_w8u7_i32(
 mod avx512_vnni {
     use super::*;
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-    pub(crate) unsafe fn quantize_row_u7_known_scale(
+    pub(crate) unsafe fn quantize_row_u7_known_scale_inline(
         d_in: usize,
         k_pad4: usize,
         xp: *const f32,
@@ -989,6 +2082,18 @@ mod avx512_vnni {
                 i += 1;
             }
         }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub(crate) unsafe fn quantize_row_u7_known_scale(
+        d_in: usize,
+        k_pad4: usize,
+        xp: *const f32,
+        x_min: f32,
+        inv_scale: f32,
+        dp: *mut u8,
+    ) {
+        unsafe { quantize_row_u7_known_scale_inline(d_in, k_pad4, xp, x_min, inv_scale, dp) }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
@@ -1123,13 +2228,13 @@ mod avx512_vnni {
                 if inv_scale == 0.0 {
                     core::ptr::write_bytes(dp, 0, k_pad4);
                 } else {
-                    quantize_row_u7_known_scale(d_in, k_pad4, xp, x_min, inv_scale, dp);
+                    quantize_row_u7_known_scale_inline(d_in, k_pad4, xp, x_min, inv_scale, dp);
                 }
             }
         }
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
     unsafe fn store_i32_16(acc: __m512i, dst: *mut i32, valid: usize) {
         unsafe {
@@ -1143,9 +2248,10 @@ mod avx512_vnni {
         }
     }
 
-    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-    unsafe fn store_dequant_16(
+    unsafe fn store_dequant_16<const ACCUMULATE_RESIDUAL: bool>(
         acc: __m512i,
         xs: __m512,
         xm: __m512,
@@ -1162,16 +2268,25 @@ mod avx512_vnni {
                 if !bias_ptr.is_null() {
                     y = _mm512_add_ps(y, _mm512_loadu_ps(bias_ptr));
                 }
+                if ACCUMULATE_RESIDUAL {
+                    y = _mm512_add_ps(_mm512_loadu_ps(dst), y);
+                }
                 _mm512_storeu_ps(dst, y);
             } else {
                 let mut tmp = [0.0f32; 16];
                 _mm512_storeu_ps(tmp.as_mut_ptr(), y);
                 if !bias_ptr.is_null() {
-                    for i in 0..valid {
-                        tmp[i] += *bias_ptr.add(i);
+                    for (i, slot) in tmp.iter_mut().enumerate().take(valid) {
+                        *slot += *bias_ptr.add(i);
                     }
                 }
-                core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+                if ACCUMULATE_RESIDUAL {
+                    for (i, &val) in tmp.iter().enumerate().take(valid) {
+                        *dst.add(i) += val;
+                    }
+                } else {
+                    core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+                }
             }
         }
     }
@@ -1181,9 +2296,12 @@ mod avx512_vnni {
     /// remainders and `4x32`/`4x16` col remainders.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
-    pub(crate) unsafe fn gemm_w8u7_impl<const RAW_I32: bool>(
+    pub(crate) unsafe fn gemm_w8u7_impl<const RAW_I32: bool, const ACCUMULATE_RESIDUAL: bool>(
         n: usize,
         w_q: &PackedI8Matrix,
+        ob_start: usize,
+        ob_end: usize,
+        out_stride: usize,
         x_u7: &[u8],
         x_scales: &[f32],
         x_mins: &[f32],
@@ -1194,7 +2312,6 @@ mod avx512_vnni {
         let d_out = w_q.d_out;
         let k_pad4 = w_q.k_pad4;
         let k_groups = k_pad4 / 4;
-        let o_blocks = w_q.o_pad16 / 16;
         let block_bytes = k_groups * 64;
         let w_base = w_q.weights.as_slice().as_ptr();
         let ws_base = w_q.w_scale.as_slice().as_ptr();
@@ -1203,8 +2320,8 @@ mod avx512_vnni {
         let x_base = x_u7.as_ptr();
 
         unsafe {
-            let mut ob = 0usize;
-            while ob + 4 <= o_blocks && (ob + 4) * 16 <= d_out {
+            let mut ob = ob_start;
+            while ob + 4 <= ob_end && (ob + 4) * 16 <= d_out {
                 let col = ob * 16;
                 let wb0 = w_base.add(ob * block_bytes);
                 let wb1 = wb0.add(block_bytes);
@@ -1292,7 +2409,7 @@ mod avx512_vnni {
                     ];
                     if RAW_I32 {
                         for (r, r0, r1, r2, r3) in rows_acc {
-                            let op = out_i32.add(r * d_out + col);
+                            let op = out_i32.add(r * out_stride + col);
                             store_i32_16(r0, op, 16);
                             store_i32_16(r1, op.add(16), 16);
                             store_i32_16(r2, op.add(32), 16);
@@ -1310,11 +2427,11 @@ mod avx512_vnni {
                         for (r, r0, r1, r2, r3) in rows_acc {
                             let xs = _mm512_set1_ps(x_scales[r]);
                             let xm = _mm512_set1_ps(x_mins[r]);
-                            let op = out_f32.add(r * d_out + col);
-                            store_dequant_16(r0, xs, xm, ws0, wc0, bp0, op, 16);
-                            store_dequant_16(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
-                            store_dequant_16(r2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
-                            store_dequant_16(r3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
+                            let op = out_f32.add(r * out_stride + col);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r0, xs, xm, ws0, wc0, bp0, op, 16);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
                         }
                     }
                     row += 6;
@@ -1437,7 +2554,7 @@ mod avx512_vnni {
                     ];
                     if RAW_I32 {
                         for (r, r0, r1, r2, r3) in rows_acc {
-                            let op = out_i32.add(r * d_out + col);
+                            let op = out_i32.add(r * out_stride + col);
                             store_i32_16(r0, op, 16);
                             store_i32_16(r1, op.add(16), 16);
                             store_i32_16(r2, op.add(32), 16);
@@ -1455,11 +2572,11 @@ mod avx512_vnni {
                         for (r, r0, r1, r2, r3) in rows_acc {
                             let xs = _mm512_set1_ps(x_scales[r]);
                             let xm = _mm512_set1_ps(x_mins[r]);
-                            let op = out_f32.add(r * d_out + col);
-                            store_dequant_16(r0, xs, xm, ws0, wc0, bp0, op, 16);
-                            store_dequant_16(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
-                            store_dequant_16(r2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
-                            store_dequant_16(r3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
+                            let op = out_f32.add(r * out_stride + col);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r0, xs, xm, ws0, wc0, bp0, op, 16);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
                         }
                     }
                     row += 4;
@@ -1504,7 +2621,7 @@ mod avx512_vnni {
                     ];
                     if RAW_I32 {
                         for (r, r0, r1, r2, r3) in rows_acc {
-                            let op = out_i32.add(r * d_out + col);
+                            let op = out_i32.add(r * out_stride + col);
                             store_i32_16(r0, op, 16);
                             store_i32_16(r1, op.add(16), 16);
                             store_i32_16(r2, op.add(32), 16);
@@ -1522,11 +2639,11 @@ mod avx512_vnni {
                         for (r, r0, r1, r2, r3) in rows_acc {
                             let xs = _mm512_set1_ps(x_scales[r]);
                             let xm = _mm512_set1_ps(x_mins[r]);
-                            let op = out_f32.add(r * d_out + col);
-                            store_dequant_16(r0, xs, xm, ws0, wc0, bp0, op, 16);
-                            store_dequant_16(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
-                            store_dequant_16(r2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
-                            store_dequant_16(r3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
+                            let op = out_f32.add(r * out_stride + col);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r0, xs, xm, ws0, wc0, bp0, op, 16);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
                         }
                     }
                     row += 2;
@@ -1549,7 +2666,7 @@ mod avx512_vnni {
                         wp3 = wp3.add(64);
                     }
                     if RAW_I32 {
-                        let op = out_i32.add(row * d_out + col);
+                        let op = out_i32.add(row * out_stride + col);
                         store_i32_16(a0, op, 16);
                         store_i32_16(a1, op.add(16), 16);
                         store_i32_16(a2, op.add(32), 16);
@@ -1565,17 +2682,17 @@ mod avx512_vnni {
                         let wc3 = _mm512_loadu_ps(wc_base.add(col + 48));
                         let xs = _mm512_set1_ps(x_scales[row]);
                         let xm = _mm512_set1_ps(x_mins[row]);
-                        let op = out_f32.add(row * d_out + col);
-                        store_dequant_16(a0, xs, xm, ws0, wc0, bp0, op, 16);
-                        store_dequant_16(a1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
-                        store_dequant_16(a2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
-                        store_dequant_16(a3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
+                        let op = out_f32.add(row * out_stride + col);
+                        store_dequant_16::<ACCUMULATE_RESIDUAL>(a0, xs, xm, ws0, wc0, bp0, op, 16);
+                        store_dequant_16::<ACCUMULATE_RESIDUAL>(a1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                        store_dequant_16::<ACCUMULATE_RESIDUAL>(a2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
+                        store_dequant_16::<ACCUMULATE_RESIDUAL>(a3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
                     }
                 }
                 ob += 4;
             }
 
-            if ob + 2 <= o_blocks && (ob + 2) * 16 <= d_out {
+            if ob + 2 <= ob_end && (ob + 2) * 16 <= d_out {
                 let col = ob * 16;
                 let wb0 = w_base.add(ob * block_bytes);
                 let wb1 = wb0.add(block_bytes);
@@ -1624,7 +2741,7 @@ mod avx512_vnni {
                     ];
                     if RAW_I32 {
                         for (r, r0, r1) in rows_acc {
-                            let op = out_i32.add(r * d_out + col);
+                            let op = out_i32.add(r * out_stride + col);
                             store_i32_16(r0, op, 16);
                             store_i32_16(r1, op.add(16), 16);
                         }
@@ -1636,9 +2753,9 @@ mod avx512_vnni {
                         for (r, r0, r1) in rows_acc {
                             let xs = _mm512_set1_ps(x_scales[r]);
                             let xm = _mm512_set1_ps(x_mins[r]);
-                            let op = out_f32.add(r * d_out + col);
-                            store_dequant_16(r0, xs, xm, ws0, wc0, bp0, op, 16);
-                            store_dequant_16(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                            let op = out_f32.add(r * out_stride + col);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r0, xs, xm, ws0, wc0, bp0, op, 16);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
                         }
                     }
                     row += 4;
@@ -1666,7 +2783,7 @@ mod avx512_vnni {
                     let rows_acc = [(row, a00, a01), (row + 1, a10, a11)];
                     if RAW_I32 {
                         for (r, r0, r1) in rows_acc {
-                            let op = out_i32.add(r * d_out + col);
+                            let op = out_i32.add(r * out_stride + col);
                             store_i32_16(r0, op, 16);
                             store_i32_16(r1, op.add(16), 16);
                         }
@@ -1678,9 +2795,9 @@ mod avx512_vnni {
                         for (r, r0, r1) in rows_acc {
                             let xs = _mm512_set1_ps(x_scales[r]);
                             let xm = _mm512_set1_ps(x_mins[r]);
-                            let op = out_f32.add(r * d_out + col);
-                            store_dequant_16(r0, xs, xm, ws0, wc0, bp0, op, 16);
-                            store_dequant_16(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                            let op = out_f32.add(r * out_stride + col);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r0, xs, xm, ws0, wc0, bp0, op, 16);
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
                         }
                     }
                     row += 2;
@@ -1699,7 +2816,7 @@ mod avx512_vnni {
                         wp1 = wp1.add(64);
                     }
                     if RAW_I32 {
-                        let op = out_i32.add(row * d_out + col);
+                        let op = out_i32.add(row * out_stride + col);
                         store_i32_16(a0, op, 16);
                         store_i32_16(a1, op.add(16), 16);
                     } else {
@@ -1709,15 +2826,15 @@ mod avx512_vnni {
                         let wc1 = _mm512_loadu_ps(wc_base.add(col + 16));
                         let xs = _mm512_set1_ps(x_scales[row]);
                         let xm = _mm512_set1_ps(x_mins[row]);
-                        let op = out_f32.add(row * d_out + col);
-                        store_dequant_16(a0, xs, xm, ws0, wc0, bp0, op, 16);
-                        store_dequant_16(a1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                        let op = out_f32.add(row * out_stride + col);
+                        store_dequant_16::<ACCUMULATE_RESIDUAL>(a0, xs, xm, ws0, wc0, bp0, op, 16);
+                        store_dequant_16::<ACCUMULATE_RESIDUAL>(a1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
                     }
                 }
                 ob += 2;
             }
 
-            while ob < o_blocks {
+            while ob < ob_end {
                 let col = ob * 16;
                 let valid = (d_out - col).min(16);
                 let wb0 = w_base.add(ob * block_bytes);
@@ -1759,7 +2876,7 @@ mod avx512_vnni {
                     let rows_acc = [(row, a0), (row + 1, a1), (row + 2, a2), (row + 3, a3)];
                     if RAW_I32 {
                         for (r, acc) in rows_acc {
-                            store_i32_16(acc, out_i32.add(r * d_out + col), valid);
+                            store_i32_16(acc, out_i32.add(r * out_stride + col), valid);
                         }
                     } else {
                         let ws0 = _mm512_loadu_ps(ws_base.add(col));
@@ -1767,14 +2884,14 @@ mod avx512_vnni {
                         for (r, acc) in rows_acc {
                             let xs = _mm512_set1_ps(x_scales[r]);
                             let xm = _mm512_set1_ps(x_mins[r]);
-                            store_dequant_16(
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(
                                 acc,
                                 xs,
                                 xm,
                                 ws0,
                                 wc0,
                                 bp0,
-                                out_f32.add(r * d_out + col),
+                                out_f32.add(r * out_stride + col),
                                 valid,
                             );
                         }
@@ -1802,22 +2919,22 @@ mod avx512_vnni {
                         wp = wp.add(64);
                     }
                     if RAW_I32 {
-                        store_i32_16(a0, out_i32.add(row * d_out + col), valid);
-                        store_i32_16(a1, out_i32.add((row + 1) * d_out + col), valid);
+                        store_i32_16(a0, out_i32.add(row * out_stride + col), valid);
+                        store_i32_16(a1, out_i32.add((row + 1) * out_stride + col), valid);
                     } else {
                         let ws0 = _mm512_loadu_ps(ws_base.add(col));
                         let wc0 = _mm512_loadu_ps(wc_base.add(col));
                         for (r, acc) in [(row, a0), (row + 1, a1)] {
                             let xs = _mm512_set1_ps(x_scales[r]);
                             let xm = _mm512_set1_ps(x_mins[r]);
-                            store_dequant_16(
+                            store_dequant_16::<ACCUMULATE_RESIDUAL>(
                                 acc,
                                 xs,
                                 xm,
                                 ws0,
                                 wc0,
                                 bp0,
-                                out_f32.add(r * d_out + col),
+                                out_f32.add(r * out_stride + col),
                                 valid,
                             );
                         }
@@ -1834,20 +2951,20 @@ mod avx512_vnni {
                         wp = wp.add(64);
                     }
                     if RAW_I32 {
-                        store_i32_16(a0, out_i32.add(row * d_out + col), valid);
+                        store_i32_16(a0, out_i32.add(row * out_stride + col), valid);
                     } else {
                         let ws0 = _mm512_loadu_ps(ws_base.add(col));
                         let wc0 = _mm512_loadu_ps(wc_base.add(col));
                         let xs = _mm512_set1_ps(x_scales[row]);
                         let xm = _mm512_set1_ps(x_mins[row]);
-                        store_dequant_16(
+                        store_dequant_16::<ACCUMULATE_RESIDUAL>(
                             a0,
                             xs,
                             xm,
                             ws0,
                             wc0,
                             bp0,
-                            out_f32.add(row * d_out + col),
+                            out_f32.add(row * out_stride + col),
                             valid,
                         );
                     }
@@ -1862,9 +2979,9 @@ mod avx512_vnni {
 mod avx2_u7 {
     use super::*;
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn quantize_row_u7_known_scale(
+    pub(crate) unsafe fn quantize_row_u7_known_scale_inline(
         d_in: usize,
         k_pad4: usize,
         xp: *const f32,
@@ -1911,6 +3028,18 @@ mod avx2_u7 {
                 i += 1;
             }
         }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(crate) unsafe fn quantize_row_u7_known_scale(
+        d_in: usize,
+        k_pad4: usize,
+        xp: *const f32,
+        x_min: f32,
+        inv_scale: f32,
+        dp: *mut u8,
+    ) {
+        unsafe { quantize_row_u7_known_scale_inline(d_in, k_pad4, xp, x_min, inv_scale, dp) }
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -1998,13 +3127,13 @@ mod avx2_u7 {
                 if inv_scale == 0.0 {
                     core::ptr::write_bytes(dp, 0, k_pad4);
                 } else {
-                    quantize_row_u7_known_scale(d_in, k_pad4, xp, x_min, inv_scale, dp);
+                    quantize_row_u7_known_scale_inline(d_in, k_pad4, xp, x_min, inv_scale, dp);
                 }
             }
         }
     }
 
-    #[inline]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn store_i32_8(acc: __m256i, dst: *mut i32, valid: usize) {
         unsafe {
@@ -2018,9 +3147,10 @@ mod avx2_u7 {
         }
     }
 
-    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn store_dequant_8(
+    pub(super) unsafe fn store_dequant_8<const ACCUMULATE_RESIDUAL: bool>(
         acc: __m256i,
         xs: __m256,
         xm: __m256,
@@ -2040,16 +3170,25 @@ mod avx2_u7 {
                 if !bias_ptr.is_null() {
                     y = _mm256_add_ps(y, _mm256_loadu_ps(bias_ptr));
                 }
+                if ACCUMULATE_RESIDUAL {
+                    y = _mm256_add_ps(_mm256_loadu_ps(dst), y);
+                }
                 _mm256_storeu_ps(dst, y);
             } else {
                 let mut tmp = [0.0f32; 8];
                 _mm256_storeu_ps(tmp.as_mut_ptr(), y);
                 if !bias_ptr.is_null() {
-                    for i in 0..valid {
-                        tmp[i] += *bias_ptr.add(i);
+                    for (i, slot) in tmp.iter_mut().enumerate().take(valid) {
+                        *slot += *bias_ptr.add(i);
                     }
                 }
-                core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+                if ACCUMULATE_RESIDUAL {
+                    for (i, &val) in tmp.iter().enumerate().take(valid) {
+                        *dst.add(i) += val;
+                    }
+                } else {
+                    core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+                }
             }
         }
     }
@@ -2058,9 +3197,12 @@ mod avx2_u7 {
     /// Never saturates because `u7 <= 127` implies `|x0*w0 + x1*w1| <= 127 * 127 * 2 = 32,258 <= 32,767`.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn gemm_w8u7_impl<const RAW_I32: bool>(
+    pub(crate) unsafe fn gemm_w8u7_impl<const RAW_I32: bool, const ACCUMULATE_RESIDUAL: bool>(
         n: usize,
         w_q: &PackedI8Matrix,
+        ob_start: usize,
+        ob_end: usize,
+        out_stride: usize,
         x_u7: &[u8],
         x_scales: &[f32],
         x_mins: &[f32],
@@ -2071,7 +3213,6 @@ mod avx2_u7 {
         let d_out = w_q.d_out;
         let k_pad4 = w_q.k_pad4;
         let k_groups = k_pad4 / 4;
-        let o_blocks = w_q.o_pad16 / 16;
         let block_bytes = k_groups * 64;
         let w_base = w_q.weights.as_slice().as_ptr();
         let ws_base = w_q.w_scale.as_slice().as_ptr();
@@ -2081,7 +3222,7 @@ mod avx2_u7 {
         let ones = _mm256_set1_epi16(1);
 
         unsafe {
-            for ob in 0..o_blocks {
+            for ob in ob_start..ob_end {
                 let col = ob * 16;
                 let valid = (d_out - col).min(16);
                 let v_lo = valid.min(8);
@@ -2138,7 +3279,7 @@ mod avx2_u7 {
                     ];
                     if RAW_I32 {
                         for (r, al, ah) in rows_acc {
-                            let op = out_i32.add(r * d_out + col);
+                            let op = out_i32.add(r * out_stride + col);
                             store_i32_8(al, op, v_lo);
                             if v_hi > 0 {
                                 store_i32_8(ah, op.add(8), v_hi);
@@ -2152,10 +3293,10 @@ mod avx2_u7 {
                         for (r, al, ah) in rows_acc {
                             let xs = _mm256_set1_ps(x_scales[r]);
                             let xm = _mm256_set1_ps(x_mins[r]);
-                            let op = out_f32.add(r * d_out + col);
-                            store_dequant_8(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                            let op = out_f32.add(r * out_stride + col);
+                            store_dequant_8::<ACCUMULATE_RESIDUAL>(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
                             if v_hi > 0 {
-                                store_dequant_8(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
+                                store_dequant_8::<ACCUMULATE_RESIDUAL>(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
                             }
                         }
                     }
@@ -2186,7 +3327,7 @@ mod avx2_u7 {
                     let rows_acc = [(row, a0l, a0h), (row + 1, a1l, a1h)];
                     if RAW_I32 {
                         for (r, al, ah) in rows_acc {
-                            let op = out_i32.add(r * d_out + col);
+                            let op = out_i32.add(r * out_stride + col);
                             store_i32_8(al, op, v_lo);
                             if v_hi > 0 {
                                 store_i32_8(ah, op.add(8), v_hi);
@@ -2200,10 +3341,10 @@ mod avx2_u7 {
                         for (r, al, ah) in rows_acc {
                             let xs = _mm256_set1_ps(x_scales[r]);
                             let xm = _mm256_set1_ps(x_mins[r]);
-                            let op = out_f32.add(r * d_out + col);
-                            store_dequant_8(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                            let op = out_f32.add(r * out_stride + col);
+                            store_dequant_8::<ACCUMULATE_RESIDUAL>(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
                             if v_hi > 0 {
-                                store_dequant_8(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
+                                store_dequant_8::<ACCUMULATE_RESIDUAL>(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
                             }
                         }
                     }
@@ -2224,7 +3365,7 @@ mod avx2_u7 {
                         wp = wp.add(64);
                     }
                     if RAW_I32 {
-                        let op = out_i32.add(row * d_out + col);
+                        let op = out_i32.add(row * out_stride + col);
                         store_i32_8(al, op, v_lo);
                         if v_hi > 0 {
                             store_i32_8(ah, op.add(8), v_hi);
@@ -2236,10 +3377,10 @@ mod avx2_u7 {
                         let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
                         let xs = _mm256_set1_ps(x_scales[row]);
                         let xm = _mm256_set1_ps(x_mins[row]);
-                        let op = out_f32.add(row * d_out + col);
-                        store_dequant_8(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        let op = out_f32.add(row * out_stride + col);
+                        store_dequant_8::<ACCUMULATE_RESIDUAL>(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
                         if v_hi > 0 {
-                            store_dequant_8(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
+                            store_dequant_8::<ACCUMULATE_RESIDUAL>(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
                         }
                     }
                 }
@@ -2258,9 +3399,12 @@ mod avx_vnni {
     /// with `4x16`/`2x16`/`1x16` remainders.
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma,avxvnni")]
-    pub(crate) unsafe fn gemm_w8u7_impl<const RAW_I32: bool>(
+    pub(crate) unsafe fn gemm_w8u7_impl<const RAW_I32: bool, const ACCUMULATE_RESIDUAL: bool>(
         n: usize,
         w_q: &PackedI8Matrix,
+        ob_start: usize,
+        ob_end: usize,
+        out_stride: usize,
         x_u7: &[u8],
         x_scales: &[f32],
         x_mins: &[f32],
@@ -2271,7 +3415,6 @@ mod avx_vnni {
         let d_out = w_q.d_out;
         let k_pad4 = w_q.k_pad4;
         let k_groups = k_pad4 / 4;
-        let o_blocks = w_q.o_pad16 / 16;
         let block_bytes = k_groups * 64;
         let w_base = w_q.weights.as_slice().as_ptr();
         let ws_base = w_q.w_scale.as_slice().as_ptr();
@@ -2280,7 +3423,7 @@ mod avx_vnni {
         let x_base = x_u7.as_ptr();
 
         unsafe {
-            for ob in 0..o_blocks {
+            for ob in ob_start..ob_end {
                 let col = ob * 16;
                 let valid = (d_out - col).min(16);
                 let v_lo = valid.min(8);
@@ -2352,7 +3495,7 @@ mod avx_vnni {
                     ];
                     if RAW_I32 {
                         for (r, al, ah) in rows_acc {
-                            let op = out_i32.add(r * d_out + col);
+                            let op = out_i32.add(r * out_stride + col);
                             store_i32_8(al, op, v_lo);
                             if v_hi > 0 {
                                 store_i32_8(ah, op.add(8), v_hi);
@@ -2366,10 +3509,10 @@ mod avx_vnni {
                         for (r, al, ah) in rows_acc {
                             let xs = _mm256_set1_ps(x_scales[r]);
                             let xm = _mm256_set1_ps(x_mins[r]);
-                            let op = out_f32.add(r * d_out + col);
-                            store_dequant_8(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                            let op = out_f32.add(r * out_stride + col);
+                            store_dequant_8::<ACCUMULATE_RESIDUAL>(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
                             if v_hi > 0 {
-                                store_dequant_8(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
+                                store_dequant_8::<ACCUMULATE_RESIDUAL>(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
                             }
                         }
                     }
@@ -2420,7 +3563,7 @@ mod avx_vnni {
                     ];
                     if RAW_I32 {
                         for (r, al, ah) in rows_acc {
-                            let op = out_i32.add(r * d_out + col);
+                            let op = out_i32.add(r * out_stride + col);
                             store_i32_8(al, op, v_lo);
                             if v_hi > 0 {
                                 store_i32_8(ah, op.add(8), v_hi);
@@ -2434,10 +3577,10 @@ mod avx_vnni {
                         for (r, al, ah) in rows_acc {
                             let xs = _mm256_set1_ps(x_scales[r]);
                             let xm = _mm256_set1_ps(x_mins[r]);
-                            let op = out_f32.add(r * d_out + col);
-                            store_dequant_8(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                            let op = out_f32.add(r * out_stride + col);
+                            store_dequant_8::<ACCUMULATE_RESIDUAL>(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
                             if v_hi > 0 {
-                                store_dequant_8(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
+                                store_dequant_8::<ACCUMULATE_RESIDUAL>(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
                             }
                         }
                     }
@@ -2468,7 +3611,7 @@ mod avx_vnni {
                     let rows_acc = [(row, a0l, a0h), (row + 1, a1l, a1h)];
                     if RAW_I32 {
                         for (r, al, ah) in rows_acc {
-                            let op = out_i32.add(r * d_out + col);
+                            let op = out_i32.add(r * out_stride + col);
                             store_i32_8(al, op, v_lo);
                             if v_hi > 0 {
                                 store_i32_8(ah, op.add(8), v_hi);
@@ -2482,10 +3625,10 @@ mod avx_vnni {
                         for (r, al, ah) in rows_acc {
                             let xs = _mm256_set1_ps(x_scales[r]);
                             let xm = _mm256_set1_ps(x_mins[r]);
-                            let op = out_f32.add(r * d_out + col);
-                            store_dequant_8(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                            let op = out_f32.add(r * out_stride + col);
+                            store_dequant_8::<ACCUMULATE_RESIDUAL>(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
                             if v_hi > 0 {
-                                store_dequant_8(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
+                                store_dequant_8::<ACCUMULATE_RESIDUAL>(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
                             }
                         }
                     }
@@ -2506,7 +3649,7 @@ mod avx_vnni {
                         wp = wp.add(64);
                     }
                     if RAW_I32 {
-                        let op = out_i32.add(row * d_out + col);
+                        let op = out_i32.add(row * out_stride + col);
                         store_i32_8(al, op, v_lo);
                         if v_hi > 0 {
                             store_i32_8(ah, op.add(8), v_hi);
@@ -2518,10 +3661,10 @@ mod avx_vnni {
                         let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
                         let xs = _mm256_set1_ps(x_scales[row]);
                         let xm = _mm256_set1_ps(x_mins[row]);
-                        let op = out_f32.add(row * d_out + col);
-                        store_dequant_8(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        let op = out_f32.add(row * out_stride + col);
+                        store_dequant_8::<ACCUMULATE_RESIDUAL>(al, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
                         if v_hi > 0 {
-                            store_dequant_8(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
+                            store_dequant_8::<ACCUMULATE_RESIDUAL>(ah, xs, xm, ws_hi, wc_hi, bp_hi, op.add(8), v_hi);
                         }
                     }
                 }
@@ -2533,7 +3676,7 @@ mod avx_vnni {
 mod scalar_u7 {
     use super::*;
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn quantize_row_u7_known_scale(
         d_in: usize,
         k_pad4: usize,
@@ -2593,9 +3736,12 @@ mod scalar_u7 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gemm_w8u7_impl<const RAW_I32: bool>(
+    pub(crate) fn gemm_w8u7_impl<const RAW_I32: bool, const ACCUMULATE_RESIDUAL: bool>(
         n: usize,
         w_q: &PackedI8Matrix,
+        ob_start: usize,
+        ob_end: usize,
+        out_stride: usize,
         x_u7: &[u8],
         x_scales: &[f32],
         x_mins: &[f32],
@@ -2606,12 +3752,11 @@ mod scalar_u7 {
         let d_out = w_q.d_out;
         let k_pad4 = w_q.k_pad4;
         let k_groups = k_pad4 / 4;
-        let o_blocks = w_q.o_pad16 / 16;
         let w_bytes = w_q.weights.as_slice();
         let ws = w_q.w_scale.as_slice();
         let wc = w_q.w_sum_scaled.as_slice();
 
-        for ob in 0..o_blocks {
+        for ob in ob_start..ob_end {
             let col = ob * 16;
             let valid = (d_out - col).min(16);
             let block_base = ob * k_groups * 64;
@@ -2634,7 +3779,7 @@ mod scalar_u7 {
                 }
                 if RAW_I32 {
                     unsafe {
-                        let op = out_i32.add(r * d_out + col);
+                        let op = out_i32.add(r * out_stride + col);
                         for (lane, &a) in acc.iter().enumerate().take(valid) {
                             *op.add(lane) = a;
                         }
@@ -2643,14 +3788,18 @@ mod scalar_u7 {
                     let xs = x_scales[r];
                     let xm = x_mins[r];
                     unsafe {
-                        let op = out_f32.add(r * d_out + col);
+                        let op = out_f32.add(r * out_stride + col);
                         for (lane, &a) in acc.iter().enumerate().take(valid) {
                             let o = col + lane;
                             let mut y = (a as f32).mul_add(xs * ws[o], xm * wc[o]);
                             if let Some(b) = bias {
                                 y += b[o];
                             }
-                            *op.add(lane) = y;
+                            if ACCUMULATE_RESIDUAL {
+                                *op.add(lane) += y;
+                            } else {
+                                *op.add(lane) = y;
+                            }
                         }
                     }
                 }
@@ -2839,6 +3988,29 @@ impl CpuV4VnniBatchScratch {
     #[inline]
     fn ensure_chunk_capacity(&mut self, chunk_b: usize, chunk_m: usize, max_n: usize) {
         let d = self.d_model;
+        let u7_rows = chunk_m.max(chunk_b);
+        let max_n_pad16 = max_n.div_ceil(16) * 16;
+        if self.chunk_offsets.len() > chunk_b
+            && (self.goal_dim == 0 || self.goals_batch.len() >= chunk_b * self.goal_dim)
+            && (self.film_dim == 0 || self.film_batch.len() >= chunk_b * self.film_dim)
+            && self.qkv.len() >= chunk_m * 3 * d
+            && self.val_h0_batch.len() >= chunk_b * d
+            && self.act_u7.len() >= u7_rows * self.max_k_pad4
+            && self.act_scales.len() >= u7_rows
+            && self.attn_mask_bias.len() >= max_n_pad16
+            && self.attn_probs.len() >= 4 * max_n_pad16
+            && self.attn_kt.len() >= self.max_hd * max_n_pad16
+            && self.attn_vh.len() >= max_n * self.max_hd
+        {
+            return;
+        }
+        self.grow_chunk_capacity(chunk_b, chunk_m, max_n);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_chunk_capacity(&mut self, chunk_b: usize, chunk_m: usize, max_n: usize) {
+        let d = self.d_model;
         let d_ff = self.d_ff;
         if self.chunk_offsets.len() < chunk_b + 1 {
             self.chunk_offsets.resize(chunk_b + 1, 0);
@@ -2970,6 +4142,15 @@ impl CpuV4VnniScratch {
     #[inline]
     fn ensure_vnni_capacity(&mut self, n_rows: usize, k_pad4: usize) {
         let needed = n_rows * k_pad4.max(self.max_k_pad4);
+        if self.act_u7.len() >= needed && self.act_scales.len() >= n_rows {
+            return;
+        }
+        self.grow_vnni_capacity(n_rows, needed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_vnni_capacity(&mut self, n_rows: usize, needed: usize) {
         if self.act_u7.len() < needed {
             self.act_u7.resize(needed, 0);
         }
@@ -3484,19 +4665,20 @@ impl CpuV4VnniNet {
         scratch: &mut CpuV4VnniScratch,
     ) -> bool {
         let ptr = self.net_ptr();
-        for (idx, slot) in scratch.v4.slots.iter().enumerate() {
-            if slot.valid
-                && slot.keyed
-                && slot.net_ptr == ptr
-                && slot.state_hash == state_hash
-                && slot.goal_hash == goal_hash
+        for (idx, key) in scratch.v4.slot_keys.iter().enumerate() {
+            if key.valid
+                && key.keyed
+                && key.net_ptr == ptr
+                && key.state_hash == state_hash
+                && key.goal_hash == goal_hash
             {
                 scratch.v4.active_slot = idx;
                 return true;
             }
         }
         let slot_idx = scratch.v4.next_evict;
-        scratch.v4.next_evict = (slot_idx + 1) % scratch.v4.slots.len();
+        let next = slot_idx + 1;
+        scratch.v4.next_evict = if next == scratch.v4.slot_keys.len() { 0 } else { next };
         self.run_trunk_into_slot(
             slot_idx,
             true,
@@ -3665,49 +4847,37 @@ impl CpuV4VnniNet {
             if has_film {
                 let fg = &v4.film[film_base..film_base + d];
                 let fb = &v4.film[film_base + d..film_base + 2 * d];
-                for i in 0..n {
-                    let (mn, mx) = simd::rms_norm_film_row_with_minmax(
-                        tier,
-                        &h_buf[i * d..(i + 1) * d],
-                        n1_g,
-                        fg,
-                        fb,
-                        RMS_NORM_EPS,
-                        row_buf,
-                    );
-                    quantize_row_u7_with_extrema(
-                        backend,
-                        d,
-                        d_pad4,
-                        row_buf,
-                        mn,
-                        mx,
-                        &mut act_u7[i * d_pad4..(i + 1) * d_pad4],
-                        &mut act_scales[i],
-                        &mut act_mins[i],
-                    );
-                }
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    n,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n1_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                );
             } else {
-                for i in 0..n {
-                    let (mn, mx) = simd::rms_norm_row_with_minmax(
-                        tier,
-                        &h_buf[i * d..(i + 1) * d],
-                        n1_g,
-                        RMS_NORM_EPS,
-                        row_buf,
-                    );
-                    quantize_row_u7_with_extrema(
-                        backend,
-                        d,
-                        d_pad4,
-                        row_buf,
-                        mn,
-                        mx,
-                        &mut act_u7[i * d_pad4..(i + 1) * d_pad4],
-                        &mut act_scales[i],
-                        &mut act_mins[i],
-                    );
-                }
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    n,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n1_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                );
             }
 
             // W8/u7 QKV projection: [N, d] -> [N, 3*d]
@@ -3753,7 +4923,7 @@ impl CpuV4VnniNet {
                 &mut v4.attn_ctx[..n * d],
             );
 
-            // W8/u7 Output projection + FP32 residual
+            // W8/u7 Output projection + fused FP32 residual directly into h_buf
             quantize_activations_u7(
                 backend,
                 n,
@@ -3763,7 +4933,7 @@ impl CpuV4VnniNet {
                 act_scales,
                 act_mins,
             );
-            gemm_w8u7(
+            gemm_w8u7_add_residual(
                 backend,
                 n,
                 &layer.o_proj,
@@ -3771,9 +4941,8 @@ impl CpuV4VnniNet {
                 act_scales,
                 act_mins,
                 None,
-                &mut v4.attn_out[..n * d],
+                h_buf,
             );
-            simd::add_inplace(tier, h_buf, &v4.attn_out[..n * d]);
 
             // 2b. L1-fused exact FP32 Pre-RMSNorm (+ optional Goal-FiLM) -> u7 quantize for FFN
             let n2_g = layer.norm2.as_slice();
@@ -3781,49 +4950,37 @@ impl CpuV4VnniNet {
             if has_film {
                 let fg = &v4.film[film_base + 2 * d..film_base + 3 * d];
                 let fb = &v4.film[film_base + 3 * d..film_base + 4 * d];
-                for i in 0..n {
-                    let (mn, mx) = simd::rms_norm_film_row_with_minmax(
-                        tier,
-                        &h_buf[i * d..(i + 1) * d],
-                        n2_g,
-                        fg,
-                        fb,
-                        RMS_NORM_EPS,
-                        row_buf,
-                    );
-                    quantize_row_u7_with_extrema(
-                        backend,
-                        d,
-                        d_pad4,
-                        row_buf,
-                        mn,
-                        mx,
-                        &mut act_u7[i * d_pad4..(i + 1) * d_pad4],
-                        &mut act_scales[i],
-                        &mut act_mins[i],
-                    );
-                }
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    n,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n2_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                );
             } else {
-                for i in 0..n {
-                    let (mn, mx) = simd::rms_norm_row_with_minmax(
-                        tier,
-                        &h_buf[i * d..(i + 1) * d],
-                        n2_g,
-                        RMS_NORM_EPS,
-                        row_buf,
-                    );
-                    quantize_row_u7_with_extrema(
-                        backend,
-                        d,
-                        d_pad4,
-                        row_buf,
-                        mn,
-                        mx,
-                        &mut act_u7[i * d_pad4..(i + 1) * d_pad4],
-                        &mut act_scales[i],
-                        &mut act_mins[i],
-                    );
-                }
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    n,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n2_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                );
             }
 
             // W8/u7 Gate+Up -> L1-fused exact FP32 SwiGLU->u7 -> W8/u7 Down + FP32 residual
@@ -3839,25 +4996,19 @@ impl CpuV4VnniNet {
             );
             let d_ff_pad4 = layer.down.k_pad4;
             let swiglu_row = &mut v4.swiglu[..d_ff];
-            for i in 0..n {
-                let (mn, mx) = simd::swiglu_row_with_minmax(
-                    tier,
-                    &v4.gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
-                    swiglu_row,
-                );
-                quantize_row_u7_with_extrema(
-                    backend,
-                    d_ff,
-                    d_ff_pad4,
-                    swiglu_row,
-                    mn,
-                    mx,
-                    &mut act_u7[i * d_ff_pad4..(i + 1) * d_ff_pad4],
-                    &mut act_scales[i],
-                    &mut act_mins[i],
-                );
-            }
-            gemm_w8u7(
+            swiglu_batch_u7(
+                tier,
+                backend,
+                n,
+                d_ff,
+                d_ff_pad4,
+                &v4.gate_up[..n * 2 * d_ff],
+                swiglu_row,
+                &mut act_u7[..n * d_ff_pad4],
+                &mut act_scales[..n],
+                &mut act_mins[..n],
+            );
+            gemm_w8u7_add_residual(
                 backend,
                 n,
                 &layer.down,
@@ -3865,26 +5016,24 @@ impl CpuV4VnniNet {
                 act_scales,
                 act_mins,
                 None,
-                &mut v4.ffn_out[..n * d],
+                h_buf,
             );
-            simd::add_inplace(tier, h_buf, &v4.ffn_out[..n * d]);
         }
 
         // 3. Exact FP32 Final RMSNorm -> H (in-place)
         let fn_g = self.final_norm.as_slice();
-        for i in 0..n {
-            simd::rms_norm_inplace(tier, &mut h_buf[i * d..(i + 1) * d], fn_g, RMS_NORM_EPS);
-        }
+        simd::rms_norm_batch_inplace(tier, n, d, h_buf, fn_g, RMS_NORM_EPS);
 
         let slot = &mut v4.slots[slot_idx];
         slot.entity_mask[..n].copy_from_slice(entity_mask);
         slot.n_entities = n;
-        slot.valid = true;
-        slot.keyed = keyed;
-        slot.net_ptr = self.net_ptr();
-        slot.state_hash = state_hash;
-        slot.goal_hash = goal_hash;
         slot.kv_valid = false;
+        let key = &mut v4.slot_keys[slot_idx];
+        key.valid = true;
+        key.keyed = keyed;
+        key.net_ptr = self.net_ptr();
+        key.state_hash = state_hash;
+        key.goal_hash = goal_hash;
         v4.active_slot = slot_idx;
     }
 
@@ -3895,8 +5044,11 @@ impl CpuV4VnniNet {
         let backend = self.backend;
         scratch.ensure_vnni_capacity(1, d.div_ceil(4) * 4);
         let v4 = &mut scratch.v4;
+        debug_assert!(
+            v4.slot_keys[v4.active_slot].valid,
+            "forward_trunk must run before forward_value"
+        );
         let slot = &v4.slots[v4.active_slot];
-        debug_assert!(slot.valid, "forward_trunk must run before forward_value");
 
         let h0 = &slot.h[..d];
         quantize_activations_u7(
@@ -3935,6 +5087,1135 @@ impl CpuV4VnniNet {
         );
 
         decode_v4_value(&self.config, out_raw)
+    }
+
+    /// Evaluates `W8/u7` value + multi-task outputs for a single state without populating the
+    /// `TrunkCache`, pruning the final transformer layer to GlobalSummary token `0` (`O(N)` final
+    /// attention and 1-row final `o_proj`/FFN/`final_norm`; **0 steady-state heap allocations**).
+    ///
+    /// Bit-exact across all `VnniBackend`s with the same `fp32_tier` and bit-exact with
+    /// `eval_batch` for `B == 1`. Invalidates slot 0 of `scratch`.
+    pub fn eval_value_only(
+        &self,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        scratch: &mut CpuV4VnniScratch,
+    ) -> CpuV4Value {
+        let cfg = &self.config;
+        let n = entity_mask.len();
+        let d = cfg.d_model;
+        let d_ff = cfg.d_ff;
+        let n_heads = cfg.n_heads;
+        let head_dim = cfg.head_dim();
+        let lut_entries = cfg.pair_lut_entries();
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        let baked_lut = self.baked_pair_lut.as_slice();
+
+        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        debug_assert_eq!(entities_flat.len(), n * cfg.entity_dim);
+        debug_assert_eq!(pair_codes.len(), n * n);
+
+        let max_k = d.max(d_ff).max(cfg.entity_dim).max(cfg.goal_dim);
+        scratch.ensure_vnni_capacity(n, max_k.div_ceil(4) * 4);
+        let v4 = &mut scratch.v4;
+        v4.ensure_trunk_capacity(n);
+        v4.slots[0].ensure_entities(n, d, cfg.d_pol);
+        v4.slot_keys[0].valid = false;
+        v4.slot_keys[0].keyed = false;
+        v4.slots[0].kv_valid = false;
+        let act_u7 = &mut scratch.act_u7;
+        let act_scales = &mut scratch.act_scales;
+        let act_mins = &mut scratch.act_mins;
+
+        let has_film = if let Some(ref film_lin) = self.film_proj {
+            debug_assert_eq!(goal.len(), cfg.goal_dim);
+            let film_dim = cfg.film_out_dim();
+            if v4.film.len() < film_dim {
+                v4.film.resize(film_dim, 0.0);
+            }
+            quantize_activations_u7(
+                backend,
+                1,
+                cfg.goal_dim,
+                goal,
+                act_u7,
+                act_scales,
+                act_mins,
+            );
+            gemm_w8u7(
+                backend,
+                1,
+                &film_lin.w,
+                act_u7,
+                act_scales,
+                act_mins,
+                Some(film_lin.b.as_slice()),
+                &mut v4.film[..film_dim],
+            );
+            true
+        } else {
+            false
+        };
+
+        let h_buf = &mut v4.slots[0].h[..n * d];
+
+        quantize_activations_u7(
+            backend,
+            n,
+            cfg.entity_dim,
+            entities_flat,
+            act_u7,
+            act_scales,
+            act_mins,
+        );
+        gemm_w8u7(
+            backend,
+            n,
+            &self.enc_proj,
+            act_u7,
+            act_scales,
+            act_mins,
+            None,
+            h_buf,
+        );
+
+        let qkv_stride = 3 * d;
+        let lut1_total = cfg.baked_pair_lut_single_len();
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            v4.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
+        }
+        v4.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        let last_layer = self.layers.len() - 1;
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let film_base = l_idx * 4 * d;
+            let has_smolgen = if let Some(ref sg) = layer.smolgen {
+                let h0 = &h_buf[..d];
+                let wt = sg.w_t.as_slice();
+                let sb = sg.b.as_slice();
+                for head in 0..n_heads {
+                    let (d0, d1) = simd::dot2_f32(
+                        tier,
+                        h0,
+                        &wt[head * d..(head + 1) * d],
+                        &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                    );
+                    let alpha = d0 + sb[head];
+                    let beta = d1 + sb[n_heads + head];
+                    v4.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                    v4.smolgen_g2[head] = 0.5 * beta.tanh();
+                }
+                true
+            } else {
+                false
+            };
+
+            let n1_g = layer.norm1.as_slice();
+            let d_pad4 = layer.qkv.k_pad4;
+            let row_buf = &mut v4.normed[..d];
+            if has_film {
+                let fg = &v4.film[film_base..film_base + d];
+                let fb = &v4.film[film_base + d..film_base + 2 * d];
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    n,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n1_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                );
+            } else {
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    n,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n1_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                );
+            }
+
+            if l_idx == last_layer {
+                // Pruned final layer: compute K,V for all n tokens and Q ONLY for token 0!
+                let d_ob = d / 16;
+                gemm_w8u7_ob_range(
+                    backend,
+                    n,
+                    &layer.qkv,
+                    d_ob,
+                    3 * d_ob,
+                    qkv_stride,
+                    act_u7,
+                    act_scales,
+                    act_mins,
+                    None,
+                    &mut v4.qkv[..n * qkv_stride],
+                );
+                gemm_w8u7_ob_range(
+                    backend,
+                    1,
+                    &layer.qkv,
+                    0,
+                    d_ob,
+                    qkv_stride,
+                    act_u7,
+                    act_scales,
+                    act_mins,
+                    None,
+                    &mut v4.qkv[..d],
+                );
+            } else {
+                gemm_w8u7(
+                    backend,
+                    n,
+                    &layer.qkv,
+                    act_u7,
+                    act_scales,
+                    act_mins,
+                    None,
+                    &mut v4.qkv[..n * qkv_stride],
+                );
+            }
+
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &baked_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut_layer2 = if has_smolgen {
+                Some((
+                    &baked_lut
+                        [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len],
+                    &v4.smolgen_g1[..n_heads],
+                    &v4.smolgen_g2[..n_heads],
+                ))
+            } else {
+                None
+            };
+
+            let m_out = if l_idx == last_layer {
+                simd::self_attend_v4_query0(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    &v4.qkv[..n * qkv_stride],
+                    &pair_codes[..n],
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &v4.attn_mask_bias[..n_pad16],
+                    &mut v4.attn_probs,
+                    &mut v4.attn_ctx[..d],
+                );
+                1
+            } else {
+                simd::self_attend_v4(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    &v4.qkv[..n * qkv_stride],
+                    pair_codes,
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &v4.attn_mask_bias[..n_pad16],
+                    &mut v4.attn_kt,
+                    &mut v4.attn_vh,
+                    &mut v4.attn_probs,
+                    &mut v4.attn_ctx[..n * d],
+                );
+                n
+            };
+
+            quantize_activations_u7(
+                backend,
+                m_out,
+                d,
+                &v4.attn_ctx[..m_out * d],
+                act_u7,
+                act_scales,
+                act_mins,
+            );
+            gemm_w8u7_add_residual(
+                backend,
+                m_out,
+                &layer.o_proj,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut h_buf[..m_out * d],
+            );
+
+            let n2_g = layer.norm2.as_slice();
+            let row_buf = &mut v4.normed[..d];
+            if has_film {
+                let fg = &v4.film[film_base + 2 * d..film_base + 3 * d];
+                let fb = &v4.film[film_base + 3 * d..film_base + 4 * d];
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    m_out,
+                    d,
+                    d_pad4,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..m_out * d_pad4],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
+                );
+            } else {
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    m_out,
+                    d,
+                    d_pad4,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..m_out * d_pad4],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
+                );
+            }
+
+            gemm_w8u7(
+                backend,
+                m_out,
+                &layer.gate_up,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut v4.gate_up[..m_out * 2 * d_ff],
+            );
+            let d_ff_pad4 = layer.down.k_pad4;
+            let swiglu_row = &mut v4.swiglu[..d_ff];
+            swiglu_batch_u7(
+                tier,
+                backend,
+                m_out,
+                d_ff,
+                d_ff_pad4,
+                &v4.gate_up[..m_out * 2 * d_ff],
+                swiglu_row,
+                &mut act_u7[..m_out * d_ff_pad4],
+                &mut act_scales[..m_out],
+                &mut act_mins[..m_out],
+            );
+            gemm_w8u7_add_residual(
+                backend,
+                m_out,
+                &layer.down,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut h_buf[..m_out * d],
+            );
+        }
+
+        // L1-fused Final RMSNorm -> u7 on token 0 -> val_fc1 -> SiLU -> val_fc2
+        let d_pad4 = self.val_fc1.w.k_pad4;
+        rms_norm_batch_u7(
+            tier,
+            backend,
+            1,
+            d,
+            d_pad4,
+            &h_buf[..d],
+            self.final_norm.as_slice(),
+            RMS_NORM_EPS,
+            &mut v4.normed[..d],
+            &mut act_u7[..d_pad4],
+            &mut act_scales[..1],
+            &mut act_mins[..1],
+        );
+        let val_h = &mut v4.val_h[..d];
+        gemm_w8u7(
+            backend,
+            1,
+            &self.val_fc1.w,
+            act_u7,
+            act_scales,
+            act_mins,
+            Some(self.val_fc1.b.as_slice()),
+            val_h,
+        );
+        simd::silu_inplace(tier, val_h);
+        let val_out_pad = self.val_out_pad;
+        let out_raw = &mut v4.val_out_pad[..val_out_pad];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            val_out_pad,
+            val_h,
+            self.val_fc2_w_pad.as_slice(),
+            self.val_fc2_b_pad.as_slice(),
+            out_raw,
+        );
+        decode_v4_value(&self.config, out_raw)
+    }
+
+    /// Evaluates the `W8/u7` Transformer trunk into slot 0 using an NNUE-style [`Layer0DeltaCache`].
+    ///
+    /// When `(net_ptr, goal_hash, n_entities)` match and `k < n` entities changed signature,
+    /// skips `film_proj` and recomputes `enc_proj`, Layer-0 `norm1(±FiLM)->u7`, and Layer-0 `qkv`
+    /// ONLY on the `k` dirty entity rows while running Layer-0 self-attention and Layers `1..L-1`
+    /// identically — **100% bit-exact (0 ULP)** with `forward_trunk` across all `VnniBackend`s
+    /// and **0 steady-state heap allocations**.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_trunk_incremental<Sig: Copy + Eq>(
+        &self,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        goal_hash: u64,
+        entity_sigs: &[Sig],
+        delta: &mut Layer0DeltaCache<Sig>,
+        scratch: &mut CpuV4VnniScratch,
+    ) {
+        let cfg = &self.config;
+        let n = entity_mask.len();
+        let d = cfg.d_model;
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * cfg.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
+        assert_eq!(entity_sigs.len(), n);
+
+        let max_k = d.max(cfg.d_ff).max(cfg.entity_dim).max(cfg.goal_dim);
+        scratch.ensure_vnni_capacity(n, max_k.div_ceil(4) * 4);
+        scratch.v4.ensure_trunk_capacity(n);
+        scratch.v4.slots[0].ensure_entities(n, d, cfg.d_pol);
+
+        let has_film = self.prepare_layer0_incremental(
+            entities_flat,
+            goal,
+            goal_hash,
+            n,
+            entity_sigs,
+            delta,
+            scratch,
+        );
+        self.run_trunk_from_l0::<false>(
+            n,
+            has_film,
+            entity_mask,
+            pair_codes,
+            &delta.film,
+            &delta.h0_enc[..n * d],
+            &delta.qkv0[..n * 3 * d],
+            scratch,
+        );
+
+        let v4 = &mut scratch.v4;
+        let h_buf = &mut v4.slots[0].h[..n * d];
+        simd::rms_norm_batch_inplace(
+            self.fp32_tier,
+            n,
+            d,
+            h_buf,
+            self.final_norm.as_slice(),
+            RMS_NORM_EPS,
+        );
+
+        let slot = &mut v4.slots[0];
+        slot.entity_mask[..n].copy_from_slice(entity_mask);
+        slot.n_entities = n;
+        slot.kv_valid = false;
+        let key = &mut v4.slot_keys[0];
+        key.valid = true;
+        key.keyed = false;
+        key.net_ptr = self.net_ptr();
+        key.state_hash = 0;
+        key.goal_hash = 0;
+        v4.active_slot = 0;
+    }
+
+    /// Evaluates `W8/u7` value + multi-task outputs using BOTH the NNUE-style [`Layer0DeltaCache`]
+    /// (skipping `enc_proj`, `film_proj`, Layer-0 `norm1->u7`, and Layer-0 `qkv` on clean entities)
+    /// AND final-layer `GlobalSummary` (`H[0]`) pruning.
+    ///
+    /// **100% bit-exact (0 ULP)** with `eval_value_only` across all `VnniBackend`s with the same
+    /// `fp32_tier`, and **0 steady-state heap allocations**. Invalidates slot 0 of `scratch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_value_incremental<Sig: Copy + Eq>(
+        &self,
+        entities_flat: &[f32],
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        goal: &[f32],
+        goal_hash: u64,
+        entity_sigs: &[Sig],
+        delta: &mut Layer0DeltaCache<Sig>,
+        scratch: &mut CpuV4VnniScratch,
+    ) -> CpuV4Value {
+        let cfg = &self.config;
+        let n = entity_mask.len();
+        let d = cfg.d_model;
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * cfg.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
+        assert_eq!(entity_sigs.len(), n);
+
+        let max_k = d.max(cfg.d_ff).max(cfg.entity_dim).max(cfg.goal_dim);
+        scratch.ensure_vnni_capacity(n, max_k.div_ceil(4) * 4);
+        scratch.v4.ensure_trunk_capacity(n);
+        scratch.v4.slots[0].ensure_entities(n, d, cfg.d_pol);
+        scratch.v4.slot_keys[0].valid = false;
+        scratch.v4.slot_keys[0].keyed = false;
+        scratch.v4.slots[0].kv_valid = false;
+
+        let has_film = self.prepare_layer0_incremental(
+            entities_flat,
+            goal,
+            goal_hash,
+            n,
+            entity_sigs,
+            delta,
+            scratch,
+        );
+        self.run_trunk_from_l0::<true>(
+            n,
+            has_film,
+            entity_mask,
+            pair_codes,
+            &delta.film,
+            &delta.h0_enc[..n * d],
+            &delta.qkv0[..n * 3 * d],
+            scratch,
+        );
+
+        let v4 = &mut scratch.v4;
+        let act_u7 = &mut scratch.act_u7;
+        let act_scales = &mut scratch.act_scales;
+        let act_mins = &mut scratch.act_mins;
+        let d_pad4 = self.val_fc1.w.k_pad4;
+        rms_norm_batch_u7(
+            tier,
+            backend,
+            1,
+            d,
+            d_pad4,
+            &v4.slots[0].h[..d],
+            self.final_norm.as_slice(),
+            RMS_NORM_EPS,
+            &mut v4.normed[..d],
+            &mut act_u7[..d_pad4],
+            &mut act_scales[..1],
+            &mut act_mins[..1],
+        );
+        let val_h = &mut v4.val_h[..d];
+        gemm_w8u7(
+            backend,
+            1,
+            &self.val_fc1.w,
+            act_u7,
+            act_scales,
+            act_mins,
+            Some(self.val_fc1.b.as_slice()),
+            val_h,
+        );
+        simd::silu_inplace(tier, val_h);
+        let val_out_pad = self.val_out_pad;
+        let out_raw = &mut v4.val_out_pad[..val_out_pad];
+        simd::gemm_packed64(
+            tier,
+            1,
+            d,
+            val_out_pad,
+            val_h,
+            self.val_fc2_w_pad.as_slice(),
+            self.val_fc2_b_pad.as_slice(),
+            out_raw,
+        );
+        decode_v4_value(&self.config, out_raw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_layer0_incremental<Sig: Copy + Eq>(
+        &self,
+        entities_flat: &[f32],
+        goal: &[f32],
+        goal_hash: u64,
+        n: usize,
+        entity_sigs: &[Sig],
+        delta: &mut Layer0DeltaCache<Sig>,
+        scratch: &mut CpuV4VnniScratch,
+    ) -> bool {
+        let cfg = &self.config;
+        let d = cfg.d_model;
+        let ed = cfg.entity_dim;
+        let qkv_stride = 3 * d;
+        let film_dim = if cfg.goal_dim > 0 {
+            cfg.film_out_dim()
+        } else {
+            0
+        };
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        let layer0 = &self.layers[0];
+        let n1_g = layer0.norm1.as_slice();
+        let d_pad4 = layer0.qkv.k_pad4;
+
+        assert_eq!(delta.d_model, d, "Layer0DeltaCache d_model mismatch");
+        assert_eq!(delta.entity_dim, ed, "Layer0DeltaCache entity_dim mismatch");
+        assert_eq!(delta.film_dim, film_dim, "Layer0DeltaCache film_dim mismatch");
+        if self.film_proj.is_some() {
+            assert_eq!(goal.len(), cfg.goal_dim);
+        }
+
+        let has_film = self.film_proj.is_some();
+        let hit = delta.prepare_dirty_rows(self.net_ptr(), goal_hash, n, entity_sigs);
+
+        let act_u7 = &mut scratch.act_u7;
+        let act_scales = &mut scratch.act_scales;
+        let act_mins = &mut scratch.act_mins;
+        let row_buf = &mut scratch.v4.normed[..d];
+
+        if hit {
+            let k = delta.dirty_idx.len();
+            if k == 0 {
+                return has_film;
+            }
+            if k == 1 {
+                let row = delta.dirty_idx[0];
+                let ent_row = &entities_flat[row * ed..(row + 1) * ed];
+                let h0_row = &mut delta.h0_enc[row * d..(row + 1) * d];
+                quantize_activations_u7(backend, 1, ed, ent_row, act_u7, act_scales, act_mins);
+                gemm_w8u7(
+                    backend,
+                    1,
+                    &self.enc_proj,
+                    act_u7,
+                    act_scales,
+                    act_mins,
+                    None,
+                    h0_row,
+                );
+                if has_film {
+                    let fg = &delta.film[..d];
+                    let fb = &delta.film[d..2 * d];
+                    rms_norm_film_batch_u7(
+                        tier,
+                        backend,
+                        1,
+                        d,
+                        d_pad4,
+                        h0_row,
+                        n1_g,
+                        fg,
+                        fb,
+                        RMS_NORM_EPS,
+                        row_buf,
+                        &mut act_u7[..d_pad4],
+                        &mut act_scales[..1],
+                        &mut act_mins[..1],
+                    );
+                } else {
+                    rms_norm_batch_u7(
+                        tier,
+                        backend,
+                        1,
+                        d,
+                        d_pad4,
+                        h0_row,
+                        n1_g,
+                        RMS_NORM_EPS,
+                        row_buf,
+                        &mut act_u7[..d_pad4],
+                        &mut act_scales[..1],
+                        &mut act_mins[..1],
+                    );
+                }
+                gemm_w8u7(
+                    backend,
+                    1,
+                    &layer0.qkv,
+                    act_u7,
+                    act_scales,
+                    act_mins,
+                    None,
+                    &mut delta.qkv0[row * qkv_stride..(row + 1) * qkv_stride],
+                );
+                return has_film;
+            }
+
+            for (idx, &row) in delta.dirty_idx.iter().enumerate() {
+                delta.dirty_ent[idx * ed..(idx + 1) * ed]
+                    .copy_from_slice(&entities_flat[row * ed..(row + 1) * ed]);
+            }
+            quantize_activations_u7(
+                backend,
+                k,
+                ed,
+                &delta.dirty_ent[..k * ed],
+                act_u7,
+                act_scales,
+                act_mins,
+            );
+            gemm_w8u7(
+                backend,
+                k,
+                &self.enc_proj,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut delta.dirty_h0[..k * d],
+            );
+            for (idx, &row) in delta.dirty_idx.iter().enumerate() {
+                delta.h0_enc[row * d..(row + 1) * d]
+                    .copy_from_slice(&delta.dirty_h0[idx * d..(idx + 1) * d]);
+            }
+            if has_film {
+                let fg = &delta.film[..d];
+                let fb = &delta.film[d..2 * d];
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    k,
+                    d,
+                    d_pad4,
+                    &delta.dirty_h0[..k * d],
+                    n1_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..k * d_pad4],
+                    &mut act_scales[..k],
+                    &mut act_mins[..k],
+                );
+            } else {
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    k,
+                    d,
+                    d_pad4,
+                    &delta.dirty_h0[..k * d],
+                    n1_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..k * d_pad4],
+                    &mut act_scales[..k],
+                    &mut act_mins[..k],
+                );
+            }
+            gemm_w8u7(
+                backend,
+                k,
+                &layer0.qkv,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut delta.dirty_qkv0[..k * qkv_stride],
+            );
+            for (idx, &row) in delta.dirty_idx.iter().enumerate() {
+                delta.qkv0[row * qkv_stride..(row + 1) * qkv_stride]
+                    .copy_from_slice(&delta.dirty_qkv0[idx * qkv_stride..(idx + 1) * qkv_stride]);
+            }
+            return has_film;
+        }
+
+        if let Some(ref film_lin) = self.film_proj {
+            quantize_activations_u7(backend, 1, cfg.goal_dim, goal, act_u7, act_scales, act_mins);
+            gemm_w8u7(
+                backend,
+                1,
+                &film_lin.w,
+                act_u7,
+                act_scales,
+                act_mins,
+                Some(film_lin.b.as_slice()),
+                &mut delta.film[..film_dim],
+            );
+        }
+        quantize_activations_u7(backend, n, ed, entities_flat, act_u7, act_scales, act_mins);
+        gemm_w8u7(
+            backend,
+            n,
+            &self.enc_proj,
+            act_u7,
+            act_scales,
+            act_mins,
+            None,
+            &mut delta.h0_enc[..n * d],
+        );
+        if has_film {
+            let fg = &delta.film[..d];
+            let fb = &delta.film[d..2 * d];
+            rms_norm_film_batch_u7(
+                tier,
+                backend,
+                n,
+                d,
+                d_pad4,
+                &delta.h0_enc[..n * d],
+                n1_g,
+                fg,
+                fb,
+                RMS_NORM_EPS,
+                row_buf,
+                &mut act_u7[..n * d_pad4],
+                &mut act_scales[..n],
+                &mut act_mins[..n],
+            );
+        } else {
+            rms_norm_batch_u7(
+                tier,
+                backend,
+                n,
+                d,
+                d_pad4,
+                &delta.h0_enc[..n * d],
+                n1_g,
+                RMS_NORM_EPS,
+                row_buf,
+                &mut act_u7[..n * d_pad4],
+                &mut act_scales[..n],
+                &mut act_mins[..n],
+            );
+        }
+        gemm_w8u7(
+            backend,
+            n,
+            &layer0.qkv,
+            act_u7,
+            act_scales,
+            act_mins,
+            None,
+            &mut delta.qkv0[..n * qkv_stride],
+        );
+        has_film
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_trunk_from_l0<const VALUE_ONLY: bool>(
+        &self,
+        n: usize,
+        has_film: bool,
+        entity_mask: &[f32],
+        pair_codes: &[u32],
+        film: &[f32],
+        h0_enc: &[f32],
+        qkv0: &[f32],
+        scratch: &mut CpuV4VnniScratch,
+    ) {
+        let cfg = &self.config;
+        let d = cfg.d_model;
+        let d_ff = cfg.d_ff;
+        let n_heads = cfg.n_heads;
+        let head_dim = cfg.head_dim();
+        let lut_entries = cfg.pair_lut_entries();
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        let baked_lut = self.baked_pair_lut.as_slice();
+        let qkv_stride = 3 * d;
+        let lut1_total = cfg.baked_pair_lut_single_len();
+        let last_layer = self.layers.len() - 1;
+
+        let v4 = &mut scratch.v4;
+        let act_u7 = &mut scratch.act_u7;
+        let act_scales = &mut scratch.act_scales;
+        let act_mins = &mut scratch.act_mins;
+
+        let h_copy_len = if VALUE_ONLY && last_layer == 0 {
+            d
+        } else {
+            n * d
+        };
+        let h_buf = &mut v4.slots[0].h[..n * d];
+        h_buf[..h_copy_len].copy_from_slice(&h0_enc[..h_copy_len]);
+
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            v4.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
+        }
+        v4.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let film_base = l_idx * 4 * d;
+            let d_pad4 = layer.qkv.k_pad4;
+
+            let has_smolgen = if let Some(ref sg) = layer.smolgen {
+                let h0 = &h_buf[..d];
+                let wt = sg.w_t.as_slice();
+                let sb = sg.b.as_slice();
+                for head in 0..n_heads {
+                    let (d0, d1) = simd::dot2_f32(
+                        tier,
+                        h0,
+                        &wt[head * d..(head + 1) * d],
+                        &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                    );
+                    let alpha = d0 + sb[head];
+                    let beta = d1 + sb[n_heads + head];
+                    v4.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                    v4.smolgen_g2[head] = 0.5 * beta.tanh();
+                }
+                true
+            } else {
+                false
+            };
+
+            let qkv_slice: &[f32] = if l_idx == 0 {
+                qkv0
+            } else {
+                let n1_g = layer.norm1.as_slice();
+                let row_buf = &mut v4.normed[..d];
+                if has_film {
+                    let fg = &film[film_base..film_base + d];
+                    let fb = &film[film_base + d..film_base + 2 * d];
+                    rms_norm_film_batch_u7(
+                        tier,
+                        backend,
+                        n,
+                        d,
+                        d_pad4,
+                        h_buf,
+                        n1_g,
+                        fg,
+                        fb,
+                        RMS_NORM_EPS,
+                        row_buf,
+                        &mut act_u7[..n * d_pad4],
+                        &mut act_scales[..n],
+                        &mut act_mins[..n],
+                    );
+                } else {
+                    rms_norm_batch_u7(
+                        tier,
+                        backend,
+                        n,
+                        d,
+                        d_pad4,
+                        h_buf,
+                        n1_g,
+                        RMS_NORM_EPS,
+                        row_buf,
+                        &mut act_u7[..n * d_pad4],
+                        &mut act_scales[..n],
+                        &mut act_mins[..n],
+                    );
+                }
+
+                if VALUE_ONLY && l_idx == last_layer {
+                    let d_ob = d / 16;
+                    gemm_w8u7_ob_range(
+                        backend,
+                        n,
+                        &layer.qkv,
+                        d_ob,
+                        3 * d_ob,
+                        qkv_stride,
+                        act_u7,
+                        act_scales,
+                        act_mins,
+                        None,
+                        &mut v4.qkv[..n * qkv_stride],
+                    );
+                    gemm_w8u7_ob_range(
+                        backend,
+                        1,
+                        &layer.qkv,
+                        0,
+                        d_ob,
+                        qkv_stride,
+                        act_u7,
+                        act_scales,
+                        act_mins,
+                        None,
+                        &mut v4.qkv[..d],
+                    );
+                } else {
+                    gemm_w8u7(
+                        backend,
+                        n,
+                        &layer.qkv,
+                        act_u7,
+                        act_scales,
+                        act_mins,
+                        None,
+                        &mut v4.qkv[..n * qkv_stride],
+                    );
+                }
+                &v4.qkv[..n * qkv_stride]
+            };
+
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &baked_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut_layer2 = if has_smolgen {
+                Some((
+                    &baked_lut
+                        [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len],
+                    &v4.smolgen_g1[..n_heads],
+                    &v4.smolgen_g2[..n_heads],
+                ))
+            } else {
+                None
+            };
+
+            let m_out = if VALUE_ONLY && l_idx == last_layer {
+                simd::self_attend_v4_query0(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    qkv_slice,
+                    &pair_codes[..n],
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &v4.attn_mask_bias[..n_pad16],
+                    &mut v4.attn_probs,
+                    &mut v4.attn_ctx[..d],
+                );
+                1
+            } else {
+                simd::self_attend_v4(
+                    tier,
+                    n,
+                    n_heads,
+                    head_dim,
+                    qkv_slice,
+                    pair_codes,
+                    lut_layer1,
+                    lut_layer2,
+                    lut_entries,
+                    &v4.attn_mask_bias[..n_pad16],
+                    &mut v4.attn_kt,
+                    &mut v4.attn_vh,
+                    &mut v4.attn_probs,
+                    &mut v4.attn_ctx[..n * d],
+                );
+                n
+            };
+
+            quantize_activations_u7(
+                backend,
+                m_out,
+                d,
+                &v4.attn_ctx[..m_out * d],
+                act_u7,
+                act_scales,
+                act_mins,
+            );
+            gemm_w8u7_add_residual(
+                backend,
+                m_out,
+                &layer.o_proj,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut h_buf[..m_out * d],
+            );
+
+            let n2_g = layer.norm2.as_slice();
+            let row_buf = &mut v4.normed[..d];
+            if has_film {
+                let fg = &film[film_base + 2 * d..film_base + 3 * d];
+                let fb = &film[film_base + 3 * d..film_base + 4 * d];
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    m_out,
+                    d,
+                    d_pad4,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    fg,
+                    fb,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..m_out * d_pad4],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
+                );
+            } else {
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    m_out,
+                    d,
+                    d_pad4,
+                    &h_buf[..m_out * d],
+                    n2_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut act_u7[..m_out * d_pad4],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
+                );
+            }
+
+            gemm_w8u7(
+                backend,
+                m_out,
+                &layer.gate_up,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut v4.gate_up[..m_out * 2 * d_ff],
+            );
+            let d_ff_pad4 = layer.down.k_pad4;
+            let swiglu_row = &mut v4.swiglu[..d_ff];
+            swiglu_batch_u7(
+                tier,
+                backend,
+                m_out,
+                d_ff,
+                d_ff_pad4,
+                &v4.gate_up[..m_out * 2 * d_ff],
+                swiglu_row,
+                &mut act_u7[..m_out * d_ff_pad4],
+                &mut act_scales[..m_out],
+                &mut act_mins[..m_out],
+            );
+            gemm_w8u7_add_residual(
+                backend,
+                m_out,
+                &layer.down,
+                act_u7,
+                act_scales,
+                act_mins,
+                None,
+                &mut h_buf[..m_out * d],
+            );
+        }
     }
 
     /// Evaluates the `W8/u7` Transformer trunk across `inputs.len()` independent states (supporting
@@ -4032,29 +6313,21 @@ impl CpuV4VnniNet {
                 scratch,
             );
 
-            // L1-fused final RMSNorm on token-0 of each state -> val_h0_batch + u7 quantization.
-            for b in 0..chunk_b {
-                let off_b = scratch.chunk_offsets[b];
-                let h0_dst = &mut scratch.val_h0_batch[b * d..(b + 1) * d];
-                let (mn, mx) = simd::rms_norm_row_with_minmax(
-                    tier,
-                    &scratch.h[off_b * d..(off_b + 1) * d],
-                    fn_g,
-                    RMS_NORM_EPS,
-                    h0_dst,
-                );
-                quantize_row_u7_with_extrema(
-                    backend,
-                    d,
-                    d_pad4,
-                    h0_dst,
-                    mn,
-                    mx,
-                    &mut scratch.act_u7[b * d_pad4..(b + 1) * d_pad4],
-                    &mut scratch.act_scales[b],
-                    &mut scratch.act_mins[b],
-                );
-            }
+            // L1-fused final RMSNorm -> u7 on the compacted post-layer-(L-1) token-0 rows in val_h0_batch.
+            rms_norm_batch_u7(
+                tier,
+                backend,
+                chunk_b,
+                d,
+                d_pad4,
+                &scratch.val_h0_batch[..chunk_b * d],
+                fn_g,
+                RMS_NORM_EPS,
+                &mut scratch.norm_row[..d],
+                &mut scratch.act_u7[..chunk_b * d_pad4],
+                &mut scratch.act_scales[..chunk_b],
+                &mut scratch.act_mins[..chunk_b],
+            );
 
             // Batched W8/u7 val_fc1 -> FP32 SiLU -> FP32 val_fc2
             gemm_w8u7(
@@ -4197,8 +6470,12 @@ impl CpuV4VnniNet {
         let lut1_total = cfg.baked_pair_lut_single_len();
 
         // 2. Transformer layers: batched W8/u7 GEMMs + L1-fused row-local u7 + per-state Attn.
+        // In value-only mode (!apply_final_norm), the final layer prunes to GlobalSummary token 0
+        // per state (O(N) attention + chunk_b rows for o_proj/norm2/FFN written into val_h0_batch).
+        let last_layer = self.layers.len() - 1;
         for (l_idx, layer) in self.layers.iter().enumerate() {
             let film_base = l_idx * 4 * d;
+            let prune_to_tok0 = !apply_final_norm && l_idx == last_layer;
 
             // 2a. L1-fused exact FP32 Pre-RMSNorm (+ per-state FiLM) -> u7 quantize
             let n1_g = layer.norm1.as_slice();
@@ -4208,66 +6485,115 @@ impl CpuV4VnniNet {
                 for b in 0..chunk_b {
                     let off = scratch.chunk_offsets[b];
                     let end_off = scratch.chunk_offsets[b + 1];
+                    let n_b = end_off - off;
                     let f_off = b * film_dim + film_base;
                     let fg = &scratch.film_batch[f_off..f_off + d];
                     let fb = &scratch.film_batch[f_off + d..f_off + 2 * d];
-                    for i in off..end_off {
-                        let (mn, mx) = simd::rms_norm_film_row_with_minmax(
-                            tier,
-                            &h_buf[i * d..(i + 1) * d],
-                            n1_g,
-                            fg,
-                            fb,
-                            RMS_NORM_EPS,
-                            row_buf,
-                        );
-                        quantize_row_u7_with_extrema(
-                            backend,
-                            d,
-                            d_pad4,
-                            row_buf,
-                            mn,
-                            mx,
-                            &mut scratch.act_u7[i * d_pad4..(i + 1) * d_pad4],
-                            &mut scratch.act_scales[i],
-                            &mut scratch.act_mins[i],
-                        );
+                    rms_norm_film_batch_u7(
+                        tier,
+                        backend,
+                        n_b,
+                        d,
+                        d_pad4,
+                        &h_buf[off * d..end_off * d],
+                        n1_g,
+                        fg,
+                        fb,
+                        RMS_NORM_EPS,
+                        row_buf,
+                        &mut scratch.act_u7[off * d_pad4..end_off * d_pad4],
+                        &mut scratch.act_scales[off..end_off],
+                        &mut scratch.act_mins[off..end_off],
+                    );
+                }
+            } else {
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    chunk_m,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n1_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut scratch.act_u7[..chunk_m * d_pad4],
+                    &mut scratch.act_scales[..chunk_m],
+                    &mut scratch.act_mins[..chunk_m],
+                );
+            }
+
+            // Batched W8/u7 QKV projection: in final-layer value-only mode, skip Q for non-0 tokens!
+            if prune_to_tok0 {
+                let d_ob = d / 16;
+                gemm_w8u7_ob_range(
+                    backend,
+                    chunk_m,
+                    &layer.qkv,
+                    d_ob,
+                    3 * d_ob,
+                    qkv_stride,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    &mut scratch.qkv[..chunk_m * qkv_stride],
+                );
+                if chunk_b == 1 {
+                    gemm_w8u7_ob_range(
+                        backend,
+                        1,
+                        &layer.qkv,
+                        0,
+                        d_ob,
+                        qkv_stride,
+                        &scratch.act_u7,
+                        &scratch.act_scales,
+                        &scratch.act_mins,
+                        None,
+                        &mut scratch.qkv[..d],
+                    );
+                } else {
+                    // Compact token-0 rows in-place at front of act_u7 (off >= b always holds).
+                    for b in 1..chunk_b {
+                        let off = scratch.chunk_offsets[b];
+                        scratch
+                            .act_u7
+                            .copy_within(off * d_pad4..(off + 1) * d_pad4, b * d_pad4);
+                        scratch.act_scales[b] = scratch.act_scales[off];
+                        scratch.act_mins[b] = scratch.act_mins[off];
+                    }
+                    gemm_w8u7_ob_range(
+                        backend,
+                        chunk_b,
+                        &layer.qkv,
+                        0,
+                        d_ob,
+                        d,
+                        &scratch.act_u7,
+                        &scratch.act_scales,
+                        &scratch.act_mins,
+                        None,
+                        &mut scratch.buf_d[..chunk_b * d],
+                    );
+                    for b in 0..chunk_b {
+                        let off = scratch.chunk_offsets[b];
+                        scratch.qkv[off * qkv_stride..off * qkv_stride + d]
+                            .copy_from_slice(&scratch.buf_d[b * d..(b + 1) * d]);
                     }
                 }
             } else {
-                for i in 0..chunk_m {
-                    let (mn, mx) = simd::rms_norm_row_with_minmax(
-                        tier,
-                        &h_buf[i * d..(i + 1) * d],
-                        n1_g,
-                        RMS_NORM_EPS,
-                        row_buf,
-                    );
-                    quantize_row_u7_with_extrema(
-                        backend,
-                        d,
-                        d_pad4,
-                        row_buf,
-                        mn,
-                        mx,
-                        &mut scratch.act_u7[i * d_pad4..(i + 1) * d_pad4],
-                        &mut scratch.act_scales[i],
-                        &mut scratch.act_mins[i],
-                    );
-                }
+                gemm_w8u7(
+                    backend,
+                    chunk_m,
+                    &layer.qkv,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    &mut scratch.qkv[..chunk_m * qkv_stride],
+                );
             }
-
-            // Batched W8/u7 QKV projection: [chunk_m, d] -> [chunk_m, 3*d]
-            gemm_w8u7(
-                backend,
-                chunk_m,
-                &layer.qkv,
-                &scratch.act_u7,
-                &scratch.act_scales,
-                &scratch.act_mins,
-                None,
-                &mut scratch.qkv[..chunk_m * qkv_stride],
-            );
 
             // Per-state exact FP32 Smolgen + 2D PairBias Self-Attention (h_buf is pre-layer!)
             let layer_lut_off = l_idx * n_heads * lut_entries;
@@ -4313,152 +6639,250 @@ impl CpuV4VnniNet {
                 }
                 scratch.attn_mask_bias[n_b..n_pad16].fill(-1e9f32);
 
-                simd::self_attend_v4(
-                    tier,
-                    n_b,
-                    n_heads,
-                    head_dim,
-                    &scratch.qkv[off * qkv_stride..(off + n_b) * qkv_stride],
-                    s.pair_codes,
-                    lut_layer1,
-                    lut_layer2,
-                    lut_entries,
-                    &scratch.attn_mask_bias[..n_pad16],
-                    &mut scratch.attn_kt,
-                    &mut scratch.attn_vh,
-                    &mut scratch.attn_probs,
-                    &mut scratch.buf_d[off * d..(off + n_b) * d],
-                );
+                if prune_to_tok0 {
+                    simd::self_attend_v4_query0(
+                        tier,
+                        n_b,
+                        n_heads,
+                        head_dim,
+                        &scratch.qkv[off * qkv_stride..(off + n_b) * qkv_stride],
+                        &s.pair_codes[..n_b],
+                        lut_layer1,
+                        lut_layer2,
+                        lut_entries,
+                        &scratch.attn_mask_bias[..n_pad16],
+                        &mut scratch.attn_probs,
+                        &mut scratch.buf_d[b * d..(b + 1) * d],
+                    );
+                    scratch.val_h0_batch[b * d..(b + 1) * d]
+                        .copy_from_slice(&h_buf[off * d..(off + 1) * d]);
+                } else {
+                    simd::self_attend_v4(
+                        tier,
+                        n_b,
+                        n_heads,
+                        head_dim,
+                        &scratch.qkv[off * qkv_stride..(off + n_b) * qkv_stride],
+                        s.pair_codes,
+                        lut_layer1,
+                        lut_layer2,
+                        lut_entries,
+                        &scratch.attn_mask_bias[..n_pad16],
+                        &mut scratch.attn_kt,
+                        &mut scratch.attn_vh,
+                        &mut scratch.attn_probs,
+                        &mut scratch.buf_d[off * d..(off + n_b) * d],
+                    );
+                }
             }
 
-            // Batched W8/u7 output projection + FP32 residual (reuses buf_d after u7 quant!)
-            quantize_activations_u7(
-                backend,
-                chunk_m,
-                d,
-                &scratch.buf_d[..chunk_m * d],
-                &mut scratch.act_u7,
-                &mut scratch.act_scales,
-                &mut scratch.act_mins,
-            );
-            gemm_w8u7(
-                backend,
-                chunk_m,
-                &layer.o_proj,
-                &scratch.act_u7,
-                &scratch.act_scales,
-                &scratch.act_mins,
-                None,
-                &mut scratch.buf_d[..chunk_m * d],
-            );
-            simd::add_inplace(tier, h_buf, &scratch.buf_d[..chunk_m * d]);
+            if prune_to_tok0 {
+                // Compacted final-layer o_proj + norm2 + SwiGLU FFN on ONLY chunk_b rows!
+                let h0_out = &mut scratch.val_h0_batch[..chunk_b * d];
+                quantize_activations_u7(
+                    backend,
+                    chunk_b,
+                    d,
+                    &scratch.buf_d[..chunk_b * d],
+                    &mut scratch.act_u7,
+                    &mut scratch.act_scales,
+                    &mut scratch.act_mins,
+                );
+                gemm_w8u7_add_residual(
+                    backend,
+                    chunk_b,
+                    &layer.o_proj,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    h0_out,
+                );
 
-            // 2b. L1-fused exact FP32 Pre-RMSNorm (+ per-state FiLM) -> u7 quantize for FFN
-            let n2_g = layer.norm2.as_slice();
-            let row_buf = &mut scratch.norm_row[..d];
-            if has_film {
-                for b in 0..chunk_b {
-                    let off = scratch.chunk_offsets[b];
-                    let end_off = scratch.chunk_offsets[b + 1];
-                    let f_off = b * film_dim + film_base;
-                    let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
-                    let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
-                    for i in off..end_off {
-                        let (mn, mx) = simd::rms_norm_film_row_with_minmax(
+                let n2_g = layer.norm2.as_slice();
+                let row_buf = &mut scratch.norm_row[..d];
+                if has_film {
+                    for b in 0..chunk_b {
+                        let f_off = b * film_dim + film_base;
+                        let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
+                        let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
+                        rms_norm_film_batch_u7(
                             tier,
-                            &h_buf[i * d..(i + 1) * d],
+                            backend,
+                            1,
+                            d,
+                            d_pad4,
+                            &h0_out[b * d..(b + 1) * d],
                             n2_g,
                             fg,
                             fb,
                             RMS_NORM_EPS,
                             row_buf,
-                        );
-                        quantize_row_u7_with_extrema(
-                            backend,
-                            d,
-                            d_pad4,
-                            row_buf,
-                            mn,
-                            mx,
-                            &mut scratch.act_u7[i * d_pad4..(i + 1) * d_pad4],
-                            &mut scratch.act_scales[i],
-                            &mut scratch.act_mins[i],
+                            &mut scratch.act_u7[b * d_pad4..(b + 1) * d_pad4],
+                            &mut scratch.act_scales[b..b + 1],
+                            &mut scratch.act_mins[b..b + 1],
                         );
                     }
-                }
-            } else {
-                for i in 0..chunk_m {
-                    let (mn, mx) = simd::rms_norm_row_with_minmax(
+                } else {
+                    rms_norm_batch_u7(
                         tier,
-                        &h_buf[i * d..(i + 1) * d],
+                        backend,
+                        chunk_b,
+                        d,
+                        d_pad4,
+                        h0_out,
                         n2_g,
                         RMS_NORM_EPS,
                         row_buf,
-                    );
-                    quantize_row_u7_with_extrema(
-                        backend,
-                        d,
-                        d_pad4,
-                        row_buf,
-                        mn,
-                        mx,
-                        &mut scratch.act_u7[i * d_pad4..(i + 1) * d_pad4],
-                        &mut scratch.act_scales[i],
-                        &mut scratch.act_mins[i],
+                        &mut scratch.act_u7[..chunk_b * d_pad4],
+                        &mut scratch.act_scales[..chunk_b],
+                        &mut scratch.act_mins[..chunk_b],
                     );
                 }
-            }
 
-            // Batched W8/u7 Gate+Up -> L1-fused SwiGLU->u7 -> Batched W8/u7 Down + FP32 residual
-            gemm_w8u7(
-                backend,
-                chunk_m,
-                &layer.gate_up,
-                &scratch.act_u7,
-                &scratch.act_scales,
-                &scratch.act_mins,
-                None,
-                &mut scratch.gate_up[..chunk_m * 2 * d_ff],
-            );
-            let d_ff_pad4 = layer.down.k_pad4;
-            let swiglu_row = &mut scratch.swiglu_row[..d_ff];
-            for i in 0..chunk_m {
-                let (mn, mx) = simd::swiglu_row_with_minmax(
-                    tier,
-                    &scratch.gate_up[i * 2 * d_ff..(i + 1) * 2 * d_ff],
-                    swiglu_row,
-                );
-                quantize_row_u7_with_extrema(
+                gemm_w8u7(
                     backend,
+                    chunk_b,
+                    &layer.gate_up,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    &mut scratch.gate_up[..chunk_b * 2 * d_ff],
+                );
+                let d_ff_pad4 = layer.down.k_pad4;
+                let swiglu_row = &mut scratch.swiglu_row[..d_ff];
+                swiglu_batch_u7(
+                    tier,
+                    backend,
+                    chunk_b,
                     d_ff,
                     d_ff_pad4,
+                    &scratch.gate_up[..chunk_b * 2 * d_ff],
                     swiglu_row,
-                    mn,
-                    mx,
-                    &mut scratch.act_u7[i * d_ff_pad4..(i + 1) * d_ff_pad4],
-                    &mut scratch.act_scales[i],
-                    &mut scratch.act_mins[i],
+                    &mut scratch.act_u7[..chunk_b * d_ff_pad4],
+                    &mut scratch.act_scales[..chunk_b],
+                    &mut scratch.act_mins[..chunk_b],
+                );
+                gemm_w8u7_add_residual(
+                    backend,
+                    chunk_b,
+                    &layer.down,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    h0_out,
+                );
+            } else {
+                // Batched W8/u7 output projection + fused FP32 residual directly into h_buf
+                quantize_activations_u7(
+                    backend,
+                    chunk_m,
+                    d,
+                    &scratch.buf_d[..chunk_m * d],
+                    &mut scratch.act_u7,
+                    &mut scratch.act_scales,
+                    &mut scratch.act_mins,
+                );
+                gemm_w8u7_add_residual(
+                    backend,
+                    chunk_m,
+                    &layer.o_proj,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    h_buf,
+                );
+
+                // 2b. L1-fused exact FP32 Pre-RMSNorm (+ per-state FiLM) -> u7 quantize for FFN
+                let n2_g = layer.norm2.as_slice();
+                let row_buf = &mut scratch.norm_row[..d];
+                if has_film {
+                    for b in 0..chunk_b {
+                        let off = scratch.chunk_offsets[b];
+                        let end_off = scratch.chunk_offsets[b + 1];
+                        let n_b = end_off - off;
+                        let f_off = b * film_dim + film_base;
+                        let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
+                        let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
+                        rms_norm_film_batch_u7(
+                            tier,
+                            backend,
+                            n_b,
+                            d,
+                            d_pad4,
+                            &h_buf[off * d..end_off * d],
+                            n2_g,
+                            fg,
+                            fb,
+                            RMS_NORM_EPS,
+                            row_buf,
+                            &mut scratch.act_u7[off * d_pad4..end_off * d_pad4],
+                            &mut scratch.act_scales[off..end_off],
+                            &mut scratch.act_mins[off..end_off],
+                        );
+                    }
+                } else {
+                    rms_norm_batch_u7(
+                        tier,
+                        backend,
+                        chunk_m,
+                        d,
+                        d_pad4,
+                        h_buf,
+                        n2_g,
+                        RMS_NORM_EPS,
+                        row_buf,
+                        &mut scratch.act_u7[..chunk_m * d_pad4],
+                        &mut scratch.act_scales[..chunk_m],
+                        &mut scratch.act_mins[..chunk_m],
+                    );
+                }
+
+                // Batched W8/u7 Gate+Up -> L1-fused SwiGLU->u7 -> Batched W8/u7 Down + fused residual
+                gemm_w8u7(
+                    backend,
+                    chunk_m,
+                    &layer.gate_up,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    &mut scratch.gate_up[..chunk_m * 2 * d_ff],
+                );
+                let d_ff_pad4 = layer.down.k_pad4;
+                let swiglu_row = &mut scratch.swiglu_row[..d_ff];
+                swiglu_batch_u7(
+                    tier,
+                    backend,
+                    chunk_m,
+                    d_ff,
+                    d_ff_pad4,
+                    &scratch.gate_up[..chunk_m * 2 * d_ff],
+                    swiglu_row,
+                    &mut scratch.act_u7[..chunk_m * d_ff_pad4],
+                    &mut scratch.act_scales[..chunk_m],
+                    &mut scratch.act_mins[..chunk_m],
+                );
+                gemm_w8u7_add_residual(
+                    backend,
+                    chunk_m,
+                    &layer.down,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    h_buf,
                 );
             }
-            gemm_w8u7(
-                backend,
-                chunk_m,
-                &layer.down,
-                &scratch.act_u7,
-                &scratch.act_scales,
-                &scratch.act_mins,
-                None,
-                &mut scratch.buf_d[..chunk_m * d],
-            );
-            simd::add_inplace(tier, h_buf, &scratch.buf_d[..chunk_m * d]);
         }
 
         // 3. Optional final RMSNorm across all tokens (skipped in eval_batch, which norms token-0 directly).
         if apply_final_norm {
             let fn_g = self.final_norm.as_slice();
-            for i in 0..chunk_m {
-                simd::rms_norm_inplace(tier, &mut h_buf[i * d..(i + 1) * d], fn_g, RMS_NORM_EPS);
-            }
+            simd::rms_norm_batch_inplace(tier, chunk_m, d, h_buf, fn_g, RMS_NORM_EPS);
         }
     }
 
@@ -4472,7 +6896,7 @@ impl CpuV4VnniNet {
         let tier = self.fp32_tier;
         let active = scratch.v4.active_slot;
         debug_assert!(
-            scratch.v4.slots[active].valid,
+            scratch.v4.slot_keys[active].valid,
             "forward_trunk must run before forward_policy_q"
         );
         if scratch.v4.slots[active].kv_valid && scratch.v4.slots[active].kv_tier == tier {
@@ -4616,7 +7040,7 @@ impl CpuV4VnniNet {
             &mut v4.pol_ctx[..n_act * d_pol],
         );
 
-        // 3. Residual O: res_a = Q_a + pol_o(ctx_a) (W8/u7)
+        // 3. Residual O: q_act += pol_o(ctx_a) (W8/u7 fused residual epilogue)
         quantize_activations_u7(
             backend,
             n_act,
@@ -4626,7 +7050,7 @@ impl CpuV4VnniNet {
             act_scales,
             act_mins,
         );
-        gemm_w8u7(
+        gemm_w8u7_add_residual(
             backend,
             n_act,
             &self.pol_o.w,
@@ -4634,12 +7058,7 @@ impl CpuV4VnniNet {
             act_scales,
             act_mins,
             Some(self.pol_o.b.as_slice()),
-            &mut v4.pol_o_out[..n_act * d_pol],
-        );
-        simd::add_inplace(
-            tier,
-            &mut v4.pol_o_out[..n_act * d_pol],
-            &v4.q_act[..n_act * d_pol],
+            &mut v4.q_act[..n_act * d_pol],
         );
 
         // 4. Linear(d_pol -> d_pol) (W8/u7) + FP32 SiLU
@@ -4647,7 +7066,7 @@ impl CpuV4VnniNet {
             backend,
             n_act,
             d_pol,
-            &v4.pol_o_out[..n_act * d_pol],
+            &v4.q_act[..n_act * d_pol],
             act_u7,
             act_scales,
             act_mins,
@@ -4686,12 +7105,18 @@ impl CpuV4VnniNet {
         let w0 = &self.pol_fc2_w0.as_slice()[..d_pol];
         let w1 = &self.pol_fc2_w1.as_slice()[..d_pol];
         let [b0, b1] = self.pol_fc2_b;
-        for a in 0..n_act {
-            let ha = &scratch.v4.pol_h[a * d_pol..(a + 1) * d_pol];
-            let (d0, d1) = simd::dot2_f32(tier, ha, w0, w1);
-            out_policy[a] = d0 + b0;
-            out_q[a] = d1 + b1;
-        }
+        simd::dot2_batch_bias(
+            tier,
+            n_act,
+            d_pol,
+            &scratch.v4.pol_h[..n_act * d_pol],
+            w0,
+            w1,
+            b0,
+            b1,
+            &mut out_policy[..n_act],
+            &mut out_q[..n_act],
+        );
     }
 
     /// Action Cross-Attention + Sibling Q-Head storing outputs inside `scratch` (`0` heap allocs).
@@ -4712,12 +7137,18 @@ impl CpuV4VnniNet {
         let w0 = &self.pol_fc2_w0.as_slice()[..d_pol];
         let w1 = &self.pol_fc2_w1.as_slice()[..d_pol];
         let [b0, b1] = self.pol_fc2_b;
-        for a in 0..n_act {
-            let ha = &scratch.v4.pol_h[a * d_pol..(a + 1) * d_pol];
-            let (d0, d1) = simd::dot2_f32(tier, ha, w0, w1);
-            scratch.v4.policy_logits[a] = d0 + b0;
-            scratch.v4.sibling_q[a] = d1 + b1;
-        }
+        simd::dot2_batch_bias(
+            tier,
+            n_act,
+            d_pol,
+            &scratch.v4.pol_h[..n_act * d_pol],
+            w0,
+            w1,
+            b0,
+            b1,
+            &mut scratch.v4.policy_logits[..n_act],
+            &mut scratch.v4.sibling_q[..n_act],
+        );
         (
             &scratch.v4.policy_logits[..n_act],
             &scratch.v4.sibling_q[..n_act],
@@ -4917,8 +7348,8 @@ pub fn load_cbin_v5_vnni(
     let mut raw_fp32 = vec![0u8; fp32_len * 4];
     r.read_exact(&mut raw_fp32)?;
     let mut fp32 = Vec::with_capacity(fp32_len);
-    for chunk in raw_fp32.chunks_exact(4) {
-        fp32.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in raw_fp32.as_chunks::<4>().0 {
+        fp32.push(f32::from_le_bytes(chunk));
     }
 
     let mut cur = 0usize;

@@ -3,11 +3,12 @@ name = "cortex-train"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [features]
 default = []
-burn-backend = ["cortex-nn/burn-backend"]
-burn-ndarray = ["burn-backend", "cortex-nn/burn-ndarray"]
+burn-backend = ["cortex-nn/burn-backend", "dep:burn-core"]
+burn-ndarray = ["burn-backend", "cortex-nn/burn-ndarray", "dep:burn-autodiff", "dep:burn-ndarray"]
 gpu-wgpu = ["burn-backend", "cortex-nn/gpu-wgpu"]
 gpu-cuda = ["burn-backend", "cortex-nn/gpu-cuda"]
 
@@ -18,3 +19,9 @@ cortex-search = { path = "../cortex-search" }
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+burn-core = { workspace = true, optional = true }
+burn-autodiff = { workspace = true, optional = true }
+burn-ndarray = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -2,7 +2,7 @@
 //! temperature-scaled masked KL helpers, and CI-gated compression Pareto frontier selector.
 
 use std::cmp::Ordering;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
 use std::path::Path;
 
@@ -599,8 +599,9 @@ pub fn format_pareto_table(points: &[ParetoPoint], min_teacher_ratio: f64) -> St
         } else {
             "FAIL"
         };
-        out.push_str(&format!(
-            "| {} | {} | {} | {:.3} | {:.3} | {:.1} | {:.2} [{:.2}, {:.2}] | {:.3}x | {} | {} |\n",
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {:.3} | {:.3} | {:.1} | {:.2} [{:.2}, {:.2}] | {:.3}x | {} | {} |",
             p.name,
             p.format,
             p.params,
@@ -613,7 +614,7 @@ pub fn format_pareto_table(points: &[ParetoPoint], min_teacher_ratio: f64) -> St
             p.teacher_ratio,
             if on_frontier { "YES" } else { "-" },
             status,
-        ));
+        );
     }
     out
 }

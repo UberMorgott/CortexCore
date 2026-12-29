@@ -23,6 +23,13 @@ burn-ndarray = "0.21.0"
 burn-wgpu = "0.21.0"
 burn-cuda = "0.21.0"
 
+[workspace.lints.clippy]
+perf = { level = "warn", priority = -1 }
+or_fun_call = "warn"
+needless_collect = "warn"
+assigning_clones = "warn"
+format_push_string = "warn"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

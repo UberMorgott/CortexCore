@@ -160,7 +160,8 @@ impl RingBucket {
                 self.prior_pos[slot] = self.prior_slots.len();
                 self.prior_slots.push(slot);
             }
-            self.cursor = (self.cursor + 1) % self.cap;
+            let next = self.cursor + 1;
+            self.cursor = if next == self.cap { 0 } else { next };
         }
     }
 
@@ -289,7 +290,12 @@ impl ReplayRing {
         if t.is_catastrophe && !t.is_sibling && t.value_target >= -0.50 {
             self.catastrophe.push(t.clone());
         }
-        let b_idx = t.bucket % self.buckets.len();
+        let n_buckets = self.buckets.len();
+        let b_idx = if t.bucket < n_buckets {
+            t.bucket
+        } else {
+            t.bucket % n_buckets
+        };
         self.buckets[b_idx].push(t);
     }
 
@@ -355,7 +361,8 @@ impl ReplayRing {
     ) {
         let raw_max_n = self.pick_batch(batch_size, rng, scratch);
         self.max_n_window[self.max_n_window_cursor] = raw_max_n;
-        self.max_n_window_cursor = (self.max_n_window_cursor + 1) % ROLLING_MAX_N_WINDOW;
+        let next = self.max_n_window_cursor + 1;
+        self.max_n_window_cursor = if next == ROLLING_MAX_N_WINDOW { 0 } else { next };
         if self.max_n_window_len < ROLLING_MAX_N_WINDOW {
             self.max_n_window_len += 1;
         }
@@ -405,11 +412,11 @@ impl ReplayRing {
     ) -> usize {
         scratch.non_empty.clear();
         scratch.with_prior.clear();
-        for i in 0..self.buckets.len() {
-            if !self.buckets[i].is_empty() {
+        for (i, bucket) in self.buckets.iter().enumerate() {
+            if !bucket.is_empty() {
                 scratch.non_empty.push(i);
             }
-            if self.buckets[i].has_prior() {
+            if bucket.has_prior() {
                 scratch.with_prior.push(i);
             }
         }
@@ -435,24 +442,40 @@ impl ReplayRing {
         scratch.picked.reserve(batch_size);
         let mut raw_max_n = 1usize;
 
-        for i in 0..n_prior {
-            let b_idx = scratch.with_prior[i % scratch.with_prior.len()];
-            let item_idx = self.buckets[b_idx].sample_prior_index(rng);
-            raw_max_n = raw_max_n.max(self.buckets[b_idx].items[item_idx].num_entities);
-            scratch.picked.push((b_idx, item_idx));
+        if n_prior > 0 {
+            let mut wp_idx = 0usize;
+            let wp_len = scratch.with_prior.len();
+            for _ in 0..n_prior {
+                let b_idx = scratch.with_prior[wp_idx];
+                wp_idx += 1;
+                if wp_idx == wp_len {
+                    wp_idx = 0;
+                }
+                let item_idx = self.buckets[b_idx].sample_prior_index(rng);
+                raw_max_n = raw_max_n.max(self.buckets[b_idx].items[item_idx].num_entities);
+                scratch.picked.push((b_idx, item_idx));
+            }
         }
         for _ in 0..n_cat {
             let item_idx = self.catastrophe.sample_index(rng);
             raw_max_n = raw_max_n.max(self.catastrophe.items[item_idx].num_entities);
             scratch.picked.push((usize::MAX, item_idx));
         }
-        for i in 0..n_general {
-            if !scratch.non_empty.is_empty() {
-                let b_idx = scratch.non_empty[i % scratch.non_empty.len()];
+        if !scratch.non_empty.is_empty() {
+            let mut ne_idx = 0usize;
+            let ne_len = scratch.non_empty.len();
+            for _ in 0..n_general {
+                let b_idx = scratch.non_empty[ne_idx];
+                ne_idx += 1;
+                if ne_idx == ne_len {
+                    ne_idx = 0;
+                }
                 let item_idx = self.buckets[b_idx].sample_index(rng);
                 raw_max_n = raw_max_n.max(self.buckets[b_idx].items[item_idx].num_entities);
                 scratch.picked.push((b_idx, item_idx));
-            } else {
+            }
+        } else {
+            for _ in 0..n_general {
                 let item_idx = self.catastrophe.sample_index(rng);
                 raw_max_n = raw_max_n.max(self.catastrophe.items[item_idx].num_entities);
                 scratch.picked.push((usize::MAX, item_idx));
@@ -625,7 +648,8 @@ impl SiblingPairReplay {
             self.items.push(pair);
         } else {
             self.items[self.cursor] = pair;
-            self.cursor = (self.cursor + 1) % self.cap;
+            let next = self.cursor + 1;
+            self.cursor = if next == self.cap { 0 } else { next };
         }
         true
     }
@@ -686,7 +710,8 @@ impl SiblingPairReplay {
     ) {
         let raw_max_n = self.pick_pairs(pair_batch_size, rng, scratch);
         self.max_n_window[self.max_n_window_cursor] = raw_max_n;
-        self.max_n_window_cursor = (self.max_n_window_cursor + 1) % ROLLING_MAX_N_WINDOW;
+        let next = self.max_n_window_cursor + 1;
+        self.max_n_window_cursor = if next == ROLLING_MAX_N_WINDOW { 0 } else { next };
         if self.max_n_window_len < ROLLING_MAX_N_WINDOW {
             self.max_n_window_len += 1;
         }

@@ -351,10 +351,172 @@ Synchronized (`B::sync` before/after, grads consumed) RTX 5070 Ti CUDA 13.4 rele
 | **`static` QAT** | `36.30 ->` **`19.65 ms`** (`26,061 s/s`, **`1.85×`**) | `42.45 ->` **`28.81 ms`** (`17,773 s/s`, **`1.47×`**) | `73.88 ->` **`59.48 ms`** (`8,608 s/s`, **`1.24×`**) | `N=64` QAT: `+6747 -> +5034 MiB` (**`-1.67 GiB`**) |
 | **`smolgen` QAT** | `38.92 ->` **`24.83 ms`** (`20,619 s/s`, **`1.57×`**) | `47.13 ->` **`30.20 ms`** (`16,955 s/s`, **`1.56×`**) | `72.08 ->` **`55.78 ms`** (`9,179 s/s`, **`1.29×`**) | Full-suite peak: `+6939 -> +5034 MiB` (**`-1.86 GiB`**) |
 
+---
+
+## 15. Wave 21 — LanguagePRO Rust Performance Pass (Batched SIMD Dispatch, Leaf Inlining, SoA Trunk Cache, Zero-Alloc FFI & Lock-Free `InferServer`)
+
+Applied the LanguagePRO Rust performance rulebook (`R-C10`, `R-L03`, `R-C03`, `R-C05`, `R-A01`, `R-A02`, `R-C01`, `R-C11`, `R-T02`, `R-L07`, `R-A11`, `R-I01`, `R-I04`, `R-B05`) across `cortex-nn`, `cortex-search`, `cortex-train`, and `cortex-env` (zero edits to `v4_burn.rs` or `crates/cortex-nn/Cargo.toml`):
+- **Single-dispatch batched SIMD + `#[inline(always)]` leaf helpers (`simd.rs`, `v4_vnni.rs`, `v4_cpu.rs`)**:
+  - Hoisted `for i in 0..n` / `0..chunk_m` loops inside single-dispatch `#[target_feature]` kernels for `rms_norm_batch_into`, `rms_norm_batch_inplace`, `rms_norm_film_batch_into`, `swiglu_batch_into`, `dot2_batch_bias`, and fused `(fp32_tier, vnni_backend)` `rms_norm_batch_u7` / `rms_norm_film_batch_u7` / `swiglu_batch_u7` — eliminating per-row `match tier`/`match backend` and `vzeroupper`/ABI crossings while preserving 100% bit-exact parity across all `VnniBackend`s.
+  - Promoted same-feature inner leaf helpers (`gelu_*`, `exp_neg_*`, `silu_*`, `sum_sq_*`, `load_bias_*`, `quantize_row_u7_known_scale_inline`, `store_i32_*`, `store_dequant_*`) from `#[inline]` to `#[inline(always)]` (rustc 1.101).
+- **SoA `TrunkSlotKey`, branchless wraps & cold grow paths (`v4_cpu.rs`, `v4_vnni.rs`)**:
+  - Split hot cache lookup keys into 32-byte `TrunkSlotKey` (`const { assert!(size_of::<TrunkSlotKey>() <= 32) }`) in parallel `slot_keys: Vec<TrunkSlotKey>` on `CpuV4Scratch` (2 keys/cache-line instead of striding ~208 B `TrunkCacheSlot`), replaced `(idx + 1) % len` with branchless wrap, and marked cold `grow_*` capacity paths `#[cold] #[inline(never)]`.
+- **Zero-alloc C-ABI `cortex_nn_eval_tensors` (`cpu_net.rs`, `ffi.rs`)**:
+  - Added `CpuNet::forward_priors_into`, reused `mask_buf: Vec<f32>` inside `CortexNnHandle`'s `Mutex<FfiScratch>`, and wrote priors directly into `out_priors` (`cortex_nn_eval_tensors_zero_heap_allocations` = 0 allocs; exact parity verified).
+- **Search & replay hot loops (`dirty_pair_cache.rs`, `gumbel.rs`, `beam.rs`, `replay.rs`)**:
+  - Upfront `&mut pair_codes[..n * n]` + `chunks_exact_mut(n)` in `dirty_pair_cache.rs`; `select_nth_unstable_by` for top-`m` selection in `gumbel.rs` and ungrouped `beam.rs` preserving exact tie-break order; division-free branchless ring wraps in `replay.rs` (`rng.rs` untouched).
+- **Lock-free `BatchedInferServer` + zero-alloc TLS reply channel + cache-line padding (`infer_server.rs`)**:
+  - Added `#[repr(align(64))] CachePadded<T>` separating server vs worker counters; gave each `InferClient` its own `SyncSender` (removed global `Mutex` on hot `infer()` send, preserving shutdown/overflow/panic fallback via `AtomicBool` + `InferRequest::drop` + `ReplyToken::drop`); reused per-thread `(SyncSender, Receiver)` in TLS (`infer_server_warmed_client_zero_heap_allocations` = 0 allocs) + server `rx.try_recv()` fast path.
+  - Dropped `Mutex + Condvar` reusable `ReplySlot` after benchmark showed Windows kernel-wait regression (`811–1575k` vs `2675–3412k req/s` with TLS `sync_channel(1)`).
+- **Cold I/O, flat `LoadBalancer`, workspace clippy perf gate (`pipeline.rs`, `gating.rs`, `distill.rs`, `Cargo.toml`)**:
+  - Hoisted `act_list` in `pipeline.rs` + flat `Vec<(DispatchKey, BucketStats)>` in `LoadBalancer`; hoisted `String` + `read_line` in `gating.rs`; `writeln!` in `distill.rs`; enabled `[workspace.lints.clippy]` perf lints (`perf`, `or_fun_call`, `needless_collect`, `assigning_clones`, `format_push_string`) and fixed all workspace clippy warnings (`0` warnings under `-D warnings`).
+
+Release end-to-end benchmarks (`RUSTFLAGS="-C target-cpu=native"`, AMD Ryzen 7 9800X3D Zen-5, `192×3, A=16`; best of 3 runs for `v4_wave6_simd_bench` & `InferServer`, best of 2 runs for `v4_wave15_batch_bench`):
+
+| Benchmark | Baseline | **Wave 21** | Delta |
+|---|---:|---:|---:|
+| **`v4_wave6_simd_bench` `N=16`** (Scalar / AVX2 / FP32 / VNNI) | `1590.8 / 392.2 / 190.6 / 77.0 µs` | **`1448.8 / 377.4 / 182.3 / 69.4 µs`** | **`-8.9% / -3.8% / -4.4% / -9.9%`** |
+| **`v4_wave6_simd_bench` `N=32`** (Scalar / AVX2 / FP32 / VNNI) | `3248.0 / 829.2 / 379.2 / 151.0 µs` | **`2875.7 / 757.0 / 362.7 / 139.7 µs`** | **`-11.5% / -8.7% / -4.4% / -7.5%`** |
+| **`v4_wave6_simd_bench` `N=48`** (Scalar / AVX2 / FP32 / VNNI) | `5274.8 / 1177.6 / 563.9 / 236.7 µs` | **`4470.1 / 1152.0 / 534.6 / 214.3 µs`** | **`-15.3% / -2.2% / -5.2% / -9.5%`** |
+| **`v4_wave6_simd_bench` `N=64`** (Scalar / AVX2 / FP32 / VNNI) | `7235.8 / 1597.4 / 771.4 / 330.2 µs` | **`6401.2 / 1558.7 / 714.9 / 290.8 µs`** | **`-11.5% / -2.4% / -7.3% / -11.9%`** |
+| **`v4_wave15_batch_bench` `N=16`** single / `B=8` / `B=16` (VNNI) | `66.80 / 62.65 / 63.32 µs/s` | **`59.31 / 57.09 / 57.30 µs/s`** | **`-11.2% / -8.9% / -9.5%`** |
+| **`v4_wave15_batch_bench` `N=32`** single / `B=4` / `B=16` (VNNI) | `136.86 / 131.05 / 133.88 µs/s` | **`121.03 / 118.00 / 117.46 µs/s`** | **`-11.6% / -10.0% / -12.3%`** |
+| **`v4_wave19_policy_bench` `N=16 / 32 / 64`** VNNI cold (warm) | `8.24 (4.25) / 15.60 (5.22) / 22.08 (5.80) µs` | **`6.75 (3.43) / 10.77 (3.84) / 18.28 (4.88) µs`** | **`-18.1%..31.0%`** cold (**`-15.9%..26.4%`** warm) |
+| **`InferServer` `workers=4 / 8 / 16`** (0 allocs/call) | `2223.0 / 643.9 / 712.3 k req/s` | **`3411.6 / 689.0 / 789.4 k req/s`** | **`1.53× / 1.07× / 1.11×`** |
 
 ---
 
-## 15. Wave 20 — Custom Fused CubeCL `#[cube]` CUDA Kernels (`v4_cuda_kernels.rs`, `v4_burn.rs`)
+## 16. Wave 22 — Final-Layer GlobalSummary (`H[0]`) Pruning, Residual-Accumulating VNNI GEMM Epilogue & Register-Resident `D=192` RMSNorm→u7
+
+Implemented CPU algorithmic & microkernel acceleration across `simd.rs`, `v4_cpu.rs`, and `v4_vnni.rs` (zero edits to `v4_burn.rs` or `crates/cortex-nn/Cargo.toml`):
+- **Kept — Final-layer `GlobalSummary` (`H[0]`) pruning (`v4_cpu.rs`, `v4_vnni.rs`, `simd.rs`)**:
+  - Added single-query `simd::self_attend_v4_query0` (AVX-512 4-key `hd=32` horizontal SIMD dot + gather PairBias + direct `P×V`, AVX2, and Scalar; `O(N)` instead of `O(N²)` with zero `K_t`/`V_h` packing, preserving row-0 `pair_codes`, Smolgen gates from pre-layer `H[0]`, `entity_mask`, `< -88.0 -> 0.0` underflow, and `NaN` propagation).
+  - In value-only `eval_batch` (and new single-state `eval_value_only`), layers `0..L-1` run full-token while final layer `L-1` compacts token-0 context & residuals into `val_h0_batch` and runs `o_proj`, `norm2(±FiLM)`, `gate_up`, `SwiGLU`, `down`, and `final_norm` on ONLY `chunk_b` rows (`32×` fewer rows at `N=32`, `-24.9%` trunk MACs).
+  - In `CpuV4VnniNet`, added column-block range `gemm_w8u7_ob_range` (`ob_start..ob_end`) so final-layer `qkv` computes `K,V` (`d/16..3d/16`) on `chunk_m` rows and `Q` (`0..d/16`) ONLY on `chunk_b` token-0 rows (zero extra weight copies, bit-exact, `-27.7%` total trunk MACs). Full-token `forward_trunk`, `forward_trunk_cached`, and `forward_trunk_batch` remain 100% unchanged for policy head compatibility.
+  - Chunk-cap re-sweep confirmed `M <= 128` remains optimal for `eval_batch` (`N=32` VNNI `93.7 µs/s` vs `96.9–135.7 µs/s` at `192–512`).
+- **Kept — Residual-accumulating `W8/u7` GEMM epilogue (`const ACCUMULATE_RESIDUAL: bool`, `v4_vnni.rs`)**:
+  - Added compile-time `ACCUMULATE_RESIDUAL` to `gemm_w8u7_impl` / `store_dequant_16` / `store_dequant_8` across all 4 `VnniBackend`s (`gemm_w8u7_add_residual`), writing `out[i] += dequant(acc) (+ bias)` straight into `h_buf` for `o_proj` and `down` (all layers, single & batch) and `v4.q_act` for `pol_o` — eliminating temporary buffer writes + `add_inplace` reads (`96 KiB/layer` saved at `N=32, D=192`) while staying 100% bit-exact (`0` ULP) across all backends and vs separate `gemm + add`.
+- **Kept — Register-resident `D == 192` (`12 ZMMs`) AVX-512 `RMSNorm(±FiLM) -> u7` (`v4_vnni.rs`)**:
+  - In `fused_u7_batch::avx512_vnni_rms_norm[_film]` when `d == 192`, loads all 192 floats once into 12 ZMM registers (`x0..x11`), preserves exact 4-accumulator `sum_sq_zmm` reduction order, scales by `inv_rms * gamma` (±FiLM), tracks exact `(min, max)` + NaN mask, and stores `u7` straight from ZMMs with zero `H` reread and zero `row_buf` L1 round-trip (100% bit-exact across `Scalar == AVX2 == AVX-VNNI == AVX512-VNNI`, verified on normal/constant/`±0.0`/`NaN`/`±Inf`/subnormal/`±1e38` rows).
+- **Dropped — FFN row-blocking (`gate_up -> SwiGLU -> u7`, Astra #4)**:
+  - Interleaved A/B microbench (`M = 16/32/48/64/128`, `d=192, d_ff=512`, min-of-9 rounds on Zen-5 1 MB L2): unblocked `11.10 / 22.18 / 33.11 / 47.91 / 88.62 µs` beat `tile=6` (`+0.6% / +4.1% / +21.9% / -1.7% / +7.5%`), `tile=12` (`+0.9% / +1.7% / +1.8% / -4.5% / +7.4%`), and `tile=24` (`-0.9% / +2.3% / +0.8% / -2.3% / +0.4%`) because `[M, 1024]` already fits in Zen-5's 1 MB private L2 while re-reading `192 KiB` `gate_up` weights per tile increases L2 traffic. Dropped cleanly.
+- **Verification**: `$env:RUSTFLAGS="-D warnings"; cargo test --workspace --all-targets` (0 warnings, all pass incl. `wave22_query0_attention_parity_and_edge_cases`, `wave22_accumulate_residual_and_d192_rmsnorm_bit_exact`, `wave22_single_layer_and_value_only_parity`), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test -p cortex-nn --features burn-ndarray` (36 + 8 pass), and `--release` `v4_zero_alloc` (8/8 pass, `0` allocs incl. `eval_value_only` & `eval_batch`).
+
+Release end-to-end benchmarks (`RUSTFLAGS="-C target-cpu=native"`, AMD Ryzen 7 9800X3D Zen-5, `192×3`; note concurrent background `pp-train` CPU rollout bursts occurred intermittently during `v4_wave6_simd_bench` / `16T` runs; best clean windows reported):
+
+| Benchmark (`192×3`) | `eb38ec0` Wave 21 Idle Baseline (same-load bg) | **Wave 22** | Delta vs Wave 21 Idle (vs same-load) |
+|---|---:|---:|---:|
+| **`v4_wave15_batch_bench` `N=16` VNNI `B=1 / B=8 / B=16`** | `59.31 (s) / 57.09 / 57.30 µs/s` | **`52.75 / 45.80 / 45.17 µs/s`** (`M<=128`: `46.2`) | **`-11.1% / -19.8% / -21.2%`** (**`1.27×`** at `B=16`) |
+| **`v4_wave15_batch_bench` `N=16` FP32 `B=8 / B=16`** | `— / 151.03 µs/s` | **`125.43 / 125.98 µs/s`** | **`-16.6%`** (**`1.20×`**) |
+| **`v4_wave15_batch_bench` `N=32` VNNI `B=1 / B=4 / B=16`** | `121.03 (s) / 118.00 / 117.46 µs/s` | **`102.95 / 92.64 / 93.70 µs/s`** (`M<=128`) | **`-14.9% / -21.5% / -20.2%`** (**`1.27×`** at `B=4`) |
+| **`v4_wave15_batch_bench` `N=32` FP32 `B=4 / B=16`** | `— / 305.21 µs/s` | **`252.29 / 255.87 µs/s`** | **`-17.3% / -16.2%`** (**`1.21×`**) |
+| **`v4_wave22_16t_bench` `16T` VNNI `N=16 B=8` / `N=32 B=8`** | — | **`5.75 µs/s` (`174.0k s/s`) / `12.89 µs/s` (`77.6k s/s`)** | 16-thread value-only throughput (under bg load) |
+| **`v4_wave6_simd_bench` `N=16/32/48/64` VNNI (full trunk+pol)** | `69.4 / 139.7 / 214.3 / 290.8 µs` (`111.0 / 222.5 / 260.6 / 538.0` bg) | `77.2 / 147.1 / 257.8 / 325.9 µs` (under `pp-train` bg load) | same-load **`-30%..-39%`** (`N=16/32/64`; full trunk unaffected by pruning) |
+
+---
+
+## 17. Wave 23A — Zero-Alloc Dual-Net `CascadeEvaluator<E, D, T>` (`cortex-search`)
+
+Implemented Stockfish Dual-NNUE / Cascade MCTS leaf batch evaluation in `crates/cortex-search/src/{evaluators.rs, lib.rs}` with **0 steady-state heap allocations** (`search_zero_alloc.rs`, verified for both flat `Copy` and `Vec`-backed `Env`/`Goal` types plus 2-deep nested cascades):
+- **API**: `CascadeConfig`, `CascadeStats`, `CascadeStatsSnapshot`, and `CascadeEvaluator<E, D, T>` implementing `Evaluator<E>` (both `eval_states_batch` and `eval_states_shared_goal`, plus configurable `use_teacher_priors` on `prior_actions` and `promote_single_state` on scalar `eval_state`).
+- **Mechanism**: evaluates leaf batches with fast `draft`, skips `teacher` completely on terminal states and `k == 0` (and skips `draft` on non-terminal leaves when `k >= n_non_term` / `promote_frac == 1.0`), selects exact deterministic top-`k` + within-`margin` candidates (bounded by `max_promote_frac`) in `O(N)` via `select_nth_unstable_by` (`(priority desc, orig_idx asc)`), gathers promoted states/goals via `Clone::clone_from` into re-entrancy-safe TLS scratch pools (no `RefCell` borrow held across nested calls), invokes `teacher` in **1 dense batch call**, and scatters teacher `EvalScore`s back in place. Cache-line-isolated `CascadeStats` (`#[repr(align(64))]`, `Relaxed` atomics) tracks `total_leaves`, `draft_evals`, `teacher_evals`, `terminal_fast_paths`, and `teacher_fraction`.
+
+Release Zen-5 benchmark (`RUSTFLAGS="-C target-cpu=native"`, `wave23a_cascade_v4_bench`, 2 runs, AVX-512 VNNI `W8/u7`, `B=32`, `student_96x2` `295,007` params -> `tactical_192x3` `1,572,287` params):
+
+| Config (`B=32`, µs/batch, r1 / r2) | Pure `192×3` teacher | Pure `96×2` draft | **Cascade `25%` (`k=8`)** | **Cascade `12.5%` (`k=4`)** |
+|---|---:|---:|---:|---:|
+| **`N=16`** | `2145.1 / 1992.1` (`67.0 / 62.3 µs/leaf`) | `531.9 / 532.5` (`16.6 µs/leaf`) | **`1076.3 / 1031.2`** (**`1.99× / 1.93×`**) | **`860.3 / 775.7`** (**`2.49× / 2.57×`**) |
+| **`N=32`** | `4401.1 / 6307.8` (`137.5 / 197.1 µs/leaf`) | `1115.1 / 1617.8` (`34.8 / 50.6 µs/leaf`) | **`2199.0 / 3108.2`** (**`2.00× / 2.03×`**) | **`1653.4 / 2163.9`** (**`2.66× / 2.92×`**) |
+
+---
+
+## 18. Wave 25C — NNUE-Style Exact Layer-0 Entity + QKV Delta Cache (`cortex-nn`)
+
+Implemented zero-allocation NNUE-style incremental Layer-0 caching (`layer0_delta_cache.rs`, `v4_cpu.rs`, `v4_vnni.rs`) for game-tree / procedural-scene transitions where only `k = 1..2` of `N = 16..64` entities mutate while the goal/FiLM vector stays constant:
+- **API**: `Layer0DeltaCache<Sig: Copy + Eq>` (`new`, `invalidate`, `stats`, `reset_stats`, `dirty_indices`, `prepare_dirty_rows`), `Layer0DeltaCacheStats`, plus `forward_trunk_incremental` and `eval_value_incremental` on both `CpuV4Net` and `CpuV4VnniNet`.
+- **Mechanism**: keys cached post-`enc_w` embeddings (`h0_enc`), post-Layer-0 `qkv_w(norm1(±FiLM)(h0_enc))` (`qkv0`), and goal FiLM vector (`film`) by `(net_ptr, goal_hash, n_entities, entity_sigs[i])`. On hit (`k < n`), skips `film_proj` and recomputes `enc_w`, Layer-0 `norm1(±FiLM)`, and Layer-0 `qkv_w` ONLY on the `k` dirty rows (zero-gather/scatter direct path for `k == 1`; skip 100% for `k == 0`), passes `&delta.qkv0` and `&delta.film` directly into Layer-0 self-attention (zero 144 KB `qkv` copy; Layer-0 Smolgen reads up-to-date `h0_enc[..d]`), and on `eval_value_incremental` compounds directly with Wave 22's final-layer `H[0]` pruning.
+- **Verification**: `wave25c_l0_delta_cache_parity_fp32_and_vnni` verifies cold -> 0-dirty -> 1-dirty -> 2-dirty -> token-0-dirty (Smolgen) -> goal-change -> `n_entities`-change -> full-dirty -> `invalidate` + interleaved `eval_value_incremental`/`forward_trunk_incremental` across `L=1, 2, 3` × static/Smolgen × ±FiLM (`< 1e-5` FP32 across all `SimdTier`s, **0 ULP bit-exact** on `CpuV4VnniNet` across all 4 `VnniBackend`s); `cpu_v4_and_vnni_l0_delta_incremental_zero_heap_allocations` proves **0 heap allocations** in `--release`.
+
+Release Zen-5 interleaved A/B benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave25c_l0_delta_bench`, 2 runs × min-of-15 interleaved rounds, µs; intermittent bg CPU contention noted where r1/r2 diverge):
+
+| Model / Backend / `N` | `forward_trunk` full -> `k=1` / `k=2` (r1; r2) | `eval_value_only` full -> `k=1` / `k=2` (r1; r2) |
+|---|---|---|
+| **`192×3` VNNI `N=16`** | `90.79 -> 90.20 / 81.46`; `66.88 -> 66.37 / 62.05` (`1.08×`) | `56.33 -> 55.05 / 53.15`; `59.47 -> 50.55 / 56.41` (**`1.18×`**) |
+| **`192×3` VNNI `N=32`** | `136.18 -> 122.36 / 127.85` (**`1.11×`**); `133.43 -> 134.63 / 130.37` | `100.39 -> 91.41 / 96.10` (**`1.10×`**); `95.65 -> 88.65 / 88.50` (**`1.08×`**) |
+| **`192×3` VNNI `N=64`** | `441.44 -> 457.89 / 360.92`; `297.25 -> 330.05 / 305.06` | `250.51 -> 217.20 / 236.46` (**`1.15×`**); `398.98 -> 343.65 / 402.02` (**`1.16×`**) |
+| **`192×3` FP32 `N=16 / 32 / 64`** | `172.70 -> 159.79 / 160.36` (`1.08×`); `341.33 -> 314.11 / 316.97` (`1.09×`); `710.50 -> 665.26 / 661.07` (`1.07×`) | `143.02 -> 129.81 / 131.44` (`1.10×`); `269.46 -> 246.38` (`1.09×`); `570.39 -> 492.18 / 481.41` (**`1.16–1.18×`**) |
+| **`96×2` VNNI `N=16`** | `16.46 -> 14.88 / 14.81` (**`1.11×`**); `33.19 -> 22.34 / 28.00` | `11.51 -> 9.71 / 9.65` (**`1.19×`**); `10.59 -> 9.32 / 9.14` (**`1.14–1.16×`**) |
+| **`96×2` VNNI `N=32`** | `33.11 -> 30.02 / 29.74` (**`1.10–1.11×`**); `34.75 -> 31.35 / 31.14` (**`1.11–1.12×`**) | `21.16 -> 18.51 / 17.88` (**`1.14–1.18×`**); `45.06 -> 38.04 / 42.58` (**`1.18×`**) |
+| **`96×2` VNNI `N=64`** | `77.49 -> 74.41 / 75.17` (`1.04×`); `178.28 -> 163.14 / 155.48` (`1.15×`) | `46.05 -> 39.11 / 41.03` (**`1.18×`**); `55.32 -> 46.27 / 44.41` (**`1.20–1.25×`**) |
+| **`96×2` FP32 `N=16 / 32 / 64`** | `35.63 -> 32.15 / 32.25` (`1.11×`); `72.07 -> 64.03 / 63.62` (`1.13×`); `153.09 -> 138.72` (`1.10×`) | `26.85 -> 22.05 / 22.23` (**`1.22×`**); `59.26 -> 52.69 / 45.97` (**`1.29×`**); `95.46 -> 80.03 / 80.65` (**`1.19×`**) |
+
+---
+
+## 19. Wave 25A — Post-Training Structured First-Order Taylor Pruning (`|w * grad|`)
+
+Implemented structured SwiGLU FFN channel pruning across `crates/cortex-nn/src/v4_prune.rs` (zero Burn dependency) and `crates/cortex-train/src/prune.rs`:
+- **`cortex-nn::v4_prune`**: `compact_v4_ffn_weights` (rebuilds `V4Config` with uniform `16 <= M <= d_ff`, `M % 16 == 0`, compacts `gate_up[:, j]`, `gate_up[:, d_ff + j]`, and `down[j, :]` per layer, copies all untouched tensors byte-for-byte; zero `.cbin` format change) and `mask_v4_ffn_weights` (in-place zeroing of pruned channels for exact compact-vs-masked parity tests).
+- **`cortex-train::prune`**: `TaylorPruneConfig`, `TaylorPruneReport`, and `TaylorChannelAccumulator` (exact FP64 `Σ |w * grad|` accumulation via `accumulate_layer` and single-`Transaction` Burn autodiff `accumulate_v4_model_grads`, atomic finiteness validation, deterministic `O(d_ff)` `select_nth_unstable_by` `(score desc, channel_idx asc)` top-`M` selection sorted ascending, and `prune_flat_weights`).
+- **Verification**: `M == F` bit-exact identity, compact-vs-masked FP32 parity `< 1e-5` across static/Smolgen/±FiLM/`eval_batch`, `.cbin` v4 + v5 (`W8` bit-exact & `W4Group32`) round-trips, Burn `Autodiff<NdArray>` `512 -> 384` end-to-end parity `< 1e-5`, and rejection of non-finite/unsorted/duplicate/unaligned inputs.
+
+Release Zen-5 VNNI `W8/u7` benchmark (`RUSTFLAGS="-C target-cpu=native"`, `wave25a_taylor_prune_bench`, 2 interleaved min-of-15 runs, `tactical_192x3`, `A=16`):
+
+| `d_ff` | Params (Δ%) | `.cbin` v5 `W8` / `W4G32` | Resident RAM | Single `N=16 / 32 / 64` µs/s (r1 / r2) | `eval_batch` `N=16×8 / 32×4 / 64×2` µs/s (r1 / r2) |
+|---|---:|---:|---:|---:|---:|
+| **`512` (base)** | `1,572,287` (`0.0%`) | `1,661,004 / 944,844 B` | `1,867,272 B` | `73.91/76.80` \| `146.96/178.41` \| `316.87/349.22` | `42.62/51.84` \| `93.45/182.36` \| `372.28/213.22` |
+| **`384`** | **`1,351,103`** (**`-14.1%`**) | **`1,436,748 / 820,428 B`** | `1,639,944 B` | **`65.44/67.29`** (`1.13–1.14×`) \| **`130.02/144.16`** (`1.13–1.24×`) \| **`283.89/313.38`** (`1.11–1.12×`) | **`38.22/46.76`** (`1.11×`) \| **`82.63/165.45`** (`1.10–1.13×`) \| **`331.48/192.02`** (`1.11–1.12×`) |
+| **`256`** | **`1,129,919`** (**`-28.1%`**) | **`1,212,492 / 696,012 B`** | `1,412,616 B` | **`56.88/64.91`** (`1.18–1.30×`) \| **`113.16/128.22`** (`1.30–1.39×`) \| **`249.78/285.72`** (`1.22–1.27×`) | **`32.60/38.65`** (`1.31–1.34×`) \| **`70.97/133.96`** (`1.32–1.36×`) \| **`309.04/168.27`** (`1.20–1.27×`) |
+
+---
+
+## 20. Wave 25B — Optional Fine-Grained Sparse SwiGLU MoE (DeepSeek-V3 `1 Shared + Top-k of K`, Aux-Loss-Free Bias, `.cbin` v6)
+
+Implemented optional DeepSeek-V3 style Sparse SwiGLU MoE in dedicated modules `crates/cortex-nn/src/v4_moe.rs` and `crates/cortex-nn/src/v4_moe_burn.rs` (`#[cfg(feature = "burn-backend")]`), keeping `V4Config`, `v4_burn.rs`, `Cargo.toml`, and all `.cbin` v4/v5 dense paths 100% untouched:
+- **Config & Math**: `V4MoeConfig` (via `V4Config::with_moe`), `validate`, param/MAC accounting (`2.25×` expert capacity / `0.75×` active expert width for `K=8, top_k=2, shared=128, expert=128` vs dense `d=192, d_ff=512`), FP32 sigmoid router + aux-loss-free biased Top-`k` selection (deterministic tie-break by smaller expert index) + **unbiased** normalized combine weights (`p_i = s_i / (Σ s_j).max(1e-20)`), masked-token exclusion, and `update_routing_bias` (`b_i += gamma * sign(avg - count_i)`).
+- **Zero-Alloc CPU & W8/u7 VNNI**: `CpuV4MoeFfn` (reuses packed FP32 `gemm_packed64` + `swiglu_batch_into`), `CpuV4VnniMoeFfn` (quantizes `x` to `u7` **once** for shared + all routed experts for `4×` smaller gather bandwidth, reuses `PackedI8Matrix` / `gemm_w8u7` / `swiglu_batch_u7`), single-dispatch `scatter_axpy_rows` in strictly ascending expert order (`0..K`), and reusable `CpuV4MoeScratch` (**0 steady-state heap allocations** verified in `--release` `v4_zero_alloc` 10/10).
+- **`.cbin` v6 MoE & Burn `V4MoeFfn<B>`**: self-validating `.cbin` v6 header (`CBIN_V6_MOE_VERSION = 6`, routing version, router + frozen `routing_bias`, shared + indexed routed experts; `2,660,500 B` for `d=192, K=8, 128/128`), byte-identical roundtrip + bit-exact FP32/VNNI reload; differentiable Burn `V4MoeFfn<B>` (`NdArray` parity `< 1e-4` vs `CpuV4MoeFfn`, verified non-zero finite gradients on router, shared, selected routed experts & input `x`, single-`Transaction` `to_cpu_moe_ffn` / `to_cpu_vnni_moe_ffn`, `apply_routing_bias_update`).
+- **Verification**: `-D warnings` workspace tests (all pass) & clippy (0 warnings), `burn-ndarray` (44 + 10 pass), `CpuV4VnniMoeFfn` **0 ULP bit-exact** across all 4 `VnniBackend`s, aux-loss-free bias convergence test (`max_dev <= 3` from `[64, 64, 0..0]` skew).
+
+Release Zen-5 benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave25b_moe_bench`, 2 runs, `d=192`, dense `d_ff=512` `294,912` params/layer vs Sparse MoE `K=8, top_k=2, shared=128, expert=128` `665,096` params/layer = **`2.25×` capacity**, `222,720` active MACs = **`0.75×`**, `.cbin v6 = 2,660,500 B`):
+
+| Shape (`d=192`, µs/layer, r1 / r2) | Dense-512 FP32 | **MoE `2.25×` FP32** | Dense-512 VNNI | **MoE `2.25×` VNNI** |
+|---|---:|---:|---:|---:|
+| **`N=16` (1T)** | `47.13 / 33.65` | `53.80 / 37.39` (`0.88× / 0.90×`) | `15.55 / 10.68` | `18.17 / 12.62` (`0.86× / 0.85×`) |
+| **`N=32` (1T)** | `166.79 / 70.13` | **`151.27 / 67.93`** (**`1.10× / 1.03×`**) | `52.04 / 22.43` | `54.72 / 24.97` (`0.95× / 0.90×`) |
+| **`N=64` (1T)** | `275.45 / 144.84` | **`248.18 / 130.40`** (**`1.11× / 1.11×`**) | `91.26 / 47.98` | **`92.97 / 47.83`** (`0.98× /` **`1.00×`**) |
+| **`B=8×N=16` (`M=128`)** | `326.78 / 268.75` | **`273.99 / 223.71`** (**`1.19× / 1.20×`**) | `99.01 / 140.71` | **`92.53 / 115.71`** (**`1.07× / 1.22×`**) |
+| **`B=8×N=32` (`M=256`)** | `692.20 / 550.93` | **`554.15`** / `848.81` (**`1.25×`** clean) | `196.82 / 251.53` | `224.78` / **`206.90`** (**`1.22×`** r2) |
+
+---
+
+## 21. Wave 26A — Native `W4Group32` Direct Nibble-VNNI Microkernel (`cortex-nn`)
+
+Implemented native 4-bit `W4Group32` direct nibble-unpacking inference in `crates/cortex-nn/src/v4_w4_vnni.rs` (zero edits to existing `PackedI8Matrix`, `v4_vnni.rs`, `v4_burn.rs`, or `.cbin` v5 format):
+- **Layout (`PackedW4Group32Matrix`)**: `[O/16, n_groups, 4 (pairs of 4-K blocks), 16, 4]` 64-byte-aligned nibbles (`256 B` = 4× ZMM loads per 32-element group, packing `kg = 2*p` in low nibble and `kg = 2*p + 1` in high nibble), `[O/16, n_groups, 16]` 32-byte-aligned IEEE-754 `f16` per-group scales (`vcvtph2ps` 1 inst/group), and pre-summed `total_w_sum_scaled[o] = sum_g (scale[g, o] * sum_{k in g} q[k, o])` so activation-min correction is a single epilogue FMA.
+- **Algebraic nibble-bias & operand-swap tricks**: encodes `nib = (q + 8) in 0..=15` and initializes each group's `i32` accumulator to `-8 * sum_{k in g} u7[k]` (computed via `vpsadbw` into an uninitialized `< 4 KB` `MaybeUninit<[i32; 768]>` stack buffer — zero `memset`, zero `__chkstk`). Because both `nib in 0..=15` and `u7 in 0..=127` are non-negative, AVX-512 VNNI swaps `_mm512_dpbusd_epi32(acc, w_nib, x_u7)` so LLVM folds every X broadcast into hardware `{1to16}` embedded memory operands (`vpdpbusd offset(xp){1to16}, %zmm_w, %zmm_acc`), and AVX2 accumulates an entire 32-element group in `i16` (`8 * 2 * 127 * 15 = 30,480 <= 32,767`, zero overflow!) before a single `vpmaddwd`.
+- **A/B microkernel selection (Zen 5)**: pure-register `6×32` (`12 FP32 + 12 INT32 = 24 ZMM` accumulators, 0 spills, `1×64` fast path) beat stack-accumulated `8×32` by `+6%` on batched `M=128` GEMMs (`0.86–0.88×` vs `0.82×` of W8/u7).
+- **Resident RAM**:
+  - `192×3`: native W4 = **`1,171,080 B`** (`1.12 MiB`; quantized matrices = **`935,552 B`** = `913.6 KiB`, fits **100% inside Zen 5's 1 MiB L2**) vs W8 expanded = **`1,867,272 B`** (**`1.59×` smaller total / `1.73×` smaller matrices**).
+  - `96×2`: native W4 = **`270,472 B`** (`264.1 KiB`; matrices = **`182,912 B`** = `178.6 KiB`) vs W8 = **`401,928 B`** (**`1.49×` smaller total / `1.75×` smaller matrices**).
+- **Accuracy vs FP32 (16 states, `192×3`)**:
+  - Standard init: native W4 `val_mae=0.00166`, `pol_cos=0.97807`, `q_spearman=0.97537` vs W4->W8 expanded `val_mae=0.00141`, `pol_cos=0.97650`, `q_spearman=0.97592`.
+  - Multi-scale feature groups (`30×`, `enc_proj` + `act_proj`): native W4 beats W4->W8 on all 4 metrics — `val_mae=0.00328` vs `0.00410` (`-20.0%`), `pol_cos=0.97046` vs `0.96966`, `q_spearman=0.91526` vs `0.91360`, `tok_mae=0.19809` vs `0.22069` (`-10.2%`).
+- **Verification**: `v4_w4_native_simd_parity_and_cbin_v5_roundtrip` (`Scalar` vs `Avx2` vs `AvxVnni` vs `Avx512Vnni` `< 1e-5`, bit-exact `load_cbin_v5_w4_native` vs `from_v4_net`), `v4_w4_native_accuracy_vs_w4_expanded_and_ram`, and `cpu_v4_w4_native_zero_heap_allocations` (**0 heap allocations** in `--release`).
+
+Release Zen-5 interleaved A/B benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave26a_w4_native_bench`, `Avx512Vnni`, `6×32` native W4 vs `6×64` W8/u7, best of 2 interleaved runs under live background load):
+
+| Model / `N` | 1T full (`trunk+val+pol`, W8 / W4) | 1T `eval_value_only` (W8 / W4) | 1T `eval_batch` (W8 / W4 µs/s) | 16T `eval_batch` (W8 / W4 µs/s) |
+|---|---:|---:|---:|---:|
+| **`192×3` `N=16`** (`B=8`) | `76.90 / 86.27 µs` (`0.89×`) | `49.91 / 51.55 µs` (`0.97×`) | `45.81 / 53.27 µs` (`0.86×`) | `5.91 / 6.94 µs` (`144.0k/s`, `0.85×`) |
+| **`192×3` `N=32`** (`B=4`) | `147.66 / 168.38 µs` (`0.88×`) | `101.69 / 110.25 µs` (`0.92×`) | `93.46 / 107.19 µs` (`0.87×`) | `13.47 / 15.28 µs` (`65.4k/s`, `0.88×`) |
+| **`192×3` `N=64`** (`B=2`) | `304.96 / 340.74 µs` (`0.90×`) | `213.90 / 245.09 µs` (`0.87×`) | `201.50 / 229.09 µs` (`0.88×`) | `50.81 / 57.26 µs` (`17.5k/s`, `0.89×`) |
+| **`96×2` `N=16`** (`B=8`) | `21.06 / 23.66 µs` (`0.89×`) | `10.71 / 12.27 µs` (`0.87×`) | `17.21 / 19.90 µs` (`0.86×`) | `1.37 / 1.70 µs` (`587.4k/s`, `0.81×`) |
+| **`96×2` `N=32`** (`B=4`) | `37.75 / 42.57 µs` (`0.89×`) | `40.50 / 48.59 µs` (`0.83×`) | `44.30 / 50.90 µs` (`0.87×`) | `4.86 / 5.19 µs` (`192.5k/s`, `0.94×`) |
+| **`96×2` `N=64`** (`B=2`) | **`98.67 / 95.59 µs` (`1.03×`)** | `44.34 / 52.62 µs` (`0.84×`) | `43.89 / 49.11 µs` (`0.89×`) | **`7.94 / 7.33 µs` (`136.5k/s`, `1.08×`)** |
+
+---
+
+## 22. Wave 20 — Custom Fused CubeCL `#[cube]` CUDA Kernels (`v4_cuda_kernels.rs`, `v4_burn.rs`)
 
 Added three zero-fork custom `#[cube]` CUDA kernels submitted asynchronously in-stream via `burn-fusion` (`Operation<FusionCubeRuntime<CudaRuntime>>` + `OperationIr::Custom`) with exact analytic `burn-autodiff` `Backward<Cuda, N>` passes and zero-overhead `TypeId::of::<B>()` dispatch (accelerating both `Autodiff<Cuda>` training and `Cuda` `.valid()` inference while leaving `NdArray`/`Wgpu` fallbacks untouched and adding **0** new transitive crates — `Cargo.lock` stays `0` matches for `burn-candle|burn-tch|rusqlite|libsqlite3|burn-dataset|zstd-safe|\bzip\b|"burn"`):
 

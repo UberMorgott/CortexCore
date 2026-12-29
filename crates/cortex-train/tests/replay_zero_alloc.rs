@@ -7,8 +7,8 @@ use std::cell::Cell;
 
 use cortex_env::SplitMix64;
 use cortex_train::{
-    ReplayBatch, ReplayRing, ReplayScratch, SiblingPair, SiblingPairBatch, SiblingPairReplay,
-    Transition,
+    BatchedInferServer, InferServerConfig, OpKind, ReplayBatch, ReplayRing, ReplayScratch,
+    SiblingPair, SiblingPairBatch, SiblingPairReplay, StartupWarmup, Transition,
 };
 
 struct CountingAlloc;
@@ -104,5 +104,49 @@ fn replay_sample_into_zero_heap_allocations() {
     assert_eq!(
         allocs, 0,
         "expected 0 heap allocations across 300 warmed replay *_into calls, got {allocs}"
+    );
+}
+
+#[test]
+fn infer_server_warmed_client_zero_heap_allocations() {
+    let cfg = InferServerConfig {
+        fixed_batch: 1,
+        buckets: vec![32],
+        queue_capacity: 64,
+        max_wait_us: 100,
+        run_warmup: false,
+        op_kind: OpKind::EvalValue,
+    };
+    let server = BatchedInferServer::start(
+        cfg,
+        StartupWarmup::new(|_| 0u64),
+        |_bn, batch_in: &[u64], batch_out: &mut Vec<u64>| {
+            for &x in batch_in {
+                batch_out.push(x.wrapping_mul(7).wrapping_add(3));
+            }
+        },
+        |_sn, x| x.wrapping_mul(7).wrapping_add(3),
+    );
+    let client = server.client();
+
+    // Warm up per-thread reusable reply channel in TLS.
+    for i in 0..8u64 {
+        assert_eq!(client.infer(16, i), i * 7 + 3);
+    }
+
+    ALLOC_COUNT.with(|c| c.set(Some(0)));
+    let mut acc = 0u64;
+    for i in 0..100u64 {
+        acc = acc.wrapping_add(client.infer(16, i));
+    }
+    let allocs = ALLOC_COUNT.with(|c| c.replace(None).unwrap());
+
+    let stats = server.shutdown();
+    assert_eq!(stats.total_items, 108);
+    assert_eq!(stats.overflow_cpu_count, 0);
+    assert!(acc > 0);
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations across 100 warmed InferClient::infer calls, got {allocs}"
     );
 }

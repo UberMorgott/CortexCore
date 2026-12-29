@@ -3,6 +3,7 @@ name = "cortex-nn"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [features]
 default = []
@@ -33,3 +34,6 @@ burn-cubecl = { version = "0.21.0", default-features = false, features = ["std",
 burn-fusion = { version = "0.21.0", default-features = false, features = ["std"], optional = true }
 burn-ir = { version = "0.21.0", default-features = false, features = ["std"], optional = true }
 burn-tensor = { version = "0.21.0", default-features = false, features = ["std"], optional = true }
+
+[lints]
+workspace = true

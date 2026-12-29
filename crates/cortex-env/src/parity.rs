@@ -567,7 +567,7 @@ impl ParityReport {
             let _ = writeln!(out);
 
             let mut ranked: Vec<&DedupMismatch> = self.entries.values().collect();
-            ranked.sort_by(|a, b| b.count.cmp(&a.count));
+            ranked.sort_by_key(|a| std::cmp::Reverse(a.count));
             for entry in ranked.into_iter().take(10) {
                 let ex = &entry.example;
                 let _ = writeln!(
