@@ -261,10 +261,19 @@ impl<B: Backend> V4RmsNorm<B> {
     }
 
     pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
+        #[cfg(feature = "gpu-cuda")]
+        let (x, gamma) = match crate::v4_cuda_kernels::try_fused_rmsnorm(x, self.gamma.val(), self.eps)
+        {
+            Ok(out) => return out,
+            Err(inputs) => inputs,
+        };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let gamma = self.gamma.val();
+
         let [_, _, d] = x.dims();
         let ms = (x.clone() * x.clone()).mean_dim(2);
         let inv_rms = (ms + self.eps).sqrt().recip();
-        x * inv_rms * self.gamma.val().reshape([1, 1, d])
+        x * inv_rms * gamma.reshape([1, 1, d])
     }
 }
 
@@ -508,8 +517,28 @@ impl<B: Backend> V4TransformerBlock<B> {
             .reshape([bh, n, head_dim]);
 
         // Explicit FP32 attention (never flash_attention — Burn 0.21 drops attn_bias in flash).
-        let scores = q.matmul(k_t).reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
-        let attn = softmax(scores, 3).reshape([bh, n, n]);
+        let qk = q.matmul(k_t);
+        #[cfg(feature = "gpu-cuda")]
+        let attn = match crate::v4_cuda_kernels::try_fused_scale_bias_mask_softmax(
+            qk,
+            eff_pair_bias.reshape([bh, n, n]),
+            pad_penalty.reshape([b, n]),
+            scale,
+            n_heads * n,
+        ) {
+            Ok(p) => p,
+            Err((qk, pb, pad)) => {
+                let scores = qk.reshape([b, n_heads, n, n]) * scale
+                    + pb.reshape([b, n_heads, n, n])
+                    + pad.reshape([b, 1, 1, n]);
+                softmax(scores, 3).reshape([bh, n, n])
+            }
+        };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let attn = {
+            let scores = qk.reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
+            softmax(scores, 3).reshape([bh, n, n])
+        };
         let ctx = attn
             .matmul(v)
             .reshape([b, n_heads, n, head_dim])
@@ -525,7 +554,14 @@ impl<B: Backend> V4TransformerBlock<B> {
             h2 = (fg + 1.0) * h2 + fb;
         }
         let [gate, up] = linear_split_3d::<B, 2>(&self.gate_up, h2, qat, d_ff);
-        let ffn = linear_forward_3d(&self.down, silu(gate) * up, qat);
+        #[cfg(feature = "gpu-cuda")]
+        let swiglu = match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
+            Ok(out) => out,
+            Err((g, u)) => silu(g) * u,
+        };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let swiglu = silu(gate) * up;
+        let ffn = linear_forward_3d(&self.down, swiglu, qat);
         x + ffn
     }
 
@@ -1062,10 +1098,28 @@ impl<B: Backend> V4Model<B> {
             .reshape([bh, n, pol_head_dim]);
 
         let scale = 1.0f32 / (pol_head_dim as f32).sqrt();
-        let pad_penalty = ((entity_mask.clone().neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
+        let pad_penalty_2d = (entity_mask.clone().neg() + 1.0) * (-1e9f32);
+        let qk = q_h.matmul(k_t);
 
-        let scores = q_h.matmul(k_t).reshape([b, n_pol_heads, a, n]) * scale + pad_penalty;
-        let attn = softmax(scores, 3).reshape([bh, a, n]);
+        #[cfg(feature = "gpu-cuda")]
+        let attn = match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
+            qk,
+            pad_penalty_2d,
+            scale,
+            n_pol_heads * a,
+        ) {
+            Ok(p) => p,
+            Err((qk, pad)) => {
+                let scores = qk.reshape([b, n_pol_heads, a, n]) * scale + pad.reshape([b, 1, 1, n]);
+                softmax(scores, 3).reshape([bh, a, n])
+            }
+        };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let attn = {
+            let scores =
+                qk.reshape([b, n_pol_heads, a, n]) * scale + pad_penalty_2d.reshape([b, 1, 1, n]);
+            softmax(scores, 3).reshape([bh, a, n])
+        };
         let ctx = attn
             .matmul(v)
             .reshape([b, n_pol_heads, a, pol_head_dim])

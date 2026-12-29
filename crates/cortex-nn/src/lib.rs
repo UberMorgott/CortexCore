@@ -19,6 +19,9 @@ pub mod burn_model;
 #[cfg(feature = "burn-backend")]
 pub mod v4_burn;
 
+#[cfg(feature = "gpu-cuda")]
+pub(crate) mod v4_cuda_kernels;
+
 pub use config::{
     CBIN_MAGIC, CBIN_VERSION, CbinDtype, CbinHeader, HL_VMAX, HL_VMIN, LAYER_NORM_EPS, ModelConfig,
     OutputSchema, WeightLayout, bf16_to_f32, f32_to_bf16, load_cbin, load_cbin_with_header,

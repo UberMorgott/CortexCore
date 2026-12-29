@@ -350,3 +350,35 @@ Synchronized (`B::sync` before/after, grads consumed) RTX 5070 Ti CUDA 13.4 rele
 | **`smolgen` FP32** | `33.61 ->` **`17.06 ms`** (`30,012 s/s`, **`1.97×`**) | `36.04 ->` **`22.79 ms`** (`22,462 s/s`, **`1.58×`**) | `68.75 ->` **`45.03 ms`** (`11,369 s/s`, **`1.53×`**) | Clean `N=64`: `61.71 -> 45.66 ms` (`11,214 s/s`, **`1.35×`**) |
 | **`static` QAT** | `36.30 ->` **`19.65 ms`** (`26,061 s/s`, **`1.85×`**) | `42.45 ->` **`28.81 ms`** (`17,773 s/s`, **`1.47×`**) | `73.88 ->` **`59.48 ms`** (`8,608 s/s`, **`1.24×`**) | `N=64` QAT: `+6747 -> +5034 MiB` (**`-1.67 GiB`**) |
 | **`smolgen` QAT** | `38.92 ->` **`24.83 ms`** (`20,619 s/s`, **`1.57×`**) | `47.13 ->` **`30.20 ms`** (`16,955 s/s`, **`1.56×`**) | `72.08 ->` **`55.78 ms`** (`9,179 s/s`, **`1.29×`**) | Full-suite peak: `+6939 -> +5034 MiB` (**`-1.86 GiB`**) |
+
+
+---
+
+## 15. Wave 20 — Custom Fused CubeCL `#[cube]` CUDA Kernels (`v4_cuda_kernels.rs`, `v4_burn.rs`)
+
+Added three zero-fork custom `#[cube]` CUDA kernels submitted asynchronously in-stream via `burn-fusion` (`Operation<FusionCubeRuntime<CudaRuntime>>` + `OperationIr::Custom`) with exact analytic `burn-autodiff` `Backward<Cuda, N>` passes and zero-overhead `TypeId::of::<B>()` dispatch (accelerating both `Autodiff<Cuda>` training and `Cuda` `.valid()` inference while leaving `NdArray`/`Wgpu` fallbacks untouched and adding **0** new transitive crates — `Cargo.lock` stays `0` matches for `burn-candle|burn-tch|rusqlite|libsqlite3|burn-dataset|zstd-safe|\bzip\b|"burn"`):
+
+- **Kept #1 — Fused Attention `scale_[bias]_mask_softmax` (`fwd + bwd`, trunk self-attention & policy cross-attention)**:
+  - 1 warp (`CubeDim::new_2d(32, 4)`, 4 warps/CTA) per row via `plane_max`/`plane_sum`, 2D grid `(rows_per_batch.div_ceil(4), batch)` with **zero integer division**, `#[comptime]` register-resident fast paths for `N <= 32` (1 elem/lane) and `N <= 64` (2 elems/lane) plus arbitrary `N > 64` loop.
+  - Forward reads `qk`, optional `pair_bias`, and `pad_penalty` once and checkpoints only `P` (eliminating `scores`, `shifted`, `exp`, `sum` checkpoints). Backward computes `d_qk` and `d_bias` in one fused warp pass (`2`-output `CustomOpIr`, or `1`-output for policy cross-attention / untracked bias).
+  - Isolated RTX 5070 Ti `B=512` fwd+bwd microbench (min of 20 interleaved rounds): `N=16`: `1.048 -> 1.026 ms` (`1.02×`), `N=32`: `1.496 -> 1.436 ms` (`1.04×`), **`N=64`: `3.470 -> 2.030 ms` (`1.71×`, `-4.32 ms` across 3 layers)**.
+- **Kept #2 — Fused `V4RmsNorm` (`fwd + bwd`, all 7 calls/step)**:
+  - 1 warp per row (`CubeDim::new_2d(32, 4)`), IEEE-754 `1.0 / (mean_sq + eps).sqrt()` saving compact `[B*N]` `inv_rms` when tracked (skipped for `.valid()` / untracked).
+  - Backward launches fused warp-per-row `dx` + 256-chunk 2-stage coalesced `d_gamma` reduction (up to 384 CTAs saturating RTX 5070 Ti's 70 SMs; single-stage for `M <= 32`), eliminating Burn's `gamma.reshape` fusion break and `MeanDim` backward `float_ones` allocation.
+  - Isolated RTX 5070 Ti `B=512, D=192` fwd+bwd microbench: **`N=16`: `2.015 -> 1.134 ms` (`1.78×`, `-6.16 ms` across 7 calls)**, **`N=32`: `1.458 -> 1.069 ms` (`1.36×`, `-2.72 ms`)**, **`N=64`: `1.877 -> 1.507 ms` (`1.25×`, `-2.59 ms`)**.
+- **Kept #3 — Fused 128-bit `Vector<f32, 4>` `swiglu(gate, up)` (`fwd + bwd`)**:
+  - Single-pass `Vector<f32, 4>` (`LDG.E.128`/`STG.E.128`, scalar fallback when `len % 4 != 0`) forward (`g * s * u`) and 2-output backward (`d_gate`, `d_up`) without saving intermediate `sigmoid`/`silu` tensors.
+  - Isolated `N=64`: `3.687 -> 3.252 ms` (`1.13×`, `-1.31 ms` across 3 layers); in full-model separate-process benchmarks cuts **`-1,412 MiB` (`-1.38 GiB`) extra VRAM** at `static_fp32 N=64` (`9088 -> 7676 MiB`) and `-1,028 MiB` at `smolgen_fp32 N=64` (`9152 -> 8124 MiB`), while cutting full-step time further (`smolgen_fp32 N=16`: `14.04 -> 13.60 ms`, `static_fp32 N=64`: `45.33 -> 44.13 ms`, `smolgen_fp32 N=64`: `45.50 -> 41.51 ms` / `39.22 ms` multi-step).
+- **Parity & Gates**:
+  - `wave20_individual_kernel_fwd_bwd_and_valid_parity` (`< 1e-4` fwd/bwd/valid across `N=1,16,32,48,64,70`, non-contiguous `pair_bias`, masked rows, extreme SwiGLU values, 1-stage & 2-stage RmsNorm).
+  - `wave20_full_v4_model_parity_across_modes_and_seq_lens` (full `V4Model` static/Smolgen × FP32/QAT × `N=1,16,32,48,64,70` + `.valid()`), plus all existing `gpu-cuda` (`v4_burn_cuda_matches_cpu_and_backprops` `max_abs_diff=2.99e-4`, `wave15b`, `wave17`), `burn-ndarray` (`cortex-nn` + `cortex-train`), and `-D warnings` workspace tests (incl. all `zero_alloc` suites).
+
+Synchronized (`AdCuda::sync` pre/post, grads consumed) RTX 5070 Ti release benchmarks (`192×3, B=512, A=16`; measured under concurrent background `pp-train.exe` holding `~4.8 GiB` VRAM — separate-process VRAM deltas vs `4818 MiB` baseline & quiet-window interleaved/multi-step timings):
+
+| Mode (`192×3, B=512, A=16`) | Wave 17 Baseline | **Wave 20 (`all3`)** | Speedup | Peak VRAM Delta (Clean Process) |
+|---|---:|---:|---:|---|
+| **`static` FP32 `N=16`** | `18.15 ms` (interleaved) / `15.60 ms` (idle W17) | **`16.39 ms`** (`31,239 s/s`) | **`1.11×`** (interleaved) | `+1219 -> +1066 MiB` (`-153 MiB`) |
+| **`static` FP32 `N=64`** | `51.00 ms` (interleaved) / `49.04 ms` (idle W17) | **`44.13 ms`** (`11,602 s/s`) | **`1.16×`** (`1.11×` vs idle W17) | `+4547 -> +2858 MiB` (**`-1,689 MiB` / `-1.65 GiB`**) |
+| **`smolgen` FP32 `N=16`** | `15.10 ms` (interleaved) / `17.06 ms` (idle W17) | **`13.60 ms`** (`37,647 s/s`) | **`1.11×`** (`1.25×` vs idle W17) | — |
+| **`smolgen` FP32 `N=64`** | `64.36 ms` (same-load) / `45.03 ms` (idle W17) | **`39.22 ms`** (`13,054 s/s`, 94% GPU) | **`1.15×`** vs idle W17 | `+4867 -> +3306 MiB` (**`-1,561 MiB` / `-1.52 GiB`**) |
+| **`smolgen` QAT `N=64`** | `73.23 ms` (interleaved) | **`63.21 ms`** (`8,100 s/s`) | **`1.16×`** (interleaved) | Suite peak: `+5253 -> +4396 MiB` (**`-857 MiB`**) |

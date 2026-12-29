@@ -9,7 +9,15 @@ default = []
 burn-backend = ["dep:burn-core", "dep:burn-nn", "dep:burn-autodiff"]
 burn-ndarray = ["burn-backend", "dep:burn-ndarray"]
 gpu-wgpu = ["burn-backend", "dep:burn-wgpu"]
-gpu-cuda = ["burn-backend", "dep:burn-cuda"]
+gpu-cuda = [
+    "burn-backend",
+    "dep:burn-cuda",
+    "dep:cubecl",
+    "dep:burn-cubecl",
+    "dep:burn-fusion",
+    "dep:burn-ir",
+    "dep:burn-tensor",
+]
 
 [dependencies]
 cortex-env = { path = "../cortex-env" }
@@ -20,3 +28,8 @@ burn-autodiff = { workspace = true, optional = true }
 burn-ndarray = { workspace = true, optional = true }
 burn-wgpu = { workspace = true, optional = true }
 burn-cuda = { workspace = true, optional = true }
+cubecl = { version = "0.10.0", default-features = false, features = ["std", "cuda"], optional = true }
+burn-cubecl = { version = "0.21.0", default-features = false, features = ["std", "fusion", "autotune"], optional = true }
+burn-fusion = { version = "0.21.0", default-features = false, features = ["std"], optional = true }
+burn-ir = { version = "0.21.0", default-features = false, features = ["std"], optional = true }
+burn-tensor = { version = "0.21.0", default-features = false, features = ["std"], optional = true }
