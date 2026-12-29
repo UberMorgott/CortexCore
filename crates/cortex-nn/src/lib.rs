@@ -3902,4 +3902,861 @@ mod tests {
             }
         }
     }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn wave13_tactical_pair_lut_exhaustive_grad_ema_and_record() {
+        use burn::backend::{Autodiff, NdArray};
+        use burn::module::{AutodiffModule, Module};
+        use burn::tensor::{Int, Tensor, TensorData};
+
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+
+        // 1. Tactical model initializes constant [2304, 32] untracked LUT; non-tactical leaves None.
+        let cfg_tact = V4Config {
+            entity_dim: 12,
+            action_dim: 10,
+            goal_dim: 6,
+            d_model: 16,
+            n_heads: 2,
+            n_layers: 2,
+            d_ff: 16,
+            d_pol: 16,
+            n_pol_heads: 2,
+            pair_buckets: PAIR_BUCKETS_TACTICAL,
+            hl_bins: 7,
+            aux_probs: 2,
+            aux_scalars: 2,
+            schema_hash: 0,
+            has_smolgen: true,
+        };
+        let cfg_nontact = V4Config::for_domain(12, 10, 6, 8, 16, 2, 2, 16, 16);
+        let init_cpu = make_v4_net_with_active_smolgen(cfg_tact, 13_001);
+        let model = V4Model::<B>::new(cfg_tact, &device)
+            .load_weights_from_flat(init_cpu.weights(), &device)
+            .expect("load weights");
+        let lut = model
+            .tactical_pair_lut
+            .as_ref()
+            .expect("tactical_pair_lut must exist for pair_buckets == 32");
+        assert_eq!(lut.dims(), [PAIR_JOINT_COUNT_TACTICAL, PAIR_BUCKETS_TACTICAL]);
+        assert!(!lut.is_require_grad(), "tactical_pair_lut must stay untracked");
+
+        let model_nt = V4Model::<B>::new(cfg_nontact, &device);
+        assert!(model_nt.tactical_pair_lut.is_none());
+
+        // LUT is not counted as trainable params (num_params == config.param_count + survival_head).
+        let survival_params = cfg_tact.d_model * 3 + 3;
+        assert_eq!(model.num_params(), cfg_tact.param_count() + survival_params);
+
+        // 2. Exhaustive verification of ALL 2304 codes + negative/OOB clamping on both LUT1 & LUT2.
+        let all_codes: Vec<i32> = (0..PAIR_JOINT_COUNT_TACTICAL as i32).collect();
+        let codes_t = Tensor::<B, 3, Int>::from_data(TensorData::new(all_codes, [1, 48, 48]), &device);
+        let (pb1, pb2_opt) = model.gather_pair_biases(codes_t);
+        let pb2 = pb2_opt.expect("Smolgen must return pb2");
+        let pb1_v = pb1.clone().into_data().to_vec::<f32>().unwrap();
+        let pb2_v = pb2.clone().into_data().to_vec::<f32>().unwrap();
+
+        let layout = cfg_tact.layout();
+        let w = init_cpu.weights();
+        let ref_lut1 = PairBiasSpec::bake_lut(
+            &w[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len],
+            cfg_tact.n_layers,
+            cfg_tact.n_heads,
+            cfg_tact.pair_buckets,
+        );
+        let ptd_sl = layout.pair_table_dyn.expect("pair_table_dyn");
+        let ref_lut2 = PairBiasSpec::bake_lut(
+            &w[ptd_sl.off..ptd_sl.off + ptd_sl.len],
+            cfg_tact.n_layers,
+            cfg_tact.n_heads,
+            cfg_tact.pair_buckets,
+        );
+
+        let mut max_all_err = 0.0f32;
+        for l in 0..cfg_tact.n_layers {
+            for h in 0..cfg_tact.n_heads {
+                let lh = l * cfg_tact.n_heads + h;
+                for code in 0..PAIR_JOINT_COUNT_TACTICAL {
+                    let idx = lh * PAIR_JOINT_COUNT_TACTICAL + code;
+                    max_all_err = max_all_err.max((pb1_v[idx] - ref_lut1[idx]).abs());
+                    max_all_err = max_all_err.max((pb2_v[idx] - ref_lut2[idx]).abs());
+                }
+            }
+        }
+        assert!(
+            max_all_err < 1e-6,
+            "all-2304 gather_pair_biases drift {max_all_err:.3e} >= 1e-6"
+        );
+
+        // Out-of-range clamping: negative clamps to 0, >=2304 clamps to 2303.
+        let oob_codes = vec![-17i32, -1, 0, 2303, 2304, 999_999, 42, 1234, 2303];
+        let oob_clamped = [0usize, 0, 0, 2303, 2303, 2303, 42, 1234, 2303];
+        let oob_t = Tensor::<B, 3, Int>::from_data(TensorData::new(oob_codes, [1, 3, 3]), &device);
+        let (opb1, opb2) = model.gather_pair_biases(oob_t);
+        let opb1_v = opb1.into_data().to_vec::<f32>().unwrap();
+        let opb2_v = opb2.unwrap().into_data().to_vec::<f32>().unwrap();
+        for l in 0..cfg_tact.n_layers {
+            for h in 0..cfg_tact.n_heads {
+                let lh = l * cfg_tact.n_heads + h;
+                for (pos, &c_exp) in oob_clamped.iter().enumerate() {
+                    let got1 = opb1_v[lh * 9 + pos];
+                    let exp1 = ref_lut1[lh * PAIR_JOINT_COUNT_TACTICAL + c_exp];
+                    let got2 = opb2_v[lh * 9 + pos];
+                    let exp2 = ref_lut2[lh * PAIR_JOINT_COUNT_TACTICAL + c_exp];
+                    assert!((got1 - exp1).abs() < 1e-6, "OOB pb1 mismatch at pos={pos}");
+                    assert!((got2 - exp2).abs() < 1e-6, "OOB pb2 mismatch at pos={pos}");
+                }
+            }
+        }
+
+        // 3. Exact autodiff gradient parity on pair_table & pair_table_dyn vs analytic indicator sum.
+        let mut rng = SplitMix64::new(13_002);
+        let weights1: Vec<f32> = (0..pb1_v.len()).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let weights2: Vec<f32> = (0..pb2_v.len()).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let w1_t = Tensor::<B, 5>::from_data(
+            TensorData::new(weights1.clone(), [cfg_tact.n_layers, 1, cfg_tact.n_heads, 48, 48]),
+            &device,
+        );
+        let w2_t = Tensor::<B, 5>::from_data(
+            TensorData::new(weights2.clone(), [cfg_tact.n_layers, 1, cfg_tact.n_heads, 48, 48]),
+            &device,
+        );
+        let grads = (pb1 * w1_t + pb2 * w2_t).sum().backward();
+        let g1 = model
+            .pair_table
+            .grad(&grads)
+            .expect("pair_table grad")
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let g2 = model
+            .pair_table_dyn
+            .as_ref()
+            .unwrap()
+            .grad(&grads)
+            .expect("pair_table_dyn grad")
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let lh_tot = cfg_tact.n_layers * cfg_tact.n_heads;
+        let mut exp_g1 = vec![0.0f32; lh_tot * PAIR_BUCKETS_TACTICAL];
+        let mut exp_g2 = vec![0.0f32; lh_tot * PAIR_BUCKETS_TACTICAL];
+        for lh in 0..lh_tot {
+            for code in 0..PAIR_JOINT_COUNT_TACTICAL {
+                let gw1 = weights1[lh * PAIR_JOINT_COUNT_TACTICAL + code];
+                let gw2 = weights2[lh * PAIR_JOINT_COUNT_TACTICAL + code];
+                let (base, sp) = PairBiasSpec::bucket_indices(code as u32);
+                for b in base {
+                    exp_g1[lh * PAIR_BUCKETS_TACTICAL + b] += gw1;
+                    exp_g2[lh * PAIR_BUCKETS_TACTICAL + b] += gw2;
+                }
+                if let Some(s) = sp {
+                    exp_g1[lh * PAIR_BUCKETS_TACTICAL + s] += gw1;
+                    exp_g2[lh * PAIR_BUCKETS_TACTICAL + s] += gw2;
+                }
+            }
+        }
+        let max_g1_err = g1
+            .iter()
+            .zip(exp_g1.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_g2_err = g2
+            .iter()
+            .zip(exp_g2.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_g1_err < 1e-4, "pair_table grad mismatch {max_g1_err}");
+        assert!(max_g2_err < 1e-4, "pair_table_dyn grad mismatch {max_g2_err}");
+
+        // 3b. Split-K 3D broadcast matmul vs 2D (g=1) reference with nonuniform random weights:
+        //     tactical static & Smolgen (B=4, N=6), N=1 fallback (B=4, N=1 and B=1, N=1), and
+        //     generic non-tactical pair_buckets branch (B=4, N=5).
+        for &has_sg in &[false, true] {
+            let cfg_sk = cfg_tact.with_smolgen(has_sg);
+            let cpu_sk = if has_sg {
+                make_v4_net_with_active_smolgen(cfg_sk, 13_010 + has_sg as u64)
+            } else {
+                make_v4_net_with_active_film(cfg_sk, 13_010 + has_sg as u64)
+            };
+            let m_sk = V4Model::<B>::new(cfg_sk, &device)
+                .load_weights_from_flat(cpu_sk.weights(), &device)
+                .expect("load sk model");
+            // Batched Transaction flatten_weights_into must match CBIN flat order bit-for-bit.
+            assert_eq!(m_sk.flatten_weights(), cpu_sk.weights());
+
+            let (b_sk, n_sk) = (4usize, 6usize);
+            let codes_sk: Vec<i32> = (0..b_sk * n_sk * n_sk)
+                .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                .collect();
+            let codes_sk_t = Tensor::<B, 3, Int>::from_data(
+                TensorData::new(codes_sk, [b_sk, n_sk, n_sk]),
+                &device,
+            );
+            let out_len = cfg_sk.n_layers * b_sk * cfg_sk.n_heads * n_sk * n_sk;
+            let rw1: Vec<f32> = (0..out_len).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let rw2: Vec<f32> = (0..out_len).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let rw1_t = Tensor::<B, 5>::from_data(
+                TensorData::new(rw1, [cfg_sk.n_layers, b_sk, cfg_sk.n_heads, n_sk, n_sk]),
+                &device,
+            );
+            let rw2_t = Tensor::<B, 5>::from_data(
+                TensorData::new(rw2, [cfg_sk.n_layers, b_sk, cfg_sk.n_heads, n_sk, n_sk]),
+                &device,
+            );
+
+            let (ref1, ref2) = m_sk.gather_pair_biases_with_groups(codes_sk_t.clone(), Some(1));
+            let ref_loss = match ref2.clone() {
+                Some(r2) => (ref1.clone() * rw1_t.clone() + r2 * rw2_t.clone()).sum(),
+                None => (ref1.clone() * rw1_t.clone()).sum(),
+            };
+            let ref_grads = ref_loss.backward();
+            let ref_g1 = m_sk.pair_table.grad(&ref_grads).unwrap().into_data().to_vec::<f32>().unwrap();
+
+            let (sk1, sk2) = m_sk.gather_pair_biases(codes_sk_t);
+            let fwd_diff = ref1
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .zip(sk1.clone().into_data().to_vec::<f32>().unwrap().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(fwd_diff < 1e-5, "Split-K fwd pb1 drift {fwd_diff} (smolgen={has_sg})");
+            let sk_loss = match sk2.clone() {
+                Some(s2) => (sk1 * rw1_t + s2 * rw2_t).sum(),
+                None => (sk1 * rw1_t).sum(),
+            };
+            let sk_grads = sk_loss.backward();
+            let sk_g1 = m_sk.pair_table.grad(&sk_grads).unwrap().into_data().to_vec::<f32>().unwrap();
+            let g1_diff = ref_g1
+                .iter()
+                .zip(sk_g1.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(g1_diff < 1e-4, "Split-K pair_table grad drift {g1_diff} (smolgen={has_sg})");
+            if let (Some(r2), Some(s2)) = (ref2, sk2) {
+                let fwd2_diff = r2
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap()
+                    .iter()
+                    .zip(s2.into_data().to_vec::<f32>().unwrap().iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(fwd2_diff < 1e-5, "Split-K fwd pb2 drift {fwd2_diff}");
+                let ref_g2 = m_sk.pair_table_dyn.as_ref().unwrap().grad(&ref_grads).unwrap().into_data().to_vec::<f32>().unwrap();
+                let sk_g2 = m_sk.pair_table_dyn.as_ref().unwrap().grad(&sk_grads).unwrap().into_data().to_vec::<f32>().unwrap();
+                let g2_diff = ref_g2
+                    .iter()
+                    .zip(sk_g2.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(g2_diff < 1e-4, "Split-K pair_table_dyn grad drift {g2_diff}");
+            }
+
+            // N=1 edge cases (bnn/b == 1 -> must fall back cleanly to 2D matmul, never k_chunk==1).
+            for &b_edge in &[1usize, 4usize] {
+                let edge_codes = Tensor::<B, 3, Int>::from_data(
+                    TensorData::new(vec![42i32; b_edge], [b_edge, 1, 1]),
+                    &device,
+                );
+                let (e1, e2) = m_sk.gather_pair_biases(edge_codes);
+                let eloss = match e2 { Some(x) => e1.sum() + x.sum(), None => e1.sum() };
+                let egrads = eloss.backward();
+                assert!(m_sk.pair_table.grad(&egrads).is_some());
+            }
+        }
+
+        // Generic non-tactical pair_buckets Split-K vs 2D gradient parity.
+        let nt_codes: Vec<i32> = (0..4 * 5 * 5)
+            .map(|_| (rng.next_u64() % cfg_nontact.pair_buckets as u64) as i32)
+            .collect();
+        let nt_codes_t = Tensor::<B, 3, Int>::from_data(TensorData::new(nt_codes, [4, 5, 5]), &device);
+        let nt_w = Tensor::<B, 5>::from_data(
+            TensorData::new(
+                (0..cfg_nontact.n_layers * 4 * cfg_nontact.n_heads * 25)
+                    .map(|_| rng.next_f32() * 2.0 - 1.0)
+                    .collect::<Vec<_>>(),
+                [cfg_nontact.n_layers, 4, cfg_nontact.n_heads, 5, 5],
+            ),
+            &device,
+        );
+        let (nt_ref, _) = model_nt.gather_pair_biases_with_groups(nt_codes_t.clone(), Some(1));
+        let (nt_sk, _) = model_nt.gather_pair_biases(nt_codes_t);
+        let nt_ref_g = model_nt
+            .pair_table
+            .grad(&(nt_ref * nt_w.clone()).sum().backward())
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let nt_sk_g = model_nt
+            .pair_table
+            .grad(&(nt_sk * nt_w).sum().backward())
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let nt_g_diff = nt_ref_g
+            .iter()
+            .zip(nt_sk_g.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(nt_g_diff < 1e-4, "non-tactical Split-K grad drift {nt_g_diff}");
+
+        // 4. Burn record roundtrip, .valid(), .to_device(), clone, and V4GpuEma + CpuV4Net parity.
+        let (ent, mask, pairs, goal, acts, ai, ti) = make_v4_inputs(&cfg_tact, 6, 5, 13_003);
+        let run_model = |m: &V4Model<B>| {
+            m.forward(
+                Tensor::from_data(TensorData::new(ent.clone(), [1, 6, cfg_tact.entity_dim]), &device),
+                Tensor::from_data(TensorData::new(mask.clone(), [1, 6]), &device),
+                Tensor::from_data(
+                    TensorData::new(pairs.iter().map(|&c| c as i32).collect::<Vec<_>>(), [1, 6, 6]),
+                    &device,
+                ),
+                Some(Tensor::from_data(TensorData::new(goal.clone(), [1, cfg_tact.goal_dim]), &device)),
+                Tensor::from_data(TensorData::new(acts.clone(), [1, 5, cfg_tact.action_dim]), &device),
+                Tensor::from_data(
+                    TensorData::new(ai.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, 5]),
+                    &device,
+                ),
+                Tensor::from_data(
+                    TensorData::new(ti.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, 5]),
+                    &device,
+                ),
+            )
+        };
+        let out_orig = run_model(&model);
+        let rec = model.clone().into_record();
+        let reloaded = V4Model::<B>::new(cfg_tact, &device).load_record(rec).to_device(&device);
+        let out_rel = run_model(&reloaded);
+        let hl_diff = out_orig
+            .value
+            .hl_logits
+            .clone()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
+            .iter()
+            .zip(out_rel.value.hl_logits.into_data().to_vec::<f32>().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(hl_diff < 1e-6, "Burn record roundtrip drift: {hl_diff}");
+
+        // .valid() inner-backend forward matches CpuV4Net.
+        let valid_m = model.valid();
+        let valid_out = valid_m.forward(
+            Tensor::from_data(TensorData::new(ent.clone(), [1, 6, cfg_tact.entity_dim]), &device),
+            Tensor::from_data(TensorData::new(mask.clone(), [1, 6]), &device),
+            Tensor::from_data(
+                TensorData::new(pairs.iter().map(|&c| c as i32).collect::<Vec<_>>(), [1, 6, 6]),
+                &device,
+            ),
+            Some(Tensor::from_data(TensorData::new(goal.clone(), [1, cfg_tact.goal_dim]), &device)),
+            Tensor::from_data(TensorData::new(acts.clone(), [1, 5, cfg_tact.action_dim]), &device),
+            Tensor::from_data(
+                TensorData::new(ai.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, 5]),
+                &device,
+            ),
+            Tensor::from_data(
+                TensorData::new(ti.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, 5]),
+                &device,
+            ),
+        );
+        let valid_pol = valid_out.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap();
+
+        // V4GpuEma update + ParamId preservation + no autodiff tracking + CpuV4Net parity.
+        let online_cpu = make_v4_net_with_active_smolgen(cfg_tact, 13_004);
+        let online = V4Model::<B>::new(cfg_tact, &device)
+            .load_weights_from_flat(online_cpu.weights(), &device)
+            .expect("load online");
+        let mut ema = V4GpuEma::new(model.clone());
+        let orig_pt_id = ema.inner().pair_table.id;
+        let orig_enc_id = ema.inner().enc_linear.weight.id;
+        ema.update(&online, 0.99);
+        assert_eq!(ema.inner().pair_table.id, orig_pt_id);
+        assert_eq!(ema.inner().enc_linear.weight.id, orig_enc_id);
+        assert!(
+            !ema.inner().pair_table.val().is_require_grad(),
+            "V4GpuEma::update must strip autodiff tracking to avoid graph accumulation"
+        );
+        assert!(!ema.inner().enc_linear.weight.val().is_require_grad());
+        assert!(!ema.inner().survival_head.weight.val().is_require_grad());
+        assert!(!ema.inner().pair_table_dyn.as_ref().unwrap().val().is_require_grad());
+        let ema_out = run_model(ema.inner());
+        let ema_pol = ema_out.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap();
+        let ema_cpu = ema.to_cpu_v4();
+        let mut sc = CpuV4Scratch::for_config(&cfg_tact, 6, 5, 2);
+        ema_cpu.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+        let (cpu_ema_pol, _) = ema_cpu.forward_policy_q(&acts, &ai, &ti, &mut sc);
+        let ema_diff = ema_pol
+            .iter()
+            .zip(cpu_ema_pol.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(ema_diff < 1e-5, "V4GpuEma vs CpuV4Net policy drift: {ema_diff}");
+
+        let orig_pol = out_orig.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap();
+        let valid_diff = valid_pol
+            .iter()
+            .zip(orig_pol.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(valid_diff < 1e-6, ".valid() drift: {valid_diff}");
+
+        // 5. masked_t2_kl_loss single-log_softmax parity + masked & empty-row zero gradients.
+        let s_raw = vec![
+            0.3f32, -1.2, 2.1, -999.0, // row 0: 3 valid, 1 masked
+            -5.0, 5.0, 0.1, 777.0,     // row 1: sharper logits, 1 masked
+            1.0, 2.0, 3.0, 4.0,        // row 2: all masked (must contribute 0)
+        ];
+        let t_raw = vec![
+            1.5f32, -0.5, 0.2, 1e6,
+            -2.0, 4.5, 1.0, -1e6,
+            0.5, -0.5, 0.5, -0.5,
+        ];
+        let m_raw = vec![
+            1.0f32, 1.0, 1.0, 0.0,
+            1.0, 1.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ];
+        let s_t = Tensor::<B, 2>::from_data(TensorData::new(s_raw.clone(), [3, 4]), &device).require_grad();
+        let t_t = Tensor::<B, 2>::from_data(TensorData::new(t_raw.clone(), [3, 4]), &device);
+        let m_t = Tensor::<B, 2>::from_data(TensorData::new(m_raw.clone(), [3, 4]), &device);
+        let temp = 2.0f32;
+        let kl_t = masked_t2_kl_loss(s_t.clone(), t_t, m_t, temp);
+        let kl_got = kl_t.clone().into_data().to_vec::<f32>().unwrap()[0];
+
+        // Pure f64 reference KL averaged across the 2 valid rows.
+        let mut ref_sum = 0.0f64;
+        for row in 0..2 {
+            let off = row * 4;
+            let sm = |xs: &[f32]| -> Vec<f64> {
+                let scaled: Vec<f64> = xs[..3].iter().map(|&v| (v as f64) / (temp as f64)).collect();
+                let mx = scaled.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = scaled.iter().map(|&v| (v - mx).exp()).collect();
+                let s: f64 = exps.iter().sum();
+                exps.into_iter().map(|e| e / s).collect()
+            };
+            let pt = sm(&t_raw[off..off + 4]);
+            let ps = sm(&s_raw[off..off + 4]);
+            let kl_r: f64 = pt
+                .iter()
+                .zip(ps.iter())
+                .map(|(&p, &q)| p * (p.ln() - q.ln()))
+                .sum();
+            ref_sum += kl_r * (temp as f64) * (temp as f64);
+        }
+        let kl_ref = (ref_sum / 2.0) as f32;
+        assert!(
+            (kl_got - kl_ref).abs() < 1e-5,
+            "masked_t2_kl_loss mismatch: got={kl_got} ref={kl_ref}"
+        );
+        let kl_grads = kl_t.backward();
+        let sg = s_t.grad(&kl_grads).expect("s grad").into_data().to_vec::<f32>().unwrap();
+        assert!(sg.iter().all(|v| v.is_finite()));
+        assert!(sg[3].abs() < 1e-7 && sg[7].abs() < 1e-7, "masked cols must have 0 grad");
+        assert!(sg[8..12].iter().all(|v| v.abs() < 1e-7), "all-masked row must have 0 grad");
+        assert!(sg[..3].iter().map(|v| v.abs()).fold(0.0f32, f32::max) > 1e-4);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn wave13_cuda_tactical_lut_smolgen_ema_and_kl() {
+        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
+        use burn::module::{AutodiffModule, Module};
+        use burn::tensor::{Int, Tensor, TensorData};
+
+        type B = Autodiff<Cuda<f32>>;
+        let device = CudaDevice::default();
+        let cfg = V4Config::tactical_192x3().with_smolgen(true);
+        let init_cpu = make_v4_net_with_active_smolgen(cfg, 13_5070);
+        let model = V4Model::<B>::new(cfg, &device)
+            .load_weights_from_flat(init_cpu.weights(), &device)
+            .expect("load CUDA Smolgen V4Model");
+
+        assert_eq!(
+            model.tactical_pair_lut.as_ref().expect("LUT").dims(),
+            [PAIR_JOINT_COUNT_TACTICAL, PAIR_BUCKETS_TACTICAL]
+        );
+
+        let n_ent = 16usize;
+        let n_act = 16usize;
+        let (ent, mask, pairs, goal, acts, ai, ti) = make_v4_inputs(&cfg, n_ent, n_act, 13_5071);
+
+        let out = model.forward(
+            Tensor::from_data(TensorData::new(ent.clone(), [1, n_ent, cfg.entity_dim]), &device),
+            Tensor::from_data(TensorData::new(mask.clone(), [1, n_ent]), &device),
+            Tensor::from_data(
+                TensorData::new(pairs.iter().map(|&c| c as i32).collect::<Vec<_>>(), [1, n_ent, n_ent]),
+                &device,
+            ),
+            Some(Tensor::from_data(TensorData::new(goal.clone(), [1, cfg.goal_dim]), &device)),
+            Tensor::from_data(TensorData::new(acts.clone(), [1, n_act, cfg.action_dim]), &device),
+            Tensor::from_data(
+                TensorData::new(ai.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+                &device,
+            ),
+            Tensor::from_data(
+                TensorData::new(ti.iter().map(|&v| v as i32).collect::<Vec<_>>(), [1, n_act]),
+                &device,
+            ),
+        );
+        let g_pol = out.policy_q.policy_logits.clone().into_data().to_vec::<f32>().unwrap();
+        let g_hl = out.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap();
+
+        let mut sc = CpuV4Scratch::for_config(&cfg, n_ent, n_act, 2);
+        init_cpu.forward_trunk(&ent, &mask, &pairs, &goal, &mut sc);
+        let _ = init_cpu.forward_value(&mut sc);
+        let c_hl = sc.hl_logits().to_vec();
+        let (c_pol, _) = init_cpu.forward_policy_q(&acts, &ai, &ti, &mut sc);
+        let max_d = g_pol
+            .iter()
+            .zip(c_pol.iter())
+            .chain(g_hl.iter().zip(c_hl.iter()))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_d < 1e-3, "CUDA Smolgen LUT parity drift {max_d:.3e} >= 1e-3");
+
+        // Record roundtrip + .valid() + V4GpuEma (no autodiff accumulation) + Transaction flatten on CUDA.
+        assert_eq!(model.flatten_weights(), init_cpu.weights());
+        let rec = model.clone().into_record();
+        let _reloaded = V4Model::<B>::new(cfg, &device).load_record(rec);
+        let _valid_m = model.valid();
+        let mut ema = V4GpuEma::new(model.clone());
+        let pt_id = ema.inner().pair_table.id;
+        ema.update(&model, 0.995);
+        assert_eq!(ema.steps(), 1);
+        assert_eq!(ema.inner().pair_table.id, pt_id);
+        assert!(!ema.inner().pair_table.val().is_require_grad());
+        assert_eq!(ema.to_cpu_v4().param_count(), init_cpu.param_count());
+
+        // CUDA Split-K vs 2D reference with nonuniform weights (B=8, N=16, Smolgen).
+        let mut rng = SplitMix64::new(13_5072);
+        let b_sk = 8usize;
+        let sk_codes = Tensor::<B, 3, Int>::from_data(
+            TensorData::new(
+                (0..b_sk * n_ent * n_ent)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect::<Vec<_>>(),
+                [b_sk, n_ent, n_ent],
+            ),
+            &device,
+        );
+        let sk_len = cfg.n_layers * b_sk * cfg.n_heads * n_ent * n_ent;
+        let w1 = Tensor::<B, 5>::from_data(
+            TensorData::new(
+                (0..sk_len).map(|_| rng.next_f32() * 2.0 - 1.0).collect::<Vec<_>>(),
+                [cfg.n_layers, b_sk, cfg.n_heads, n_ent, n_ent],
+            ),
+            &device,
+        );
+        let w2 = Tensor::<B, 5>::from_data(
+            TensorData::new(
+                (0..sk_len).map(|_| rng.next_f32() * 2.0 - 1.0).collect::<Vec<_>>(),
+                [cfg.n_layers, b_sk, cfg.n_heads, n_ent, n_ent],
+            ),
+            &device,
+        );
+        let (r1, r2) = model.gather_pair_biases_with_groups(sk_codes.clone(), Some(1));
+        let rg = (r1 * w1.clone() + r2.unwrap() * w2.clone()).sum().backward();
+        let (s1, s2) = model.gather_pair_biases(sk_codes);
+        let sg = (s1 * w1 + s2.unwrap() * w2).sum().backward();
+        let g1_err = model
+            .pair_table
+            .grad(&rg)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
+            .iter()
+            .zip(model.pair_table.grad(&sg).unwrap().into_data().to_vec::<f32>().unwrap().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let g2_err = model
+            .pair_table_dyn
+            .as_ref()
+            .unwrap()
+            .grad(&rg)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
+            .iter()
+            .zip(
+                model
+                    .pair_table_dyn
+                    .as_ref()
+                    .unwrap()
+                    .grad(&sg)
+                    .unwrap()
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap()
+                    .iter(),
+            )
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(g1_err < 1e-3, "CUDA Split-K pair_table grad drift {g1_err:.3e}");
+        assert!(g2_err < 1e-3, "CUDA Split-K pair_table_dyn grad drift {g2_err:.3e}");
+
+        // masked_t2_kl_loss + backward on CUDA.
+        let teacher = Tensor::<B, 2>::from_data(TensorData::new(vec![0.25f32; n_act], [1, n_act]), &device);
+        let amask = Tensor::<B, 2>::from_data(TensorData::new(vec![1.0f32; n_act], [1, n_act]), &device);
+        let loss = masked_t2_kl_loss(out.policy_q.policy_logits, teacher, amask, 2.0)
+            + out.value.hl_logits.sum()
+            + out.policy_q.sibling_q.sum();
+        let grads = loss.backward();
+        assert!(model.pair_table.grad(&grads).is_some());
+        assert!(model.pair_table_dyn.as_ref().unwrap().grad(&grads).is_some());
+        assert!(model.enc_linear.weight.grad(&grads).is_some());
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[ignore = "RTX 5070 Ti CUDA release benchmark (run with --release --features gpu-cuda -- --ignored --nocapture)"]
+    #[test]
+    fn wave13_cuda_v4_benchmark() {
+        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
+        use burn::tensor::backend::Backend;
+        use burn::tensor::{Int, Tensor, TensorData};
+        use std::time::Instant;
+
+        type B = Autodiff<Cuda<f32>>;
+        let device = CudaDevice::default();
+
+        // Reference pre-Wave13 tactical pair-bias gather (20-op div/mul/equal/cat + 2D padded GEMM).
+        let old_gather_pair_biases = |model: &V4Model<B>, pair_codes: Tensor<B, 3, Int>| {
+            let [b, n, _] = pair_codes.dims();
+            let l = model.config.n_layers;
+            let h = model.config.n_heads;
+            let pb = model.config.pair_buckets;
+            let lh = l * h;
+            let bnn = b * n * n;
+            let dev = pair_codes.device();
+            let flat_codes = pair_codes.reshape([bnn]);
+            let c = flat_codes.clamp(0, (PairBiasSpec::JOINT_COUNT - 1) as i32);
+            let t1 = c.clone().div_scalar(2);
+            let special = c - t1.clone().mul_scalar(2);
+            let t2 = t1.clone().div_scalar(9);
+            let elev = t1 - t2.clone().mul_scalar(9);
+            let t3 = t2.clone().div_scalar(2);
+            let faction = t2 - t3.clone().mul_scalar(2);
+            let t4 = t3.clone().div_scalar(2);
+            let lof = t3 - t4.clone().mul_scalar(2);
+            let dist = t4.clone().div_scalar(2);
+            let los = t4 - dist.clone().mul_scalar(2);
+            let r16 = Tensor::<B, 1, Int>::arange(0..16, &dev).reshape([1, 16]);
+            let r2 = Tensor::<B, 1, Int>::arange(0..2, &dev).reshape([1, 2]);
+            let r9 = Tensor::<B, 1, Int>::arange(0..9, &dev).reshape([1, 9]);
+            let indicator = Tensor::cat(
+                vec![
+                    dist.reshape([bnn, 1]).equal(r16).float(),
+                    los.reshape([bnn, 1]).equal(r2.clone()).float(),
+                    lof.reshape([bnn, 1]).equal(r2.clone()).float(),
+                    faction.reshape([bnn, 1]).equal(r2).float(),
+                    elev.reshape([bnn, 1]).equal(r9).float(),
+                    special.reshape([bnn, 1]).float(),
+                ],
+                1,
+            );
+            let pt1_t = model.pair_table.val().reshape([lh, pb]).swap_dims(0, 1);
+            if let Some(ref pt_dyn) = model.pair_table_dyn {
+                let pt2_t = pt_dyn.val().reshape([lh, pb]).swap_dims(0, 1);
+                let cols = 2 * lh;
+                let pad_cols = cols.div_ceil(16) * 16;
+                let combined = if pad_cols > cols {
+                    Tensor::cat(vec![pt1_t, pt2_t, Tensor::<B, 2>::zeros([pb, pad_cols - cols], &dev)], 1)
+                } else {
+                    Tensor::cat(vec![pt1_t, pt2_t], 1)
+                };
+                let out_both = indicator.matmul(combined);
+                let pb1 = out_both.clone().slice([0..bnn, 0..lh]).reshape([b, n, n, l, h]).permute([3, 0, 4, 1, 2]);
+                let pb2 = out_both.slice([0..bnn, lh..cols]).reshape([b, n, n, l, h]).permute([3, 0, 4, 1, 2]);
+                (pb1, Some(pb2))
+            } else {
+                let pad_lh = lh.div_ceil(16) * 16;
+                let out_flat = if pad_lh > lh {
+                    let pt_p = Tensor::cat(vec![pt1_t, Tensor::<B, 2>::zeros([pb, pad_lh - lh], &dev)], 1);
+                    indicator.matmul(pt_p).slice([0..bnn, 0..lh])
+                } else {
+                    indicator.matmul(pt1_t)
+                };
+                (out_flat.reshape([b, n, n, l, h]).permute([3, 0, 4, 1, 2]), None)
+            }
+        };
+
+        // Synchronized microbenchmark helper for gather_pair_biases (fwd+bwd, consumes grads).
+        let bench_gather = |model: &V4Model<B>,
+                            pair_t: &Tensor<B, 3, Int>,
+                            iters: usize,
+                            f: &dyn Fn(&V4Model<B>, Tensor<B, 3, Int>) -> (Tensor<B, 5>, Option<Tensor<B, 5>>)|
+         -> f64 {
+            for _ in 0..4 {
+                let (p1, p2) = f(model, pair_t.clone());
+                let loss = match p2 { Some(x) => p1.sum() + x.sum(), None => p1.sum() };
+                let grads = loss.backward();
+                let g1 = model.pair_table.grad(&grads).expect("pt grad");
+                let _ = g1.sum().into_data().to_vec::<f32>().unwrap();
+                if let Some(ref ptd) = model.pair_table_dyn {
+                    let g2 = ptd.grad(&grads).expect("ptd grad");
+                    let _ = g2.sum().into_data().to_vec::<f32>().unwrap();
+                }
+            }
+            B::sync(&device).expect("sync before gather");
+            let t0 = Instant::now();
+            let mut last_g = None;
+            for _ in 0..iters {
+                let (p1, p2) = f(model, pair_t.clone());
+                let loss = match p2 { Some(x) => p1.sum() + x.sum(), None => p1.sum() };
+                let grads = loss.backward();
+                let g1 = model.pair_table.grad(&grads).expect("pt grad").sum();
+                let g_tot = match &model.pair_table_dyn {
+                    Some(ptd) => g1 + ptd.grad(&grads).expect("ptd grad").sum(),
+                    None => g1,
+                };
+                last_g = Some(g_tot);
+            }
+            let chk = last_g.unwrap().into_data().to_vec::<f32>().unwrap()[0];
+            assert!(chk.is_finite());
+            B::sync(&device).expect("sync after gather");
+            t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+        };
+
+        let bs = 512usize;
+        let ba = 32usize;
+        for &has_smolgen in &[false, true] {
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+            let model = V4Model::<B>::new(cfg, &device);
+            let tag = if has_smolgen { "smolgen" } else { "static" };
+
+            for &bn in &[32usize, 64usize] {
+                let mut rng = SplitMix64::new(13_900 + bn as u64);
+                let codes: Vec<i32> = (0..bs * bn * bn)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let pair_t = Tensor::<B, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+
+                let iters = 15usize;
+                let old_ms = bench_gather(&model, &pair_t, iters, &|m, pc| old_gather_pair_biases(m, pc));
+                let lut_2d_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(1)));
+                let sk128_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(128)));
+                let sk256_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(256)));
+                let sk512_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases_with_groups(pc, Some(512)));
+                let default_ms = bench_gather(&model, &pair_t, iters, &|m, pc| m.gather_pair_biases(pc));
+
+                // Full V4Model forward+backward step: OLD (20-op 2D) vs NEW (LUT + Split-K).
+                let ent_t = Tensor::<B, 3>::from_data(
+                    TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]),
+                    &device,
+                );
+                let mask_t = Tensor::<B, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+                let goal_t = Tensor::<B, 2>::from_data(
+                    TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]),
+                    &device,
+                );
+                let act_t = Tensor::<B, 3>::from_data(
+                    TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]),
+                    &device,
+                );
+                let ai_t = Tensor::<B, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    &device,
+                );
+                let ti_t = Tensor::<B, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    &device,
+                );
+                let t_pol = Tensor::<B, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), &device);
+                let a_mask = Tensor::<B, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &device);
+
+                let bench_full = |use_old: bool| -> f64 {
+                    let run_once = || {
+                        let o = if use_old {
+                            let (pb1, pb2) = old_gather_pair_biases(&model, pair_t.clone());
+                            let tokens = model.forward_trunk_with_pair_biases(
+                                ent_t.clone(),
+                                mask_t.clone(),
+                                pb1,
+                                pb2,
+                                Some(goal_t.clone()),
+                            );
+                            let value = model.forward_value(&tokens);
+                            let policy_q = model.forward_policy_q(
+                                &tokens,
+                                &mask_t,
+                                act_t.clone(),
+                                ai_t.clone(),
+                                ti_t.clone(),
+                            );
+                            V4Output { tokens, value, policy_q }
+                        } else {
+                            model.forward(
+                                ent_t.clone(),
+                                mask_t.clone(),
+                                pair_t.clone(),
+                                Some(goal_t.clone()),
+                                act_t.clone(),
+                                ai_t.clone(),
+                                ti_t.clone(),
+                            )
+                        };
+                        let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + o.value.hl_logits.mean()
+                            + o.policy_q.sibling_q.mean();
+                        let grads = l.backward();
+                        let g_pt = model.pair_table.grad(&grads).expect("pt grad").sum();
+                        let g_enc = model.enc_linear.weight.grad(&grads).expect("enc grad").sum();
+                        match &model.pair_table_dyn {
+                            Some(ptd) => g_pt + g_enc + ptd.grad(&grads).expect("ptd grad").sum(),
+                            None => g_pt + g_enc,
+                        }
+                    };
+                    for _ in 0..3 {
+                        let chk = run_once().into_data().to_vec::<f32>().unwrap()[0];
+                        assert!(chk.is_finite());
+                    }
+                    B::sync(&device).expect("sync before full step");
+                    let steps = 10usize;
+                    let t0 = Instant::now();
+                    let mut last = None;
+                    for _ in 0..steps {
+                        last = Some(run_once());
+                    }
+                    let v = last.unwrap().into_data().to_vec::<f32>().unwrap()[0];
+                    assert!(v.is_finite());
+                    B::sync(&device).expect("sync after full step");
+                    t0.elapsed().as_secs_f64() * 1e3 / steps as f64
+                };
+
+                let old_step_ms = bench_full(true);
+                let new_step_ms = bench_full(false);
+                let old_sps = (bs as f64) * 1e3 / old_step_ms;
+                let new_sps = (bs as f64) * 1e3 / new_step_ms;
+
+                eprintln!(
+                    "[Wave13 SYNC CUDA 192x3 {tag} B={bs} N={bn} A={ba}] gather(fwd+bwd): old2d={old_ms:.2}ms | lut2d={lut_2d_ms:.2}ms | sk128={sk128_ms:.2}ms | sk256={sk256_ms:.2}ms | sk512={sk512_ms:.2}ms | def={default_ms:.2}ms ({:.2}x vs old2d)",
+                    old_ms / default_ms.max(1e-6),
+                );
+                eprintln!(
+                    "  full_step(fwd+bwd): old={old_step_ms:.2}ms ({old_sps:.0} s/s) -> new={new_step_ms:.2}ms ({new_sps:.0} s/s) ({:.2}x)",
+                    old_step_ms / new_step_ms.max(1e-6),
+                );
+            }
+
+            // Benchmark batched Transaction flatten_weights_into on CUDA.
+            let mut flat_buf = Vec::new();
+            model.flatten_weights_into(&mut flat_buf);
+            B::sync(&device).expect("sync before flatten");
+            let t_fl = Instant::now();
+            for _ in 0..5 {
+                model.flatten_weights_into(&mut flat_buf);
+            }
+            B::sync(&device).expect("sync after flatten");
+            let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3 / 5.0;
+            eprintln!("  flatten_weights_into(Transaction, {tag}, {} params): {fl_ms:.2} ms", flat_buf.len());
+        }
+    }
 }

@@ -217,3 +217,24 @@ Same-load A/B release comparison (`v4_wave6_simd_bench`, `-C target-cpu=native`,
 | **`32`** | `159.7` | **`146.7`** | **`1.09×`** | `376.3` | `756.9` |
 | **`48`** | `251.4` | **`225.6`** | **`1.11×`** | `562.5` | `1178.0` |
 | **`64`** | `340.6` | **`316.4`** | **`1.08×`** | `779.7` | `1551.9` |
+
+---
+
+## 9. Wave 13 — Burn 0.21 CUDA Split-K PairBias, Tactical LUT, QAT/EMA Graph Fixes & Multi-Batch `InferServer`
+
+Implemented in `v4_burn.rs`, `infer_server.rs`, and verified on AMD Zen-5 + NVIDIA RTX 5070 Ti (CUDA 13.4, Burn 0.21.0):
+- **Constant `[2304, 32]` tactical LUT + 3D Split-K broadcast matmul** (`v4_burn.rs::gather_pair_biases`): replaced 20-op div/mul/equal/cat indicator unpack with 1 untracked `select` from device `tactical_pair_lut` and replaced 2D `[B*N*N, pb] @ [pb, pad_cols]` (single-CTA huge-`K` backward bottleneck) with 3D Split-K broadcast `[g, bnn/g, pb] @ [1, pb, pad_cols]` (`choose_split_k_groups` caps `g <= 256` dividing `b` with `bnn / g >= 2`, falling back to 2D on `n == 1`; avoids `g=512` Smolgen `pad=48` cliff). Verified nonuniform-weight gradients `< 1e-4` (NdArray) / `< 1e-3` (CUDA) vs 2D reference across static, Smolgen, `N=1`, and non-tactical branches.
+- **Burn 0.21 Autodiff & host-sync fixes** (`v4_burn.rs`):
+  - QAT STE (`fake_quant_act_u7`, `fake_quant_weight_i8`) and `masked_t2_kl_loss` switched from `.detach()` (which preserves `require_grad = true` in Burn 0.21!) to `.set_require_grad(false)` on non-differentiated branches while keeping exact live STE `x + (x_fq - x_off)`.
+  - `V4GpuEma::update` strips autodiff tracking via `.set_require_grad(false)` on both EMA and online params (preserves `ParamId`s, warmup, Smolgen, survival; eliminates cross-step autodiff graph accumulation).
+  - `flatten_weights_into` batches all GPU→CPU weight downloads into one `Transaction::default().register(...).execute()` (`1.19–1.39 ms` for `1.57M` FP32 params on RTX 5070 Ti, bit-exact `.cbin` order).
+- **Multi-batch `BatchedInferServer` & `DispatchKey` consistency** (`infer_server.rs`): added opt-in sorted batch tiers (`start_multi_batch*`, e.g. `[8, 32, 128, 256]` lifting synthetic mixed-wave fill `29.1% -> 70.3%`), aligned queue-overflow `LoadBalancer::record_gpu_fallback` keys to padded `(op_kind, tier_b, bucket_n, 0)` matching GPU timing keys, and hardened timing tests with barriers & Windows-safe deadline margins.
+
+Synchronized (`B::sync(&device)` before/after, grads consumed) RTX 5070 Ti CUDA 13.4 release measurements (`wave13_cuda_v4_benchmark`, `192×3`, `B=512, A=32`):
+
+| Config (`192×3`, `B=512`) | `gather_pair_biases` fwd+bwd (`old2d -> lut2d -> Split-K g=256`) | Full `V4Model` fwd+bwd step (`old -> new`) | Notes |
+|---|---:|---:|---|
+| **`static`, `N=32`** (`27%` bg GPU) | `20.73 -> 17.45 ->` **`3.04 ms`** (`6.82×`) | `58.50 ->` **`41.24 ms`** (`12,414 s/s`, **`1.42×`**) | `flatten_weights_into(Transaction)`: `1.39 ms` |
+| **`static`, `N=64`** (`27%` bg GPU) | `81.40 -> 69.97 ->` **`7.70 ms`** (`10.57×`) | `133.69 ->` **`70.65 ms`** (`7,247 s/s`, **`1.89×`**) | `sk128/256/512`: `7.67 / 7.70 / 7.63 ms` |
+| **`smolgen`, `N=32`** (`27%` bg GPU) | `22.51 -> 20.81 ->` **`4.75 ms`** (`4.74×`; `sk128=4.45 ms`) | `184.49 ->` **`153.96 ms`** (`1.20×` @ `g=512`; **`1.36×`** @ `g=256`) | `sk512=16.14 ms` cliff motivated `MAX_G=256` cap |
+| **`static`, `N=32 / 64`** (`96%` PoE2 load, `MAX_G=256`) | `81.80 -> 7.38 ms` (**`11.09×`**) / `253.90 -> 22.38 ms` (**`11.35×`**) | `206.81 -> 174.09 ms` (**`1.19×`**) / `498.40 -> 269.38 ms` (**`1.85×`**) | `smolgen N=32/64` gather: `3.94×` / `3.17×` (`9.8 GiB` free VRAM; `smolgen N=64` full step WDDM-spilled under PoE2) |

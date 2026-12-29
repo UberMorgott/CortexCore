@@ -74,7 +74,7 @@ impl<In: Send + 'static> StartupWarmup<In> {
         }
     }
 
-    /// Optional callback invoked as `(fixed_batch, bucket_n)` right after each warmup batch completes.
+    /// Optional callback invoked as `(batch_size, bucket_n)` right after each warmup batch completes.
     pub fn with_on_warmed<G>(mut self, f: G) -> Self
     where
         G: FnMut(usize, usize) + Send + 'static,
@@ -92,20 +92,20 @@ struct InferRequest<In, Out> {
 }
 
 struct SharedMetrics {
-    fixed_batch: usize,
     batches_run: AtomicU64,
     total_items: AtomicU64,
+    total_dispatched_slots: AtomicU64,
     total_batch_ns: AtomicU64,
     overflow_cpu_count: AtomicU64,
     warmup_batches: AtomicU64,
 }
 
 impl SharedMetrics {
-    fn new(fixed_batch: usize) -> Self {
+    fn new() -> Self {
         Self {
-            fixed_batch,
             batches_run: AtomicU64::new(0),
             total_items: AtomicU64::new(0),
+            total_dispatched_slots: AtomicU64::new(0),
             total_batch_ns: AtomicU64::new(0),
             overflow_cpu_count: AtomicU64::new(0),
             warmup_batches: AtomicU64::new(0),
@@ -115,11 +115,12 @@ impl SharedMetrics {
     fn snapshot(&self) -> InferServerStats {
         let batches_run = self.batches_run.load(Ordering::Relaxed);
         let total_items = self.total_items.load(Ordering::Relaxed);
+        let total_dispatched_slots = self.total_dispatched_slots.load(Ordering::Relaxed);
         let total_batch_ns = self.total_batch_ns.load(Ordering::Relaxed);
         let overflow_cpu_count = self.overflow_cpu_count.load(Ordering::Relaxed);
         let warmup_batches = self.warmup_batches.load(Ordering::Relaxed);
-        let avg_fill = if batches_run > 0 {
-            total_items as f64 / (batches_run as f64 * self.fixed_batch as f64)
+        let avg_fill = if total_dispatched_slots > 0 {
+            total_items as f64 / total_dispatched_slots as f64
         } else {
             0.0
         };
@@ -141,7 +142,7 @@ impl SharedMetrics {
 
 struct SharedState<In, Out> {
     buckets: Vec<usize>,
-    fixed_batch: usize,
+    batch_sizes: Vec<usize>,
     op_kind: OpKind,
     tx: Mutex<Option<SyncSender<InferRequest<In, Out>>>>,
     cpu_fallback: Arc<dyn Fn(usize, In) -> Out + Send + Sync>,
@@ -171,8 +172,9 @@ impl<In: Send + 'static, Out: Send + 'static> InferClient<In, Out> {
     ///   `overflow_cpu_count`.
     pub fn infer(&self, shape_n: usize, input: In) -> Out {
         let Some(bucket_idx) = self.shared.buckets.iter().position(|&b| shape_n <= b) else {
-            return self.run_cpu_fallback(shape_n, input, false);
+            return self.run_cpu_fallback(shape_n, input, None);
         };
+        let bucket_n = self.shared.buckets[bucket_idx];
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let req = InferRequest {
@@ -194,14 +196,14 @@ impl<In: Send + 'static, Out: Send + 'static> InferClient<In, Out> {
             Ok(()) => reply_rx
                 .recv()
                 .expect("BatchedInferServer dropped reply channel before sending output"),
-            Err(TrySendError::Full(req)) => self.run_cpu_fallback(shape_n, req.input, true),
-            Err(TrySendError::Disconnected(req)) => {
-                self.run_cpu_fallback(shape_n, req.input, false)
+            Err(TrySendError::Full(req)) => {
+                self.run_cpu_fallback(shape_n, req.input, Some(bucket_n))
             }
+            Err(TrySendError::Disconnected(req)) => self.run_cpu_fallback(shape_n, req.input, None),
         }
     }
 
-    fn run_cpu_fallback(&self, shape_n: usize, input: In, queue_full: bool) -> Out {
+    fn run_cpu_fallback(&self, shape_n: usize, input: In, overflow_bucket_n: Option<usize>) -> Out {
         self.shared
             .metrics
             .overflow_cpu_count
@@ -214,14 +216,11 @@ impl<In: Send + 'static, Out: Send + 'static> InferClient<In, Out> {
             let us = t0.elapsed().as_secs_f32() * 1e6;
             let key = DispatchKey::new(self.shared.op_kind, 1, shape_n, 0);
             lb.record_cpu_us(key, us);
-            if queue_full {
-                let bkey = DispatchKey::new(
-                    self.shared.op_kind,
-                    self.shared.fixed_batch,
-                    shape_n,
-                    0,
-                );
-                lb.record_gpu_fallback(bkey);
+            if let Some(bucket_n) = overflow_bucket_n {
+                for &b in &self.shared.batch_sizes {
+                    let bkey = DispatchKey::new(self.shared.op_kind, b, bucket_n, 0);
+                    lb.record_gpu_fallback(bkey);
+                }
             }
         }
         out
@@ -268,6 +267,56 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
     /// a shared `LoadBalancer`.
     pub fn start_with_load_balancer<E, C>(
         cfg: InferServerConfig,
+        warmup: StartupWarmup<In>,
+        eval_batch: E,
+        cpu_fallback: C,
+        load_balancer: Option<Arc<Mutex<LoadBalancer>>>,
+    ) -> Self
+    where
+        E: FnMut(usize, &[In], &mut Vec<Out>) + Send + 'static,
+        C: Fn(usize, In) -> Out + Send + Sync + 'static,
+    {
+        let fixed_batch = cfg.fixed_batch.max(1);
+        Self::start_multi_batch_with_load_balancer(
+            cfg,
+            &[fixed_batch],
+            warmup,
+            eval_batch,
+            cpu_fallback,
+            load_balancer,
+        )
+    }
+
+    /// Opt-in multi-batch constructor supporting multiple sorted fixed batch tiers (e.g.
+    /// `&[8, 32, 128, 256]`) sharing one max-capacity buffer per `N` bucket. Warms every `(B, N)`
+    /// pair before accepting work, flushes only on max capacity, oldest deadline, or shutdown, and
+    /// dispatches the smallest tier `B >= valid`.
+    pub fn start_multi_batch<E, C>(
+        cfg: InferServerConfig,
+        batch_sizes: &[usize],
+        warmup: StartupWarmup<In>,
+        eval_batch: E,
+        cpu_fallback: C,
+    ) -> Self
+    where
+        E: FnMut(usize, &[In], &mut Vec<Out>) + Send + 'static,
+        C: Fn(usize, In) -> Out + Send + Sync + 'static,
+    {
+        Self::start_multi_batch_with_load_balancer(
+            cfg,
+            batch_sizes,
+            warmup,
+            eval_batch,
+            cpu_fallback,
+            None,
+        )
+    }
+
+    /// Same as `start_multi_batch`, additionally recording per-tier GPU batch timings (keyed by
+    /// actual dispatched `B`) and CPU overflow fallbacks into a shared `LoadBalancer`.
+    pub fn start_multi_batch_with_load_balancer<E, C>(
+        cfg: InferServerConfig,
+        batch_sizes: &[usize],
         mut warmup: StartupWarmup<In>,
         mut eval_batch: E,
         cpu_fallback: C,
@@ -277,7 +326,15 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
         E: FnMut(usize, &[In], &mut Vec<Out>) + Send + 'static,
         C: Fn(usize, In) -> Out + Send + Sync + 'static,
     {
-        let fixed_batch = cfg.fixed_batch.max(1);
+        let mut batch_sizes: Vec<usize> = batch_sizes.iter().copied().filter(|&b| b > 0).collect();
+        batch_sizes.sort_unstable();
+        batch_sizes.dedup();
+        assert!(
+            !batch_sizes.is_empty(),
+            "batch_sizes must contain at least one positive batch size"
+        );
+        let max_batch = *batch_sizes.last().unwrap();
+
         let mut buckets = cfg.buckets.clone();
         buckets.sort_unstable();
         buckets.dedup();
@@ -289,10 +346,10 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
         let op_kind = cfg.op_kind;
 
         let (tx, rx) = mpsc::sync_channel::<InferRequest<In, Out>>(queue_cap);
-        let metrics = Arc::new(SharedMetrics::new(fixed_batch));
+        let metrics = Arc::new(SharedMetrics::new());
         let shared = Arc::new(SharedState {
             buckets: buckets.clone(),
-            fixed_batch,
+            batch_sizes: batch_sizes.clone(),
             op_kind,
             tx: Mutex::new(Some(tx)),
             cpu_fallback: Arc::new(cpu_fallback),
@@ -305,37 +362,39 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
         let worker = thread::Builder::new()
             .name("cortex-infer-server".into())
             .spawn(move || {
-                // Preallocate per-bucket fixed-shape input buffers + shared output buffer once.
+                // Preallocate one max-capacity input buffer per N bucket + one shared output buffer.
                 let mut bucket_bufs: Vec<BucketBuffer<In, Out>> = buckets
                     .iter()
                     .map(|&bn| {
                         let dummy = (warmup.make_dummy)(bn);
-                        let inputs = vec![dummy.clone(); fixed_batch];
+                        let inputs = vec![dummy.clone(); max_batch];
                         BucketBuffer {
                             bucket_n: bn,
                             dummy,
                             inputs,
-                            replies: Vec::with_capacity(fixed_batch),
+                            replies: Vec::with_capacity(max_batch),
                             first_at: None,
                         }
                     })
                     .collect();
-                let mut output_buf: Vec<Out> = Vec::with_capacity(fixed_batch);
+                let mut output_buf: Vec<Out> = Vec::with_capacity(max_batch);
 
-                // StartupWarmup: run 1 dummy batch per fixed (fixed_batch, bucket_n) BEFORE accepting work.
+                // StartupWarmup: run 1 dummy batch per (B, bucket_n) pair BEFORE accepting work.
                 if run_warmup {
-                    for b in &bucket_bufs {
-                        output_buf.clear();
-                        eval_batch(b.bucket_n, &b.inputs, &mut output_buf);
-                        assert_eq!(
-                            output_buf.len(),
-                            fixed_batch,
-                            "eval_batch must produce exactly fixed_batch ({fixed_batch}) outputs during warmup"
-                        );
-                        output_buf.clear();
-                        metrics.warmup_batches.fetch_add(1, Ordering::Relaxed);
-                        if let Some(ref mut cb) = warmup.on_bucket_warmed {
-                            cb(fixed_batch, b.bucket_n);
+                    for &bs in &batch_sizes {
+                        for b in &bucket_bufs {
+                            output_buf.clear();
+                            eval_batch(b.bucket_n, &b.inputs[..bs], &mut output_buf);
+                            assert_eq!(
+                                output_buf.len(),
+                                bs,
+                                "eval_batch must produce exactly {bs} outputs during warmup"
+                            );
+                            output_buf.clear();
+                            metrics.warmup_batches.fetch_add(1, Ordering::Relaxed);
+                            if let Some(ref mut cb) = warmup.on_bucket_warmed {
+                                cb(bs, b.bucket_n);
+                            }
                         }
                     }
                 }
@@ -348,7 +407,12 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                     if valid == 0 {
                         return;
                     }
-                    for slot in &mut b.inputs[valid..fixed_batch] {
+                    let dispatch_b = batch_sizes
+                        .iter()
+                        .copied()
+                        .find(|&bs| bs >= valid)
+                        .unwrap_or(max_batch);
+                    for slot in &mut b.inputs[valid..dispatch_b] {
                         slot.clone_from(&b.dummy);
                     }
                     let t0 = Instant::now();
@@ -358,11 +422,11 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                         .unwrap_or(0.0);
 
                     output_buf.clear();
-                    eval_batch(b.bucket_n, &b.inputs, output_buf);
+                    eval_batch(b.bucket_n, &b.inputs[..dispatch_b], output_buf);
                     assert_eq!(
                         output_buf.len(),
-                        fixed_batch,
-                        "eval_batch must produce exactly fixed_batch ({fixed_batch}) outputs"
+                        dispatch_b,
+                        "eval_batch must produce exactly {dispatch_b} outputs"
                     );
                     let elapsed_ns = t0.elapsed().as_nanos() as u64;
 
@@ -374,12 +438,15 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
 
                     metrics.batches_run.fetch_add(1, Ordering::Relaxed);
                     metrics.total_items.fetch_add(valid as u64, Ordering::Relaxed);
+                    metrics
+                        .total_dispatched_slots
+                        .fetch_add(dispatch_b as u64, Ordering::Relaxed);
                     metrics.total_batch_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
 
                     if let Some(ref lb_arc) = load_balancer
                         && let Ok(mut lb) = lb_arc.lock()
                     {
-                        let key = DispatchKey::new(op_kind, fixed_batch, b.bucket_n, 0);
+                        let key = DispatchKey::new(op_kind, dispatch_b, b.bucket_n, 0);
                         lb.record_gpu_timing(
                             key,
                             GpuTiming {
@@ -389,6 +456,22 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                                 return_us: 0.0,
                             },
                         );
+                    }
+                };
+
+                let enqueue = |req: InferRequest<In, Out>,
+                               bucket_bufs: &mut [BucketBuffer<In, Out>],
+                               eval_batch: &mut E,
+                               output_buf: &mut Vec<Out>| {
+                    let b = &mut bucket_bufs[req.bucket_idx];
+                    let pos = b.replies.len();
+                    b.inputs[pos] = req.input;
+                    b.replies.push(req.reply_tx);
+                    if b.first_at.is_none() {
+                        b.first_at = Some(req.submitted_at);
+                    }
+                    if b.replies.len() == max_batch {
+                        flush(b, eval_batch, output_buf);
                     }
                 };
 
@@ -402,18 +485,7 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
 
                     match earliest {
                         None => match rx.recv() {
-                            Ok(req) => {
-                                let b = &mut bucket_bufs[req.bucket_idx];
-                                let pos = b.replies.len();
-                                b.inputs[pos] = req.input;
-                                b.replies.push(req.reply_tx);
-                                if b.first_at.is_none() {
-                                    b.first_at = Some(req.submitted_at);
-                                }
-                                if b.replies.len() == fixed_batch {
-                                    flush(b, &mut eval_batch, &mut output_buf);
-                                }
-                            }
+                            Ok(req) => enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf),
                             Err(_) => break,
                         },
                         Some(deadline) => {
@@ -430,16 +502,7 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                             }
                             match rx.recv_timeout(deadline - now) {
                                 Ok(req) => {
-                                    let b = &mut bucket_bufs[req.bucket_idx];
-                                    let pos = b.replies.len();
-                                    b.inputs[pos] = req.input;
-                                    b.replies.push(req.reply_tx);
-                                    if b.first_at.is_none() {
-                                        b.first_at = Some(req.submitted_at);
-                                    }
-                                    if b.replies.len() == fixed_batch {
-                                        flush(b, &mut eval_batch, &mut output_buf);
-                                    }
+                                    enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf)
                                 }
                                 Err(RecvTimeoutError::Timeout) => {
                                     let now = Instant::now();
@@ -459,16 +522,7 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
 
                 // Drain any remaining queued or buffered items before exiting cleanly.
                 while let Ok(req) = rx.try_recv() {
-                    let b = &mut bucket_bufs[req.bucket_idx];
-                    let pos = b.replies.len();
-                    b.inputs[pos] = req.input;
-                    b.replies.push(req.reply_tx);
-                    if b.first_at.is_none() {
-                        b.first_at = Some(req.submitted_at);
-                    }
-                    if b.replies.len() == fixed_batch {
-                        flush(b, &mut eval_batch, &mut output_buf);
-                    }
+                    enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf);
                 }
                 for b in &mut bucket_bufs {
                     flush(b, &mut eval_batch, &mut output_buf);
@@ -634,8 +688,11 @@ mod tests {
 
     #[test]
     fn queue_overflow_falls_back_to_cpu_and_clean_shutdown() {
+        use std::sync::Barrier;
+
         let cpu_calls = Arc::new(AtomicUsize::new(0));
         let cpu_calls_c = Arc::clone(&cpu_calls);
+        let lb = Arc::new(Mutex::new(LoadBalancer::new(32, 64, 8, 128, 16, 256)));
 
         let cfg = InferServerConfig {
             fixed_batch: 2,
@@ -646,12 +703,12 @@ mod tests {
             op_kind: OpKind::EvalValue,
         };
 
-        let server = BatchedInferServer::start(
+        let server = BatchedInferServer::start_with_load_balancer(
             cfg,
             StartupWarmup::new(|_| 0i32),
             |_bucket_n, batch_in: &[i32], batch_out: &mut Vec<i32>| {
                 // Slow GPU batch so concurrent callers hit queue_capacity=1 and fall back to CPU.
-                thread::sleep(Duration::from_millis(15));
+                thread::sleep(Duration::from_millis(40));
                 for &x in batch_in {
                     batch_out.push(x + 1);
                 }
@@ -660,13 +717,19 @@ mod tests {
                 cpu_calls_c.fetch_add(1, Ordering::Relaxed);
                 x + 1
             },
+            Some(Arc::clone(&lb)),
         );
 
         let client = server.client();
+        let barrier = Arc::new(Barrier::new(12));
         let handles: Vec<_> = (0..12i32)
             .map(|i| {
                 let c = client.clone();
-                thread::spawn(move || (i, c.infer(16, i)))
+                let bar = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    bar.wait();
+                    (i, c.infer(16, i))
+                })
             })
             .collect();
 
@@ -685,9 +748,347 @@ mod tests {
             12,
             "every request must be answered exactly once (GPU or CPU fallback)"
         );
+        // Overflow cooldown must key by padded bucket_n (32), matching GPU timing DispatchKey.
+        {
+            let lb_guard = lb.lock().unwrap();
+            let gpu_key = DispatchKey::new(OpKind::EvalValue, 2, 32, 0);
+            assert!(
+                lb_guard
+                    .bucket_stats(gpu_key)
+                    .is_some_and(|s| s.cooldown_remaining > 0),
+                "expected overflow cooldown on padded bucket DispatchKey(B=2, N=32)"
+            );
+            assert!(
+                lb_guard
+                    .bucket_stats(DispatchKey::new(OpKind::EvalValue, 2, 16, 0))
+                    .is_none(),
+                "overflow cooldown must not use unpadded shape_n=16"
+            );
+        }
 
         // Calling a client handle AFTER shutdown cleanly falls back to CPU instead of panicking.
         let post = client.infer(16, 41);
         assert_eq!(post, 42);
+    }
+
+    #[test]
+    fn multi_batch_tiers_warmup_deadlines_routing_and_fill() {
+        use std::sync::Barrier;
+
+        let warmup_log = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let warmup_log_c = Arc::clone(&warmup_log);
+        let seen_batches = Arc::new(Mutex::new(Vec::<(usize, usize, usize)>::new()));
+        let seen_batches_c = Arc::clone(&seen_batches);
+        let lb = Arc::new(Mutex::new(LoadBalancer::new(32, 64, 8, 128, 16, 256)));
+
+        let cfg = InferServerConfig {
+            fixed_batch: 999, // ignored by start_multi_batch_with_load_balancer
+            buckets: vec![64, 32],
+            queue_capacity: 512,
+            max_wait_us: 120_000, // comfortable 120 ms window against Windows 15.6 ms timer / CPU load
+            run_warmup: true,
+            op_kind: OpKind::EvalValueAndPrior,
+        };
+
+        let warmup = StartupWarmup::new(|bucket_n| (usize::MAX, bucket_n as i64))
+            .with_on_warmed(move |b, n| warmup_log_c.lock().unwrap().push((b, n)));
+
+        let server = BatchedInferServer::start_multi_batch_with_load_balancer(
+            cfg,
+            &[256, 8, 128, 32, 32, 0], // unsorted + dup + 0 -> [8, 32, 128, 256]
+            warmup,
+            move |bucket_n, batch_in: &[(usize, i64)], batch_out: &mut Vec<(usize, usize, usize, i64)>| {
+                let valid = batch_in.iter().take_while(|&&(id, _)| id != usize::MAX).count();
+                // Every padded slot [valid..B] must be freshly dummy-filled.
+                for &(id, val) in &batch_in[valid..] {
+                    assert_eq!(id, usize::MAX, "padded slot must hold dummy sentinel");
+                    assert_eq!(val, bucket_n as i64, "padded slot must hold bucket dummy value");
+                }
+                seen_batches_c
+                    .lock()
+                    .unwrap()
+                    .push((bucket_n, batch_in.len(), valid));
+                for &(id, val) in batch_in {
+                    batch_out.push((id, bucket_n, batch_in.len(), val * 5 + 3));
+                }
+            },
+            |shape_n, (id, val)| (id, shape_n + 10_000, 1, val * 5 + 3),
+            Some(Arc::clone(&lb)),
+        );
+
+        // Warmup ran for every (B, N) pair BEFORE ready, and is excluded from runtime metrics.
+        let mut expected_warmups = Vec::new();
+        for b in [8usize, 32, 128, 256] {
+            for n in [32usize, 64] {
+                expected_warmups.push((b, n));
+            }
+        }
+        assert_eq!(*warmup_log.lock().unwrap(), expected_warmups);
+        assert_eq!(server.stats().warmup_batches, 8);
+        assert_eq!(server.stats().batches_run, 0);
+        assert_eq!(server.stats().avg_fill, 0.0);
+
+        let client = server.client();
+
+        // Sends `count` requests simultaneously via a barrier so they land in one batch.
+        let send_wave = |count: usize, shape_n: usize, expected_bucket: usize, expected_b: usize, base_id: usize| {
+            let barrier = Barrier::new(count);
+            let outs: Vec<(usize, usize, usize, i64)> = thread::scope(|s| {
+                let mut handles = Vec::with_capacity(count);
+                for k in 0..count {
+                    let c = client.clone();
+                    let bar = &barrier;
+                    handles.push(s.spawn(move || {
+                        let id = base_id + k;
+                        bar.wait();
+                        c.infer(shape_n, (id, id as i64))
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for (k, (got_id, got_bucket, got_b, got_val)) in outs.into_iter().enumerate() {
+                let id = base_id + k;
+                assert_eq!(got_id, id, "FIFO routing mismatch");
+                assert_eq!(got_bucket, expected_bucket);
+                assert_eq!(got_b, expected_b, "count={count} should dispatch B={expected_b}");
+                assert_eq!(got_val, (id as i64) * 5 + 3);
+            }
+        };
+
+        // 1. valid = 1 -> B = 8 (bucket 32)
+        send_wave(1, 20, 32, 8, 1000);
+        // 2. valid = 8 -> B = 8 (bucket 64)
+        send_wave(8, 50, 64, 8, 2000);
+
+        // 3. valid = 9 -> B = 32 (bucket 32): send 8 first, pause 20ms (<< 120ms max_wait), then
+        //    send 1 more. Proves reaching 8 does NOT flush early before deadline/max_batch.
+        let bar9 = Barrier::new(9);
+        let early_outs: Vec<(usize, usize, usize, i64)> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(9);
+            for k in 0..8usize {
+                let c = client.clone();
+                let bar = &bar9;
+                handles.push(s.spawn(move || {
+                    let id = 3000 + k;
+                    bar.wait();
+                    c.infer(24, (id, id as i64))
+                }));
+            }
+            let c9 = client.clone();
+            let bar = &bar9;
+            handles.push(s.spawn(move || {
+                bar.wait();
+                thread::sleep(Duration::from_millis(20));
+                c9.infer(24, (3008, 3008))
+            }));
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (k, (got_id, got_bucket, got_b, got_val)) in early_outs.into_iter().enumerate() {
+            let id = 3000 + k;
+            assert_eq!(got_id, id);
+            assert_eq!(got_bucket, 32);
+            assert_eq!(got_b, 32, "8 + delayed 1 within deadline must coalesce to B=32");
+            assert_eq!(got_val, (id as i64) * 5 + 3);
+        }
+
+        // 4..8. valid = 32, 33, 128, 129, 256 across mixed N=32 and N=64 buckets.
+        send_wave(32, 32, 32, 32, 4000);
+        send_wave(33, 48, 64, 128, 5000);
+        send_wave(128, 16, 32, 128, 6000);
+        send_wave(129, 64, 64, 256, 7000);
+
+        // valid = 256 hits max_batch and flushes immediately without waiting for max_wait_us.
+        let t_full = Instant::now();
+        send_wave(256, 28, 32, 256, 8000);
+        let full_elapsed_ms = t_full.elapsed().as_secs_f64() * 1e3;
+
+        let stats = server.shutdown();
+        let total_items = 1 + 8 + 9 + 32 + 33 + 128 + 129 + 256;
+        let total_slots = 8 + 8 + 32 + 32 + 128 + 128 + 256 + 256;
+        let expected_fill = total_items as f64 / total_slots as f64;
+        assert_eq!(stats.warmup_batches, 8);
+        assert_eq!(stats.batches_run, 8);
+        assert_eq!(stats.total_items, total_items as u64);
+        assert_eq!(stats.overflow_cpu_count, 0);
+        assert!(
+            (stats.avg_fill - expected_fill).abs() < 1e-9,
+            "avg_fill={} expected={expected_fill}",
+            stats.avg_fill
+        );
+
+        // Verify LoadBalancer recorded DispatchKeys with actual dispatched B per (B, N).
+        let lb_guard = lb.lock().unwrap();
+        for (b, n) in [(8, 32), (8, 64), (32, 32), (128, 64), (128, 32), (256, 64), (256, 32)] {
+            assert!(
+                lb_guard
+                    .bucket_stats(DispatchKey::new(OpKind::EvalValueAndPrior, b, n, 0))
+                    .is_some_and(|s| s.gpu_samples >= 1),
+                "missing LoadBalancer GPU sample for dispatched B={b}, N={n}"
+            );
+        }
+
+        // Verify runtime batches (after 8 warmups) matched expected (bucket_n, B, valid).
+        let log = seen_batches.lock().unwrap();
+        assert_eq!(log.len(), 8 + 8);
+        assert_eq!(
+            &log[8..],
+            &[
+                (32, 8, 1),
+                (64, 8, 8),
+                (32, 32, 9),
+                (32, 32, 32),
+                (64, 128, 33),
+                (32, 128, 128),
+                (64, 256, 129),
+                (32, 256, 256),
+            ]
+        );
+        eprintln!(
+            "[InferServer multi-batch] fill={:.1}% (vs fixed-256 {:.1}%) | full-256 wave={full_elapsed_ms:.2} ms | avg_batch={:.1} us",
+            stats.avg_fill * 100.0,
+            (total_items as f64 / (8.0 * 256.0)) * 100.0,
+            stats.avg_batch_us,
+        );
+    }
+
+    #[test]
+    fn multi_batch_overflow_oversized_and_shutdown_drain() {
+        let cpu_calls = Arc::new(AtomicUsize::new(0));
+        let cpu_calls_c = Arc::clone(&cpu_calls);
+        let seen = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let seen_c = Arc::clone(&seen);
+
+        // 1. Shutdown drain with long max_wait_us must flush buffered items immediately on shutdown
+        //    using smallest tier B >= valid without waiting for the 10s deadline.
+        let cfg = InferServerConfig {
+            fixed_batch: 64,
+            buckets: vec![32, 64],
+            queue_capacity: 64,
+            max_wait_us: 10_000_000, // 10 seconds
+            run_warmup: false,
+            op_kind: OpKind::EvalValue,
+        };
+        let server = BatchedInferServer::start_multi_batch(
+            cfg,
+            &[8, 32, 64],
+            StartupWarmup::new(|_| -1i32),
+            move |bucket_n, batch_in: &[i32], batch_out: &mut Vec<i32>| {
+                seen_c.lock().unwrap().push((bucket_n, batch_in.len()));
+                for &x in batch_in {
+                    batch_out.push(x * 2);
+                }
+            },
+            move |_shape_n, x| {
+                cpu_calls_c.fetch_add(1, Ordering::Relaxed);
+                x * 2 + 1
+            },
+        );
+        let client = server.client();
+
+        // Oversized request (>64) immediately takes CPU fallback.
+        assert_eq!(client.infer(96, 7), 15);
+        assert_eq!(cpu_calls.load(Ordering::Relaxed), 1);
+
+        // Submit 5 items to bucket 32 and 10 items to bucket 64; neither hits max_batch=64.
+        use std::sync::Barrier;
+        let ready = Arc::new(Barrier::new(16));
+        let mut handles = Vec::with_capacity(15);
+        for i in 0..5i32 {
+            let c = client.clone();
+            let bar = Arc::clone(&ready);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                (i, c.infer(20, i))
+            }));
+        }
+        for i in 5..15i32 {
+            let c = client.clone();
+            let bar = Arc::clone(&ready);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                (i, c.infer(50, i))
+            }));
+        }
+        // Release all 15 threads simultaneously, then give them ample margin to enqueue before
+        // shutdown drain (max_wait_us is 10s, so 80ms will never trigger a deadline flush).
+        ready.wait();
+        thread::sleep(Duration::from_millis(80));
+        let t0 = Instant::now();
+        let stats = server.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "shutdown drain must not wait for 10s deadline"
+        );
+
+        for h in handles {
+            let (i, out) = h.join().unwrap();
+            assert_eq!(out, i * 2);
+        }
+        assert_eq!(stats.total_items, 15);
+        assert_eq!(stats.overflow_cpu_count, 1);
+        let mut log = seen.lock().unwrap().clone();
+        log.sort_unstable();
+        assert_eq!(log, vec![(32, 8), (64, 32)]);
+        assert!((stats.avg_fill - (15.0 / 40.0)).abs() < 1e-9);
+
+        // Post-shutdown client cleanly falls back to CPU.
+        assert_eq!(client.infer(16, 10), 21);
+
+        // 2. Bounded queue saturation falls back to CPU in multi-batch mode and sets cooldown on
+        //    every tier's padded bucket DispatchKey.
+        let ov_cpu = Arc::new(AtomicUsize::new(0));
+        let ov_cpu_c = Arc::clone(&ov_cpu);
+        let ov_lb = Arc::new(Mutex::new(LoadBalancer::new(32, 64, 8, 128, 16, 256)));
+        let ov_server = BatchedInferServer::start_multi_batch_with_load_balancer(
+            InferServerConfig {
+                fixed_batch: 8,
+                buckets: vec![32],
+                queue_capacity: 1,
+                max_wait_us: 1_000,
+                run_warmup: false,
+                op_kind: OpKind::EvalValue,
+            },
+            &[2, 8],
+            StartupWarmup::new(|_| 0i32),
+            |_bn, batch_in: &[i32], batch_out: &mut Vec<i32>| {
+                thread::sleep(Duration::from_millis(40));
+                for &x in batch_in {
+                    batch_out.push(x + 1);
+                }
+            },
+            move |_sn, x| {
+                ov_cpu_c.fetch_add(1, Ordering::Relaxed);
+                x + 1
+            },
+            Some(Arc::clone(&ov_lb)),
+        );
+        let ov_client = ov_server.client();
+        let ov_bar = Arc::new(Barrier::new(12));
+        let ov_handles: Vec<_> = (0..12i32)
+            .map(|i| {
+                let c = ov_client.clone();
+                let bar = Arc::clone(&ov_bar);
+                thread::spawn(move || {
+                    bar.wait();
+                    (i, c.infer(16, i))
+                })
+            })
+            .collect();
+        for h in ov_handles {
+            let (i, out) = h.join().unwrap();
+            assert_eq!(out, i + 1);
+        }
+        let ov_stats = ov_server.shutdown();
+        assert!(ov_stats.overflow_cpu_count > 0 && ov_cpu.load(Ordering::Relaxed) > 0);
+        assert_eq!(ov_stats.total_items + ov_stats.overflow_cpu_count, 12);
+        let ov_lb_g = ov_lb.lock().unwrap();
+        for tier_b in [2usize, 8] {
+            assert!(
+                ov_lb_g
+                    .bucket_stats(DispatchKey::new(OpKind::EvalValue, tier_b, 32, 0))
+                    .is_some_and(|s| s.cooldown_remaining > 0),
+                "expected overflow cooldown on multi-batch tier B={tier_b}, bucket N=32"
+            );
+        }
     }
 }

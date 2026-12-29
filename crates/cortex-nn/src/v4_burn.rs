@@ -11,7 +11,7 @@ use burn::module::{Initializer, Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::tensor::activation::{log_softmax, silu, softmax};
 use burn::tensor::backend::Backend;
-use burn::tensor::{Int, Tensor, TensorData};
+use burn::tensor::{Int, Tensor, TensorData, Transaction};
 
 use crate::v4_config::{
     CbinFormat, PAIR_BUCKETS_TACTICAL, PairBiasSpec, RMS_NORM_EPS, V4Config, load_cbin_v4,
@@ -24,33 +24,33 @@ use crate::v4_vnni::{CpuV4VnniNet, save_cbin_v5_compressed};
 /// forward returns exact `u7`-dequantized activations, backward passes gradients straight through.
 fn fake_quant_act_u7<B: Backend, const D: usize>(x: Tensor<B, D>) -> Tensor<B, D> {
     let last = D - 1;
-    let x_det = x.clone().detach();
-    let x_min = x_det.clone().min_dim(last);
-    let x_max = x_det.clone().max_dim(last);
+    let x_off = x.clone().set_require_grad(false);
+    let x_min = x_off.clone().min_dim(last);
+    let x_max = x_off.clone().max_dim(last);
     let range = x_max - x_min.clone();
     let active = range.clone().greater_elem(1e-12f32).float();
     let safe_range = range.clone().clamp_min(1e-12f32);
     let scale = (range / 127.0f32) * active.clone();
     let inv_scale = (safe_range.ones_like() * 127.0f32 / safe_range) * active;
-    let q = ((x_det - x_min.clone()) * inv_scale)
+    let q = ((x_off.clone() - x_min.clone()) * inv_scale)
         .round()
         .clamp(0.0f32, 127.0f32);
     let x_fq = q * scale + x_min;
-    x.clone() + (x_fq - x.detach()).detach()
+    x + (x_fq - x_off)
 }
 
 /// Symmetric per-output-channel `i8` (`-127..=127`) weight fake quantization with STE.
 /// Burn `Linear::weight` has shape `[d_in, d_out]`, so max-abs reduces along dim `0`.
 fn fake_quant_weight_i8<B: Backend>(w: Tensor<B, 2>) -> Tensor<B, 2> {
-    let w_det = w.clone().detach();
-    let max_abs = w_det.clone().abs().max_dim(0);
+    let w_off = w.clone().set_require_grad(false);
+    let max_abs = w_off.clone().abs().max_dim(0);
     let active = max_abs.clone().greater_elem(1e-12f32).float();
     let safe_max = max_abs.clone().clamp_min(1e-12f32);
     let scale = (max_abs / 127.0f32) * active.clone();
     let inv_scale = (safe_max.ones_like() * 127.0f32 / safe_max) * active;
-    let q = (w_det * inv_scale).round().clamp(-127.0f32, 127.0f32);
+    let q = (w_off.clone() * inv_scale).round().clamp(-127.0f32, 127.0f32);
     let w_fq = q * scale;
-    w.clone() + (w_fq - w.detach()).detach()
+    w + (w_fq - w_off)
 }
 
 #[inline]
@@ -301,6 +301,10 @@ pub struct V4Model<B: Backend> {
     pub pair_table: Param<Tensor<B, 3>>,
     /// Optional `[n_layers, n_heads, pair_buckets]` dynamic pair-bias basis for Smolgen (LUT2).
     pub pair_table_dyn: Option<Param<Tensor<B, 3>>>,
+    /// Tactical-only constant `[2304, 32]` 0/1 indicator LUT built once in `V4Model::new`.
+    /// Plain `Tensor` (not `Param`, not skipped) so Burn handles device moves & `.valid()` cleanly
+    /// while staying untracked in Autodiff (zero backward `select_assign`).
+    pub(crate) tactical_pair_lut: Option<Tensor<B, 2>>,
     pub layers: Vec<V4TransformerBlock<B>>,
     pub final_norm: V4RmsNorm<B>,
 
@@ -347,6 +351,8 @@ impl<B: Backend> V4Model<B> {
         } else {
             None
         };
+        let tactical_pair_lut = (config.pair_buckets == PAIR_BUCKETS_TACTICAL)
+            .then(|| build_tactical_pair_lut(device));
 
         let layers = (0..config.n_layers)
             .map(|_| {
@@ -363,6 +369,7 @@ impl<B: Backend> V4Model<B> {
             film_proj,
             pair_table,
             pair_table_dyn,
+            tactical_pair_lut,
             layers,
             final_norm: V4RmsNorm::new(d, device),
             val_fc1: LinearConfig::new(d, d).init(device),
@@ -400,10 +407,23 @@ impl<B: Backend> V4Model<B> {
 
     /// Computes `[n_layers, B, n_heads, N, N]` additive 2D pair-bias tensor(s) purely on-device
     /// from dense `pair_codes: [B, N, N]` (`0..2304` for the 32-bucket tactical spec, or
-    /// `0..pair_buckets` otherwise). Uses an untracked 0/1 indicator GEMM (16-aligned columns,
-    /// zero `select_assign`). When `has_smolgen == true`, projects both `pair_table` and
+    /// `0..pair_buckets` otherwise). Uses an untracked 0/1 indicator + 3D Split-K broadcast GEMM
+    /// (16-aligned columns, zero `select_assign`, avoids single-CTA huge-K backward bottleneck).
+    /// For the tactical spec, gathers rows from the constant `[2304, 32]` device LUT in a single
+    /// untracked `select`. When `has_smolgen == true`, projects both `pair_table` and
     /// `pair_table_dyn` in one fused 16-aligned GEMM.
-    fn gather_pair_biases(&self, pair_codes: Tensor<B, 3, Int>) -> (Tensor<B, 5>, Option<Tensor<B, 5>>) {
+    pub(crate) fn gather_pair_biases(
+        &self,
+        pair_codes: Tensor<B, 3, Int>,
+    ) -> (Tensor<B, 5>, Option<Tensor<B, 5>>) {
+        self.gather_pair_biases_with_groups(pair_codes, None)
+    }
+
+    pub(crate) fn gather_pair_biases_with_groups(
+        &self,
+        pair_codes: Tensor<B, 3, Int>,
+        split_g: Option<usize>,
+    ) -> (Tensor<B, 5>, Option<Tensor<B, 5>>) {
         let [b, n, _] = pair_codes.dims();
         let l = self.config.n_layers;
         let h = self.config.n_heads;
@@ -415,36 +435,31 @@ impl<B: Backend> V4Model<B> {
         let flat_codes = pair_codes.reshape([bnn]);
 
         let indicator = if pb == PAIR_BUCKETS_TACTICAL {
-            // Unpack dense code 0..2304 on-device matching PairBiasSpec::unpack_pair_code:
-            // dist[0..16], los[16..18], lof[18..20], faction[20..22], elev[22..31], special[31].
             let c = flat_codes.clamp(0, (PairBiasSpec::JOINT_COUNT - 1) as i32);
-            let t1 = c.clone().div_scalar(2);
-            let special = c - t1.clone().mul_scalar(2);
-            let t2 = t1.clone().div_scalar(9);
-            let elev = t1 - t2.clone().mul_scalar(9);
-            let t3 = t2.clone().div_scalar(2);
-            let faction = t2 - t3.clone().mul_scalar(2);
-            let t4 = t3.clone().div_scalar(2);
-            let lof = t3 - t4.clone().mul_scalar(2);
-            let dist = t4.clone().div_scalar(2);
-            let los = t4 - dist.clone().mul_scalar(2);
-
-            let r16 = Tensor::<B, 1, Int>::arange(0..16, &device).reshape([1, 16]);
-            let r2 = Tensor::<B, 1, Int>::arange(0..2, &device).reshape([1, 2]);
-            let r9 = Tensor::<B, 1, Int>::arange(0..9, &device).reshape([1, 9]);
-
-            let dist_oh = dist.reshape([bnn, 1]).equal(r16).float();
-            let los_oh = los.reshape([bnn, 1]).equal(r2.clone()).float();
-            let lof_oh = lof.reshape([bnn, 1]).equal(r2.clone()).float();
-            let fac_oh = faction.reshape([bnn, 1]).equal(r2).float();
-            let elev_oh = elev.reshape([bnn, 1]).equal(r9).float();
-            let sp_col = special.reshape([bnn, 1]).float();
-
-            Tensor::cat(vec![dist_oh, los_oh, lof_oh, fac_oh, elev_oh, sp_col], 1)
+            self.tactical_pair_lut
+                .as_ref()
+                .expect("tactical_pair_lut must exist for PAIR_BUCKETS_TACTICAL")
+                .clone()
+                .select(0, c)
         } else {
             let c = flat_codes.clamp(0, (pb - 1) as i32);
             let r_pb = Tensor::<B, 1, Int>::arange(0..pb as i64, &device).reshape([1, pb]);
             c.reshape([bnn, 1]).equal(r_pb).float()
+        };
+
+        let g = match split_g {
+            Some(g) if g >= 2 && bnn.is_multiple_of(g) && bnn / g >= 2 => g,
+            Some(_) => 1,
+            None => choose_split_k_groups(b, bnn),
+        };
+        let split_k_matmul = |ind: Tensor<B, 2>, w_pad: Tensor<B, 2>, pad_cols: usize| {
+            if g >= 2 {
+                ind.reshape([g, bnn / g, pb])
+                    .matmul(w_pad.unsqueeze::<3>())
+                    .reshape([bnn, pad_cols])
+            } else {
+                ind.matmul(w_pad)
+            }
         };
 
         let pt1_t = self.pair_table.val().reshape([lh, pb]).swap_dims(0, 1);
@@ -459,7 +474,7 @@ impl<B: Backend> V4Model<B> {
             } else {
                 Tensor::cat(vec![pt1_t, pt2_t], 1)
             };
-            let out_both = indicator.matmul(combined);
+            let out_both = split_k_matmul(indicator, combined, pad_cols);
             let pb1 = out_both
                 .clone()
                 .slice([0..bnn, 0..lh])
@@ -477,9 +492,9 @@ impl<B: Backend> V4Model<B> {
             let out_flat = if pad_lh > lh {
                 let zeros = Tensor::<B, 2>::zeros([pb, pad_lh - lh], &device);
                 let pt_padded = Tensor::cat(vec![pt1_t, zeros], 1);
-                indicator.matmul(pt_padded).slice([0..bnn, 0..lh])
+                split_k_matmul(indicator, pt_padded, pad_lh).slice([0..bnn, 0..lh])
             } else {
-                indicator.matmul(pt1_t)
+                split_k_matmul(indicator, pt1_t, lh)
             };
             let pb1 = out_flat
                 .reshape([b, n, n, l, h])
@@ -495,6 +510,24 @@ impl<B: Backend> V4Model<B> {
         pair_codes: Tensor<B, 3, Int>,
         goal: Option<Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
+        let (all_pair_bias, all_pair_bias_dyn) = self.gather_pair_biases(pair_codes);
+        self.forward_trunk_with_pair_biases(
+            entities,
+            entity_mask,
+            all_pair_bias,
+            all_pair_bias_dyn,
+            goal,
+        )
+    }
+
+    pub(crate) fn forward_trunk_with_pair_biases(
+        &self,
+        entities: Tensor<B, 3>,
+        entity_mask: Tensor<B, 2>,
+        all_pair_bias: Tensor<B, 5>,
+        all_pair_bias_dyn: Option<Tensor<B, 5>>,
+        goal: Option<Tensor<B, 2>>,
+    ) -> Tensor<B, 3> {
         let [b, n, _] = entities.dims();
         let d = self.config.d_model;
         let n_heads = self.config.n_heads;
@@ -502,7 +535,6 @@ impl<B: Backend> V4Model<B> {
 
         let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat);
         let pad_penalty = ((entity_mask.neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
-        let (all_pair_bias, all_pair_bias_dyn) = self.gather_pair_biases(pair_codes);
 
         let all_film = match (&self.film_proj, goal) {
             (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat)),
@@ -666,60 +698,49 @@ impl<B: Backend> V4Model<B> {
         out
     }
 
-    /// Appends canonical weights into a reusable buffer (clears `out` first).
+    /// Appends canonical weights into a reusable buffer (clears `out` first) using a single
+    /// batched `Transaction` to avoid per-parameter host-sync stalls on GPU backends.
     pub fn flatten_weights_into(&self, out: &mut Vec<f32>) {
         let expected = self.config.param_count();
         out.clear();
         if out.capacity() < expected {
             out.reserve(expected - out.len());
         }
-        push_linear_weight(&self.enc_linear, out);
+        let mut tx = Transaction::<B>::default().register(self.enc_linear.weight.val());
         if let Some(ref fp) = self.film_proj {
-            push_linear(fp, out);
+            tx = register_linear(tx, fp);
         }
-        out.extend_from_slice(
-            &self
-                .pair_table
-                .val()
-                .into_data()
-                .convert::<f32>()
-                .to_vec::<f32>()
-                .expect("f32"),
-        );
+        tx = tx.register(self.pair_table.val());
         for layer in &self.layers {
-            push_rmsnorm(&layer.norm1, out);
-            push_linear_weight(&layer.qkv, out);
-            push_linear_weight(&layer.o_proj, out);
-            push_rmsnorm(&layer.norm2, out);
-            push_linear_weight(&layer.gate_up, out);
-            push_linear_weight(&layer.down, out);
+            tx = tx
+                .register(layer.norm1.gamma.val())
+                .register(layer.qkv.weight.val())
+                .register(layer.o_proj.weight.val())
+                .register(layer.norm2.gamma.val())
+                .register(layer.gate_up.weight.val())
+                .register(layer.down.weight.val());
         }
-        push_rmsnorm(&self.final_norm, out);
-        push_linear(&self.val_fc1, out);
-        push_linear(&self.val_fc2, out);
-        push_linear(&self.act_proj, out);
-        push_linear_weight(&self.actor_proj, out);
-        push_linear_weight(&self.target_proj, out);
-        push_linear_weight(&self.pol_k, out);
-        push_linear_weight(&self.pol_v, out);
-        push_linear(&self.pol_o, out);
-        push_linear(&self.pol_fc1, out);
-        push_linear(&self.pol_fc2, out);
+        tx = tx.register(self.final_norm.gamma.val());
+        tx = register_linear(tx, &self.val_fc1);
+        tx = register_linear(tx, &self.val_fc2);
+        tx = register_linear(tx, &self.act_proj);
+        tx = tx
+            .register(self.actor_proj.weight.val())
+            .register(self.target_proj.weight.val())
+            .register(self.pol_k.weight.val())
+            .register(self.pol_v.weight.val());
+        tx = register_linear(tx, &self.pol_o);
+        tx = register_linear(tx, &self.pol_fc1);
+        tx = register_linear(tx, &self.pol_fc2);
         if self.config.has_smolgen {
-            out.extend_from_slice(
-                &self
-                    .pair_table_dyn
-                    .as_ref()
-                    .expect("pair_table_dyn")
-                    .val()
-                    .into_data()
-                    .convert::<f32>()
-                    .to_vec::<f32>()
-                    .expect("f32"),
-            );
+            tx = tx.register(self.pair_table_dyn.as_ref().expect("pair_table_dyn").val());
             for layer in &self.layers {
-                push_linear(layer.smolgen_proj.as_ref().expect("smolgen_proj"), out);
+                tx = register_linear(tx, layer.smolgen_proj.as_ref().expect("smolgen_proj"));
             }
+        }
+        for data in tx.execute() {
+            let f32_data = data.convert::<f32>();
+            out.extend_from_slice(f32_data.as_slice::<f32>().expect("f32"));
         }
         assert_eq!(out.len(), expected, "v4 flattened parameter count mismatch");
     }
@@ -806,6 +827,10 @@ impl<B: Backend> V4Model<B> {
             film_proj,
             pair_table,
             pair_table_dyn,
+            tactical_pair_lut: self
+                .tactical_pair_lut
+                .as_ref()
+                .map(|lut| lut.clone().to_device(device)),
             layers,
             final_norm,
             val_fc1,
@@ -1004,7 +1029,9 @@ fn ema_param<B: Backend, const D: usize>(
     decay: f32,
     one_minus: f32,
 ) {
-    let next = ema.val() * decay + online.val() * one_minus;
+    // Strip autodiff tracking on both inputs so repeated EMA updates never accumulate a graph.
+    let next = ema.val().set_require_grad(false) * decay
+        + online.val().set_require_grad(false) * one_minus;
     *ema = Param::initialized(ema.id, next);
 }
 
@@ -1057,14 +1084,15 @@ pub fn masked_t2_kl_loss<B: Backend>(
 ) -> Tensor<B, 1> {
     let t = temperature.max(1e-4);
     let inv_t = 1.0f32 / t;
-    let mask = action_mask.detach();
+    let mask = action_mask.set_require_grad(false);
     let pad_penalty = (mask.clone().neg() + 1.0) * (-1e9f32);
 
     let s_scaled = (student_logits * mask.clone()) * inv_t + pad_penalty.clone();
-    let t_scaled = (teacher_logits.detach() * mask.clone()) * inv_t + pad_penalty;
+    let t_scaled = (teacher_logits.set_require_grad(false) * mask.clone()) * inv_t + pad_penalty;
 
-    let p_t = softmax(t_scaled.clone(), 1) * mask.clone();
-    let log_p_t = log_softmax(t_scaled, 1) * mask.clone();
+    let raw_log_p_t = log_softmax(t_scaled, 1);
+    let p_t = raw_log_p_t.clone().exp() * mask.clone();
+    let log_p_t = raw_log_p_t * mask.clone();
     let log_p_s = log_softmax(s_scaled, 1) * mask.clone();
 
     let kl_row = (p_t * (log_p_t - log_p_s)).sum_dim(1).clamp_min(0.0) * (t * t);
@@ -1073,6 +1101,49 @@ pub fn masked_t2_kl_loss<B: Backend>(
 }
 
 // --- helpers ---
+
+/// Picks the largest safe Split-K group count `g <= 256` dividing `bnn` with `bnn / g >= 2`
+/// (never `k_chunk == 1`), or `1` to fall back to 2D `matmul` when splitting is not possible
+/// (e.g. `b < 2` or `n == 1`). Capping at `256` matches the measured RTX 5070 Ti optimum for
+/// both static (`pad=32`) and Smolgen (`pad=48`) while avoiding the `g=512` Smolgen cliff.
+#[inline]
+fn choose_split_k_groups(b: usize, bnn: usize) -> usize {
+    const MAX_G: usize = 256;
+    if b < 2 || bnn / b < 2 || !bnn.is_multiple_of(b) {
+        return 1;
+    }
+    if b <= MAX_G {
+        return b;
+    }
+    let mut g = MAX_G;
+    while g >= 2 {
+        if b.is_multiple_of(g) && bnn / g >= 2 {
+            return g;
+        }
+        g -= 1;
+    }
+    1
+}
+
+fn build_tactical_pair_lut<B: Backend>(device: &B::Device) -> Tensor<B, 2> {
+    let mut data = vec![0.0f32; PairBiasSpec::JOINT_COUNT * PAIR_BUCKETS_TACTICAL];
+    for code in 0..PairBiasSpec::JOINT_COUNT {
+        let row = &mut data[code * PAIR_BUCKETS_TACTICAL..(code + 1) * PAIR_BUCKETS_TACTICAL];
+        let ([b0, b1, b2, b3, b4], b5) = PairBiasSpec::bucket_indices(code as u32);
+        row[b0] = 1.0;
+        row[b1] = 1.0;
+        row[b2] = 1.0;
+        row[b3] = 1.0;
+        row[b4] = 1.0;
+        if let Some(sp) = b5 {
+            row[sp] = 1.0;
+        }
+    }
+    Tensor::from_data(
+        TensorData::new(data, [PairBiasSpec::JOINT_COUNT, PAIR_BUCKETS_TACTICAL]),
+        device,
+    )
+}
 
 fn zero_init_linear<B: Backend>(d_in: usize, d_out: usize, device: &B::Device) -> Linear<B> {
     let mut lin = LinearConfig::new(d_in, d_out)
@@ -1104,40 +1175,10 @@ fn zero_init_linear_preserve_id<B: Backend>(lin: &Linear<B>, device: &B::Device)
     out
 }
 
-fn push_linear_weight<B: Backend>(lin: &Linear<B>, out: &mut Vec<f32>) {
-    out.extend_from_slice(
-        &lin.weight
-            .val()
-            .into_data()
-            .convert::<f32>()
-            .to_vec::<f32>()
-            .expect("f32"),
-    );
-}
-
-fn push_linear<B: Backend>(lin: &Linear<B>, out: &mut Vec<f32>) {
-    push_linear_weight(lin, out);
-    out.extend_from_slice(
-        &lin.bias
-            .as_ref()
-            .expect("bias")
-            .val()
-            .into_data()
-            .convert::<f32>()
-            .to_vec::<f32>()
-            .expect("f32"),
-    );
-}
-
-fn push_rmsnorm<B: Backend>(rn: &V4RmsNorm<B>, out: &mut Vec<f32>) {
-    out.extend_from_slice(
-        &rn.gamma
-            .val()
-            .into_data()
-            .convert::<f32>()
-            .to_vec::<f32>()
-            .expect("f32"),
-    );
+#[inline]
+fn register_linear<B: Backend>(tx: Transaction<B>, lin: &Linear<B>) -> Transaction<B> {
+    tx.register(lin.weight.val())
+        .register(lin.bias.as_ref().expect("bias").val())
 }
 
 fn load_param<B: Backend, const D: usize>(
