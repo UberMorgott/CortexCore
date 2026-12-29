@@ -502,48 +502,77 @@ impl<B: Backend> V4TransformerBlock<B> {
 
         let [q_raw, k_raw, v_raw] = linear_split_3d::<B, 3>(&self.qkv, h, qat, d);
         let bh = b * n_heads;
-        let q = q_raw
-            .reshape([b, n, n_heads, head_dim])
-            .swap_dims(1, 2)
-            .reshape([bh, n, head_dim]);
-        let k_t = k_raw
-            .reshape([b, n, n_heads, head_dim])
-            .swap_dims(1, 2)
-            .reshape([bh, n, head_dim])
-            .swap_dims(1, 2);
-        let v = v_raw
-            .reshape([b, n, n_heads, head_dim])
-            .swap_dims(1, 2)
-            .reshape([bh, n, head_dim]);
 
-        // Explicit FP32 attention (never flash_attention — Burn 0.21 drops attn_bias in flash).
-        let qk = q.matmul(k_t);
         #[cfg(feature = "gpu-cuda")]
-        let attn = match crate::v4_cuda_kernels::try_fused_scale_bias_mask_softmax(
-            qk,
-            eff_pair_bias.reshape([bh, n, n]),
+        let ctx = match crate::v4_cuda_kernels::try_fused_flash_pair_attn_bnhd(
+            q_raw,
+            k_raw,
+            v_raw,
+            Some(eff_pair_bias.reshape([bh, n, n])),
             pad_penalty.reshape([b, n]),
             scale,
-            n_heads * n,
+            n_heads,
         ) {
-            Ok(p) => p,
-            Err((qk, pb, pad)) => {
-                let scores = qk.reshape([b, n_heads, n, n]) * scale
-                    + pb.reshape([b, n_heads, n, n])
-                    + pad.reshape([b, 1, 1, n]);
-                softmax(scores, 3).reshape([bh, n, n])
+            Ok(out) => out,
+            Err((q_raw, k_raw, v_raw, pb_opt, pad_2d)) => {
+                let q = q_raw
+                    .reshape([b, n, n_heads, head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([bh, n, head_dim]);
+                let k_t = k_raw
+                    .reshape([b, n, n_heads, head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([bh, n, head_dim])
+                    .swap_dims(1, 2);
+                let v = v_raw
+                    .reshape([b, n, n_heads, head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([bh, n, head_dim]);
+                let qk = q.matmul(k_t);
+                let attn = match crate::v4_cuda_kernels::try_fused_scale_bias_mask_softmax(
+                    qk,
+                    pb_opt.unwrap(),
+                    pad_2d,
+                    scale,
+                    n_heads * n,
+                ) {
+                    Ok(p) => p,
+                    Err((qk, pb, pad)) => {
+                        let scores = qk.reshape([b, n_heads, n, n]) * scale
+                            + pb.reshape([b, n_heads, n, n])
+                            + pad.reshape([b, 1, 1, n]);
+                        softmax(scores, 3).reshape([bh, n, n])
+                    }
+                };
+                attn.matmul(v)
+                    .reshape([b, n_heads, n, head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([b, n, d])
             }
         };
         #[cfg(not(feature = "gpu-cuda"))]
-        let attn = {
+        let ctx = {
+            let q = q_raw
+                .reshape([b, n, n_heads, head_dim])
+                .swap_dims(1, 2)
+                .reshape([bh, n, head_dim]);
+            let k_t = k_raw
+                .reshape([b, n, n_heads, head_dim])
+                .swap_dims(1, 2)
+                .reshape([bh, n, head_dim])
+                .swap_dims(1, 2);
+            let v = v_raw
+                .reshape([b, n, n_heads, head_dim])
+                .swap_dims(1, 2)
+                .reshape([bh, n, head_dim]);
+            let qk = q.matmul(k_t);
             let scores = qk.reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
-            softmax(scores, 3).reshape([bh, n, n])
+            let attn = softmax(scores, 3).reshape([bh, n, n]);
+            attn.matmul(v)
+                .reshape([b, n_heads, n, head_dim])
+                .swap_dims(1, 2)
+                .reshape([b, n, d])
         };
-        let ctx = attn
-            .matmul(v)
-            .reshape([b, n_heads, n, head_dim])
-            .swap_dims(1, 2)
-            .reshape([b, n, d]);
         let x = x + linear_forward_3d(&self.o_proj, ctx, qat);
 
         // 2. Pre-RMSNorm + optional Goal-FiLM -> SwiGLU FFN
