@@ -466,3 +466,23 @@ Release Zen-5 VNNI `W8/u7` benchmark (`RUSTFLAGS="-C target-cpu=native"`, `wave2
 | **`512` (base)** | `1,572,287` (`0.0%`) | `1,661,004 / 944,844 B` | `1,867,272 B` | `73.91/76.80` \| `146.96/178.41` \| `316.87/349.22` | `42.62/51.84` \| `93.45/182.36` \| `372.28/213.22` |
 | **`384`** | **`1,351,103`** (**`-14.1%`**) | **`1,436,748 / 820,428 B`** | `1,639,944 B` | **`65.44/67.29`** (`1.13–1.14×`) \| **`130.02/144.16`** (`1.13–1.24×`) \| **`283.89/313.38`** (`1.11–1.12×`) | **`38.22/46.76`** (`1.11×`) \| **`82.63/165.45`** (`1.10–1.13×`) \| **`331.48/192.02`** (`1.11–1.12×`) |
 | **`256`** | **`1,129,919`** (**`-28.1%`**) | **`1,212,492 / 696,012 B`** | `1,412,616 B` | **`56.88/64.91`** (`1.18–1.30×`) \| **`113.16/128.22`** (`1.30–1.39×`) \| **`249.78/285.72`** (`1.22–1.27×`) | **`32.60/38.65`** (`1.31–1.34×`) \| **`70.97/133.96`** (`1.32–1.36×`) \| **`309.04/168.27`** (`1.20–1.27×`) |
+
+---
+
+## 20. Wave 25B — Optional Fine-Grained Sparse SwiGLU MoE (DeepSeek-V3 `1 Shared + Top-k of K`, Aux-Loss-Free Bias, `.cbin` v6)
+
+Implemented optional DeepSeek-V3 style Sparse SwiGLU MoE in dedicated modules `crates/cortex-nn/src/v4_moe.rs` and `crates/cortex-nn/src/v4_moe_burn.rs` (`#[cfg(feature = "burn-backend")]`), keeping `V4Config`, `v4_burn.rs`, `Cargo.toml`, and all `.cbin` v4/v5 dense paths 100% untouched:
+- **Config & Math**: `V4MoeConfig` (via `V4Config::with_moe`), `validate`, param/MAC accounting (`2.25×` expert capacity / `0.75×` active expert width for `K=8, top_k=2, shared=128, expert=128` vs dense `d=192, d_ff=512`), FP32 sigmoid router + aux-loss-free biased Top-`k` selection (deterministic tie-break by smaller expert index) + **unbiased** normalized combine weights (`p_i = s_i / (Σ s_j).max(1e-20)`), masked-token exclusion, and `update_routing_bias` (`b_i += gamma * sign(avg - count_i)`).
+- **Zero-Alloc CPU & W8/u7 VNNI**: `CpuV4MoeFfn` (reuses packed FP32 `gemm_packed64` + `swiglu_batch_into`), `CpuV4VnniMoeFfn` (quantizes `x` to `u7` **once** for shared + all routed experts for `4×` smaller gather bandwidth, reuses `PackedI8Matrix` / `gemm_w8u7` / `swiglu_batch_u7`), single-dispatch `scatter_axpy_rows` in strictly ascending expert order (`0..K`), and reusable `CpuV4MoeScratch` (**0 steady-state heap allocations** verified in `--release` `v4_zero_alloc` 10/10).
+- **`.cbin` v6 MoE & Burn `V4MoeFfn<B>`**: self-validating `.cbin` v6 header (`CBIN_V6_MOE_VERSION = 6`, routing version, router + frozen `routing_bias`, shared + indexed routed experts; `2,660,500 B` for `d=192, K=8, 128/128`), byte-identical roundtrip + bit-exact FP32/VNNI reload; differentiable Burn `V4MoeFfn<B>` (`NdArray` parity `< 1e-4` vs `CpuV4MoeFfn`, verified non-zero finite gradients on router, shared, selected routed experts & input `x`, single-`Transaction` `to_cpu_moe_ffn` / `to_cpu_vnni_moe_ffn`, `apply_routing_bias_update`).
+- **Verification**: `-D warnings` workspace tests (all pass) & clippy (0 warnings), `burn-ndarray` (44 + 10 pass), `CpuV4VnniMoeFfn` **0 ULP bit-exact** across all 4 `VnniBackend`s, aux-loss-free bias convergence test (`max_dev <= 3` from `[64, 64, 0..0]` skew).
+
+Release Zen-5 benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave25b_moe_bench`, 2 runs, `d=192`, dense `d_ff=512` `294,912` params/layer vs Sparse MoE `K=8, top_k=2, shared=128, expert=128` `665,096` params/layer = **`2.25×` capacity**, `222,720` active MACs = **`0.75×`**, `.cbin v6 = 2,660,500 B`):
+
+| Shape (`d=192`, µs/layer, r1 / r2) | Dense-512 FP32 | **MoE `2.25×` FP32** | Dense-512 VNNI | **MoE `2.25×` VNNI** |
+|---|---:|---:|---:|---:|
+| **`N=16` (1T)** | `47.13 / 33.65` | `53.80 / 37.39` (`0.88× / 0.90×`) | `15.55 / 10.68` | `18.17 / 12.62` (`0.86× / 0.85×`) |
+| **`N=32` (1T)** | `166.79 / 70.13` | **`151.27 / 67.93`** (**`1.10× / 1.03×`**) | `52.04 / 22.43` | `54.72 / 24.97` (`0.95× / 0.90×`) |
+| **`N=64` (1T)** | `275.45 / 144.84` | **`248.18 / 130.40`** (**`1.11× / 1.11×`**) | `91.26 / 47.98` | **`92.97 / 47.83`** (`0.98× /` **`1.00×`**) |
+| **`B=8×N=16` (`M=128`)** | `326.78 / 268.75` | **`273.99 / 223.71`** (**`1.19× / 1.20×`**) | `99.01 / 140.71` | **`92.53 / 115.71`** (**`1.07× / 1.22×`**) |
+| **`B=8×N=32` (`M=256`)** | `692.20 / 550.93` | **`554.15`** / `848.81` (**`1.25×`** clean) | `196.82 / 251.53` | `224.78` / **`206.90`** (**`1.22×`** r2) |

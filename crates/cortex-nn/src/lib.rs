@@ -12,6 +12,7 @@ pub mod math;
 pub mod simd;
 pub mod v4_config;
 pub mod v4_cpu;
+pub mod v4_moe;
 pub mod v4_prune;
 pub mod v4_vnni;
 
@@ -20,6 +21,9 @@ pub mod burn_model;
 
 #[cfg(feature = "burn-backend")]
 pub mod v4_burn;
+
+#[cfg(feature = "burn-backend")]
+pub mod v4_moe_burn;
 
 pub use config::{
     CBIN_MAGIC, CBIN_VERSION, CbinDtype, CbinHeader, HL_VMAX, HL_VMIN, LAYER_NORM_EPS, ModelConfig,
@@ -55,6 +59,11 @@ pub use v4_cpu::{
     CpuV4BatchScratch, CpuV4Net, CpuV4Scratch, CpuV4Value, DEFAULT_FP32_BATCH_CHUNK_TOKENS,
     V4StateRef,
 };
+pub use v4_moe::{
+    CBIN_V6_MOE_MAGIC, CBIN_V6_MOE_ROUTING_DSV3, CBIN_V6_MOE_VERSION, CbinV6MoeHeader,
+    CpuV4MoeFfn, CpuV4MoeScratch, CpuV4VnniMoeFfn, DEFAULT_MOE_BIAS_UPDATE_RATE, V4MoeConfig,
+    read_cbin_v6_moe_header, update_routing_bias,
+};
 pub use v4_prune::{compact_v4_ffn_weights, mask_v4_ffn_weights};
 pub use v4_vnni::{
     CpuV4VnniBatchScratch, CpuV4VnniNet, CpuV4VnniScratch, DEFAULT_VNNI_BATCH_CHUNK_TOKENS,
@@ -74,6 +83,9 @@ pub use v4_burn::{
     V4GpuEma, V4Model, V4Output, V4PolicyQOutput, V4RmsNorm, V4TransformerBlock, V4ValueOutput,
     masked_t2_kl_loss,
 };
+
+#[cfg(feature = "burn-backend")]
+pub use v4_moe_burn::{V4MoeExpertBurn, V4MoeFfn};
 
 #[cfg(test)]
 mod tests {
