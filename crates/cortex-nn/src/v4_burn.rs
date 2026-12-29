@@ -892,6 +892,158 @@ impl<B: Backend> V4Model<B> {
     }
 }
 
+/// On-device Polyak EMA shadow model for [`V4Model`] with warmup ramp
+/// (`eff_decay = decay.min((1 + step) / (10 + step))`).
+///
+/// Updates all trunk, `film_proj`, `pair_table`, optional Smolgen (`pair_table_dyn` +
+/// `smolgen_proj`), `final_norm`, value/policy/Q heads, and training-only `survival_head`
+/// strictly on-device with zero host sync per step.
+#[derive(Debug, Clone)]
+pub struct V4GpuEma<B: Backend> {
+    model: V4Model<B>,
+    steps: u64,
+}
+
+impl<B: Backend> V4GpuEma<B> {
+    pub fn new(initial: V4Model<B>) -> Self {
+        Self {
+            model: initial,
+            steps: 0,
+        }
+    }
+
+    #[inline]
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    #[inline]
+    pub fn set_steps(&mut self, steps: u64) {
+        self.steps = steps;
+    }
+
+    /// Hard-copies `online` weights into the EMA shadow model (keeps `steps`).
+    pub fn sync_from(&mut self, online: &V4Model<B>) {
+        self.model = online.clone();
+    }
+
+    /// Performs one on-device Polyak EMA update from `online` using warmup-clamped `decay`.
+    pub fn update(&mut self, online: &V4Model<B>, decay: f32) {
+        self.steps = self.steps.saturating_add(1);
+        let eff_decay = decay.min((1.0 + self.steps as f32) / (10.0 + self.steps as f32));
+        let one_minus = 1.0 - eff_decay;
+
+        ema_linear(&mut self.model.enc_linear, &online.enc_linear, eff_decay, one_minus);
+        if let (Some(ef), Some(lf)) = (self.model.film_proj.as_mut(), online.film_proj.as_ref()) {
+            ema_linear(ef, lf, eff_decay, one_minus);
+        }
+        ema_param(&mut self.model.pair_table, &online.pair_table, eff_decay, one_minus);
+        if let (Some(epd), Some(lpd)) = (
+            self.model.pair_table_dyn.as_mut(),
+            online.pair_table_dyn.as_ref(),
+        ) {
+            ema_param(epd, lpd, eff_decay, one_minus);
+        }
+        for (el, ll) in self.model.layers.iter_mut().zip(online.layers.iter()) {
+            ema_v4_block(el, ll, eff_decay, one_minus);
+        }
+        ema_rmsnorm(&mut self.model.final_norm, &online.final_norm, eff_decay, one_minus);
+        ema_linear(&mut self.model.val_fc1, &online.val_fc1, eff_decay, one_minus);
+        ema_linear(&mut self.model.val_fc2, &online.val_fc2, eff_decay, one_minus);
+        ema_linear(&mut self.model.act_proj, &online.act_proj, eff_decay, one_minus);
+        ema_linear(&mut self.model.actor_proj, &online.actor_proj, eff_decay, one_minus);
+        ema_linear(&mut self.model.target_proj, &online.target_proj, eff_decay, one_minus);
+        ema_linear(&mut self.model.pol_k, &online.pol_k, eff_decay, one_minus);
+        ema_linear(&mut self.model.pol_v, &online.pol_v, eff_decay, one_minus);
+        ema_linear(&mut self.model.pol_o, &online.pol_o, eff_decay, one_minus);
+        ema_linear(&mut self.model.pol_fc1, &online.pol_fc1, eff_decay, one_minus);
+        ema_linear(&mut self.model.pol_fc2, &online.pol_fc2, eff_decay, one_minus);
+        ema_linear(
+            &mut self.model.survival_head,
+            &online.survival_head,
+            eff_decay,
+            one_minus,
+        );
+    }
+
+    #[inline]
+    pub fn inner(&self) -> &V4Model<B> {
+        &self.model
+    }
+
+    #[inline]
+    pub fn set_qat(&mut self, qat: bool) {
+        self.model.set_qat(qat);
+    }
+
+    pub fn to_cpu_v4(&self) -> CpuV4Net {
+        self.model.to_cpu_v4()
+    }
+
+    pub fn to_cpu_v4_vnni(&self) -> CpuV4VnniNet {
+        self.model.to_cpu_v4_vnni()
+    }
+
+    pub fn save_cbin_v4(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        self.model.save_cbin_v4(path)
+    }
+
+    pub fn save_cbin_v5_compressed(
+        &self,
+        path: impl AsRef<Path>,
+        format: CbinFormat,
+    ) -> io::Result<()> {
+        self.model.save_cbin_v5_compressed(path, format)
+    }
+}
+
+#[inline]
+fn ema_param<B: Backend, const D: usize>(
+    ema: &mut Param<Tensor<B, D>>,
+    online: &Param<Tensor<B, D>>,
+    decay: f32,
+    one_minus: f32,
+) {
+    let next = ema.val() * decay + online.val() * one_minus;
+    *ema = Param::initialized(ema.id, next);
+}
+
+#[inline]
+fn ema_linear<B: Backend>(ema: &mut Linear<B>, online: &Linear<B>, decay: f32, one_minus: f32) {
+    ema_param(&mut ema.weight, &online.weight, decay, one_minus);
+    if let (Some(eb), Some(lb)) = (ema.bias.as_mut(), online.bias.as_ref()) {
+        ema_param(eb, lb, decay, one_minus);
+    }
+}
+
+#[inline]
+fn ema_rmsnorm<B: Backend>(
+    ema: &mut V4RmsNorm<B>,
+    online: &V4RmsNorm<B>,
+    decay: f32,
+    one_minus: f32,
+) {
+    ema_param(&mut ema.gamma, &online.gamma, decay, one_minus);
+}
+
+#[inline]
+fn ema_v4_block<B: Backend>(
+    ema: &mut V4TransformerBlock<B>,
+    online: &V4TransformerBlock<B>,
+    decay: f32,
+    one_minus: f32,
+) {
+    ema_rmsnorm(&mut ema.norm1, &online.norm1, decay, one_minus);
+    ema_linear(&mut ema.qkv, &online.qkv, decay, one_minus);
+    ema_linear(&mut ema.o_proj, &online.o_proj, decay, one_minus);
+    ema_rmsnorm(&mut ema.norm2, &online.norm2, decay, one_minus);
+    ema_linear(&mut ema.gate_up, &online.gate_up, decay, one_minus);
+    ema_linear(&mut ema.down, &online.down, decay, one_minus);
+    if let (Some(esg), Some(lsg)) = (ema.smolgen_proj.as_mut(), online.smolgen_proj.as_ref()) {
+        ema_linear(esg, lsg, decay, one_minus);
+    }
+}
+
 // --- distillation helpers ---
 
 /// Masked temperature-scaled policy distillation loss `T^2 * KL(softmax(z_t / T) || softmax(z_s / T))`

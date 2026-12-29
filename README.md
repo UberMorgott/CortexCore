@@ -1,78 +1,91 @@
 # CortexCore
 
-Reusable, zero-bloat **Rust + CUDA + AVX-512** AlphaZero / Expert Iteration RL core extracted from battle-tested Phoenix Point tactical AI training (`cortex-rs`). Domain logic is decoupled behind lean traits so tactical, discrete, and stochastic crafting/planning environments plug directly into SIMD inference, deterministic beam search, stochastic PUCT/MCTS, and overlapped CPU↔GPU training.
+Reusable, zero-Python **Rust + Burn CUDA + Portable SIMD** AlphaZero / Expert Iteration neural-search and model-compression core. Domain simulators, grammars, and rewards stay in consuming projects behind lean zero-allocation traits so tactical games, stochastic combinatorial planning (e.g. crafting MDPs), and procedural AST synthesis plug directly into Transformer inference, compressed `.cbin` v5 deployment, Gumbel/MCTS search, and overlapped CPU↔GPU training.
 
-## Workspace Crates (`v0.2.0`)
+## Workspace Crates (Waves 6–10)
 
 | Crate | Purpose |
 |---|---|
-| `cortex-env` | Domain-agnostic traits (`Env`, `ChanceEnv` with `enumerate_outcomes` / `sample_outcome` / `action_cost`, `FeatureEncoder<E>`, `Evaluator<E>`, `HeuristicEvaluator<E>`), `FeatureSchema` with FNV-1a `schema_hash`, zero-alloc `EvalScore`, and deterministic `SplitMix64` PRNG (Gamma + Dirichlet). |
-| `cortex-nn` | Configurable `ModelConfig`, versioned `.cbin` v2 checkpoints (`dtype` `f32`/`bf16`, `output_schema`, `payload_len`, strict `feature_schema_hash` verification), legacy Phoenix Point `PPNN v3` (`1,790,996 B`, `447,746` params) importer (`import_legacy_ppnn_v3`), thin domain-agnostic C-ABI (`cortex_nn_init`, `cortex_nn_eval_tensors`, `cortex_nn_free`), zero-dep Zen-5 `AVX-512F+FMA` / `AVX2+FMA` / scalar `CpuNet`, and optional Burn 0.21 GPU/CPU trainer (`EntitySetSoftMoE`, `GpuEma`, factored `forward_prior`, HL-Gauss + `L_rank`). |
-| `cortex-search` | Deterministic `BeamSearch` (KataGo Playout Cap Randomization, Dirichlet root noise, safety slots, per-actor diversity, Depth-0 sibling extraction), **Stochastic PUCT/MCTS** (`StochasticMcts`: alternating `decision -> chance -> decision` nodes, exact probability-weighted Bellman backup vs sampled progressive widening, explicit action cost/budget tracking, cycle detection), `CpuNetEvaluator` (TLS trunk cache), and residual `HybridEvaluator`. |
-| `cortex-train` | Overlapped Rayon CPU self-play + async trainer pipeline (`run_overlapped_iteration`), stratified `ReplayRing` (catastrophe priority + >=50% prior guarantee + fixed shape bucketing), `SiblingPairReplay`, ReST filtering, backward `TD(λ)`, clamped `DynamicTaskWeights`, `ChampionGate`, **EWMA Dynamic CPU↔GPU `LoadBalancer`** (bucketed `(op_kind, batch, entities, actions)`, hysteresis, bounded wait, GPU training capacity reservation, CPU fallback), JSONL `TelemetryWriter`, append-only `ExperimentLedger` (`benchmarks/experiments.jsonl`), and `bench_cpu_net`. |
+| **`cortex-env`** | Static-dispatch zero-alloc traits: `Env` (`legal_actions_into`), streamed `ChanceEnv` (`outcomes_into -> Exact \| Sampled`, `sample_outcome`, `apply_outcome`, `action_cost`), `ReversibleEnv` (`apply_undo` / `undo`), `BatchTerminalScorer` (`score_batch`), `FeatureEncoder<E>`, `Evaluator<E>`, `HeuristicEvaluator<E>`, shared lock-free `AtomicBitMemo` / `BoundedMemoCache`, `FeatureSchema` (FNV-1a `schema_hash`), `EvalScore`, and deterministic `SplitMix64` PRNG. |
+| **`cortex-nn`** | **V4 Entity Transformer** (`V4Config::for_domain` + hardware-aligned student ladder `160×2 / 128×2 / 96×2`, 2D `PairBias`, Variable-`N` Dual-Basis `Smolgen`, Action-to-Entity Cross-Attention, Sibling Q-Head, training-only `survival_head` at `0 B / 0 ms` serving). **CPU SIMD**: packed FP32 `CpuV4Net` (`AVX-512` & `4×16` `AVX2+FMA`), zero-dup single-resident `CpuV4VnniNet` with universal bit-exact `W8/u7` `i32` accumulators across `Scalar == AVX2 == AVX-VNNI == AVX-512 VNNI`, native compressed `.cbin` v5 (`W8` & `W4Group32`, LUT baked at load), and Stockfish-style zero-alloc `DirtyPairCache<Sig>`. **Burn 0.21 trainer** (`burn-backend`): `V4Model<B>`, `W8/u7` QAT STE, on-device `V4GpuEma<B>`, `masked_t2_kl_loss`, plus legacy `EntitySetSoftMoE` / `CpuNet` / `.cbin` v2 / C-ABI. |
+| **`cortex-search`** | `GumbelSearch` (Gumbel Sequential Halving + Mctx Completed-Q + stochastic `search_chance`), `StochasticMcts` (flat SoA `MctsArena` with `0` steady-state heap allocs + aggregate tail bucket for capped chance outcomes), zero-alloc `BeamSearch` (`BeamScratch`, Playout Cap Randomization, Depth-0 siblings), `ReanalyseCollector` + `SliceFailureTracker` (Wilson LCB regret mining + `SliceFailureEntry` snapshot/restore), `CpuNetEvaluator`, and `HybridEvaluator` (`w == 0.0` neural leaf skip). |
+| **`cortex-train`** | Overlapped CPU↔GPU pipeline (`run_overlapped_iteration`, `BatchPrefetcher`, `can_overlap_next_iter` boundary drain, `deterministic_iter_seed`, `effective_lr_cosine_with_rewarm`), fixed-shape `BatchedInferServer`, `distill.rs` Pareto factory (`DistillConfig`, `DistillLadderSpec`, `CalibrationMetrics` + `compute_calibration_metrics`, CI-gated `ParetoFrontier`), stratified `ReplayRing` (monotonic shape bucketing), `SiblingPairReplay`, ReST filtering, backward `TD(λ)`, clamped `DynamicTaskWeights`, `ChampionGate`, EWMA `LoadBalancer`, JSONL `TelemetryWriter`, and `ExperimentLedger`. |
+
+## Measured Zen-5 SIMD & `.cbin` v5 Benchmarks (Waves 6–10)
+
+### V4 Transformer `192×3` (`1,572,287` params, `A=16`, AMD Zen-5 release)
+
+| Entities `N` | Scalar (`µs`) | AVX2 `4×16` (`µs`, vs Scalar) | AVX-512 packed FP32 (`µs`, vs Scalar) | AVX-512 VNNI `W8/u7` (`µs`, vs Scalar / vs AVX-512 FP32) |
+|---:|---:|---:|---:|---:|
+| **`16`** | `2179.4` | `391.9` (`5.56×`) | `229.0` (`9.52×`) | **`108.1`** (`20.16×` / `2.12×`) |
+| **`32`** | `3659.1` | `806.2` (`4.54×`) | `497.6` (`7.35×`) | **`275.3`** (`13.29×` / `1.81×`) |
+| **`48`** | `5535.0` | `1286.4` (`4.30×`) | `891.3` (`6.21×`) | **`537.3`** (`10.30×` / `1.66×`) |
+| **`64`** | `8107.4` | `2039.3` (`3.98×`) | `1309.7` (`6.19×`) | **`968.8`** (`8.37×` / `1.35×`) |
+
+### Native Compressed `.cbin` v5 Artifacts & Student Ladder
+
+| Model / Format | Disk Size (vs `192×3` FP32) | Resident RAM | Notes |
+|---|---:|---:|---|
+| **`192×3` FP32 (`.cbin` v4)** | `6,455,112 B` (`1.00×`) | `~6.5 MB` | Reference checkpoint |
+| **`192×3` `W8/u7` (`.cbin` v5)** | **`1,661,004 B`** (`3.89×`) | `1,867,272 B` | Bit-exact `i32` accumulators across all ISAs; 256-state calibration `val_MAE=0.00933`, `pol_cos=0.997254`, `q_spearman=0.96775` |
+| **`192×3` `W4Group32` (`.cbin` v5)** | **`944,844 B`** (`6.83×`) | `1,867,272 B` | `W4` on disk, unpacked to `W8/u7` panels at load (QAT STE recommended before shipping `W4`) |
+| **`160×2` / `128×2` / `96×2` (`W4Group32`)** | **`457 KB` / `320 KB` / `194 KB`** | `~0.4–1.0 MB` | Hardware-aligned `head_dim=32` student presets; domain-agnostic `V4Config::for_domain` (e.g. crafting `291 KB`, AST `174 KB`) |
+
+- **Zero-Alloc Search & Exact DP**: `StochasticMcts` (`MctsArena` + aggregate tail bucket) and `GumbelSearch::search_chance` match exact 4-stage crafting MDP DP within `< 1e-5` with **`0` steady-state heap allocations** across 50 searches (`search_zero_alloc.rs`).
+- **Overlapped `grid_duel` Benchmark**: Zen-5 `AVX-512` `CpuNet` averages **11,541 ep/s** (**13,267 ep/s** peak); Burn 0.21 CUDA `B=2048` FP32 reaches **`51.8k–53.2k samples/s`**.
 
 ## Quickstart
 
 ```powershell
 # 1. Full workspace CPU tests (zero-dep fast path, 0 warnings)
 $env:RUSTFLAGS = "-D warnings"
-cargo test --workspace
+cargo test --workspace --all-targets
 
-# 2. Burn CPU backend parity + GpuEma + L_rank autograd tests
+# 2. Burn CPU backend parity + V4GpuEma + QAT STE + distillation tests
 cargo test -p cortex-nn --features burn-ndarray
+cargo test -p cortex-train --features burn-ndarray
 
-# 3. Real CUDA 13.4 RTX verification (forward/backward + CpuNet parity + GpuEma + B=512 check)
-$env:CUDA_PATH = "<your CUDA toolkit directory>"
-$env:PATH = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:PATH"
+# 3. Release V4 SIMD & W8/u7 micro-benchmark
+$env:RUSTFLAGS = "-C target-cpu=native"
+cargo test --release -p cortex-nn v4_wave6_simd_bench -- --ignored --nocapture
+
+# 4. Real CUDA verification (requires CUDA toolkit on PATH)
 cargo test -p cortex-nn --features gpu-cuda
 
-# 4. End-to-end Grid Duel benchmark with native AVX-512/AVX2 SIMD
-$env:RUSTFLAGS = "-C target-cpu=native"
+# 5. End-to-end Grid Duel self-play benchmark
 cargo run --release --example grid_duel
 ```
 
-## Measured Baselines (`v0.2.0`)
-
-- **Zen-5 `AVX-512F+FMA` `CpuNet` (`426,698` params, `N=16, A=16`)**: `23.90 µs` `eval_state`, `0.50 µs` factored 16-action `prior_batch`; `grid_duel` overlapped Rayon self-play averages **7,855 ep/s** (`8,578 ep/s` peak).
-- **Stochastic PUCT/MCTS (`StochasticMcts`)**: matches exact Value Iteration SSP expected-cost DP oracle (`< 0.05` error across `-14.0`, `-18.0`, `-20.0` PoE crafting regimes with direct self-loops, multi-step Scour/Annul cycles, zero-cost loop penalties, and finite budget caps).
-- **Burn 0.21 CUDA 13.4 (RTX 5070 Ti)**: passes forward/backward, `CpuNet` parity (`< 1e-3`), and `GpuEma` on real RTX 5070 Ti (`24.12 ms/step`, `21,227 samples/s` idle baseline at `B=512`; `595 ms/step` under 100% concurrent game GPU contention).
-- **Legacy `PPNN v3` Import**: verified bit-exact synthetic roundtrip (`1,790,996 B`, `447,746` params) plus direct smoke import of production `ppnn-v3-final.bin`.
-
 ## Plugging In a New Domain
 
-Implement 3 traits in your domain crate (`your-env`):
+Implement 3 lean traits in your consumer crate (`your-env`):
 
-1. **`Env` (and `ChanceEnv` for stochastic domains)**:
-   - **Tactical combat (Phoenix Point / XCOM)**: deterministic `legal_actions()` + `apply()`, `is_safety_action()`, `action_group_key()`, `outcome_bucket()`.
-   - **Stochastic crafting (PoE 2 item crafting)**: implement `ChanceEnv::enumerate_outcomes(&action)` (`Some` for exact probability-weighted backup, `None` + `sample_outcome` for progressive widening) and `action_cost(&action)` for explicit currency cost/budget tracking with `StochasticMcts`.
-   - **Trading / scheduling**: encode portfolio/orderbook or job/machine slots as entity tokens, discrete allocations as actions, and regime/budget targets as `Goal`.
+1. **`Env` (plus `ChanceEnv` / `ReversibleEnv` / `BatchTerminalScorer` as needed)**:
+   - **Tactical / multi-agent games**: deterministic `legal_actions_into()` + `apply()`, `is_safety_action()`, `action_group_key()`, `DirtyPairCache<Sig>` for incremental `N×N` pair codes.
+   - **Stochastic combinatorial planning**: implement `ChanceEnv::outcomes_into` (`Exact` probability-weighted backup or `Sampled` progressive widening), `sample_outcome`, `apply_outcome`, and `action_cost` with `StochasticMcts` / `GumbelSearch::search_chance`.
+   - **Procedural AST synthesis**: typed-hole AST stack `Env` + `BatchTerminalScorer::score_batch` + `V4Config::for_domain(...)`.
 2. **`FeatureEncoder<E>`**:
-   - Bind `FeatureSchema::new("my_domain_v1", entity_dim, action_dim, goal_dim)` so `.cbin` v2 checkpoints strictly reject `feature_schema_hash` mismatches.
-   - Pin a **`GlobalSummary` token at entity index `0`** so Cross-Attention queries and Soft-MoE residuals observe macro state deltas.
+   - Bind `FeatureSchema::new("my_domain_v1", entity_dim, action_dim, goal_dim)` so `.cbin` checkpoints strictly reject `schema_hash` mismatches.
+   - Pin a **`GlobalSummary` token at entity index `0`** so value/Smolgen heads observe macro state deltas.
 3. **`Evaluator<E>` (optional heuristic bootstrap)**:
-   - Wrap a fast heuristic with `HybridEvaluator::new(heuristic, CpuNetEvaluator::new(net, encoder, scale), nn_val_weight)` to deploy 100% neural action priors (`NN_pri`) with tunable residual `NN_val`.
+   - Combine a fast heuristic with `HybridEvaluator::new(heuristic, neural, nn_val_weight)` to deploy 100% neural priors (`w == 0.0` skips neural leaf value evaluation completely) and ramp `w: 0.0 -> 1.0`.
 
-## Engineering & Benchmark Ledger
-
-- Performance & RL lessons: [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md)
-- Append-only experiment ledger: [benchmarks/experiments.jsonl](benchmarks/experiments.jsonl)
-
-## Using CortexCore from another repository
-
-Use the required workspace crates as Cargo git dependencies. For example:
+## Using CortexCore from Another Repository
 
 ```toml
 [dependencies]
 cortex-env = { git = "https://github.com/UberMorgott/CortexCore", branch = "main" }
 cortex-nn = { git = "https://github.com/UberMorgott/CortexCore", branch = "main" }
+cortex-search = { git = "https://github.com/UberMorgott/CortexCore", branch = "main" }
+cortex-train = { git = "https://github.com/UberMorgott/CortexCore", branch = "main" }
 ```
 
-For reproducible builds, replace `branch` with `rev` set to a reviewed commit SHA. Enable optional GPU features only in training binaries. Keep domain-specific
-simulators, recipe grammars, geometry/renderers, datasets, and model weights
-in the consuming project. See [the roadmap](docs/ROADMAP.md) for current
-architecture, and [optimization notes](docs/OPTIMIZATIONS.md) for measured
-results and pending benchmarks. To additionally smoke-test a local legacy
-Phoenix Point checkpoint, set CORTEX_LEGACY_PPNN_V3 to its file path before
-running tests; no private models are required for the default test suite.
+Pin `rev = "<commit-sha>"` for reproducible builds and enable `burn-ndarray` / `gpu-cuda` only in training binaries. Keep domain simulators, datasets, and checkpoints in the consuming repo.
+
+## Documentation
+
+- Architecture & milestone roadmap: [docs/ROADMAP.md](docs/ROADMAP.md)
+- Performance benchmarks & RL lessons: [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md)
+- Append-only experiment ledger: [benchmarks/experiments.jsonl](benchmarks/experiments.jsonl)
 
 Licensed under [MIT](LICENSE).

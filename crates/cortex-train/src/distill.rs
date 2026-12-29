@@ -250,6 +250,196 @@ pub fn distill_q_mse_f32(
     if count > 0.0 { sum_sq / count } else { 0.0 }
 }
 
+/// Quantization / student calibration metrics comparing candidate predictions against a reference
+/// (e.g. FP32 teacher or unquantized `CpuV4Net`) across any domain's evaluation states.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationMetrics {
+    pub n_states: usize,
+    pub val_mae: f32,
+    pub val_max_err: f32,
+    pub pol_cos: f32,
+    /// Top-1 policy argmax agreement fraction in `[0.0, 1.0]`.
+    pub pol_top1: f64,
+    pub q_spearman: f32,
+    /// Top-1 sibling-Q argmax agreement fraction in `[0.0, 1.0]`.
+    pub q_top1: f64,
+}
+
+/// Pure domain-agnostic calibration helper for compressed `.cbin` v5 (`W8` / `W4Group32`) or
+/// distilled student models against reference FP32 outputs.
+pub fn compute_calibration_metrics<P: AsRef<[f32]>, Q: AsRef<[f32]>>(
+    ref_vals: &[f32],
+    cand_vals: &[f32],
+    ref_pols: &[P],
+    cand_pols: &[P],
+    ref_qs: &[Q],
+    cand_qs: &[Q],
+) -> CalibrationMetrics {
+    let n_states = ref_vals.len();
+    assert_eq!(cand_vals.len(), n_states, "cand_vals length mismatch");
+    assert_eq!(ref_pols.len(), n_states, "ref_pols length mismatch");
+    assert_eq!(cand_pols.len(), n_states, "cand_pols length mismatch");
+    assert_eq!(ref_qs.len(), n_states, "ref_qs length mismatch");
+    assert_eq!(cand_qs.len(), n_states, "cand_qs length mismatch");
+
+    if n_states == 0 {
+        return CalibrationMetrics::default();
+    }
+
+    let mut val_mae_sum = 0.0f64;
+    let mut val_max_err = 0.0f32;
+    let mut pol_cos_sum = 0.0f64;
+    let mut pol_cos_cnt = 0usize;
+    let mut pol_top1_hits = 0usize;
+    let mut pol_top1_cnt = 0usize;
+    let mut q_spear_sum = 0.0f64;
+    let mut q_spear_cnt = 0usize;
+    let mut q_top1_hits = 0usize;
+    let mut q_top1_cnt = 0usize;
+
+    for i in 0..n_states {
+        let verr = (cand_vals[i] - ref_vals[i]).abs();
+        val_mae_sum += verr as f64;
+        val_max_err = val_max_err.max(verr);
+
+        let rp = ref_pols[i].as_ref();
+        let cp = cand_pols[i].as_ref();
+        if !rp.is_empty() && rp.len() == cp.len() {
+            pol_top1_cnt += 1;
+            if argmax_slice(cp) == argmax_slice(rp) {
+                pol_top1_hits += 1;
+            }
+            if let Some(c) = cosine_sim_f32(rp, cp) {
+                pol_cos_sum += c as f64;
+                pol_cos_cnt += 1;
+            }
+        }
+
+        let rq = ref_qs[i].as_ref();
+        let cq = cand_qs[i].as_ref();
+        if !rq.is_empty() && rq.len() == cq.len() {
+            q_top1_cnt += 1;
+            if argmax_slice(cq) == argmax_slice(rq) {
+                q_top1_hits += 1;
+            }
+            if let Some(sp) = spearman_corr_f32(cq, rq) {
+                q_spear_sum += sp as f64;
+                q_spear_cnt += 1;
+            }
+        }
+    }
+
+    CalibrationMetrics {
+        n_states,
+        val_mae: (val_mae_sum / n_states as f64) as f32,
+        val_max_err,
+        pol_cos: if pol_cos_cnt > 0 {
+            (pol_cos_sum / pol_cos_cnt as f64) as f32
+        } else {
+            0.0
+        },
+        pol_top1: if pol_top1_cnt > 0 {
+            pol_top1_hits as f64 / pol_top1_cnt as f64
+        } else {
+            0.0
+        },
+        q_spearman: if q_spear_cnt > 0 {
+            (q_spear_sum / q_spear_cnt as f64) as f32
+        } else {
+            0.0
+        },
+        q_top1: if q_top1_cnt > 0 {
+            q_top1_hits as f64 / q_top1_cnt as f64
+        } else {
+            0.0
+        },
+    }
+}
+
+#[inline]
+fn argmax_slice(xs: &[f32]) -> usize {
+    xs.iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+#[inline]
+fn cosine_sim_f32(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        dot += (x as f64) * (y as f64);
+        na += (x as f64) * (x as f64);
+        nb += (y as f64) * (y as f64);
+    }
+    let denom = (na * nb).sqrt();
+    if denom < 1e-12 {
+        None
+    } else {
+        Some((dot / denom) as f32)
+    }
+}
+
+fn ranks_average_ties(xs: &[f32]) -> Vec<f32> {
+    let n = xs.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| xs[a].total_cmp(&xs[b]));
+    let mut ranks = vec![0.0f32; n];
+    let mut i = 0usize;
+    while i < n {
+        let mut j = i + 1;
+        while j < n && xs[order[j]].total_cmp(&xs[order[i]]).is_eq() {
+            j += 1;
+        }
+        let avg_rank = 0.5 * ((i + j - 1) as f32);
+        for &idx in &order[i..j] {
+            ranks[idx] = avg_rank;
+        }
+        i = j;
+    }
+    ranks
+}
+
+fn pearson_corr_f32(xs: &[f32], ys: &[f32]) -> Option<f32> {
+    if xs.len() != ys.len() || xs.len() < 2 {
+        return None;
+    }
+    let n = xs.len() as f64;
+    let mx = xs.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let my = ys.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let mut cov = 0.0f64;
+    let mut vx = 0.0f64;
+    let mut vy = 0.0f64;
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        let dx = x as f64 - mx;
+        let dy = y as f64 - my;
+        cov += dx * dy;
+        vx += dx * dx;
+        vy += dy * dy;
+    }
+    let denom = (vx * vy).sqrt();
+    if denom < 1e-12 {
+        None
+    } else {
+        Some((cov / denom) as f32)
+    }
+}
+
+fn spearman_corr_f32(xs: &[f32], ys: &[f32]) -> Option<f32> {
+    if xs.len() != ys.len() || xs.len() < 2 {
+        return None;
+    }
+    let rx = ranks_average_ties(xs);
+    let ry = ranks_average_ties(ys);
+    pearson_corr_f32(&rx, &ry)
+}
+
 /// Measured point on the quality-vs-size-vs-latency compression Pareto frontier.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParetoPoint {
@@ -581,5 +771,48 @@ mod tests {
                 .expect("parse json");
         assert_eq!(on_disk, pf);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn calibration_metrics_exact_perturbed_and_empty() {
+        // 1. Empty inputs return zeroed default.
+        let empty = compute_calibration_metrics::<&[f32], &[f32]>(&[], &[], &[], &[], &[], &[]);
+        assert_eq!(empty, CalibrationMetrics::default());
+
+        // 2. Identical candidate & reference yields exact calibration parity.
+        let ref_v = [0.25f32, -0.40, 0.80];
+        let ref_p = [
+            vec![1.0f32, 0.2, -0.5, 0.3],
+            vec![-0.1, 2.0, 0.4, 0.0],
+            vec![0.1, 0.2, 0.9, -0.3],
+        ];
+        let ref_q = [
+            vec![0.5f32, 0.2, 0.2, -0.1], // includes a tie to test average-tie ranking
+            vec![-0.4, 0.9, 0.3, 0.1],
+            vec![0.0, 0.3, 0.8, -0.2],
+        ];
+        let exact = compute_calibration_metrics(&ref_v, &ref_v, &ref_p, &ref_p, &ref_q, &ref_q);
+        assert_eq!(exact.n_states, 3);
+        assert!(exact.val_mae < 1e-7);
+        assert!(exact.val_max_err < 1e-7);
+        assert!((exact.pol_cos - 1.0).abs() < 1e-6);
+        assert!((exact.pol_top1 - 1.0).abs() < 1e-9);
+        assert!((exact.q_spearman - 1.0).abs() < 1e-6);
+        assert!((exact.q_top1 - 1.0).abs() < 1e-9);
+
+        // 3. Perturbed candidate: state 0 agrees, state 1 reverses policy & Q ranking.
+        let cand_v = [0.35f32, -0.10];
+        let cand_p = [vec![2.0f32, 0.4, -1.0], vec![1.0, 0.0, -1.0]];
+        let rp2 = [vec![1.0f32, 0.2, -0.5], vec![-1.0, 0.0, 1.0]];
+        let rq2 = [vec![0.1f32, 0.5, 0.9], vec![0.1, 0.5, 0.9]];
+        let cq2 = [vec![0.2f32, 0.6, 1.0], vec![0.9, 0.5, 0.1]];
+        let m = compute_calibration_metrics(&[0.25f32, -0.40], &cand_v, &rp2, &cand_p, &rq2, &cq2);
+        assert_eq!(m.n_states, 2);
+        assert!((m.val_mae - 0.20).abs() < 1e-5);
+        assert!((m.val_max_err - 0.30).abs() < 1e-5);
+        assert!(m.pol_cos.abs() < 1e-5, "cos(+1, -1) average must be 0, got {}", m.pol_cos);
+        assert!((m.pol_top1 - 0.5).abs() < 1e-9);
+        assert!(m.q_spearman.abs() < 1e-5, "spearman(+1, -1) average must be 0, got {}", m.q_spearman);
+        assert!((m.q_top1 - 0.5).abs() < 1e-9);
     }
 }

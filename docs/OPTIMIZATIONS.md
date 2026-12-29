@@ -52,6 +52,10 @@ Living engineering record of **real measured speedups** and **RL convergence fix
 8. **Residual Hybrid Deployment (`HybridEvaluator`: `100% NN_pri` + `(1-w)*H_val + w*NN_val`)**
    - Neural action priors (`NN_pri`) converge early and dramatically accelerate search pruning; blending residual `NN_val` with a fast domain heuristic lets you ramp `w: 0.0 -> 1.0` safely without regressing production quality.
 
+9. **Sunk-Death / Doomed-Unit Risk Separation (No Post-Casualty Gradient Collapse)**
+   - **Failure mode**: Pinning an episode-level casualty risk head (`p_death = 1.0`) permanently once a single unit has already died (or is unavoidably doomed) zeroes out the survival gradient for all remaining live units — and can invert into suicide-reward behavior whenever ending the episode faster reduces remaining turn penalties.
+   - **Fix**: Treat already-dead or irreversibly doomed units as sunk cost and track remaining live agents separately via `live_survival_all_prob` (with a small non-zero probability floor) plus an explicit live exposure penalty, keeping a clean, monotonic survival gradient for every still-living agent across the entire episode.
+
 ---
 
 ## 3. CPU↔GPU Pipelining & Dynamic Routing (`v0.2.0`)

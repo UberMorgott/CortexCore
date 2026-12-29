@@ -37,12 +37,20 @@ Order of operations (every stage gated on **paired-seed task strength at equal w
 
 ## 3. Post-Wave-7 Milestones
 
-- **Wave-8 — Native Compressed Deployment (`.cbin` v5 + QAT + Universal `u7` SIMD)**:
-  * Quantized `.cbin` v5 (tensor directory, schema hash, i8 heads + W4-group32 disk payload, single resident RAM representation, LUT baked at load).
-  * `W8/u7` STE QAT in `v4_burn.rs`, plus AVX-VNNI (256-bit) + AVX2 `vpmaddubsw` `u7` kernels with identical `i32` accumulators across all ISAs.
-  * Gate: trained `192×3` `<= 1.6 MB` (W8) / `<= 1.05 MB` (W4 disk), non-inferior paired eval.
-- **Wave-9 — Universal Zero-Alloc Search & Chance Core**:
-  * Allocation-free `ChanceEnv` + flat SoA arenas + reversible `Undo` + `mcts.rs` aggregate-tail bug fix + Gumbel over chance nodes + move tactical `PairCode` out of `cortex-nn`.
-  * Gate: 0 steady-state allocs in stochastic search; exact match against DP value iteration on a small PoE crafting graph; tactical parity preserved.
-- **Wave-10 — Automated Distillation & Pareto Factory**:
-  * Automated pipeline: Teacher → Student ladder (`192×3 → 160×2 → 128×2 → 96×2`) → optional structured pruning → PTQ/QAT → W4-disk export → Pareto table (strength vs bytes vs µs) on Phoenix Point AND PoE crafting. Grammar/SDF `.kkrieger` pilot in its own consumer repo.
+- **Wave-8 — Native Compressed Deployment (`.cbin` v5 + QAT + Universal `u7` SIMD) — DONE (`45e83b3`)**:
+  * Quantized `.cbin` v5 (`W8` & `W4Group32` disk payload, LUT baked at load, schema hash check) + single-resident `CpuV4VnniNet` (duplicate FP32 copy removed).
+  * Universal `W8/u7` SIMD across `Scalar == AVX2 == AVX-VNNI == AVX-512 VNNI` with **bit-exact `i32` accumulators (`max_diff == 0.0`)** and `W8/u7` QAT STE in `v4_burn.rs` (`max_diff = 2.98e-7`, `pol_cos = 1.000000`).
+  * Verified `192×3` release sizes & speed: **`W8 = 1.584 MiB` (`1,661,004 B`, `3.89×`)**, **`W4Group32 = 0.901 MiB` (`944,844 B`, `6.83×`)**, resident `1,867,272 B` (`1.87 MB`), Zen-5 AVX-512 VNNI **`108.1 µs`** (`20.16×` vs Scalar, `2.12×` vs AVX-512 FP32 at `N=16, A=16`).
+- **Wave-9 — Universal Zero-Alloc Search & Chance Core — DONE (`913848f`)**:
+  * Zero-alloc `ChanceEnv`, `ReversibleEnv`, `BatchTerminalScorer`, flat SoA `MctsArena` + aggregate tail bucket fix (`mcts.rs`), and stochastic `GumbelSearch::search_chance`.
+  * Verified: **`0` steady-state heap allocations** across 50 stochastic searches (`search_zero_alloc.rs`); exact match against 4-stage crafting MDP DP (`|err| < 1e-5`); tactical parity preserved.
+- **Wave-10A — Compact Student Ladder, `for_domain`, & Pareto Compression Primitives — DONE (`9a01512` + follow-up primitives)**:
+  * Hardware-aligned student presets (`160×2` `W4 = 457 KB`, `128×2` `W4 = 320 KB`, `96×2` `W4 = 194 KB`) and domain-agnostic `V4Config::for_domain` (crafting `291 KB`, procedural AST `174 KB`).
+  * `distill.rs` (`DistillConfig`, `DistillLadderSpec`, `masked_t2_kl_loss`, `CalibrationMetrics` + `compute_calibration_metrics`, CI-gated `ParetoFrontier`), plus universal training/inference primitives (`V4GpuEma`, `DirtyPairCache`, `SliceFailureEntry` snapshot/restore, `effective_lr_cosine_with_rewarm`, `can_overlap_next_iter`, `deterministic_iter_seed`).
+
+## 4. Remaining Work
+
+- **Automated End-to-End Distillation / QAT / Pareto Sweep Runner**: Orchestrate Teacher → Student ladder (`192×3 → 160×2 → 128×2 → 96×2`) → QAT STE → `.cbin` v5 export → paired-seed CI evaluation and Pareto report generation in one reproducible command.
+- **Optional Structured Taylor Channel Pruning**: Add only if the dense student ladder misses a strict size/latency target.
+- **Consumer Domain Pilots**: Run full stochastic crafting MDP and typed-hole AST procedural synthesis pilots in their respective consumer repos.
+- **Decouple `PairBiasSpec` from `cortex-nn`**: Move tactical 32-bucket bit-unpacking helpers out of `cortex-nn` into tactical consumers so `cortex-nn` handles purely generic `0..pair_buckets` pair codes.

@@ -233,6 +233,19 @@ fn push_bounded<S>(cands: &mut Vec<CriticalCandidate<S>>, cap: usize, cand: Crit
 /// Default one-sided 95% normal quantile used for Wilson lower confidence bounds.
 pub const DEFAULT_WILSON_Z: f64 = 1.645;
 
+/// Plain snapshot entry for one tracked slice in [`SliceFailureTracker`].
+///
+/// Allows consumers to persist and restore regret-mining statistics without coupling
+/// `cortex-search` to a serialization crate.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SliceFailureEntry {
+    pub slice_key: u64,
+    pub episodes: u64,
+    pub deaths: u64,
+    pub failures: u64,
+    pub total_regret: f64,
+}
+
 /// Aggregate failure and counterfactual regret statistics for a single domain `slice_key`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SliceStats {
@@ -436,6 +449,49 @@ impl SliceFailureTracker {
         ranked.truncate(top_k);
         ranked
     }
+
+    /// Exports all tracked slices with `episodes > 0` in deterministic ascending `slice_key` order.
+    pub fn snapshot(&self) -> Vec<SliceFailureEntry> {
+        self.slices
+            .iter()
+            .filter_map(|(&slice_key, &st)| {
+                (st.episodes > 0).then_some(SliceFailureEntry {
+                    slice_key,
+                    episodes: st.episodes,
+                    deaths: st.deaths,
+                    failures: st.failures,
+                    total_regret: st.total_regret,
+                })
+            })
+            .collect()
+    }
+
+    /// Replaces tracked slice statistics from a previously exported snapshot slice.
+    ///
+    /// Entries with `episodes == 0` are ignored; counts are clamped to invariants
+    /// (`deaths <= failures <= episodes`) and non-finite/negative regrets are clamped to `0.0`.
+    pub fn restore_from(&mut self, entries: &[SliceFailureEntry]) {
+        self.slices.clear();
+        self.total_episodes = 0;
+        for e in entries {
+            if e.episodes == 0 {
+                continue;
+            }
+            let deaths = e.deaths.min(e.episodes);
+            let failures = e.failures.max(deaths).min(e.episodes);
+            let regret = if e.total_regret.is_finite() {
+                e.total_regret.max(0.0)
+            } else {
+                0.0
+            };
+            self.total_episodes = self.total_episodes.saturating_add(e.episodes);
+            let dst = self.slices.entry(e.slice_key).or_default();
+            dst.episodes = dst.episodes.saturating_add(e.episodes);
+            dst.deaths = dst.deaths.saturating_add(deaths);
+            dst.failures = dst.failures.saturating_add(failures);
+            dst.total_regret += regret;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -534,5 +590,42 @@ mod tests {
         assert_eq!(tracker.total_episodes(), 57);
         assert_eq!(tracker.stats(30).unwrap().episodes, 21);
         assert_eq!(tracker.stats(30).unwrap().deaths, 1);
+
+        // Verify snapshot/restore roundtrip reproduces exact stats and ranking.
+        let snap = tracker.snapshot();
+        assert_eq!(snap.len(), 4);
+        assert_eq!(snap[0].slice_key, 10);
+        let mut restored = SliceFailureTracker::new();
+        restored.record_regret(999, 50.0, 0.0, true); // stale entry must be cleared by restore_from
+        restored.restore_from(&snap);
+        assert_eq!(restored.total_episodes(), tracker.total_episodes());
+        assert_eq!(restored.num_slices(), tracker.num_slices());
+        assert_eq!(restored.stats(999), None);
+        assert_eq!(restored.worst_slices(5), tracker.worst_slices(5));
+        assert_eq!(restored.snapshot(), snap);
+
+        // Verify invariant clamping on malformed restore entries.
+        restored.restore_from(&[
+            SliceFailureEntry {
+                slice_key: 7,
+                episodes: 5,
+                deaths: 9,
+                failures: 2,
+                total_regret: f64::NAN,
+            },
+            SliceFailureEntry {
+                slice_key: 8,
+                episodes: 0,
+                deaths: 1,
+                failures: 1,
+                total_regret: 10.0,
+            },
+        ]);
+        assert_eq!(restored.total_episodes(), 5);
+        assert_eq!(restored.num_slices(), 1);
+        let s7 = restored.stats(7).unwrap();
+        assert_eq!(s7.deaths, 5);
+        assert_eq!(s7.failures, 5);
+        assert_eq!(s7.total_regret, 0.0);
     }
 }

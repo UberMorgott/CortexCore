@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod cpu_net;
+pub mod dirty_pair_cache;
 pub mod ffi;
 pub mod legacy;
 pub mod math;
@@ -24,6 +25,7 @@ pub use config::{
     read_cbin_header, save_cbin, save_cbin_with_options,
 };
 pub use cpu_net::{CpuNet, CpuScratch, CpuValueDecoded};
+pub use dirty_pair_cache::{DirtyPairCache, DirtyPairCacheStats};
 pub use ffi::{
     CORTEX_NN_ERR_ARGS, CORTEX_NN_ERR_IO, CORTEX_NN_ERR_NULL, CORTEX_NN_ERR_PANIC,
     CORTEX_NN_ERR_SCHEMA, CORTEX_NN_OK, CortexNnHandle, cortex_nn_eval_tensors, cortex_nn_free,
@@ -61,7 +63,7 @@ pub use burn_model::{
 
 #[cfg(feature = "burn-backend")]
 pub use v4_burn::{
-    V4Model, V4Output, V4PolicyQOutput, V4RmsNorm, V4TransformerBlock, V4ValueOutput,
+    V4GpuEma, V4Model, V4Output, V4PolicyQOutput, V4RmsNorm, V4TransformerBlock, V4ValueOutput,
     masked_t2_kl_loss,
 };
 
@@ -3125,5 +3127,89 @@ mod tests {
             let _ = std::fs::remove_file(&p_w8);
             let _ = std::fs::remove_file(&p_w4);
         }
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn v4_gpu_ema_updates_all_weights_including_smolgen_and_survival_head() {
+        use burn::backend::NdArray;
+        use burn::module::Param;
+        use burn::tensor::{Tensor, TensorData};
+
+        type B = NdArray<f32>;
+        let device = Default::default();
+        let cfg = V4Config::student_96x2().with_smolgen(true);
+
+        let mut base = V4Model::<B>::new(cfg, &device);
+        let mut online = V4Model::<B>::new(cfg, &device);
+        // Set distinctive non-zero pair_table_dyn, smolgen_proj, and survival_head on online
+        // so EMA blending is verified on every optional and training-only submodule.
+        let ptd_dims = online.pair_table_dyn.as_ref().unwrap().val().dims();
+        let ptd_len: usize = ptd_dims.iter().product();
+        online.pair_table_dyn = Some(Param::initialized(
+            online.pair_table_dyn.as_ref().unwrap().id,
+            Tensor::<B, 3>::from_data(TensorData::new(vec![2.0f32; ptd_len], ptd_dims), &device),
+        ));
+        if let Some(ref mut sg) = online.layers[0].smolgen_proj {
+            let dims = sg.weight.val().dims();
+            let len: usize = dims.iter().product();
+            sg.weight = Param::initialized(
+                sg.weight.id,
+                Tensor::<B, 2>::from_data(TensorData::new(vec![1.5f32; len], dims), &device),
+            );
+        }
+        let sh_dims = online.survival_head.weight.val().dims();
+        let sh_len: usize = sh_dims.iter().product();
+        base.survival_head.weight = Param::initialized(
+            base.survival_head.weight.id,
+            Tensor::<B, 2>::from_data(TensorData::new(vec![0.0f32; sh_len], sh_dims), &device),
+        );
+        online.survival_head.weight = Param::initialized(
+            online.survival_head.weight.id,
+            Tensor::<B, 2>::from_data(TensorData::new(vec![4.0f32; sh_len], sh_dims), &device),
+        );
+
+        let w_init = base.flatten_weights();
+        let w_online = online.flatten_weights();
+
+        let mut ema = V4GpuEma::new(base);
+        assert_eq!(ema.steps(), 0);
+        assert!(!ema.inner().is_qat());
+        ema.set_qat(true);
+        assert!(ema.inner().is_qat());
+
+        let decay = 0.995f32;
+        ema.update(&online, decay);
+        assert_eq!(ema.steps(), 1);
+
+        // Step 1 warmup ramp: eff_decay = min(0.995, 2/11) = 2/11.
+        let eff = decay.min(2.0 / 11.0);
+        let one_minus = 1.0 - eff;
+        let w_after = ema.inner().flatten_weights();
+        let max_err = w_after
+            .iter()
+            .zip(w_init.iter().zip(w_online.iter()))
+            .map(|(&got, (&a, &b))| (got - (a * eff + b * one_minus)).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-5, "V4GpuEma flat weight blend drift: {max_err}");
+
+        // Verify training-only survival_head also blended with exact eff_decay.
+        let sh_vals = ema
+            .inner()
+            .survival_head
+            .weight
+            .val()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let expected_sh = 4.0 * one_minus;
+        assert!(
+            sh_vals.iter().all(|&v| (v - expected_sh).abs() < 1e-5),
+            "survival_head EMA mismatch: got {}, expected {expected_sh}",
+            sh_vals[0]
+        );
+
+        // to_cpu_v4 matches inner().to_cpu_v4() bit-for-bit.
+        assert_eq!(ema.to_cpu_v4().weights(), ema.inner().to_cpu_v4().weights());
     }
 }

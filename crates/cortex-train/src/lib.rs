@@ -9,10 +9,10 @@ pub mod replay;
 pub mod weights;
 
 pub use distill::{
-    CheckpointFormat, DEFAULT_MIN_TEACHER_RATIO, DistillConfig, DistillLadderSpec,
-    DistillTeacherTargets, ParetoFrontier, ParetoPoint, distill_q_mse_f32, distill_value_kl_f32,
-    format_pareto_table, masked_softmax_temp, masked_t2_kl_loss_f32, pareto_frontier,
-    select_smallest_within_gate,
+    CalibrationMetrics, CheckpointFormat, DEFAULT_MIN_TEACHER_RATIO, DistillConfig,
+    DistillLadderSpec, DistillTeacherTargets, ParetoFrontier, ParetoPoint,
+    compute_calibration_metrics, distill_q_mse_f32, distill_value_kl_f32, format_pareto_table,
+    masked_softmax_temp, masked_t2_kl_loss_f32, pareto_frontier, select_smallest_within_gate,
 };
 #[cfg(feature = "burn-backend")]
 pub use distill::masked_t2_kl_loss;
@@ -26,7 +26,8 @@ pub use infer_server::{
 pub use pipeline::{
     BatchPrefetcher, BucketStats, CpuNetBench, DEFAULT_PREFETCH_DEPTH, DeviceTarget, DispatchKey,
     DispatchPolicyConfig, GpuTiming, LoadBalancer, OpKind, ReplayRatioConfig, RolloutBatch,
-    SelfPlayConfig, bench_cpu_net, collect_rollouts_parallel, keep_fast_step_hash,
+    SelfPlayConfig, bench_cpu_net, can_overlap_next_iter, collect_rollouts_parallel,
+    deterministic_iter_seed, effective_lr_cosine_with_rewarm, keep_fast_step_hash,
     run_overlapped_iteration,
 };
 pub use replay::{

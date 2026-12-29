@@ -904,3 +904,188 @@ impl BatchPrefetcher {
         self.run_fold(steps, (), producer, |idx, batch, ()| consumer(idx, batch));
     }
 }
+
+/// Cosine learning-rate schedule with linear initial warmup and optional post-resume rewarm.
+///
+/// - Initial warmup ramps linearly `(step + 1) / warmup_steps` up to `peak_lr`.
+/// - Cosine decay anneals from `peak_lr` down to `peak_lr * min_lr_ratio.clamp(0.0, 1.0)`.
+/// - When `resume_rewarm_start = Some(start)` and `rewarm_steps > 0`, multiplies the base
+///   schedule by `0.25 + 0.75 * ((step - start) / rewarm_steps)` while
+///   `start <= step < start + rewarm_steps` so freshly initialized optimizer moments stabilize.
+#[inline]
+pub fn effective_lr_cosine_with_rewarm(
+    step: usize,
+    total_steps: usize,
+    peak_lr: f64,
+    min_lr_ratio: f64,
+    warmup_steps: usize,
+    resume_rewarm_start: Option<usize>,
+    rewarm_steps: usize,
+) -> f64 {
+    let peak = peak_lr.max(0.0);
+    let min_lr = peak * min_lr_ratio.clamp(0.0, 1.0);
+    let warmup = warmup_steps.min(total_steps.max(1));
+    let base = if warmup > 0 && step < warmup {
+        peak * ((step + 1) as f64 / warmup as f64)
+    } else {
+        let decay_steps = total_steps.saturating_sub(warmup).max(1);
+        let prog = ((step.saturating_sub(warmup)) as f64 / decay_steps as f64).clamp(0.0, 1.0);
+        min_lr + (peak - min_lr) * 0.5 * (1.0 + (std::f64::consts::PI * prog).cos())
+    };
+    if let Some(start) = resume_rewarm_start
+        && rewarm_steps > 0
+        && step >= start
+    {
+        let elapsed = step - start;
+        if elapsed < rewarm_steps {
+            let frac = elapsed as f64 / rewarm_steps as f64;
+            return base * (0.25 + 0.75 * frac);
+        }
+    }
+    base
+}
+
+/// Boundary-drain predicate deciding whether iteration `iter` may overlap iteration `iter + 1`'s
+/// CPU collection with iteration `iter`'s GPU training steps.
+///
+/// Forces a clean synchronous drain (`false`) on disabled async, GPU inference/reanalyse
+/// contention, empty replay, final iteration, held-out evaluation, checkpoint save, or
+/// curriculum stage boundary (`cur_stage != next_stage`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn can_overlap_next_iter(
+    iter: usize,
+    total_iters: usize,
+    async_enabled: bool,
+    gpu_contention: bool,
+    replay_empty: bool,
+    do_eval: bool,
+    do_save_ckpt: bool,
+    cur_stage: u8,
+    next_stage: u8,
+) -> bool {
+    async_enabled
+        && !gpu_contention
+        && !replay_empty
+        && (iter + 1) < total_iters
+        && !do_eval
+        && !do_save_ckpt
+        && cur_stage == next_stage
+}
+
+/// Deterministic per-iteration seed so iteration `iter` generates identical rollout/reanalyse
+/// jobs regardless of whether execution is synchronous or 1-step-lag overlapped.
+#[inline]
+pub fn deterministic_iter_seed(base_seed: u64, iter: usize) -> u64 {
+    let mut z = base_seed
+        .wrapping_add((iter as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ 0xC0FF_0004_5A5A_1234;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cosine_lr_schedule_warmup_decay_and_resume_rewarm() {
+        let peak = 4e-4;
+        let min_ratio = 0.10;
+        let total = 10_000;
+        let warmup = 1_000;
+
+        // Warmup ramp from peak/warmup -> peak.
+        let lr0 = effective_lr_cosine_with_rewarm(0, total, peak, min_ratio, warmup, None, 256);
+        assert!((lr0 - peak / 1000.0).abs() < 1e-12);
+        let lr_end_warm =
+            effective_lr_cosine_with_rewarm(warmup - 1, total, peak, min_ratio, warmup, None, 256);
+        assert!((lr_end_warm - peak).abs() < 1e-12);
+
+        // Cosine midpoint and end floor.
+        let mid = warmup + (total - warmup) / 2;
+        let lr_mid =
+            effective_lr_cosine_with_rewarm(mid, total, peak, min_ratio, warmup, None, 256);
+        let expected_mid = peak * (0.5 * (1.0 + min_ratio));
+        assert!((lr_mid - expected_mid).abs() < 1e-10);
+        let lr_end =
+            effective_lr_cosine_with_rewarm(total, total, peak, min_ratio, warmup, None, 256);
+        assert!((lr_end - peak * min_ratio).abs() < 1e-12);
+
+        // Resume rewarm ramps 0.25*base -> 0.625*base -> 1.0*base over rewarm_steps.
+        let resume_at = 3_000;
+        let base_start =
+            effective_lr_cosine_with_rewarm(resume_at, total, peak, min_ratio, warmup, None, 256);
+        let rw_start = effective_lr_cosine_with_rewarm(
+            resume_at,
+            total,
+            peak,
+            min_ratio,
+            warmup,
+            Some(resume_at),
+            256,
+        );
+        assert!((rw_start - 0.25 * base_start).abs() < 1e-12);
+
+        let base_half = effective_lr_cosine_with_rewarm(
+            resume_at + 128,
+            total,
+            peak,
+            min_ratio,
+            warmup,
+            None,
+            256,
+        );
+        let rw_half = effective_lr_cosine_with_rewarm(
+            resume_at + 128,
+            total,
+            peak,
+            min_ratio,
+            warmup,
+            Some(resume_at),
+            256,
+        );
+        assert!((rw_half - 0.625 * base_half).abs() < 1e-12);
+
+        let base_done = effective_lr_cosine_with_rewarm(
+            resume_at + 256,
+            total,
+            peak,
+            min_ratio,
+            warmup,
+            None,
+            256,
+        );
+        let rw_done = effective_lr_cosine_with_rewarm(
+            resume_at + 256,
+            total,
+            peak,
+            min_ratio,
+            warmup,
+            Some(resume_at),
+            256,
+        );
+        assert!((rw_done - base_done).abs() < 1e-12);
+    }
+
+    #[test]
+    fn overlap_boundary_drain_and_deterministic_iter_seed() {
+        assert!(can_overlap_next_iter(10, 100, true, false, false, false, false, 1, 1));
+        assert!(!can_overlap_next_iter(10, 100, false, false, false, false, false, 1, 1));
+        assert!(!can_overlap_next_iter(10, 100, true, true, false, false, false, 1, 1));
+        assert!(!can_overlap_next_iter(10, 100, true, false, true, false, false, 1, 1));
+        assert!(!can_overlap_next_iter(10, 100, true, false, false, true, false, 1, 1));
+        assert!(!can_overlap_next_iter(10, 100, true, false, false, false, true, 1, 1));
+        assert!(!can_overlap_next_iter(10, 100, true, false, false, false, false, 1, 2));
+        assert!(!can_overlap_next_iter(99, 100, true, false, false, false, false, 1, 1));
+
+        let s1 = deterministic_iter_seed(42, 7);
+        let s2 = deterministic_iter_seed(42, 7);
+        let s3 = deterministic_iter_seed(42, 8);
+        let s4 = deterministic_iter_seed(43, 7);
+        assert_eq!(s1, s2);
+        assert_ne!(s1, s3);
+        assert_ne!(s1, s4);
+    }
+}
