@@ -7,8 +7,8 @@ use std::cell::Cell;
 
 use cortex_env::{ChanceEnv, Env, EvalScore, Evaluator, OutcomeMode, SplitMix64, TerminalMetrics};
 use cortex_search::{
-    GumbelChanceResult, GumbelConfig, GumbelResult, GumbelScratch, GumbelSearch, MctsArena,
-    StochasticMcts, StochasticMctsConfig, StochasticSearchResult,
+    CascadeConfig, CascadeEvaluator, GumbelChanceResult, GumbelConfig, GumbelResult, GumbelScratch,
+    GumbelSearch, MctsArena, StochasticMcts, StochasticMctsConfig, StochasticSearchResult,
 };
 
 struct CountingAlloc;
@@ -539,5 +539,217 @@ fn gumbel_search_into_and_search_chance_with_scratch_zero_heap_allocations() {
     assert_eq!(
         chance_allocs, 0,
         "expected 0 heap allocations across 50 warmed search_chance_with_scratch calls, got {chance_allocs}"
+    );
+}
+
+#[test]
+fn cascade_evaluator_warmed_batch_and_shared_goal_zero_heap_allocations() {
+    use std::hint::black_box;
+
+    // 1. Flat Copy env (`ZeroAllocPoeCraftEnv`): mixed terminal + non-terminal, top-k + margin,
+    //    nested CascadeEvaluator, both eval_states_shared_goal and eval_states_batch.
+    struct DraftCraftEval;
+    impl Evaluator<ZeroAllocPoeCraftEnv> for DraftCraftEval {
+        fn eval_state(&self, state: &ZeroAllocPoeCraftEnv, _goal: &()) -> EvalScore {
+            EvalScore::scalar(if state.is_terminal() {
+                state.terminal_reward()
+            } else {
+                (state.stage as u8) as f32 * 3.0 + state.budget as f32 * 0.5
+            })
+        }
+        fn prior_actions(
+            &self,
+            _s: &ZeroAllocPoeCraftEnv,
+            actions: &[Action],
+            _g: &(),
+            out: &mut Vec<f32>,
+        ) {
+            out.clear();
+            out.resize(actions.len(), 0.0);
+        }
+    }
+
+    struct TeacherCraftEval;
+    impl Evaluator<ZeroAllocPoeCraftEnv> for TeacherCraftEval {
+        fn eval_state(&self, state: &ZeroAllocPoeCraftEnv, _goal: &()) -> EvalScore {
+            assert!(!state.is_terminal(), "terminal must never reach teacher");
+            EvalScore::scalar((state.stage as u8) as f32 * 5.0 + state.budget as f32)
+        }
+        fn prior_actions(
+            &self,
+            _s: &ZeroAllocPoeCraftEnv,
+            actions: &[Action],
+            _g: &(),
+            out: &mut Vec<f32>,
+        ) {
+            out.clear();
+            out.resize(actions.len(), 1.0);
+        }
+    }
+
+    let states: Vec<ZeroAllocPoeCraftEnv> = (0..32)
+        .map(|i| ZeroAllocPoeCraftEnv {
+            stage: match i % 6 {
+                0 => Stage::Base,
+                1 => Stage::Magic,
+                2 => Stage::RareJunk,
+                3 => Stage::RareGood,
+                4 => Stage::RareReady,
+                _ => Stage::DoneRare2,
+            },
+            budget: (i % 7) as u8,
+            sampled_mode: false,
+        })
+        .collect();
+    let goals = vec![(); states.len()];
+
+    let inner = CascadeEvaluator::new(
+        DraftCraftEval,
+        TeacherCraftEval,
+        CascadeConfig {
+            promote_top_k: 4,
+            promote_frac: 0.25,
+            margin: 1.0,
+            ..CascadeConfig::default()
+        },
+    );
+    let outer = CascadeEvaluator::new(
+        DraftCraftEval,
+        inner,
+        CascadeConfig {
+            promote_top_k: 6,
+            promote_frac: 0.35,
+            margin: 1.5,
+            ..CascadeConfig::default()
+        },
+    );
+
+    let mut out_shared = Vec::with_capacity(states.len());
+    let mut out_batch = Vec::with_capacity(states.len());
+
+    // Warm up TLS scratch pools (2-deep nested) + output buffers.
+    outer.eval_states_shared_goal(&states, &(), &mut out_shared);
+    outer.eval_states_batch(&states, &goals, &mut out_batch);
+    assert_eq!(out_shared.len(), states.len());
+    assert_eq!(out_shared, out_batch);
+
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
+    let mut acc = 0.0f64;
+    for _ in 0..100 {
+        outer.eval_states_shared_goal(black_box(&states), &(), &mut out_shared);
+        outer.eval_states_batch(black_box(&states), black_box(&goals), &mut out_batch);
+        acc += black_box(out_shared[0].value + out_batch[0].value) as f64;
+    }
+    let copy_env_allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+    assert!(acc.is_finite());
+    assert_eq!(
+        copy_env_allocs, 0,
+        "expected 0 heap allocations across 100 warmed nested CascadeEvaluator calls (Copy env), got {copy_env_allocs}"
+    );
+
+    // 2. Heap-backed Env (`Vec<f32>` inside state & goal with explicit `clone_from`):
+    //    proves `gather_clone_from` keeps 0 steady-state allocs even for Vec-backed domains!
+    struct VecState {
+        id: u32,
+        terminal: bool,
+        feats: Vec<f32>,
+    }
+    impl Clone for VecState {
+        fn clone(&self) -> Self {
+            Self {
+                id: self.id,
+                terminal: self.terminal,
+                feats: self.feats.clone(),
+            }
+        }
+        fn clone_from(&mut self, source: &Self) {
+            self.id = source.id;
+            self.terminal = source.terminal;
+            self.feats.clone_from(&source.feats);
+        }
+    }
+    struct VecGoal(Vec<f32>);
+    impl Clone for VecGoal {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+        fn clone_from(&mut self, source: &Self) {
+            self.0.clone_from(&source.0);
+        }
+    }
+    impl Env for VecState {
+        type Action = u8;
+        type Goal = VecGoal;
+        fn legal_actions_into(&self, out: &mut Vec<u8>) {
+            out.clear();
+            out.push(0);
+        }
+        fn apply(&mut self, _a: &u8) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn is_terminal(&self) -> bool {
+            self.terminal
+        }
+        fn terminal_metrics(&self) -> TerminalMetrics {
+            TerminalMetrics::default()
+        }
+        fn state_hash(&self) -> u64 {
+            self.id as u64
+        }
+        fn default_goal(&self) -> VecGoal {
+            VecGoal(vec![1.0; 4])
+        }
+    }
+    struct VecEval(f32);
+    impl Evaluator<VecState> for VecEval {
+        fn eval_state(&self, state: &VecState, goal: &VecGoal) -> EvalScore {
+            EvalScore::scalar(state.feats[0] * self.0 + goal.0[0])
+        }
+        fn prior_actions(&self, _s: &VecState, actions: &[u8], _g: &VecGoal, out: &mut Vec<f32>) {
+            out.clear();
+            out.resize(actions.len(), self.0);
+        }
+    }
+
+    let v_states: Vec<VecState> = (0..24)
+        .map(|i| VecState {
+            id: i,
+            terminal: i % 8 == 7,
+            feats: vec![i as f32 * 0.5; 16],
+        })
+        .collect();
+    let v_goals: Vec<VecGoal> = (0..24).map(|i| VecGoal(vec![i as f32 * 0.1; 4])).collect();
+    let v_goal = VecGoal(vec![0.5; 4]);
+    let v_cas = CascadeEvaluator::new(
+        VecEval(1.0),
+        VecEval(10.0),
+        CascadeConfig {
+            promote_top_k: 4,
+            promote_frac: 0.25,
+            margin: 1.0,
+            ..CascadeConfig::default()
+        },
+    );
+    let mut v_out_s = Vec::with_capacity(v_states.len());
+    let mut v_out_b = Vec::with_capacity(v_states.len());
+
+    // Warm up once.
+    v_cas.eval_states_shared_goal(&v_states, &v_goal, &mut v_out_s);
+    v_cas.eval_states_batch(&v_states, &v_goals, &mut v_out_b);
+    assert_eq!(v_out_s.len(), v_states.len());
+    assert_eq!(v_out_b.len(), v_states.len());
+
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
+    let mut v_acc = 0.0f64;
+    for _ in 0..100 {
+        v_cas.eval_states_shared_goal(black_box(&v_states), black_box(&v_goal), &mut v_out_s);
+        v_cas.eval_states_batch(black_box(&v_states), black_box(&v_goals), &mut v_out_b);
+        v_acc += black_box(v_out_s[0].value + v_out_b[0].value) as f64;
+    }
+    let vec_env_allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+    assert!(v_acc.is_finite());
+    assert_eq!(
+        vec_env_allocs, 0,
+        "expected 0 heap allocations across 100 warmed CascadeEvaluator calls (Vec-backed Env/Goal), got {vec_env_allocs}"
     );
 }
