@@ -91,12 +91,15 @@ fn cpu_v4_zero_heap_allocations_on_repeated_forward() {
     net.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut scratch);
     let _ = net.forward_value(&mut scratch);
     net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut scratch, &mut out_pol, &mut out_q);
+    let _ = net.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut scratch);
 
     // Track allocations across repeated uncached + cached trunk, value, and policy/Q passes.
     ALLOC_COUNT.with(|count| count.set(Some(0)));
 
     let mut sink = 0.0f32;
     for iter in 0..8u64 {
+        let v_only = net.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut scratch);
+        sink += v_only.value_unit;
         net.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut scratch);
         let v = net.forward_value(&mut scratch);
         let (pol, q) = net.forward_policy_q(&actions, &actor_idx, &target_idx, &mut scratch);
@@ -186,11 +189,14 @@ fn cpu_v4_vnni_zero_heap_allocations_on_repeated_forward() {
         &mut out_pol,
         &mut out_q,
     );
+    let _ = net.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut scratch);
 
     ALLOC_COUNT.with(|count| count.set(Some(0)));
 
     let mut sink = 0.0f32;
     for iter in 0..8u64 {
+        let v_only = net.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut scratch);
+        sink += v_only.value_unit;
         net.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut scratch);
         let v = net.forward_value(&mut scratch);
         let (pol, q) = net.forward_policy_q(&actions, &actor_idx, &target_idx, &mut scratch);

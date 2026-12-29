@@ -4959,11 +4959,14 @@ mod tests {
                 }
             }
 
-            // 2. CpuV4VnniNet BIT-EXACT parity vs single-state AND across ALL supported VnniBackends!
+            // 2. CpuV4VnniNet parity: bit-exact across ALL VnniBackends & vs eval_value_only,
+            // < 1e-5 vs full forward_trunk+forward_value (final-layer query-0 pruning), and
+            // BIT-EXACT forward_trunk_batch vs forward_trunk!
             let vnni_base = CpuV4VnniNet::from_cpu_v4(base_fp32.clone());
             let vnni_scalar = vnni_base.clone().with_backend(VnniBackend::Scalar);
             let mut sc_v_single = CpuV4VnniScratch::for_config(&cfg, 32, 4, 2);
             let mut v_ref_vals = Vec::with_capacity(state_refs.len());
+            let mut v_ref_val_only = Vec::with_capacity(state_refs.len());
             let mut v_ref_tokens = Vec::with_capacity(state_refs.len());
             for s in &state_refs {
                 vnni_scalar.forward_trunk(
@@ -4975,6 +4978,13 @@ mod tests {
                 );
                 v_ref_vals.push(vnni_scalar.forward_value(&mut sc_v_single));
                 v_ref_tokens.push(sc_v_single.active_tokens().to_vec());
+                v_ref_val_only.push(vnni_scalar.eval_value_only(
+                    s.entities_flat,
+                    s.entity_mask,
+                    s.pair_codes,
+                    s.goal,
+                    &mut sc_v_single,
+                ));
             }
 
             for &backend in &vnni_backends {
@@ -4996,25 +5006,42 @@ mod tests {
                     ];
                     vnni.eval_batch(sub, &mut vb_scratch, &mut out);
                     for i in 0..b {
+                        // Bit-exact across all VnniBackends and vs single-state eval_value_only!
                         assert_eq!(
                             out[i].value_unit.to_bits(),
-                            v_ref_vals[i].value_unit.to_bits(),
-                            "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i}: value not bit-exact ({} vs {})",
+                            v_ref_val_only[i].value_unit.to_bits(),
+                            "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i}: value not bit-exact vs Scalar eval_value_only ({} vs {})",
                             out[i].value_unit,
-                            v_ref_vals[i].value_unit
+                            v_ref_val_only[i].value_unit
+                        );
+                        // Tight <1e-5 parity vs full-token forward_trunk + forward_value.
+                        let d_val = (out[i].value_unit - v_ref_vals[i].value_unit).abs();
+                        assert!(
+                            d_val < 1e-5,
+                            "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i}: value diff vs full trunk {d_val:.3e}"
                         );
                         for k in 0..out[i].aux_probs_len as usize {
                             assert_eq!(
                                 out[i].aux_probs[k].to_bits(),
-                                v_ref_vals[i].aux_probs[k].to_bits(),
+                                v_ref_val_only[i].aux_probs[k].to_bits(),
                                 "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i} aux_p[{k}] not bit-exact"
+                            );
+                            let d_p = (out[i].aux_probs[k] - v_ref_vals[i].aux_probs[k]).abs();
+                            assert!(
+                                d_p < 1e-5,
+                                "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i} aux_p[{k}] diff {d_p:.3e}"
                             );
                         }
                         for k in 0..out[i].aux_scalars_len as usize {
                             assert_eq!(
                                 out[i].aux_scalars[k].to_bits(),
-                                v_ref_vals[i].aux_scalars[k].to_bits(),
+                                v_ref_val_only[i].aux_scalars[k].to_bits(),
                                 "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i} aux_s[{k}] not bit-exact"
+                            );
+                            let d_s = (out[i].aux_scalars[k] - v_ref_vals[i].aux_scalars[k]).abs();
+                            assert!(
+                                d_s < 1e-5,
+                                "Wave15 VNNI eval_batch {label} {backend:?} B={b} i={i} aux_s[{k}] diff {d_s:.3e}"
                             );
                         }
                     }
@@ -6671,6 +6698,653 @@ mod tests {
                 fp_cold_us - fp_warm_us,
                 net_vnni.backend(),
                 vn_cold_us - vn_warm_us,
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 22 — Final-layer H[0] pruning, ACCUMULATE_RESIDUAL & D=192 reg-RMSNorm parity
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn wave22_query0_attention_parity_and_edge_cases() {
+        let tiers = v4_supported_tiers();
+        let mut rng = SplitMix64::new(22_001);
+
+        // 1. Parity vs full self_attend_v4 row 0 across shapes, head_dims, static & Smolgen.
+        for &(n_heads, hd) in &[(6usize, 32usize), (4, 16), (3, 48)] {
+            let d = n_heads * hd;
+            let lut_entries = 64usize;
+            let lut1: Vec<f32> = (0..n_heads * lut_entries)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                .collect();
+            let lut2: Vec<f32> = (0..n_heads * lut_entries)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                .collect();
+            let g1: Vec<f32> = (0..n_heads).map(|i| 0.7 + 0.1 * i as f32).collect();
+            let g2: Vec<f32> = (0..n_heads).map(|i| -0.3 + 0.12 * i as f32).collect();
+
+            for &n in &[1usize, 7, 15, 16, 17, 32, 48, 64, 70] {
+                let n_pad16 = n.div_ceil(16) * 16;
+                let qkv: Vec<f32> = (0..n * 3 * d)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.8)
+                    .collect();
+                let pair_codes: Vec<u32> = (0..n * n).map(|k| ((k * 13) % 80) as u32).collect();
+                let mut mask_bias = vec![-1e9f32; n_pad16];
+                for (j, slot) in mask_bias.iter_mut().take(n).enumerate() {
+                    *slot = if j == 0 || j % 5 != 4 { 0.0 } else { -1e9 };
+                }
+
+                let mut kt = vec![0.0f32; hd * n_pad16];
+                let mut vh = vec![0.0f32; n * hd];
+                let mut probs = vec![0.0f32; 4 * n_pad16];
+                let mut full_ctx = vec![0.0f32; n * d];
+                let mut q0_ctx = vec![0.0f32; d];
+
+                for &smolgen in &[false, true] {
+                    let l2 = smolgen.then_some((lut2.as_slice(), g1.as_slice(), g2.as_slice()));
+                    for &tier in &tiers {
+                        simd::self_attend_v4(
+                            tier,
+                            n,
+                            n_heads,
+                            hd,
+                            &qkv,
+                            &pair_codes,
+                            &lut1,
+                            l2,
+                            lut_entries,
+                            &mask_bias,
+                            &mut kt,
+                            &mut vh,
+                            &mut probs,
+                            &mut full_ctx,
+                        );
+                        simd::self_attend_v4_query0(
+                            tier,
+                            n,
+                            n_heads,
+                            hd,
+                            &qkv,
+                            &pair_codes[..n],
+                            &lut1,
+                            l2,
+                            lut_entries,
+                            &mask_bias,
+                            &mut probs,
+                            &mut q0_ctx,
+                        );
+                        let max_diff = full_ctx[..d]
+                            .iter()
+                            .zip(q0_ctx.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_diff < 1e-5,
+                            "self_attend_v4_query0 mismatch {tier:?} H={n_heads} hd={hd} N={n} smolgen={smolgen}: max_diff={max_diff:.3e}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Extreme underflow (< -88.0 -> exact 0.0) & NaN propagation across all tiers.
+        let n_heads = 2usize;
+        let hd = 32usize;
+        let d = n_heads * hd;
+        let n = 19usize;
+        let n_pad16 = n.div_ceil(16) * 16;
+        let mut qkv = vec![0.0f32; n * 3 * d];
+        for j in 0..n {
+            for c in 0..d {
+                qkv[j * 3 * d + 2 * d + c] = if j == 0 { 1.0 } else { 100.0 };
+            }
+        }
+        let pair_codes_row0 = vec![0u32; n];
+        let mut lut1 = vec![0.0f32; n_heads * 2];
+        lut1[0] = 0.0;
+        let mut mask_bias = vec![-1e9f32; n_pad16];
+        mask_bias[0] = 0.0;
+        for slot in mask_bias.iter_mut().take(n).skip(1) {
+            *slot = -200.0; // diff = -200 < -88.0 -> exact 0 weight!
+        }
+        let mut probs = vec![0.0f32; n_pad16];
+        let mut out0 = vec![0.0f32; d];
+        for &tier in &tiers {
+            simd::self_attend_v4_query0(
+                tier,
+                n,
+                n_heads,
+                hd,
+                &qkv,
+                &pair_codes_row0,
+                &lut1,
+                None,
+                2,
+                &mask_bias,
+                &mut probs,
+                &mut out0,
+            );
+            for (c, &v) in out0.iter().enumerate() {
+                assert!(
+                    (v - 1.0).abs() < 1e-6,
+                    "query0 underflow {tier:?} c={c}: got {v}, expected 1.0"
+                );
+            }
+        }
+
+        // Inject NaN in key 17 and verify NaN propagates across all tiers.
+        let mut qkv_nan = qkv.clone();
+        qkv_nan[17 * 3 * d + d] = f32::NAN;
+        mask_bias[17] = 0.0;
+        for &tier in &tiers {
+            simd::self_attend_v4_query0(
+                tier,
+                n,
+                n_heads,
+                hd,
+                &qkv_nan,
+                &pair_codes_row0,
+                &lut1,
+                None,
+                2,
+                &mask_bias,
+                &mut probs,
+                &mut out0,
+            );
+            assert!(
+                out0[..hd].iter().all(|v| v.is_nan()),
+                "query0 NaN did not propagate for head 0 on {tier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave22_accumulate_residual_and_d192_rmsnorm_bit_exact() {
+        use crate::v4_vnni::{
+            PackedI8Matrix, gemm_w8u7, gemm_w8u7_add_residual, quantize_activations_u7,
+            rms_norm_batch_u7, rms_norm_film_batch_u7,
+        };
+
+        let backends = wave8_supported_vnni_backends();
+        let tiers = v4_supported_tiers();
+        let mut rng = SplitMix64::new(22_002);
+
+        // 1. ACCUMULATE_RESIDUAL bit-exact across all backends & vs separate gemm_w8u7 + add.
+        for &d_in in &[16usize, 23, 192] {
+            let k_pad4 = d_in.div_ceil(4) * 4;
+            for &d_out in &[13usize, 16, 24, 32, 48, 64, 77, 192] {
+                let w_f32: Vec<f32> = (0..d_in * d_out)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.4)
+                    .collect();
+                let w_q = PackedI8Matrix::from_f32(&w_f32, d_in, d_out);
+                let bias: Vec<f32> = (0..d_out)
+                    .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.25)
+                    .collect();
+
+                for &n in &[1usize, 2, 3, 4, 5, 6, 7, 13] {
+                    let x_f32: Vec<f32> = (0..n * d_in)
+                        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 2.0)
+                        .collect();
+                    let init_res: Vec<f32> = (0..n * d_out)
+                        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 3.0)
+                        .collect();
+                    let mut x_u7 = vec![0u8; n * k_pad4];
+                    let mut x_scales = vec![0.0f32; n];
+                    let mut x_mins = vec![0.0f32; n];
+                    quantize_activations_u7(
+                        VnniBackend::Scalar,
+                        n,
+                        d_in,
+                        &x_f32,
+                        &mut x_u7,
+                        &mut x_scales,
+                        &mut x_mins,
+                    );
+
+                    for use_bias in [false, true] {
+                        let b_opt = use_bias.then_some(bias.as_slice());
+                        let mut ref_tmp = vec![0.0f32; n * d_out];
+                        gemm_w8u7(
+                            VnniBackend::Scalar,
+                            n,
+                            &w_q,
+                            &x_u7,
+                            &x_scales,
+                            &x_mins,
+                            b_opt,
+                            &mut ref_tmp,
+                        );
+                        let mut ref_res = init_res.clone();
+                        for (a, b) in ref_res.iter_mut().zip(ref_tmp.iter()) {
+                            *a += *b;
+                        }
+
+                        for &backend in &backends {
+                            let mut got = init_res.clone();
+                            gemm_w8u7_add_residual(
+                                backend,
+                                n,
+                                &w_q,
+                                &x_u7,
+                                &x_scales,
+                                &x_mins,
+                                b_opt,
+                                &mut got,
+                            );
+                            for (idx, (g, r)) in got.iter().zip(ref_res.iter()).enumerate() {
+                                assert_eq!(
+                                    g.to_bits(),
+                                    r.to_bits(),
+                                    "ACCUMULATE_RESIDUAL mismatch {backend:?} n={n} k={d_in} o={d_out} bias={use_bias} idx={idx}: {g} vs {r}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. D == 192 register-resident RMSNorm(±FiLM) -> u7 bit-exact across ALL VnniBackends
+        //    (including constant, +0.0, -0.0, NaN, +Inf, -Inf, subnormal, and extreme rows!).
+        let d = 192usize;
+        let n_rows = 11usize;
+        let mut x = vec![0.0f32; n_rows * d];
+        // Row 0: normal random
+        for v in &mut x[0..d] {
+            *v = (rng.next_f32() * 2.0 - 1.0) * 5.0;
+        }
+        // Row 1: all +0.0
+        x[d..2 * d].fill(0.0);
+        // Row 2: all -0.0
+        x[2 * d..3 * d].fill(-0.0);
+        // Row 3: constant positive
+        x[3 * d..4 * d].fill(3.5);
+        // Row 4: constant negative
+        x[4 * d..5 * d].fill(-2.25);
+        // Row 5: single NaN at lane 177
+        for v in &mut x[5 * d..6 * d] {
+            *v = rng.next_f32() - 0.5;
+        }
+        x[5 * d + 177] = f32::NAN;
+        // Row 6: +Inf at lane 13
+        for v in &mut x[6 * d..7 * d] {
+            *v = rng.next_f32() - 0.5;
+        }
+        x[6 * d + 13] = f32::INFINITY;
+        // Row 7: -Inf at lane 95
+        for v in &mut x[7 * d..8 * d] {
+            *v = rng.next_f32() - 0.5;
+        }
+        x[7 * d + 95] = f32::NEG_INFINITY;
+        // Row 8: subnormal tiny values (range <= 1e-12)
+        for (j, v) in x[8 * d..9 * d].iter_mut().enumerate() {
+            *v = if j % 2 == 0 { 1e-40 } else { -1e-40 };
+        }
+        // Row 9: extreme ±1e38 values (overflows sum_sq to Inf)
+        for (j, v) in x[9 * d..10 * d].iter_mut().enumerate() {
+            *v = if j % 2 == 0 { 1e38 } else { -1e38 };
+        }
+        // Row 10: alternating large finite values near 1e10
+        for (j, v) in x[10 * d..11 * d].iter_mut().enumerate() {
+            *v = if j % 3 == 0 { 1e9 } else { -5e8 + j as f32 };
+        }
+
+        let gamma: Vec<f32> = (0..d).map(|_| 0.5 + rng.next_f32()).collect();
+        let film_g: Vec<f32> = (0..d).map(|_| (rng.next_f32() - 0.5) * 0.4).collect();
+        let film_b: Vec<f32> = (0..d).map(|_| (rng.next_f32() - 0.5) * 0.2).collect();
+
+        for &tier in &tiers {
+            let mut row_buf = vec![0.0f32; d];
+            let mut ref_u7 = vec![0u8; n_rows * d];
+            let mut ref_s = vec![0.0f32; n_rows];
+            let mut ref_m = vec![0.0f32; n_rows];
+            rms_norm_batch_u7(
+                tier,
+                VnniBackend::Scalar,
+                n_rows,
+                d,
+                d,
+                &x,
+                &gamma,
+                RMS_NORM_EPS,
+                &mut row_buf,
+                &mut ref_u7,
+                &mut ref_s,
+                &mut ref_m,
+            );
+
+            let mut ref_fu7 = vec![0u8; n_rows * d];
+            let mut ref_fs = vec![0.0f32; n_rows];
+            let mut ref_fm = vec![0.0f32; n_rows];
+            rms_norm_film_batch_u7(
+                tier,
+                VnniBackend::Scalar,
+                n_rows,
+                d,
+                d,
+                &x,
+                &gamma,
+                &film_g,
+                &film_b,
+                RMS_NORM_EPS,
+                &mut row_buf,
+                &mut ref_fu7,
+                &mut ref_fs,
+                &mut ref_fm,
+            );
+
+            for &backend in &backends {
+                let mut got_u7 = vec![0u8; n_rows * d];
+                let mut got_s = vec![0.0f32; n_rows];
+                let mut got_m = vec![0.0f32; n_rows];
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    n_rows,
+                    d,
+                    d,
+                    &x,
+                    &gamma,
+                    RMS_NORM_EPS,
+                    &mut row_buf,
+                    &mut got_u7,
+                    &mut got_s,
+                    &mut got_m,
+                );
+                assert_eq!(got_u7, ref_u7, "D=192 rms_norm_batch_u7 u7 mismatch {tier:?}/{backend:?}");
+                for r in 0..n_rows {
+                    assert_eq!(
+                        got_s[r].to_bits(),
+                        ref_s[r].to_bits(),
+                        "D=192 rms_norm scale mismatch {tier:?}/{backend:?} row={r}"
+                    );
+                    assert_eq!(
+                        got_m[r].to_bits(),
+                        ref_m[r].to_bits(),
+                        "D=192 rms_norm min mismatch {tier:?}/{backend:?} row={r}"
+                    );
+                }
+
+                let mut got_fu7 = vec![0u8; n_rows * d];
+                let mut got_fs = vec![0.0f32; n_rows];
+                let mut got_fm = vec![0.0f32; n_rows];
+                rms_norm_film_batch_u7(
+                    tier,
+                    backend,
+                    n_rows,
+                    d,
+                    d,
+                    &x,
+                    &gamma,
+                    &film_g,
+                    &film_b,
+                    RMS_NORM_EPS,
+                    &mut row_buf,
+                    &mut got_fu7,
+                    &mut got_fs,
+                    &mut got_fm,
+                );
+                assert_eq!(
+                    got_fu7, ref_fu7,
+                    "D=192 rms_norm_film_batch_u7 u7 mismatch {tier:?}/{backend:?}"
+                );
+                for r in 0..n_rows {
+                    assert_eq!(
+                        got_fs[r].to_bits(),
+                        ref_fs[r].to_bits(),
+                        "D=192 rms_norm_film scale mismatch {tier:?}/{backend:?} row={r}"
+                    );
+                    assert_eq!(
+                        got_fm[r].to_bits(),
+                        ref_fm[r].to_bits(),
+                        "D=192 rms_norm_film min mismatch {tier:?}/{backend:?} row={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave22_single_layer_and_value_only_parity() {
+        let tiers = v4_supported_tiers();
+        let vnni_backends = wave8_supported_vnni_backends();
+
+        // Cover L = 1 (single-layer edge case!), L = 2, L = 3 × static/Smolgen × ±FiLM.
+        let mut cfg_l1_film = V4Config::student_96x2();
+        cfg_l1_film.n_layers = 1;
+        let mut cfg_l1_nofilm = cfg_l1_film;
+        cfg_l1_nofilm.goal_dim = 0;
+
+        let cases: Vec<(&str, CpuV4Net)> = vec![
+            ("L1_static_film", make_v4_net_with_active_film(cfg_l1_film, 22_101)),
+            (
+                "L1_smolgen_film",
+                make_v4_net_with_active_smolgen(cfg_l1_film.with_smolgen(true), 22_102),
+            ),
+            (
+                "L1_static_nofilm",
+                CpuV4Net::deterministic_init(cfg_l1_nofilm, 22_103).expect("init L1 nofilm"),
+            ),
+            (
+                "L1_smolgen_nofilm",
+                make_v4_net_with_active_smolgen(cfg_l1_nofilm.with_smolgen(true), 22_104),
+            ),
+            (
+                "L2_smolgen_film",
+                make_v4_net_with_active_smolgen(V4Config::student_128x2().with_smolgen(true), 22_105),
+            ),
+            (
+                "L3_192_smolgen_film",
+                make_v4_net_with_active_smolgen(
+                    V4Config::tactical_192x3().with_smolgen(true),
+                    22_106,
+                ),
+            ),
+        ];
+
+        let mixed_ns = [1usize, 7, 16, 24, 32, 13, 19, 8];
+        for (label, base_fp32) in &cases {
+            let cfg = *base_fp32.config();
+            let states_owned: Vec<_> = mixed_ns
+                .iter()
+                .enumerate()
+                .map(|(i, &n_e)| make_v4_inputs(&cfg, n_e, 4, 22_200 + i as u64))
+                .collect();
+            let refs: Vec<V4StateRef<'_>> = states_owned
+                .iter()
+                .map(|(ent, mask, pairs, goal, _, _, _)| V4StateRef {
+                    entities_flat: ent,
+                    entity_mask: mask,
+                    pair_codes: pairs,
+                    goal,
+                })
+                .collect();
+
+            // FP32: eval_value_only & eval_batch vs forward_trunk + forward_value (< 1e-5)
+            for &tier in &tiers {
+                let net = base_fp32.clone().with_tier(tier);
+                let mut sc = CpuV4Scratch::for_config(&cfg, 32, 4, 2);
+                let mut b_sc = CpuV4BatchScratch::for_net(&net, 4, 32);
+                let mut out_batch = vec![
+                    CpuV4Value {
+                        value_unit: f32::NAN,
+                        aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                        aux_probs_len: 0,
+                        aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                        aux_scalars_len: 0,
+                    };
+                    refs.len()
+                ];
+                net.eval_batch(&refs, &mut b_sc, &mut out_batch);
+
+                for (i, s) in refs.iter().enumerate() {
+                    net.forward_trunk(s.entities_flat, s.entity_mask, s.pair_codes, s.goal, &mut sc);
+                    let v_full = net.forward_value(&mut sc);
+                    let v_only = net.eval_value_only(
+                        s.entities_flat,
+                        s.entity_mask,
+                        s.pair_codes,
+                        s.goal,
+                        &mut sc,
+                    );
+                    assert!(
+                        (v_only.value_unit - v_full.value_unit).abs() < 1e-5,
+                        "Wave22 FP32 eval_value_only {label} {tier:?} i={i}: {} vs {}",
+                        v_only.value_unit,
+                        v_full.value_unit
+                    );
+                    assert!(
+                        (out_batch[i].value_unit - v_full.value_unit).abs() < 1e-5,
+                        "Wave22 FP32 eval_batch {label} {tier:?} i={i}: {} vs {}",
+                        out_batch[i].value_unit,
+                        v_full.value_unit
+                    );
+                }
+            }
+
+            // VNNI: bit-exact across ALL VnniBackends & between eval_batch and eval_value_only,
+            // plus < 1e-5 vs full forward_trunk + forward_value.
+            let vnni_base = CpuV4VnniNet::from_cpu_v4(base_fp32.clone());
+            let vnni_scalar = vnni_base.clone().with_backend(VnniBackend::Scalar);
+            let mut sc_v = CpuV4VnniScratch::for_config(&cfg, 32, 4, 2);
+            let mut ref_full = Vec::with_capacity(refs.len());
+            let mut ref_only = Vec::with_capacity(refs.len());
+            for s in &refs {
+                vnni_scalar.forward_trunk(
+                    s.entities_flat,
+                    s.entity_mask,
+                    s.pair_codes,
+                    s.goal,
+                    &mut sc_v,
+                );
+                ref_full.push(vnni_scalar.forward_value(&mut sc_v));
+                ref_only.push(vnni_scalar.eval_value_only(
+                    s.entities_flat,
+                    s.entity_mask,
+                    s.pair_codes,
+                    s.goal,
+                    &mut sc_v,
+                ));
+            }
+
+            for &backend in &vnni_backends {
+                let vnni = vnni_base.clone().with_backend(backend);
+                let mut vb_sc = CpuV4VnniBatchScratch::for_net(&vnni, 4, 32).with_max_chunk_tokens(48);
+                let mut out_batch = vec![
+                    CpuV4Value {
+                        value_unit: f32::NAN,
+                        aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                        aux_probs_len: 0,
+                        aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                        aux_scalars_len: 0,
+                    };
+                    refs.len()
+                ];
+                vnni.eval_batch(&refs, &mut vb_sc, &mut out_batch);
+                for (i, s) in refs.iter().enumerate() {
+                    let v_only = vnni.eval_value_only(
+                        s.entities_flat,
+                        s.entity_mask,
+                        s.pair_codes,
+                        s.goal,
+                        &mut sc_v,
+                    );
+                    assert_eq!(
+                        v_only.value_unit.to_bits(),
+                        ref_only[i].value_unit.to_bits(),
+                        "Wave22 VNNI eval_value_only {label} {backend:?} i={i} not bit-exact"
+                    );
+                    assert_eq!(
+                        out_batch[i].value_unit.to_bits(),
+                        ref_only[i].value_unit.to_bits(),
+                        "Wave22 VNNI eval_batch {label} {backend:?} i={i} not bit-exact"
+                    );
+                    assert!(
+                        (out_batch[i].value_unit - ref_full[i].value_unit).abs() < 1e-5,
+                        "Wave22 VNNI eval_batch vs full trunk {label} {backend:?} i={i}: {} vs {}",
+                        out_batch[i].value_unit,
+                        ref_full[i].value_unit
+                    );
+                }
+            }
+        }
+    }
+
+    #[ignore = "Run on idle CPU: RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn v4_wave22_16t_bench -- --ignored --nocapture"]
+    #[test]
+    fn v4_wave22_16t_bench() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let cfg = V4Config::tactical_192x3();
+        let base = make_v4_net_with_active_film(cfg, 202622);
+        let net_vnni = Arc::new(CpuV4VnniNet::from_cpu_v4(base));
+        let n_threads = 16usize;
+
+        for &(n_ent, b_sz) in &[(16usize, 8usize), (32usize, 4usize), (32usize, 8usize)] {
+            let owned: Vec<_> = (0..b_sz)
+                .map(|i| make_v4_inputs(&cfg, n_ent, 4, 22_500 + (n_ent as u64) * 100 + i as u64))
+                .collect();
+            let owned = Arc::new(owned);
+            let iters_per_thread = if n_ent <= 16 { 250usize } else { 120usize };
+            let total_states = n_threads * iters_per_thread * b_sz;
+
+            let barrier = Arc::new(std::sync::Barrier::new(n_threads + 1));
+            let mut best_us = f64::INFINITY;
+            for _round in 0..3 {
+                let mut handles = Vec::with_capacity(n_threads);
+                for _t in 0..n_threads {
+                    let net = Arc::clone(&net_vnni);
+                    let st = Arc::clone(&owned);
+                    let bar = Arc::clone(&barrier);
+                    handles.push(std::thread::spawn(move || {
+                        let refs: Vec<V4StateRef<'_>> = st
+                            .iter()
+                            .map(|(ent, mask, pairs, goal, _, _, _)| V4StateRef {
+                                entities_flat: ent,
+                                entity_mask: mask,
+                                pair_codes: pairs,
+                                goal,
+                            })
+                            .collect();
+                        let mut sc = CpuV4VnniBatchScratch::for_net(&net, b_sz, n_ent);
+                        let mut out = vec![
+                            CpuV4Value {
+                                value_unit: 0.0,
+                                aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                                aux_probs_len: 0,
+                                aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                                aux_scalars_len: 0,
+                            };
+                            b_sz
+                        ];
+                        for _ in 0..4 {
+                            net.eval_batch(&refs, &mut sc, &mut out);
+                        }
+                        bar.wait();
+                        let mut sink = 0.0f32;
+                        for _ in 0..iters_per_thread {
+                            net.eval_batch(&refs, &mut sc, &mut out);
+                            sink += out[0].value_unit;
+                        }
+                        assert!(sink.is_finite());
+                    }));
+                }
+                barrier.wait();
+                let t0 = Instant::now();
+                for h in handles {
+                    h.join().expect("16T worker join");
+                }
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                let us_per_state = elapsed_s * 1e6 / total_states as f64;
+                if us_per_state < best_us {
+                    best_us = us_per_state;
+                }
+            }
+            let states_per_s = 1e6 / best_us;
+            eprintln!(
+                "[v4_wave22_16t_bench 192x3 16T N={n_ent:2} B={b_sz}] VNNI eval_batch: {best_us:.2} us/state ({states_per_s:.0} states/s)"
             );
         }
     }

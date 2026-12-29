@@ -383,3 +383,32 @@ Release end-to-end benchmarks (`RUSTFLAGS="-C target-cpu=native"`, AMD Ryzen 7 9
 | **`v4_wave15_batch_bench` `N=32`** single / `B=4` / `B=16` (VNNI) | `136.86 / 131.05 / 133.88 µs/s` | **`121.03 / 118.00 / 117.46 µs/s`** | **`-11.6% / -10.0% / -12.3%`** |
 | **`v4_wave19_policy_bench` `N=16 / 32 / 64`** VNNI cold (warm) | `8.24 (4.25) / 15.60 (5.22) / 22.08 (5.80) µs` | **`6.75 (3.43) / 10.77 (3.84) / 18.28 (4.88) µs`** | **`-18.1%..31.0%`** cold (**`-15.9%..26.4%`** warm) |
 | **`InferServer` `workers=4 / 8 / 16`** (0 allocs/call) | `2223.0 / 643.9 / 712.3 k req/s` | **`3411.6 / 689.0 / 789.4 k req/s`** | **`1.53× / 1.07× / 1.11×`** |
+
+---
+
+## 16. Wave 22 — Final-Layer GlobalSummary (`H[0]`) Pruning, Residual-Accumulating VNNI GEMM Epilogue & Register-Resident `D=192` RMSNorm→u7
+
+Implemented CPU algorithmic & microkernel acceleration across `simd.rs`, `v4_cpu.rs`, and `v4_vnni.rs` (zero edits to `v4_burn.rs` or `crates/cortex-nn/Cargo.toml`):
+- **Kept — Final-layer `GlobalSummary` (`H[0]`) pruning (`v4_cpu.rs`, `v4_vnni.rs`, `simd.rs`)**:
+  - Added single-query `simd::self_attend_v4_query0` (AVX-512 4-key `hd=32` horizontal SIMD dot + gather PairBias + direct `P×V`, AVX2, and Scalar; `O(N)` instead of `O(N²)` with zero `K_t`/`V_h` packing, preserving row-0 `pair_codes`, Smolgen gates from pre-layer `H[0]`, `entity_mask`, `< -88.0 -> 0.0` underflow, and `NaN` propagation).
+  - In value-only `eval_batch` (and new single-state `eval_value_only`), layers `0..L-1` run full-token while final layer `L-1` compacts token-0 context & residuals into `val_h0_batch` and runs `o_proj`, `norm2(±FiLM)`, `gate_up`, `SwiGLU`, `down`, and `final_norm` on ONLY `chunk_b` rows (`32×` fewer rows at `N=32`, `-24.9%` trunk MACs).
+  - In `CpuV4VnniNet`, added column-block range `gemm_w8u7_ob_range` (`ob_start..ob_end`) so final-layer `qkv` computes `K,V` (`d/16..3d/16`) on `chunk_m` rows and `Q` (`0..d/16`) ONLY on `chunk_b` token-0 rows (zero extra weight copies, bit-exact, `-27.7%` total trunk MACs). Full-token `forward_trunk`, `forward_trunk_cached`, and `forward_trunk_batch` remain 100% unchanged for policy head compatibility.
+  - Chunk-cap re-sweep confirmed `M <= 128` remains optimal for `eval_batch` (`N=32` VNNI `93.7 µs/s` vs `96.9–135.7 µs/s` at `192–512`).
+- **Kept — Residual-accumulating `W8/u7` GEMM epilogue (`const ACCUMULATE_RESIDUAL: bool`, `v4_vnni.rs`)**:
+  - Added compile-time `ACCUMULATE_RESIDUAL` to `gemm_w8u7_impl` / `store_dequant_16` / `store_dequant_8` across all 4 `VnniBackend`s (`gemm_w8u7_add_residual`), writing `out[i] += dequant(acc) (+ bias)` straight into `h_buf` for `o_proj` and `down` (all layers, single & batch) and `v4.q_act` for `pol_o` — eliminating temporary buffer writes + `add_inplace` reads (`96 KiB/layer` saved at `N=32, D=192`) while staying 100% bit-exact (`0` ULP) across all backends and vs separate `gemm + add`.
+- **Kept — Register-resident `D == 192` (`12 ZMMs`) AVX-512 `RMSNorm(±FiLM) -> u7` (`v4_vnni.rs`)**:
+  - In `fused_u7_batch::avx512_vnni_rms_norm[_film]` when `d == 192`, loads all 192 floats once into 12 ZMM registers (`x0..x11`), preserves exact 4-accumulator `sum_sq_zmm` reduction order, scales by `inv_rms * gamma` (±FiLM), tracks exact `(min, max)` + NaN mask, and stores `u7` straight from ZMMs with zero `H` reread and zero `row_buf` L1 round-trip (100% bit-exact across `Scalar == AVX2 == AVX-VNNI == AVX512-VNNI`, verified on normal/constant/`±0.0`/`NaN`/`±Inf`/subnormal/`±1e38` rows).
+- **Dropped — FFN row-blocking (`gate_up -> SwiGLU -> u7`, Astra #4)**:
+  - Interleaved A/B microbench (`M = 16/32/48/64/128`, `d=192, d_ff=512`, min-of-9 rounds on Zen-5 1 MB L2): unblocked `11.10 / 22.18 / 33.11 / 47.91 / 88.62 µs` beat `tile=6` (`+0.6% / +4.1% / +21.9% / -1.7% / +7.5%`), `tile=12` (`+0.9% / +1.7% / +1.8% / -4.5% / +7.4%`), and `tile=24` (`-0.9% / +2.3% / +0.8% / -2.3% / +0.4%`) because `[M, 1024]` already fits in Zen-5's 1 MB private L2 while re-reading `192 KiB` `gate_up` weights per tile increases L2 traffic. Dropped cleanly.
+- **Verification**: `$env:RUSTFLAGS="-D warnings"; cargo test --workspace --all-targets` (0 warnings, all pass incl. `wave22_query0_attention_parity_and_edge_cases`, `wave22_accumulate_residual_and_d192_rmsnorm_bit_exact`, `wave22_single_layer_and_value_only_parity`), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test -p cortex-nn --features burn-ndarray` (36 + 8 pass), and `--release` `v4_zero_alloc` (8/8 pass, `0` allocs incl. `eval_value_only` & `eval_batch`).
+
+Release end-to-end benchmarks (`RUSTFLAGS="-C target-cpu=native"`, AMD Ryzen 7 9800X3D Zen-5, `192×3`; note concurrent background `pp-train` CPU rollout bursts occurred intermittently during `v4_wave6_simd_bench` / `16T` runs; best clean windows reported):
+
+| Benchmark (`192×3`) | `eb38ec0` Wave 21 Idle Baseline (same-load bg) | **Wave 22** | Delta vs Wave 21 Idle (vs same-load) |
+|---|---:|---:|---:|
+| **`v4_wave15_batch_bench` `N=16` VNNI `B=1 / B=8 / B=16`** | `59.31 (s) / 57.09 / 57.30 µs/s` | **`52.75 / 45.80 / 45.17 µs/s`** (`M<=128`: `46.2`) | **`-11.1% / -19.8% / -21.2%`** (**`1.27×`** at `B=16`) |
+| **`v4_wave15_batch_bench` `N=16` FP32 `B=8 / B=16`** | `— / 151.03 µs/s` | **`125.43 / 125.98 µs/s`** | **`-16.6%`** (**`1.20×`**) |
+| **`v4_wave15_batch_bench` `N=32` VNNI `B=1 / B=4 / B=16`** | `121.03 (s) / 118.00 / 117.46 µs/s` | **`102.95 / 92.64 / 93.70 µs/s`** (`M<=128`) | **`-14.9% / -21.5% / -20.2%`** (**`1.27×`** at `B=4`) |
+| **`v4_wave15_batch_bench` `N=32` FP32 `B=4 / B=16`** | `— / 305.21 µs/s` | **`252.29 / 255.87 µs/s`** | **`-17.3% / -16.2%`** (**`1.21×`**) |
+| **`v4_wave22_16t_bench` `16T` VNNI `N=16 B=8` / `N=32 B=8`** | — | **`5.75 µs/s` (`174.0k s/s`) / `12.89 µs/s` (`77.6k s/s`)** | 16-thread value-only throughput (under bg load) |
+| **`v4_wave6_simd_bench` `N=16/32/48/64` VNNI (full trunk+pol)** | `69.4 / 139.7 / 214.3 / 290.8 µs` (`111.0 / 222.5 / 260.6 / 538.0` bg) | `77.2 / 147.1 / 257.8 / 325.9 µs` (under `pp-train` bg load) | same-load **`-30%..-39%`** (`N=16/32/64`; full trunk unaffected by pruning) |
