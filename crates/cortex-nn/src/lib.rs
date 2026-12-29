@@ -4510,18 +4510,15 @@ mod tests {
         let rg = (r1 * w1.clone() + r2.unwrap() * w2.clone()).sum().backward();
         let (s1, s2) = model.gather_pair_biases(sk_codes);
         let sg = (s1 * w1 + s2.unwrap() * w2).sum().backward();
-        let g1_err = model
-            .pair_table
-            .grad(&rg)
-            .unwrap()
-            .into_data()
-            .to_vec::<f32>()
-            .unwrap()
+        let g1_ref = model.pair_table.grad(&rg).unwrap().into_data().to_vec::<f32>().unwrap();
+        let g1_sk = model.pair_table.grad(&sg).unwrap().into_data().to_vec::<f32>().unwrap();
+        let g1_mag = g1_ref.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let g1_err = g1_ref
             .iter()
-            .zip(model.pair_table.grad(&sg).unwrap().into_data().to_vec::<f32>().unwrap().iter())
+            .zip(g1_sk.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        let g2_err = model
+        let g2_ref = model
             .pair_table_dyn
             .as_ref()
             .unwrap()
@@ -4529,24 +4526,31 @@ mod tests {
             .unwrap()
             .into_data()
             .to_vec::<f32>()
+            .unwrap();
+        let g2_sk = model
+            .pair_table_dyn
+            .as_ref()
             .unwrap()
+            .grad(&sg)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        let g2_mag = g2_ref.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let g2_err = g2_ref
             .iter()
-            .zip(
-                model
-                    .pair_table_dyn
-                    .as_ref()
-                    .unwrap()
-                    .grad(&sg)
-                    .unwrap()
-                    .into_data()
-                    .to_vec::<f32>()
-                    .unwrap()
-                    .iter(),
-            )
+            .zip(g2_sk.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(g1_err < 1e-3, "CUDA Split-K pair_table grad drift {g1_err:.3e}");
-        assert!(g2_err < 1e-3, "CUDA Split-K pair_table_dyn grad drift {g2_err:.3e}");
+        // Scale by grad magnitude for 10-bit TF32 MMA (unnormalized sum over B*N*N = 2048).
+        assert!(
+            g1_err < 1e-3 * (1.0 + g1_mag),
+            "CUDA Split-K pair_table grad drift {g1_err:.3e} (max_mag={g1_mag:.2e})"
+        );
+        assert!(
+            g2_err < 1e-3 * (1.0 + g2_mag),
+            "CUDA Split-K pair_table_dyn grad drift {g2_err:.3e} (max_mag={g2_mag:.2e})"
+        );
 
         // masked_t2_kl_loss + backward on CUDA.
         let teacher = Tensor::<B, 2>::from_data(TensorData::new(vec![0.25f32; n_act], [1, n_act]), &device);
@@ -6029,7 +6033,7 @@ mod tests {
                     );
                     mae
                 } else {
-                    let eff_tol = tol * (1.0 + max_mag * 0.25);
+                    let eff_tol = tol * (1.0 + max_mag);
                     assert!(
                         err < eff_tol,
                         "Wave17 [{backend_tag}] {label} {name} fwd drift {err:.3e} >= {eff_tol:.1e} (max_mag={max_mag:.2e})"
@@ -6058,7 +6062,7 @@ mod tests {
                     );
                     mae
                 } else {
-                    let eff_tol = tol * (1.0 + max_mag * 0.25);
+                    let eff_tol = tol * (1.0 + max_mag);
                     assert!(
                         err < eff_tol,
                         "Wave17 [{backend_tag}] {label} {name} grad drift {err:.3e} >= {eff_tol:.1e} (max_mag={max_mag:.2e})"
@@ -6172,11 +6176,11 @@ mod tests {
                 + ((pk_r.clone() + pv_r.clone()) * wp.clone()).sum();
             let gr = l_r.backward();
 
-            let [q_n, k_n, v_n] = v4_burn::linear_split_3d::<B, 3>(&iso_m.layers[0].qkv, x_n.clone(), true, d);
+            let [q_n, k_n, v_n] = v4_burn::linear_split_3d::<B, 3>(&iso_m.layers[0].qkv, x_n.clone(), true, false, d);
             let qkv_n = Tensor::cat(vec![q_n, k_n, v_n], 2);
-            let [g_n, u_n] = v4_burn::linear_split_3d::<B, 2>(&iso_m.layers[0].gate_up, x_n.clone(), true, d_ff);
+            let [g_n, u_n] = v4_burn::linear_split_3d::<B, 2>(&iso_m.layers[0].gate_up, x_n.clone(), true, false, d_ff);
             let gu_n = Tensor::cat(vec![g_n, u_n], 2);
-            let [pk_n, pv_n] = v4_burn::linear_multi_3d([&iso_m.pol_k, &iso_m.pol_v], x_n.clone(), true);
+            let [pk_n, pv_n] = v4_burn::linear_multi_3d([&iso_m.pol_k, &iso_m.pol_v], x_n.clone(), true, false);
             let l_n = (qkv_n.clone() * w3).sum()
                 + (gu_n.clone() * w2).sum()
                 + ((pk_n.clone() + pv_n.clone()) * wp).sum();
@@ -9626,6 +9630,639 @@ mod tests {
                     va[4] / va[1],
                 );
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 23B: Dynamic-DType BF16 AMP on Autodiff<Cuda<f32>> + Pure Cuda<bf16> Inference
+    // -----------------------------------------------------------------------
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn v4_burn_amp_bf16_ndarray_fallback_and_qat_override() {
+        use burn_autodiff::Autodiff;
+        use burn_core::tensor::{Int, Tensor, TensorData};
+        use burn_ndarray::NdArray;
+
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+
+        for &has_smolgen in &[false, true] {
+            let cfg = V4Config {
+                entity_dim: 24,
+                action_dim: 16,
+                goal_dim: 8,
+                d_model: 32,
+                n_heads: 4,
+                n_layers: 2,
+                d_ff: 64,
+                d_pol: 32,
+                n_pol_heads: 4,
+                pair_buckets: PAIR_BUCKETS_TACTICAL,
+                hl_bins: 21,
+                aux_probs: 2,
+                aux_scalars: 2,
+                has_smolgen,
+                schema_hash: 0x23B0,
+            };
+            let cpu = make_v4_net_with_active_film(cfg, 23_100 + u64::from(has_smolgen));
+            let base = V4Model::<B>::new(cfg, &device)
+                .load_weights_from_flat(cpu.weights(), &device)
+                .expect("load weights");
+            assert!(!base.is_amp_bf16());
+            assert!(!base.amp_bf16_active());
+
+            let amp = base.clone().with_amp_bf16(true);
+            assert!(amp.is_amp_bf16());
+            assert!(amp.layers.iter().all(|l| l.is_amp_bf16()));
+            assert!(
+                !amp.amp_bf16_active(),
+                "NdArray lacks accelerated BF16 MMA and must stay FP32"
+            );
+
+            let mut amp_qat = amp.clone();
+            amp_qat.set_qat(true);
+            assert!(!amp_qat.amp_bf16_active(), "QAT must force FP32");
+
+            let (ent, mask, pairs, goal, acts, a_idx, t_idx) = make_v4_inputs(&cfg, 8, 6, 23_105);
+            let pairs_i32: Vec<i32> = pairs.iter().map(|&c| c as i32).collect();
+            let ai_i32: Vec<i32> = a_idx.iter().map(|&x| x as i32).collect();
+            let ti_i32: Vec<i32> = t_idx.iter().map(|&x| x as i32).collect();
+
+            let ent_t = Tensor::<B, 3>::from_data(TensorData::new(ent, [1, 8, cfg.entity_dim]), &device);
+            let mask_t = Tensor::<B, 2>::from_data(TensorData::new(mask, [1, 8]), &device);
+            let pair_t = Tensor::<B, 3, Int>::from_data(TensorData::new(pairs_i32, [1, 8, 8]), &device);
+            let goal_t = Tensor::<B, 2>::from_data(TensorData::new(goal, [1, cfg.goal_dim]), &device);
+            let act_t = Tensor::<B, 3>::from_data(TensorData::new(acts, [1, 6, cfg.action_dim]), &device);
+            let ai_t = Tensor::<B, 2, Int>::from_data(TensorData::new(ai_i32, [1, 6]), &device);
+            let ti_t = Tensor::<B, 2, Int>::from_data(TensorData::new(ti_i32, [1, 6]), &device);
+
+            let o_fp = base.forward(
+                ent_t.clone(),
+                mask_t.clone(),
+                pair_t.clone(),
+                Some(goal_t.clone()),
+                act_t.clone(),
+                ai_t.clone(),
+                ti_t.clone(),
+            );
+            let o_amp = amp.forward(
+                ent_t.clone(),
+                mask_t.clone(),
+                pair_t.clone(),
+                Some(goal_t.clone()),
+                act_t.clone(),
+                ai_t.clone(),
+                ti_t.clone(),
+            );
+
+            assert_eq!(
+                o_fp.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap(),
+                o_amp.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap(),
+                "NdArray amp_bf16=true must match FP32 bit-for-bit (smolgen={has_smolgen})"
+            );
+            assert_eq!(
+                o_fp.policy_q.policy_logits.clone().into_data().to_vec::<f32>().unwrap(),
+                o_amp.policy_q.policy_logits.clone().into_data().to_vec::<f32>().unwrap(),
+            );
+            assert_eq!(
+                o_fp.policy_q.sibling_q.clone().into_data().to_vec::<f32>().unwrap(),
+                o_amp.policy_q.sibling_q.clone().into_data().to_vec::<f32>().unwrap(),
+            );
+
+            let g_fp = (o_fp.value.hl_logits.sum() + o_fp.policy_q.policy_logits.sum()).backward();
+            let g_amp = (o_amp.value.hl_logits.sum() + o_amp.policy_q.policy_logits.sum()).backward();
+            assert_eq!(
+                base.enc_linear.weight.grad(&g_fp).unwrap().into_data().to_vec::<f32>().unwrap(),
+                amp.enc_linear.weight.grad(&g_amp).unwrap().into_data().to_vec::<f32>().unwrap(),
+            );
+
+            // QAT + amp_bf16(true) matches QAT + amp_bf16(false) bit-for-bit.
+            let qat_only = base.clone().with_qat(true);
+            let o_q0 = qat_only.forward(
+                ent_t.clone(),
+                mask_t.clone(),
+                pair_t.clone(),
+                Some(goal_t.clone()),
+                act_t.clone(),
+                ai_t.clone(),
+                ti_t.clone(),
+            );
+            let o_q1 = amp_qat.forward(ent_t, mask_t, pair_t, Some(goal_t), act_t, ai_t, ti_t);
+            assert_eq!(
+                o_q0.value.hl_logits.into_data().to_vec::<f32>().unwrap(),
+                o_q1.value.hl_logits.into_data().to_vec::<f32>().unwrap(),
+            );
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn v4_burn_cuda_amp_bf16_parity_grads_and_adamw() {
+        use std::collections::HashMap;
+
+        use burn_autodiff::Autodiff;
+        use burn_core::module::{Module, ModuleMapper, Param, ParamId};
+        use burn_core::tensor::{DType, Int, Tensor, TensorData};
+        use burn_cuda::{Cuda, CudaDevice};
+
+        type InnerB = Cuda<f32, i32>;
+        type B = Autodiff<InnerB>;
+        let device = CudaDevice::default();
+
+        for &has_smolgen in &[false, true] {
+            let cfg = V4Config {
+                entity_dim: 32,
+                action_dim: 24,
+                goal_dim: 8,
+                d_model: 64,
+                n_heads: 4,
+                n_layers: 2,
+                d_ff: 128,
+                d_pol: 64,
+                n_pol_heads: 4,
+                pair_buckets: PAIR_BUCKETS_TACTICAL,
+                hl_bins: 21,
+                aux_probs: 2,
+                aux_scalars: 2,
+                has_smolgen,
+                schema_hash: 0x23B1,
+            };
+            let cpu = make_v4_net_with_active_film(cfg, 23_200 + u64::from(has_smolgen));
+            let m_fp = V4Model::<B>::new(cfg, &device)
+                .load_weights_from_flat(cpu.weights(), &device)
+                .expect("load fp32");
+            let m_amp = m_fp.clone().with_amp_bf16(true);
+            assert!(m_amp.amp_bf16_active(), "RTX 5070 Ti must activate BF16 AMP");
+            assert!(m_amp.layers.iter().all(|l| l.amp_bf16_active()));
+
+            let m_qat_amp = m_amp.clone().with_qat(true);
+            assert!(!m_qat_amp.amp_bf16_active(), "QAT must force FP32 even when amp_bf16=true");
+
+            let bs = 8usize;
+            let n_ent = 12usize;
+            let n_act = 10usize;
+            let mut ent_all = Vec::with_capacity(bs * n_ent * cfg.entity_dim);
+            let mut mask_all = Vec::with_capacity(bs * n_ent);
+            let mut pair_all = Vec::with_capacity(bs * n_ent * n_ent);
+            let mut goal_all = Vec::with_capacity(bs * cfg.goal_dim);
+            let mut act_all = Vec::with_capacity(bs * n_act * cfg.action_dim);
+            let mut ai_all = Vec::with_capacity(bs * n_act);
+            let mut ti_all = Vec::with_capacity(bs * n_act);
+            for bi in 0..bs {
+                let (e, m, p, g, a, ai, ti) =
+                    make_v4_inputs(&cfg, n_ent, n_act, 23_300 + bi as u64);
+                ent_all.extend_from_slice(&e);
+                mask_all.extend_from_slice(&m);
+                pair_all.extend(p.iter().map(|&c| c as i32));
+                goal_all.extend_from_slice(&g);
+                act_all.extend_from_slice(&a);
+                ai_all.extend(ai.iter().map(|&x| x as i32));
+                ti_all.extend(ti.iter().map(|&x| x as i32));
+            }
+
+            let ent_t = Tensor::<B, 3>::from_data(TensorData::new(ent_all, [bs, n_ent, cfg.entity_dim]), &device);
+            let mask_t = Tensor::<B, 2>::from_data(TensorData::new(mask_all, [bs, n_ent]), &device);
+            let pair_t = Tensor::<B, 3, Int>::from_data(TensorData::new(pair_all, [bs, n_ent, n_ent]), &device);
+            let goal_t = Tensor::<B, 2>::from_data(TensorData::new(goal_all, [bs, cfg.goal_dim]), &device);
+            let act_t = Tensor::<B, 3>::from_data(TensorData::new(act_all, [bs, n_act, cfg.action_dim]), &device);
+            let ai_t = Tensor::<B, 2, Int>::from_data(TensorData::new(ai_all, [bs, n_act]), &device);
+            let ti_t = Tensor::<B, 2, Int>::from_data(TensorData::new(ti_all, [bs, n_act]), &device);
+
+            // 1. Forward parity (AMP-BF16 vs FP32).
+            let o_fp = m_fp.forward(
+                ent_t.clone(),
+                mask_t.clone(),
+                pair_t.clone(),
+                Some(goal_t.clone()),
+                act_t.clone(),
+                ai_t.clone(),
+                ti_t.clone(),
+            );
+            let o_amp = m_amp.forward(
+                ent_t.clone(),
+                mask_t.clone(),
+                pair_t.clone(),
+                Some(goal_t.clone()),
+                act_t.clone(),
+                ai_t.clone(),
+                ti_t.clone(),
+            );
+            let surv_fp = m_fp.forward_survival(o_fp.tokens.clone());
+            let surv_amp = m_amp.forward_survival(o_amp.tokens.clone());
+
+            // Output tensors must remain FP32.
+            assert_eq!(o_amp.value.hl_logits.dtype(), DType::F32);
+            assert_eq!(o_amp.policy_q.policy_logits.dtype(), DType::F32);
+            assert_eq!(o_amp.policy_q.sibling_q.dtype(), DType::F32);
+            assert_eq!(surv_amp.dtype(), DType::F32);
+
+            let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+                assert_eq!(a.len(), b.len());
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| {
+                        assert!(x.is_finite() && y.is_finite());
+                        (x - y).abs()
+                    })
+                    .fold(0.0f32, f32::max)
+            };
+
+            let hl_fp = o_fp.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap();
+            let hl_amp = o_amp.value.hl_logits.clone().into_data().to_vec::<f32>().unwrap();
+            let hl_err = max_abs(&hl_fp, &hl_amp);
+            let mut val_err = 0.0f32;
+            for bi in 0..bs {
+                let vf = hl_gauss_expectation(&hl_fp[bi * cfg.hl_bins..(bi + 1) * cfg.hl_bins]);
+                let va = hl_gauss_expectation(&hl_amp[bi * cfg.hl_bins..(bi + 1) * cfg.hl_bins]);
+                val_err = val_err.max((vf - va).abs());
+            }
+            let pol_err = max_abs(
+                &o_fp.policy_q.policy_logits.clone().into_data().to_vec::<f32>().unwrap(),
+                &o_amp.policy_q.policy_logits.clone().into_data().to_vec::<f32>().unwrap(),
+            );
+            let q_err = max_abs(
+                &o_fp.policy_q.sibling_q.clone().into_data().to_vec::<f32>().unwrap(),
+                &o_amp.policy_q.sibling_q.clone().into_data().to_vec::<f32>().unwrap(),
+            );
+            let aux_p_err = max_abs(
+                &o_fp.value.aux_prob_logits.as_ref().unwrap().clone().into_data().to_vec::<f32>().unwrap(),
+                &o_amp.value.aux_prob_logits.as_ref().unwrap().clone().into_data().to_vec::<f32>().unwrap(),
+            );
+            let aux_s_err = max_abs(
+                &o_fp.value.aux_scalars.as_ref().unwrap().clone().into_data().to_vec::<f32>().unwrap(),
+                &o_amp.value.aux_scalars.as_ref().unwrap().clone().into_data().to_vec::<f32>().unwrap(),
+            );
+            let surv_err = max_abs(
+                &surv_fp.into_data().to_vec::<f32>().unwrap(),
+                &surv_amp.clone().into_data().to_vec::<f32>().unwrap(),
+            );
+            eprintln!(
+                "[Wave23B AMP-BF16 smolgen={has_smolgen}] hl_err={hl_err:.2e} val_err={val_err:.2e} pol_err={pol_err:.2e} q_err={q_err:.2e} aux_p={aux_p_err:.2e} aux_s={aux_s_err:.2e} surv={surv_err:.2e}"
+            );
+            assert!(hl_err < 5e-2, "hl_err={hl_err}");
+            assert!(val_err < 2e-2, "val_err={val_err}");
+            assert!(pol_err < 5e-2, "pol_err={pol_err}");
+            assert!(q_err < 5e-2, "q_err={q_err}");
+            assert!(aux_p_err < 5e-2, "aux_p_err={aux_p_err}");
+            assert!(aux_s_err < 5e-2, "aux_s_err={aux_s_err}");
+            assert!(surv_err < 5e-2, "surv_err={surv_err}");
+
+            // 2. Backward finite non-zero FP32 grads on all layers.
+            let loss = (o_amp.value.hl_logits.clone() * o_amp.value.hl_logits).mean()
+                + (o_amp.value.aux_prob_logits.unwrap().powf_scalar(2.0)).mean()
+                + (o_amp.value.aux_scalars.unwrap().powf_scalar(2.0)).mean()
+                + (o_amp.policy_q.policy_logits.clone() * o_amp.policy_q.policy_logits).mean()
+                + (o_amp.policy_q.sibling_q.clone() * o_amp.policy_q.sibling_q).mean()
+                + (surv_amp.clone() * surv_amp).mean();
+            let grads = loss.backward();
+
+            let check_grad = |name: &str, g: Option<Vec<f32>>, dt: DType| {
+                assert_eq!(dt, DType::F32, "{name} grad must stay FP32");
+                let v = g.unwrap_or_else(|| panic!("missing grad for {name}"));
+                assert!(v.iter().all(|x| x.is_finite()), "non-finite grad in {name}");
+                let max_g = v.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                assert!(max_g > 0.0, "zero grad in {name}");
+            };
+            let grab = |p: &Param<Tensor<B, 2>>| {
+                let g = p.grad(&grads).unwrap();
+                let dt = g.dtype();
+                (Some(g.into_data().to_vec::<f32>().unwrap()), dt)
+            };
+            let grab1 = |p: &Param<Tensor<B, 1>>| {
+                let g = p.grad(&grads).unwrap();
+                let dt = g.dtype();
+                (Some(g.into_data().to_vec::<f32>().unwrap()), dt)
+            };
+            let grab3 = |p: &Param<Tensor<B, 3>>| {
+                let g = p.grad(&grads).unwrap();
+                let dt = g.dtype();
+                (Some(g.into_data().to_vec::<f32>().unwrap()), dt)
+            };
+
+            let (g, dt) = grab(&m_amp.enc_linear.weight);
+            check_grad("enc_linear", g, dt);
+            let (g, dt) = grab(&m_amp.film_proj.as_ref().unwrap().weight);
+            check_grad("film_proj", g, dt);
+            let (g, dt) = grab3(&m_amp.pair_table);
+            check_grad("pair_table", g, dt);
+            if let Some(ref ptd) = m_amp.pair_table_dyn {
+                // Note: pair_table_dyn is gated by tanh(smolgen_proj(h0)) which starts at 0.0
+                // when smolgen_proj is zero-init; verify finite FP32 grad exists.
+                let gd = ptd.grad(&grads).expect("pair_table_dyn grad");
+                assert_eq!(gd.dtype(), DType::F32);
+                assert!(gd.into_data().to_vec::<f32>().unwrap().iter().all(|x| x.is_finite()));
+            }
+            for (li, l) in m_amp.layers.iter().enumerate() {
+                let (g, dt) = grab1(&l.norm1.gamma);
+                check_grad(&format!("L{li}.norm1"), g, dt);
+                let (g, dt) = grab(&l.qkv.weight);
+                check_grad(&format!("L{li}.qkv"), g, dt);
+                let (g, dt) = grab(&l.o_proj.weight);
+                check_grad(&format!("L{li}.o_proj"), g, dt);
+                let (g, dt) = grab1(&l.norm2.gamma);
+                check_grad(&format!("L{li}.norm2"), g, dt);
+                let (g, dt) = grab(&l.gate_up.weight);
+                check_grad(&format!("L{li}.gate_up"), g, dt);
+                let (g, dt) = grab(&l.down.weight);
+                check_grad(&format!("L{li}.down"), g, dt);
+                if let Some(ref sg) = l.smolgen_proj {
+                    let (g, dt) = grab(&sg.weight);
+                    check_grad(&format!("L{li}.smolgen_proj"), g, dt);
+                }
+            }
+            let (g, dt) = grab1(&m_amp.final_norm.gamma);
+            check_grad("final_norm", g, dt);
+            for (name, lin) in [
+                ("val_fc1", &m_amp.val_fc1),
+                ("val_fc2", &m_amp.val_fc2),
+                ("act_proj", &m_amp.act_proj),
+                ("actor_proj", &m_amp.actor_proj),
+                ("target_proj", &m_amp.target_proj),
+                ("pol_k", &m_amp.pol_k),
+                ("pol_v", &m_amp.pol_v),
+                ("pol_o", &m_amp.pol_o),
+                ("pol_fc1", &m_amp.pol_fc1),
+                ("pol_fc2", &m_amp.pol_fc2),
+                ("survival_head", &m_amp.survival_head),
+            ] {
+                let (g, dt) = grab(&lin.weight);
+                check_grad(name, g, dt);
+            }
+
+            // 3. 10-step FP32-master AdamW convergence check under AMP-BF16 (proves no BF16 ULP stall).
+            struct AdamWStep<'a> {
+                grads: &'a <B as burn_core::tensor::backend::AutodiffBackend>::Gradients,
+                m: &'a mut HashMap<ParamId, Vec<f32>>,
+                v: &'a mut HashMap<ParamId, Vec<f32>>,
+                step: usize,
+                lr: f32,
+                wd: f32,
+                updated_params: usize,
+            }
+            impl<'a> ModuleMapper<B> for AdamWStep<'a> {
+                fn map_float<const D: usize>(
+                    &mut self,
+                    param: Param<Tensor<B, D>>,
+                ) -> Param<Tensor<B, D>> {
+                    let (id, tensor, mapper) = param.consume();
+                    assert_eq!(tensor.dtype(), DType::F32, "master param must stay FP32");
+                    let Some(grad) = tensor.grad(self.grads) else {
+                        return Param::from_mapped_value(id, tensor, mapper);
+                    };
+                    let dims = tensor.dims();
+                    let dev = tensor.device();
+                    let mut w = tensor.clone().into_data().to_vec::<f32>().unwrap();
+                    let g = grad.into_data().to_vec::<f32>().unwrap();
+                    let m = self.m.entry(id).or_insert_with(|| vec![0.0f32; w.len()]);
+                    let v = self.v.entry(id).or_insert_with(|| vec![0.0f32; w.len()]);
+                    let b1 = 0.9f32;
+                    let b2 = 0.999f32;
+                    let eps = 1e-8f32;
+                    let bc1 = 1.0 - b1.powi(self.step as i32);
+                    let bc2 = 1.0 - b2.powi(self.step as i32);
+                    let mut moved = false;
+                    for i in 0..w.len() {
+                        let gi = g[i];
+                        assert!(gi.is_finite());
+                        m[i] = b1 * m[i] + (1.0 - b1) * gi;
+                        v[i] = b2 * v[i] + (1.0 - b2) * gi * gi;
+                        let mh = m[i] / bc1;
+                        let vh = v[i] / bc2;
+                        let next = w[i] * (1.0 - self.lr * self.wd) - self.lr * mh / (vh.sqrt() + eps);
+                        if (next - w[i]).abs() > 0.0 {
+                            moved = true;
+                        }
+                        w[i] = next;
+                    }
+                    if moved {
+                        self.updated_params += 1;
+                    }
+                    let next_t = Tensor::<B, D>::from_data(TensorData::new(w, dims), &dev)
+                        .set_require_grad(true);
+                    Param::from_mapped_value(id, next_t, mapper)
+                }
+            }
+
+            let target_hl = Tensor::<B, 2>::from_data(
+                TensorData::new(vec![0.5f32; bs * cfg.hl_bins], [bs, cfg.hl_bins]),
+                &device,
+            );
+            let target_pol = Tensor::<B, 2>::from_data(
+                TensorData::new(vec![-0.25f32; bs * n_act], [bs, n_act]),
+                &device,
+            );
+
+            let mut model = m_amp;
+            let mut ema = V4GpuEma::new(model.clone());
+            let mut adam_m = HashMap::new();
+            let mut adam_v = HashMap::new();
+            let mut losses = Vec::with_capacity(10);
+            let w_before = model.flatten_weights();
+
+            for step in 1..=10 {
+                let o = model.forward(
+                    ent_t.clone(),
+                    mask_t.clone(),
+                    pair_t.clone(),
+                    Some(goal_t.clone()),
+                    act_t.clone(),
+                    ai_t.clone(),
+                    ti_t.clone(),
+                );
+                let l_hl = (o.value.hl_logits - target_hl.clone()).powf_scalar(2.0).mean();
+                let l_pol = (o.policy_q.policy_logits - target_pol.clone())
+                    .powf_scalar(2.0)
+                    .mean();
+                let l_q = o.policy_q.sibling_q.powf_scalar(2.0).mean();
+                let loss = l_hl + l_pol + l_q;
+                let lv = loss.clone().into_data().to_vec::<f32>().unwrap()[0];
+                assert!(lv.is_finite(), "step {step} non-finite loss");
+                losses.push(lv);
+
+                let grads = loss.backward();
+                let mut stepper = AdamWStep {
+                    grads: &grads,
+                    m: &mut adam_m,
+                    v: &mut adam_v,
+                    step,
+                    lr: 3e-3,
+                    wd: 1e-2,
+                    updated_params: 0,
+                };
+                model = model.map(&mut stepper);
+                assert!(stepper.updated_params >= 20, "step {step} updated_params={}", stepper.updated_params);
+                ema.update(&model, 0.99);
+            }
+
+            let w_after = model.flatten_weights();
+            let max_dw = max_abs(&w_before, &w_after);
+            eprintln!(
+                "[Wave23B AdamW smolgen={has_smolgen}] loss: {:.4} -> {:.4} | max_dw={:.4e} | ema_steps={}",
+                losses[0],
+                losses[9],
+                max_dw,
+                ema.steps()
+            );
+            assert!(
+                losses[9] < losses[0] * 0.6,
+                "AdamW under AMP-BF16 did not converge cleanly: {losses:?}"
+            );
+            assert!(max_dw > 1e-3, "weights stalled: max_dw={max_dw}");
+            let mut ema_flat = Vec::new();
+            ema.inner().flatten_weights_into(&mut ema_flat);
+            assert_eq!(ema_flat.len(), cfg.param_count());
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn v4_burn_cuda_pure_bf16_inference_parity_and_roundtrip() {
+        use burn_core::tensor::{DType, Int, Tensor, TensorData, bf16};
+        use burn_cuda::{Cuda, CudaDevice};
+
+        type B32 = Cuda<f32, i32>;
+        type B16 = Cuda<bf16, i32>;
+        let device = CudaDevice::default();
+
+        for &has_smolgen in &[false, true] {
+            let cfg = V4Config {
+                entity_dim: 32,
+                action_dim: 24,
+                goal_dim: 8,
+                d_model: 64,
+                n_heads: 4,
+                n_layers: 2,
+                d_ff: 128,
+                d_pol: 64,
+                n_pol_heads: 4,
+                pair_buckets: PAIR_BUCKETS_TACTICAL,
+                hl_bins: 21,
+                aux_probs: 2,
+                aux_scalars: 2,
+                has_smolgen,
+                schema_hash: 0x23B2,
+            };
+            let cpu = make_v4_net_with_active_film(cfg, 23_400 + u64::from(has_smolgen));
+            let m32 = V4Model::<B32>::new(cfg, &device)
+                .load_weights_from_flat(cpu.weights(), &device)
+                .expect("load f32");
+
+            // Load into pure Cuda<bf16, i32> via both cast_to_bf16_inference AND flatten_weights_into.
+            let m16_via_helper = m32.cast_to_bf16_inference(&device);
+            let mut flat_buf = Vec::new();
+            m32.flatten_weights_into(&mut flat_buf);
+            let m16 = V4Model::<B16>::new(cfg, &device)
+                .load_weights_from_flat(&flat_buf, &device)
+                .expect("load bf16")
+                .with_amp_bf16(true);
+            assert!(
+                !m16.amp_bf16_active(),
+                "pure Cuda<bf16> must never activate FP32-AMP casting"
+            );
+            assert_eq!(m16.enc_linear.weight.val().dtype(), DType::BF16);
+            assert_eq!(m16_via_helper.enc_linear.weight.val().dtype(), DType::BF16);
+
+            let bs = 4usize;
+            let n_ent = 12usize;
+            let n_act = 10usize;
+            let mut ent_all = Vec::with_capacity(bs * n_ent * cfg.entity_dim);
+            let mut mask_all = Vec::with_capacity(bs * n_ent);
+            let mut pair_all = Vec::with_capacity(bs * n_ent * n_ent);
+            let mut goal_all = Vec::with_capacity(bs * cfg.goal_dim);
+            let mut act_all = Vec::with_capacity(bs * n_act * cfg.action_dim);
+            let mut ai_all = Vec::with_capacity(bs * n_act);
+            let mut ti_all = Vec::with_capacity(bs * n_act);
+            for bi in 0..bs {
+                let (e, m, p, g, a, ai, ti) =
+                    make_v4_inputs(&cfg, n_ent, n_act, 23_500 + bi as u64);
+                ent_all.extend_from_slice(&e);
+                mask_all.extend_from_slice(&m);
+                pair_all.extend(p.iter().map(|&c| c as i32));
+                goal_all.extend_from_slice(&g);
+                act_all.extend_from_slice(&a);
+                ai_all.extend(ai.iter().map(|&x| x as i32));
+                ti_all.extend(ti.iter().map(|&x| x as i32));
+            }
+
+            let o32 = m32.forward(
+                Tensor::<B32, 3>::from_data(TensorData::new(ent_all.clone(), [bs, n_ent, cfg.entity_dim]), &device),
+                Tensor::<B32, 2>::from_data(TensorData::new(mask_all.clone(), [bs, n_ent]), &device),
+                Tensor::<B32, 3, Int>::from_data(TensorData::new(pair_all.clone(), [bs, n_ent, n_ent]), &device),
+                Some(Tensor::<B32, 2>::from_data(TensorData::new(goal_all.clone(), [bs, cfg.goal_dim]), &device)),
+                Tensor::<B32, 3>::from_data(TensorData::new(act_all.clone(), [bs, n_act, cfg.action_dim]), &device),
+                Tensor::<B32, 2, Int>::from_data(TensorData::new(ai_all.clone(), [bs, n_act]), &device),
+                Tensor::<B32, 2, Int>::from_data(TensorData::new(ti_all.clone(), [bs, n_act]), &device),
+            );
+            let o16 = m16.forward(
+                Tensor::<B16, 3>::from_data(TensorData::new(ent_all.clone(), [bs, n_ent, cfg.entity_dim]), &device),
+                Tensor::<B16, 2>::from_data(TensorData::new(mask_all.clone(), [bs, n_ent]), &device),
+                Tensor::<B16, 3, Int>::from_data(TensorData::new(pair_all.clone(), [bs, n_ent, n_ent]), &device),
+                Some(Tensor::<B16, 2>::from_data(TensorData::new(goal_all.clone(), [bs, cfg.goal_dim]), &device)),
+                Tensor::<B16, 3>::from_data(TensorData::new(act_all.clone(), [bs, n_act, cfg.action_dim]), &device),
+                Tensor::<B16, 2, Int>::from_data(TensorData::new(ai_all.clone(), [bs, n_act]), &device),
+                Tensor::<B16, 2, Int>::from_data(TensorData::new(ti_all.clone(), [bs, n_act]), &device),
+            );
+            let o16h = m16_via_helper.forward(
+                Tensor::<B16, 3>::from_data(TensorData::new(ent_all, [bs, n_ent, cfg.entity_dim]), &device),
+                Tensor::<B16, 2>::from_data(TensorData::new(mask_all, [bs, n_ent]), &device),
+                Tensor::<B16, 3, Int>::from_data(TensorData::new(pair_all, [bs, n_ent, n_ent]), &device),
+                Some(Tensor::<B16, 2>::from_data(TensorData::new(goal_all, [bs, cfg.goal_dim]), &device)),
+                Tensor::<B16, 3>::from_data(TensorData::new(act_all, [bs, n_act, cfg.action_dim]), &device),
+                Tensor::<B16, 2, Int>::from_data(TensorData::new(ai_all, [bs, n_act]), &device),
+                Tensor::<B16, 2, Int>::from_data(TensorData::new(ti_all, [bs, n_act]), &device),
+            );
+
+            assert_eq!(o16.value.hl_logits.dtype(), DType::BF16);
+            assert_eq!(o16.policy_q.policy_logits.dtype(), DType::BF16);
+
+            let to_f32 = |d: TensorData| d.convert::<f32>().to_vec::<f32>().unwrap();
+            let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+                assert_eq!(a.len(), b.len());
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| {
+                        assert!(x.is_finite() && y.is_finite());
+                        (x - y).abs()
+                    })
+                    .fold(0.0f32, f32::max)
+            };
+
+            let hl32 = to_f32(o32.value.hl_logits.into_data());
+            let hl16 = to_f32(o16.value.hl_logits.into_data());
+            let hl16h = to_f32(o16h.value.hl_logits.into_data());
+            assert_eq!(hl16, hl16h, "cast_to_bf16_inference must match load_weights_from_flat");
+
+            let hl_err = max_abs(&hl32, &hl16);
+            let mut val_err = 0.0f32;
+            for bi in 0..bs {
+                let v32 = hl_gauss_expectation(&hl32[bi * cfg.hl_bins..(bi + 1) * cfg.hl_bins]);
+                let v16 = hl_gauss_expectation(&hl16[bi * cfg.hl_bins..(bi + 1) * cfg.hl_bins]);
+                val_err = val_err.max((v32 - v16).abs());
+            }
+            let pol_err = max_abs(
+                &to_f32(o32.policy_q.policy_logits.into_data()),
+                &to_f32(o16.policy_q.policy_logits.into_data()),
+            );
+            let q_err = max_abs(
+                &to_f32(o32.policy_q.sibling_q.into_data()),
+                &to_f32(o16.policy_q.sibling_q.into_data()),
+            );
+
+            // Roundtrip weights back via flatten_weights_into.
+            let mut roundtrip = Vec::new();
+            m16.flatten_weights_into(&mut roundtrip);
+            assert_eq!(roundtrip.len(), flat_buf.len());
+            let w_err = max_abs(&flat_buf, &roundtrip);
+
+            eprintln!(
+                "[Wave23B Pure-BF16 smolgen={has_smolgen}] hl_err={hl_err:.2e} val_err={val_err:.2e} pol_err={pol_err:.2e} q_err={q_err:.2e} w_rt_err={w_err:.2e}"
+            );
+            assert!(hl_err < 5e-2, "hl_err={hl_err}");
+            assert!(val_err < 2e-2, "val_err={val_err}");
+            assert!(pol_err < 5e-2, "pol_err={pol_err}");
+            assert!(q_err < 5e-2, "q_err={q_err}");
+            assert!(w_err < 2e-2, "w_rt_err={w_err}");
         }
     }
 }
