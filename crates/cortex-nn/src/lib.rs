@@ -363,8 +363,9 @@ mod tests {
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn burn_model_matches_cpu_net_and_ranking_backprops() {
-        use burn::backend::{Autodiff, NdArray};
-        use burn::tensor::{Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_ndarray::NdArray;
+        use burn_core::tensor::{Tensor, TensorData};
 
         type B = Autodiff<NdArray<f32>>;
         let device = Default::default();
@@ -447,8 +448,9 @@ mod tests {
     #[cfg(feature = "gpu-cuda")]
     #[test]
     fn cuda_model_matches_cpu_net_ema_and_backprops() {
-        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
-        use burn::tensor::{Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_cuda::{Cuda, CudaDevice};
+        use burn_core::tensor::{Tensor, TensorData};
         use std::time::Instant;
 
         type B = Autodiff<Cuda<f32>>;
@@ -898,8 +900,9 @@ mod tests {
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn v4_burn_ndarray_matches_all_cpu_tiers_and_backprops() {
-        use burn::backend::{Autodiff, NdArray};
-        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_ndarray::NdArray;
+        use burn_core::tensor::{Int, Tensor, TensorData};
 
         type B = Autodiff<NdArray<f32>>;
         let device = Default::default();
@@ -1063,8 +1066,9 @@ mod tests {
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn v4_burn_edge_indices_parity_and_pair_table_finite_diff_grad() {
-        use burn::backend::{Autodiff, NdArray};
-        use burn::tensor::{Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_ndarray::NdArray;
+        use burn_core::tensor::{Tensor, TensorData};
 
         type B = Autodiff<NdArray<f32>>;
         let device = Default::default();
@@ -1279,8 +1283,9 @@ mod tests {
     #[cfg(feature = "gpu-cuda")]
     #[test]
     fn v4_burn_cuda_matches_cpu_and_backprops() {
-        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
-        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_cuda::{Cuda, CudaDevice};
+        use burn_core::tensor::{Int, Tensor, TensorData};
 
         type B = Autodiff<Cuda<f32>>;
         let device = CudaDevice::default();
@@ -2324,8 +2329,9 @@ mod tests {
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn wave7_smolgen_burn_cpu_vnni_parity_and_survival_head_grads() {
-        use burn::backend::{Autodiff, NdArray};
-        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_ndarray::NdArray;
+        use burn_core::tensor::{Int, Tensor, TensorData};
 
         type B = Autodiff<NdArray<f32>>;
         let device = Default::default();
@@ -2908,8 +2914,9 @@ mod tests {
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn wave8_burn_qat_u7_ste_parity_and_grads() {
-        use burn::backend::{Autodiff, NdArray};
-        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_ndarray::NdArray;
+        use burn_core::tensor::{Int, Tensor, TensorData};
 
         type B = Autodiff<NdArray<f32>>;
         let device = Default::default();
@@ -3316,8 +3323,9 @@ mod tests {
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn wave10_student_burn_forward_backward_and_masked_t2_kl() {
-        use burn::backend::{Autodiff, NdArray};
-        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_ndarray::NdArray;
+        use burn_core::tensor::{Int, Tensor, TensorData};
 
         type B = Autodiff<NdArray<f32>>;
         let device = Default::default();
@@ -3443,9 +3451,9 @@ mod tests {
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn v4_gpu_ema_updates_all_weights_including_smolgen_and_survival_head() {
-        use burn::backend::NdArray;
-        use burn::module::Param;
-        use burn::tensor::{Tensor, TensorData};
+        use burn_ndarray::NdArray;
+        use burn_core::module::Param;
+        use burn_core::tensor::{Tensor, TensorData};
 
         type B = NdArray<f32>;
         let device = Default::default();
@@ -3910,9 +3918,10 @@ mod tests {
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn wave13_tactical_pair_lut_exhaustive_grad_ema_and_record() {
-        use burn::backend::{Autodiff, NdArray};
-        use burn::module::{AutodiffModule, Module};
-        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_ndarray::NdArray;
+        use burn_core::module::{AutodiffModule, Module};
+        use burn_core::tensor::{Int, Tensor, TensorData};
 
         type B = Autodiff<NdArray<f32>>;
         let device = Default::default();
@@ -4370,9 +4379,10 @@ mod tests {
     #[cfg(feature = "gpu-cuda")]
     #[test]
     fn wave13_cuda_tactical_lut_smolgen_ema_and_kl() {
-        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
-        use burn::module::{AutodiffModule, Module};
-        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_cuda::{Cuda, CudaDevice};
+        use burn_core::module::{AutodiffModule, Module};
+        use burn_core::tensor::{Int, Tensor, TensorData};
 
         type B = Autodiff<Cuda<f32>>;
         let device = CudaDevice::default();
@@ -4523,9 +4533,10 @@ mod tests {
     #[ignore = "RTX 5070 Ti CUDA release benchmark (run with --release --features gpu-cuda -- --ignored --nocapture)"]
     #[test]
     fn wave13_cuda_v4_benchmark() {
-        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
-        use burn::tensor::backend::Backend;
-        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_cuda::{Cuda, CudaDevice};
+        use burn_core::tensor::backend::Backend;
+        use burn_core::tensor::{Int, Tensor, TensorData};
         use std::time::Instant;
 
         type B = Autodiff<Cuda<f32>>;
@@ -5194,12 +5205,12 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[cfg(any(feature = "burn-ndarray", feature = "gpu-cuda"))]
-    fn assert_wave15b_smolgen_parity<B: burn::tensor::backend::AutodiffBackend>(
+    fn assert_wave15b_smolgen_parity<B: burn_core::tensor::backend::AutodiffBackend>(
         device: &B::Device,
         tol: f32,
         backend_tag: &str,
     ) {
-        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_core::tensor::{Int, Tensor, TensorData};
 
         let max_diff = |a: &[f32], b: &[f32]| -> f32 {
             assert_eq!(a.len(), b.len());
@@ -5582,7 +5593,8 @@ mod tests {
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn wave15b_smolgen_factorized_parity_ndarray() {
-        use burn::backend::{Autodiff, NdArray};
+        use burn_autodiff::Autodiff;
+        use burn_ndarray::NdArray;
         type B = Autodiff<NdArray<f32>>;
         let device = Default::default();
         assert_wave15b_smolgen_parity::<B>(&device, 1e-4, "NdArray");
@@ -5591,7 +5603,8 @@ mod tests {
     #[cfg(feature = "gpu-cuda")]
     #[test]
     fn wave15b_smolgen_factorized_parity_cuda() {
-        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
+        use burn_autodiff::Autodiff;
+        use burn_cuda::{Cuda, CudaDevice};
         type B = Autodiff<Cuda<f32>>;
         let device = CudaDevice::default();
         assert_wave15b_smolgen_parity::<B>(&device, 1e-3, "CUDA");
@@ -5790,12 +5803,12 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[cfg(any(feature = "burn-ndarray", feature = "gpu-cuda"))]
-    fn assert_wave17_parity_and_qat_grads<B: burn::tensor::backend::AutodiffBackend>(
+    fn assert_wave17_parity_and_qat_grads<B: burn_core::tensor::backend::AutodiffBackend>(
         device: &B::Device,
         tol: f32,
         backend_tag: &str,
     ) {
-        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_core::tensor::{Int, Tensor, TensorData};
 
         let max_diff = |a: &[f32], b: &[f32]| -> f32 {
             assert_eq!(a.len(), b.len());
@@ -5997,10 +6010,10 @@ mod tests {
                     err
                 }
             };
-            let gvec2 = |p: &burn::module::Param<Tensor<B, 2>>, g: &B::Gradients| {
+            let gvec2 = |p: &burn_core::module::Param<Tensor<B, 2>>, g: &B::Gradients| {
                 p.grad(g).map(|t| t.into_data().to_vec::<f32>().unwrap())
             };
-            let gvec3 = |p: &burn::module::Param<Tensor<B, 3>>, g: &B::Gradients| {
+            let gvec3 = |p: &burn_core::module::Param<Tensor<B, 3>>, g: &B::Gradients| {
                 p.grad(g).map(|t| t.into_data().to_vec::<f32>().unwrap())
             };
 
@@ -6153,7 +6166,8 @@ mod tests {
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn wave17_ndarray_parity_and_qat_grads() {
-        use burn::backend::{Autodiff, NdArray};
+        use burn_autodiff::Autodiff;
+        use burn_ndarray::NdArray;
         type B = Autodiff<NdArray<f32>>;
         let device = Default::default();
         assert_wave17_parity_and_qat_grads::<B>(&device, 1e-4, "NdArray");
@@ -6162,7 +6176,8 @@ mod tests {
     #[cfg(feature = "gpu-cuda")]
     #[test]
     fn wave17_cuda_parity_and_qat_grads() {
-        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
+        use burn_autodiff::Autodiff;
+        use burn_cuda::{Cuda, CudaDevice};
         type B = Autodiff<Cuda<f32>>;
         let device = CudaDevice::default();
         assert_wave17_parity_and_qat_grads::<B>(&device, 1e-3, "CUDA");
@@ -6172,9 +6187,10 @@ mod tests {
     #[ignore = "Wave 17 synchronized RTX 5070 Ti before/after CUDA release benchmark"]
     #[test]
     fn wave17_cuda_v4_benchmark() {
-        use burn::backend::{Autodiff, Cuda, cuda::CudaDevice};
-        use burn::tensor::backend::Backend;
-        use burn::tensor::{Int, Tensor, TensorData};
+        use burn_autodiff::Autodiff;
+        use burn_cuda::{Cuda, CudaDevice};
+        use burn_core::tensor::backend::Backend;
+        use burn_core::tensor::{Int, Tensor, TensorData};
         use std::time::Instant;
 
         type B = Autodiff<Cuda<f32>>;
