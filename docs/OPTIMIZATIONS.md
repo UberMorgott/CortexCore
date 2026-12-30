@@ -724,3 +724,31 @@ Synced RTX 5070 Ti GPU benchmark (`wave30_cuda_v4_moe_model_benchmark`, `--relea
 |---|---:|---:|---:|
 | **`static` `V4MoeModel` + `V4FusedAdamW`** | `2,682,839` (`1.71×`) | **`24.27 ms`** (**`21,096 s/s`**) | **`39.32 ms`** (**`13,020 s/s`**) |
 | **`smolgen` `V4MoeModel` + `V4FusedAdamW`** | `2,690,363` (`1.70×`) | **`24.33–24.74 ms`** (**`20,695–21,044 s/s`**) | **`36.88–37.81 ms`** (**`13,542–13,882 s/s`**) |
+
+### Wave 30B — Zero-Alloc Multi-State Batched `eval_batch` & `forward_trunk_batch` for `CpuV4MoeNet` & `CpuV4VnniMoeNet`
+- **Multi-State Token Concatenation & Batched Expert Dispatch (`v4_moe.rs`)**:
+  - `CpuV4MoeNetBatchScratch` & `CpuV4VnniMoeNetBatchScratch` (`for_net`, `with_max_chunk_tokens`, `set_max_chunk_tokens`, `state_tokens`, `tokens`, `offsets`) + `seed_keyed_trunk_slot` on both `CpuV4MoeNet` and `CpuV4VnniMoeNet` for zero-alloc batched-trunk → cached-policy workflows.
+  - `forward_trunk_batch` & `eval_batch` support mixed-`N_i` `&[V4StateRef<'_>]` with automatic chunk rollover (`states.len() > max_batch` with **0 heap allocations**), concatenating all `chunk_m` tokens and `entity_mask`s across states so layers `0..L-1` execute **one batched MoE FFN per layer** (e.g., `B=16 × N=16 → M=256` feeds ~`64` tokens per expert for `K=8, top_k=2`, fully saturating Zen-5's `6×64` AVX-512 microkernels).
+  - **Compounded with Wave 22 `H[0]` Pruning**: in `eval_batch` final layer `L-1`, VNNI computes `Q` only on the `chunk_b` token-0 rows (`gemm_w8u7_ob_range`), both FP32 & VNNI run `O(N)` `self_attend_v4_query0`, compact token-0 rows into `val_h0_batch`, and execute final-layer `o_proj` + `norm2(±FiLM)` + `MoE FFN` + `final_norm` + value head on **only `chunk_b` rows**.
+  - **Zen-5 Chunk-Cap Sweep (`128` vs `192` vs `256`)**: unlike Dense (`128` optimal), Sparse MoE uses 4× narrower `128`-wide expert buffers and gains 2× better expert weight reuse at `M=256` (~`64` tokens/expert vs `32`), making **`DEFAULT_MOE_FP32_BATCH_CHUNK_TOKENS = 256`** and **`DEFAULT_MOE_VNNI_BATCH_CHUNK_TOKENS = 256`** empirically fastest (`N=16×B=16`: `39.15 / 39.65 µs/state` 1T VNNI, **`4.94 / 4.94 µs/state` = `202.4k states/s`** 16T VNNI).
+- **Verification**:
+  - `cpu_v4_moe_net_and_vnni_batch_parity`: **0 ULP bit-exact** `CpuV4VnniMoeNet::{eval_batch, forward_trunk_batch, seed_keyed_trunk_slot}` vs single-state across all 4 `VnniBackend`s (`Scalar`, `Avx2`, `AvxVnni`, `Avx512Vnni`) and `< 1e-5` FP32 across all `SimdTier`s on mixed `N_i = [16, 24, 32, 7, 19, 12, 32, 16]`, static & Smolgen, `±FiLM`, `L=1, 2, 3`, and forced chunk rollover (`max_batch=3, cap=48`).
+  - `cpu_v4_moe_net_and_vnni_batch_eval_zero_heap_allocations` (`--release v4_zero_alloc` 14/14): **0 heap allocations** on both static & Smolgen `CpuV4MoeNet` & `CpuV4VnniMoeNet` including `10 > max_batch=4` multi-chunk rollover and `seed_keyed_trunk_slot` → `forward_policy_q_into`.
+
+Release Zen-5 1T & 16T interleaved A/B `eval_batch` benchmark (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave30b_moe_batch_cpu_bench`, 2 independent runs, `cap=256`, Dense `192×3` `1,572,287` params vs Sparse MoE `K=8, top_k=2, 128/128` **`2,682,839` params = `1.71×` capacity**):
+
+| Shape (r1 / r2, µs/state & states/s) | 1T Dense FP32 | **1T MoE `1.71×` FP32** | 1T Dense VNNI | **1T MoE `1.71×` VNNI** |
+|---|---:|---:|---:|---:|
+| **`N=16 × B=8` (`M=128`)** | `121.90 / 124.66` | **`106.56 / 113.90`** (`9.4k/8.8k s/s`, **`1.14×/1.09×`**) | `44.19 / 42.48` | `45.04 / 45.94` (`22.2k/21.8k s/s`, `0.98×/0.92×`) |
+| **`N=16 × B=16` (`M=256`)** | `121.24 / 123.74` | **`107.74 / 113.59`** (`9.3k/8.8k s/s`, **`1.13×/1.09×`**) | `42.50 / 43.37` | **`42.88 / 43.53`** (`23.3k/23.0k s/s`, `0.99×/1.00×`) |
+| **`N=32 × B=4` (`M=128`)** | `236.46 / 249.34` | **`219.87 / 230.12`** (`4.5k/4.3k s/s`, **`1.08×/1.08×`**) | `87.14 / 85.33` | `88.12 / 93.84` (`11.3k/10.7k s/s`, `0.99×/0.91×`) |
+| **`N=32 × B=8` (`M=256`)** | `240.89 / 250.41` | **`230.13 / 231.78`** (`4.3k/4.3k s/s`, **`1.05×/1.08×`**) | `91.73 / 89.91` | `93.10 / 91.97` (`10.7k/10.9k s/s`, `0.99×/0.98×`) |
+| **`N=64 × B=2` (`M=128`)** | `483.03 / 513.97` | **`446.86 / 469.22`** (`2.2k/2.1k s/s`, **`1.08×/1.10×`**) | `187.34 / 187.67` | **`188.92 / 189.10`** (`5.3k/5.3k s/s`, `0.99×/0.99×`) |
+
+| Shape (16T, r1 / r2, µs/state & aggregate states/s) | 16T Dense FP32 | **16T MoE `1.71×` FP32** | 16T Dense VNNI | **16T MoE `1.71×` VNNI** |
+|---|---:|---:|---:|---:|
+| **`N=16 × B=8` (`M=128`)** | `17.00 / 16.72` | **`14.62 / 15.02`** (`68.4k/66.6k s/s`, **`1.16×/1.11×`**) | `5.34 / 5.39` | **`5.22 / 5.28`** (**`191.6k/189.6k s/s`**, **`1.02×/1.02×`**) |
+| **`N=16 × B=16` (`M=256`)** | `16.75 / 16.89` | **`14.89 / 14.82`** (`67.2k/67.5k s/s`, **`1.13×/1.14×`**) | `5.45 / 5.27` | **`5.31 / 5.15`** (**`188.2k/194.2k s/s`**, **`1.03×/1.02×`**) |
+| **`N=32 × B=4` (`M=128`)** | `32.17 / 32.51` | **`30.48 / 30.16`** (`32.8k/33.2k s/s`, **`1.06×/1.08×`**) | `11.68 / 11.09` | **`11.22 / 10.97`** (**`89.1k/91.1k s/s`**, **`1.04×/1.01×`**) |
+| **`N=32 × B=8` (`M=256`)** | `34.03 / 33.63` | **`29.79 / 30.60`** (`33.6k/32.7k s/s`, **`1.14×/1.10×`**) | `11.65 / 11.49` | **`11.09 / 10.97`** (**`90.2k/91.1k s/s`**, **`1.05×/1.05×`**) |
+| **`N=64 × B=2` (`M=128`)** | `66.18 / 70.75` | **`58.93 / 64.60`** (`17.0k/15.5k s/s`, **`1.12×/1.10×`**) | `24.88 / 25.07` | **`23.64 / 25.00`** (**`42.3k/40.0k s/s`**, **`1.05×/1.00×`**) |

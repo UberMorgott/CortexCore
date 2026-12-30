@@ -69,10 +69,12 @@ pub use v4_cpu::{
 pub use v4_moe::{
     CBIN_V6_MOE_MAGIC, CBIN_V6_MOE_NET_FLAG_SMOLGEN, CBIN_V6_MOE_NET_MAGIC,
     CBIN_V6_MOE_NET_VERSION, CBIN_V6_MOE_ROUTING_DSV3, CBIN_V6_MOE_VERSION, CbinV6MoeHeader,
-    CbinV6MoeNetHeader, CpuV4MoeFfn, CpuV4MoeNet, CpuV4MoeNetScratch, CpuV4MoeScratch,
-    CpuV4VnniMoeFfn, CpuV4VnniMoeNet, CpuV4VnniMoeNetScratch, DEFAULT_MOE_BIAS_UPDATE_RATE,
-    V4MoeConfig, load_cbin_v6_moe_net, load_cbin_v6_vnni_moe_net, read_cbin_v6_moe_header,
-    read_cbin_v6_moe_net_header, save_cbin_v6_moe_net, update_routing_bias,
+    CbinV6MoeNetHeader, CpuV4MoeFfn, CpuV4MoeNet, CpuV4MoeNetBatchScratch, CpuV4MoeNetScratch,
+    CpuV4MoeScratch, CpuV4VnniMoeFfn, CpuV4VnniMoeNet, CpuV4VnniMoeNetBatchScratch,
+    CpuV4VnniMoeNetScratch, DEFAULT_MOE_BIAS_UPDATE_RATE, DEFAULT_MOE_FP32_BATCH_CHUNK_TOKENS,
+    DEFAULT_MOE_VNNI_BATCH_CHUNK_TOKENS, V4MoeConfig, load_cbin_v6_moe_net,
+    load_cbin_v6_vnni_moe_net, read_cbin_v6_moe_header, read_cbin_v6_moe_net_header,
+    save_cbin_v6_moe_net, update_routing_bias,
 };
 pub use v4_prune::{compact_v4_ffn_weights, mask_v4_ffn_weights};
 pub use v4_vnni::{

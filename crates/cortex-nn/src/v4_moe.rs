@@ -20,7 +20,8 @@ use crate::math::sigmoid_f32;
 use crate::simd::{self, AlignedBuf, SimdTier};
 use crate::v4_config::{MatrixSlice, PairBiasSpec, RMS_NORM_EPS, V4Config, VecSlice};
 use crate::v4_cpu::{
-    CpuV4Scratch, CpuV4Value, PackedLinear, PackedSmolgen, PackedV4Weights, decode_v4_value,
+    CpuV4Scratch, CpuV4Value, PackedLinear, PackedSmolgen, PackedV4Weights, V4StateRef,
+    decode_v4_value, next_batch_chunk_end,
 };
 use crate::v4_vnni::{
     CpuV4VnniScratch, PackedI8Linear, PackedI8Matrix, VnniBackend, active_vnni_backend, gemm_w8u7,
@@ -2080,6 +2081,531 @@ impl CpuV4VnniMoeNetScratch {
     }
 }
 
+/// Default per-chunk token cap for batched FP32 `CpuV4MoeNet` inference (empirically optimal on Zen-5:
+/// yields ~64 tokens/expert for K=8 top-2 while keeping narrow 128-wide expert buffers cache-hot).
+pub const DEFAULT_MOE_FP32_BATCH_CHUNK_TOKENS: usize = 256;
+/// Default per-chunk token cap for batched `W8/u7` `CpuV4VnniMoeNet` inference (empirically optimal on Zen-5:
+/// yields ~64 tokens/expert for K=8 top-2, cutting `M=256` latency by 4–8% vs `128`).
+pub const DEFAULT_MOE_VNNI_BATCH_CHUNK_TOKENS: usize = 256;
+
+/// Pre-allocated zero-allocation scratch buffers for multi-state batched FP32 [`CpuV4MoeNet`]
+/// inference (`forward_trunk_batch` and `eval_batch`).
+#[derive(Debug, Clone)]
+pub struct CpuV4MoeNetBatchScratch {
+    d_model: usize,
+    num_routed_experts: usize,
+    top_k: usize,
+    shared_d_ff: usize,
+    expert_d_ff: usize,
+    entity_dim: usize,
+    goal_dim: usize,
+    film_dim: usize,
+    val_out_pad: usize,
+    max_hd: usize,
+    max_batch: usize,
+    max_entities_per_state: usize,
+    max_total_entities: usize,
+    max_chunk_tokens: usize,
+
+    batch_len: usize,
+    total_tokens: usize,
+    offsets: Vec<usize>,
+    chunk_offsets: Vec<usize>,
+
+    entities_batch: Vec<f32>,
+    chunk_mask: Vec<f32>,
+    chunk_tok0_mask: Vec<f32>,
+    goals_batch: Vec<f32>,
+    film_batch: Vec<f32>,
+    h: Vec<f32>,
+    /// Reusable `[chunk_m, d_model]` workspace (`normed` / `attn_ctx`).
+    buf_d0: Vec<f32>,
+    /// Reusable `[chunk_m, d_model]` workspace (`attn_out` / `ffn_out`).
+    buf_d1: Vec<f32>,
+    qkv: Vec<f32>,
+    moe: CpuV4MoeScratch,
+
+    // Single-state attention workspace reused per state
+    attn_kt: Vec<f32>,
+    attn_vh: Vec<f32>,
+    attn_mask_bias: Vec<f32>,
+    attn_probs: Vec<f32>,
+    smolgen_g1: Vec<f32>,
+    smolgen_g2: Vec<f32>,
+
+    // Batched value head buffers
+    val_h0_batch: Vec<f32>,
+    val_h_batch: Vec<f32>,
+    val_out_batch: Vec<f32>,
+}
+
+impl CpuV4MoeNetBatchScratch {
+    /// Pre-allocates contiguous buffers for `(max_batch, max_entities_per_state)` so repeated
+    /// `forward_trunk_batch` and `eval_batch` calls perform **0 heap allocations**.
+    pub fn for_net(net: &CpuV4MoeNet, max_batch: usize, max_entities_per_state: usize) -> Self {
+        let cfg = net.config();
+        let base = &cfg.base;
+        let max_b = max_batch.max(1);
+        let max_e = max_entities_per_state.max(1);
+        let max_total = max_b * max_e;
+        let max_chunk_tokens = DEFAULT_MOE_FP32_BATCH_CHUNK_TOKENS;
+        let chunk_tok_cap = max_total.min(max_chunk_tokens).max(max_e);
+        let tok_rows = chunk_tok_cap.max(max_b);
+        let max_e_pad16 = max_e.div_ceil(16) * 16;
+
+        let d = base.d_model;
+        let entity_dim = base.entity_dim;
+        let goal_dim = base.goal_dim;
+        let film_dim = if goal_dim > 0 { base.film_out_dim() } else { 0 };
+        let val_out_pad = net.val_out_pad;
+        let max_hd = base.head_dim().max(base.pol_head_dim());
+
+        Self {
+            d_model: d,
+            num_routed_experts: cfg.num_routed_experts,
+            top_k: cfg.top_k,
+            shared_d_ff: cfg.shared_d_ff,
+            expert_d_ff: cfg.expert_d_ff,
+            entity_dim,
+            goal_dim,
+            film_dim,
+            val_out_pad,
+            max_hd,
+            max_batch: max_b,
+            max_entities_per_state: max_e,
+            max_total_entities: max_total,
+            max_chunk_tokens,
+            batch_len: 0,
+            total_tokens: 0,
+            offsets: vec![0usize; max_b + 1],
+            chunk_offsets: vec![0usize; max_b + 1],
+            entities_batch: vec![0.0; chunk_tok_cap * entity_dim],
+            chunk_mask: vec![1.0; chunk_tok_cap],
+            chunk_tok0_mask: vec![1.0; max_b],
+            goals_batch: vec![0.0; max_b * goal_dim],
+            film_batch: vec![0.0; max_b * film_dim],
+            h: vec![0.0; max_total * d],
+            buf_d0: vec![0.0; tok_rows * d],
+            buf_d1: vec![0.0; tok_rows * d],
+            qkv: vec![0.0; chunk_tok_cap * 3 * d],
+            moe: CpuV4MoeScratch::for_config(cfg, tok_rows),
+            attn_kt: vec![0.0; max_hd * max_e_pad16],
+            attn_vh: vec![0.0; max_e * max_hd],
+            attn_mask_bias: vec![-1e9; max_e_pad16],
+            attn_probs: vec![0.0; 4 * max_e_pad16],
+            smolgen_g1: vec![1.0; base.n_heads],
+            smolgen_g2: vec![0.0; base.n_heads],
+            val_h0_batch: vec![0.0; max_b * d],
+            val_h_batch: vec![0.0; max_b * d],
+            val_out_batch: vec![0.0; max_b * val_out_pad],
+        }
+    }
+
+    /// Overrides the internal per-chunk token cap (resizes chunk buffers eagerly for 0 steady-state allocs).
+    pub fn with_max_chunk_tokens(mut self, max_chunk_tokens: usize) -> Self {
+        self.set_max_chunk_tokens(max_chunk_tokens);
+        self
+    }
+
+    /// Sets the internal per-chunk token cap (resizes chunk buffers eagerly for 0 steady-state allocs).
+    pub fn set_max_chunk_tokens(&mut self, max_chunk_tokens: usize) {
+        self.max_chunk_tokens = max_chunk_tokens.max(1);
+        let tok_cap = self
+            .max_total_entities
+            .min(self.max_chunk_tokens)
+            .max(self.max_entities_per_state);
+        self.ensure_chunk_capacity(self.max_batch, tok_cap, self.max_entities_per_state);
+    }
+
+    #[inline]
+    pub const fn max_chunk_tokens(&self) -> usize {
+        self.max_chunk_tokens
+    }
+
+    #[inline]
+    pub const fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    #[inline]
+    pub const fn batch_len(&self) -> usize {
+        self.batch_len
+    }
+
+    /// Token offsets `[0..=batch_len]` populated by `forward_trunk_batch`.
+    #[inline]
+    pub fn offsets(&self) -> &[usize] {
+        &self.offsets[..=self.batch_len]
+    }
+
+    /// All concatenated final trunk tokens `[total_tokens * d_model]` from `forward_trunk_batch`.
+    #[inline]
+    pub fn tokens(&self) -> &[f32] {
+        &self.h[..self.total_tokens * self.d_model]
+    }
+
+    /// Final trunk tokens `[n_idx * d_model]` for state `idx` from `forward_trunk_batch`.
+    #[inline]
+    pub fn state_tokens(&self, idx: usize) -> &[f32] {
+        let start = self.offsets[idx] * self.d_model;
+        let end = self.offsets[idx + 1] * self.d_model;
+        &self.h[start..end]
+    }
+
+    #[inline]
+    fn ensure_chunk_capacity(&mut self, chunk_b: usize, chunk_m: usize, max_n: usize) {
+        let d = self.d_model;
+        let tok_rows = chunk_m.max(chunk_b);
+        let max_n_pad16 = max_n.div_ceil(16) * 16;
+        if self.chunk_offsets.len() > chunk_b
+            && self.entities_batch.len() >= chunk_m * self.entity_dim
+            && self.chunk_mask.len() >= chunk_m
+            && self.chunk_tok0_mask.len() >= chunk_b
+            && (self.goal_dim == 0 || self.goals_batch.len() >= chunk_b * self.goal_dim)
+            && (self.film_dim == 0 || self.film_batch.len() >= chunk_b * self.film_dim)
+            && self.buf_d0.len() >= tok_rows * d
+            && self.buf_d1.len() >= tok_rows * d
+            && self.qkv.len() >= chunk_m * 3 * d
+            && self.val_h0_batch.len() >= chunk_b * d
+            && self.attn_mask_bias.len() >= max_n_pad16
+            && self.attn_probs.len() >= 4 * max_n_pad16
+            && self.attn_kt.len() >= self.max_hd * max_n_pad16
+            && self.attn_vh.len() >= max_n * self.max_hd
+            && self.moe.max_tokens >= tok_rows
+        {
+            return;
+        }
+        self.grow_chunk_capacity(chunk_b, chunk_m, max_n);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_chunk_capacity(&mut self, chunk_b: usize, chunk_m: usize, max_n: usize) {
+        let d = self.d_model;
+        let tok_rows = chunk_m.max(chunk_b);
+        if self.chunk_offsets.len() < chunk_b + 1 {
+            self.chunk_offsets.resize(chunk_b + 1, 0);
+        }
+        if self.entities_batch.len() < chunk_m * self.entity_dim {
+            self.entities_batch.resize(chunk_m * self.entity_dim, 0.0);
+        }
+        if self.chunk_mask.len() < chunk_m {
+            self.chunk_mask.resize(chunk_m, 1.0);
+        }
+        if self.chunk_tok0_mask.len() < chunk_b {
+            self.chunk_tok0_mask.resize(chunk_b, 1.0);
+        }
+        if self.goal_dim > 0 && self.goals_batch.len() < chunk_b * self.goal_dim {
+            self.goals_batch.resize(chunk_b * self.goal_dim, 0.0);
+        }
+        if self.film_dim > 0 && self.film_batch.len() < chunk_b * self.film_dim {
+            self.film_batch.resize(chunk_b * self.film_dim, 0.0);
+        }
+        if self.buf_d0.len() < tok_rows * d {
+            self.buf_d0.resize(tok_rows * d, 0.0);
+        }
+        if self.buf_d1.len() < tok_rows * d {
+            self.buf_d1.resize(tok_rows * d, 0.0);
+        }
+        if self.qkv.len() < chunk_m * 3 * d {
+            self.qkv.resize(chunk_m * 3 * d, 0.0);
+        }
+        if self.val_h0_batch.len() < chunk_b * d {
+            self.val_h0_batch.resize(chunk_b * d, 0.0);
+            self.val_h_batch.resize(chunk_b * d, 0.0);
+            self.val_out_batch.resize(chunk_b * self.val_out_pad, 0.0);
+        }
+        let max_n_pad16 = max_n.div_ceil(16) * 16;
+        if self.attn_mask_bias.len() < max_n_pad16 {
+            self.attn_mask_bias.resize(max_n_pad16, -1e9);
+        }
+        if self.attn_probs.len() < 4 * max_n_pad16 {
+            self.attn_probs.resize(4 * max_n_pad16, 0.0);
+        }
+        if self.attn_kt.len() < self.max_hd * max_n_pad16 {
+            self.attn_kt.resize(self.max_hd * max_n_pad16, 0.0);
+        }
+        if self.attn_vh.len() < max_n * self.max_hd {
+            self.attn_vh.resize(max_n * self.max_hd, 0.0);
+        }
+        self.moe.ensure_capacity(
+            tok_rows,
+            d,
+            self.num_routed_experts,
+            self.top_k,
+            self.shared_d_ff,
+            self.expert_d_ff,
+        );
+    }
+}
+
+/// Pre-allocated zero-allocation scratch buffers for multi-state batched `W8/u7`
+/// [`CpuV4VnniMoeNet`] inference (`forward_trunk_batch` and `eval_batch`).
+#[derive(Debug, Clone)]
+pub struct CpuV4VnniMoeNetBatchScratch {
+    d_model: usize,
+    num_routed_experts: usize,
+    top_k: usize,
+    shared_d_ff: usize,
+    expert_d_ff: usize,
+    goal_dim: usize,
+    film_dim: usize,
+    val_out_pad: usize,
+    max_hd: usize,
+    max_k_pad4: usize,
+    max_batch: usize,
+    max_entities_per_state: usize,
+    max_total_entities: usize,
+    max_chunk_tokens: usize,
+
+    batch_len: usize,
+    total_tokens: usize,
+    offsets: Vec<usize>,
+    chunk_offsets: Vec<usize>,
+
+    chunk_mask: Vec<f32>,
+    chunk_tok0_mask: Vec<f32>,
+    goals_batch: Vec<f32>,
+    film_batch: Vec<f32>,
+    h: Vec<f32>,
+    /// Single L1-hot FP32 row reused by fused RMSNorm±FiLM -> u7 quantization.
+    norm_row: Vec<f32>,
+    qkv: Vec<f32>,
+    /// Reusable `[chunk_m, d_model]` workspace (`attn_ctx` / `norm2` FP32 input to MoE FFN).
+    buf_d0: Vec<f32>,
+    /// Reusable `[chunk_m, d_model]` workspace (`ffn_out` from MoE FFN).
+    buf_d1: Vec<f32>,
+    moe: CpuV4MoeScratch,
+
+    // Single-state attention workspace reused per state
+    attn_kt: Vec<f32>,
+    attn_vh: Vec<f32>,
+    attn_mask_bias: Vec<f32>,
+    attn_probs: Vec<f32>,
+    smolgen_g1: Vec<f32>,
+    smolgen_g2: Vec<f32>,
+
+    // Batched value head buffers
+    val_h0_batch: Vec<f32>,
+    val_h_batch: Vec<f32>,
+    val_out_batch: Vec<f32>,
+
+    // Quantized u7 activation buffers (enc_proj, film, qkv, o_proj, val_fc1)
+    act_u7: Vec<u8>,
+    act_scales: Vec<f32>,
+    act_mins: Vec<f32>,
+}
+
+impl CpuV4VnniMoeNetBatchScratch {
+    /// Pre-allocates contiguous FP32 + `u7` buffers for `(max_batch, max_entities_per_state)` so
+    /// repeated `forward_trunk_batch` and `eval_batch` calls perform **0 heap allocations**.
+    pub fn for_net(net: &CpuV4VnniMoeNet, max_batch: usize, max_entities_per_state: usize) -> Self {
+        let cfg = net.config();
+        let base = &cfg.base;
+        let max_b = max_batch.max(1);
+        let max_e = max_entities_per_state.max(1);
+        let max_total = max_b * max_e;
+        let max_chunk_tokens = DEFAULT_MOE_VNNI_BATCH_CHUNK_TOKENS;
+        let chunk_tok_cap = max_total.min(max_chunk_tokens).max(max_e);
+        let tok_rows = chunk_tok_cap.max(max_b);
+        let max_e_pad16 = max_e.div_ceil(16) * 16;
+
+        let d = base.d_model;
+        let goal_dim = base.goal_dim;
+        let film_dim = if goal_dim > 0 { base.film_out_dim() } else { 0 };
+        let val_out_pad = net.val_out_pad;
+        let max_hd = base.head_dim().max(base.pol_head_dim());
+        let max_k = d.max(base.entity_dim).max(goal_dim);
+        let max_k_pad4 = max_k.div_ceil(4) * 4;
+
+        Self {
+            d_model: d,
+            num_routed_experts: cfg.num_routed_experts,
+            top_k: cfg.top_k,
+            shared_d_ff: cfg.shared_d_ff,
+            expert_d_ff: cfg.expert_d_ff,
+            goal_dim,
+            film_dim,
+            val_out_pad,
+            max_hd,
+            max_k_pad4,
+            max_batch: max_b,
+            max_entities_per_state: max_e,
+            max_total_entities: max_total,
+            max_chunk_tokens,
+            batch_len: 0,
+            total_tokens: 0,
+            offsets: vec![0usize; max_b + 1],
+            chunk_offsets: vec![0usize; max_b + 1],
+            chunk_mask: vec![1.0; chunk_tok_cap],
+            chunk_tok0_mask: vec![1.0; max_b],
+            goals_batch: vec![0.0; max_b * goal_dim],
+            film_batch: vec![0.0; max_b * film_dim],
+            h: vec![0.0; max_total * d],
+            norm_row: vec![0.0; d],
+            qkv: vec![0.0; chunk_tok_cap * 3 * d],
+            buf_d0: vec![0.0; tok_rows * d],
+            buf_d1: vec![0.0; tok_rows * d],
+            moe: CpuV4MoeScratch::for_config(cfg, tok_rows),
+            attn_kt: vec![0.0; max_hd * max_e_pad16],
+            attn_vh: vec![0.0; max_e * max_hd],
+            attn_mask_bias: vec![-1e9; max_e_pad16],
+            attn_probs: vec![0.0; 4 * max_e_pad16],
+            smolgen_g1: vec![1.0; base.n_heads],
+            smolgen_g2: vec![0.0; base.n_heads],
+            val_h0_batch: vec![0.0; max_b * d],
+            val_h_batch: vec![0.0; max_b * d],
+            val_out_batch: vec![0.0; max_b * val_out_pad],
+            act_u7: vec![0u8; tok_rows * max_k_pad4],
+            act_scales: vec![0.0; tok_rows],
+            act_mins: vec![0.0; tok_rows],
+        }
+    }
+
+    /// Overrides the internal per-chunk token cap (resizes chunk buffers eagerly for 0 steady-state allocs).
+    pub fn with_max_chunk_tokens(mut self, max_chunk_tokens: usize) -> Self {
+        self.set_max_chunk_tokens(max_chunk_tokens);
+        self
+    }
+
+    /// Sets the internal per-chunk token cap (resizes chunk buffers eagerly for 0 steady-state allocs).
+    pub fn set_max_chunk_tokens(&mut self, max_chunk_tokens: usize) {
+        self.max_chunk_tokens = max_chunk_tokens.max(1);
+        let tok_cap = self
+            .max_total_entities
+            .min(self.max_chunk_tokens)
+            .max(self.max_entities_per_state);
+        self.ensure_chunk_capacity(self.max_batch, tok_cap, self.max_entities_per_state);
+    }
+
+    #[inline]
+    pub const fn max_chunk_tokens(&self) -> usize {
+        self.max_chunk_tokens
+    }
+
+    #[inline]
+    pub const fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    #[inline]
+    pub const fn batch_len(&self) -> usize {
+        self.batch_len
+    }
+
+    /// Token offsets `[0..=batch_len]` populated by `forward_trunk_batch`.
+    #[inline]
+    pub fn offsets(&self) -> &[usize] {
+        &self.offsets[..=self.batch_len]
+    }
+
+    /// All concatenated final trunk tokens `[total_tokens * d_model]` from `forward_trunk_batch`.
+    #[inline]
+    pub fn tokens(&self) -> &[f32] {
+        &self.h[..self.total_tokens * self.d_model]
+    }
+
+    /// Final trunk tokens `[n_idx * d_model]` for state `idx` from `forward_trunk_batch`.
+    #[inline]
+    pub fn state_tokens(&self, idx: usize) -> &[f32] {
+        let start = self.offsets[idx] * self.d_model;
+        let end = self.offsets[idx + 1] * self.d_model;
+        &self.h[start..end]
+    }
+
+    #[inline]
+    fn ensure_chunk_capacity(&mut self, chunk_b: usize, chunk_m: usize, max_n: usize) {
+        let d = self.d_model;
+        let tok_rows = chunk_m.max(chunk_b);
+        let max_n_pad16 = max_n.div_ceil(16) * 16;
+        if self.chunk_offsets.len() > chunk_b
+            && self.chunk_mask.len() >= chunk_m
+            && self.chunk_tok0_mask.len() >= chunk_b
+            && (self.goal_dim == 0 || self.goals_batch.len() >= chunk_b * self.goal_dim)
+            && (self.film_dim == 0 || self.film_batch.len() >= chunk_b * self.film_dim)
+            && self.qkv.len() >= chunk_m * 3 * d
+            && self.buf_d0.len() >= tok_rows * d
+            && self.buf_d1.len() >= tok_rows * d
+            && self.val_h0_batch.len() >= chunk_b * d
+            && self.act_u7.len() >= tok_rows * self.max_k_pad4
+            && self.act_scales.len() >= tok_rows
+            && self.attn_mask_bias.len() >= max_n_pad16
+            && self.attn_probs.len() >= 4 * max_n_pad16
+            && self.attn_kt.len() >= self.max_hd * max_n_pad16
+            && self.attn_vh.len() >= max_n * self.max_hd
+            && self.moe.max_tokens >= tok_rows
+        {
+            return;
+        }
+        self.grow_chunk_capacity(chunk_b, chunk_m, max_n);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_chunk_capacity(&mut self, chunk_b: usize, chunk_m: usize, max_n: usize) {
+        let d = self.d_model;
+        let tok_rows = chunk_m.max(chunk_b);
+        if self.chunk_offsets.len() < chunk_b + 1 {
+            self.chunk_offsets.resize(chunk_b + 1, 0);
+        }
+        if self.chunk_mask.len() < chunk_m {
+            self.chunk_mask.resize(chunk_m, 1.0);
+        }
+        if self.chunk_tok0_mask.len() < chunk_b {
+            self.chunk_tok0_mask.resize(chunk_b, 1.0);
+        }
+        if self.goal_dim > 0 && self.goals_batch.len() < chunk_b * self.goal_dim {
+            self.goals_batch.resize(chunk_b * self.goal_dim, 0.0);
+        }
+        if self.film_dim > 0 && self.film_batch.len() < chunk_b * self.film_dim {
+            self.film_batch.resize(chunk_b * self.film_dim, 0.0);
+        }
+        if self.qkv.len() < chunk_m * 3 * d {
+            self.qkv.resize(chunk_m * 3 * d, 0.0);
+        }
+        if self.buf_d0.len() < tok_rows * d {
+            self.buf_d0.resize(tok_rows * d, 0.0);
+        }
+        if self.buf_d1.len() < tok_rows * d {
+            self.buf_d1.resize(tok_rows * d, 0.0);
+        }
+        if self.val_h0_batch.len() < chunk_b * d {
+            self.val_h0_batch.resize(chunk_b * d, 0.0);
+            self.val_h_batch.resize(chunk_b * d, 0.0);
+            self.val_out_batch.resize(chunk_b * self.val_out_pad, 0.0);
+        }
+        let needed_u7 = tok_rows * self.max_k_pad4;
+        if self.act_u7.len() < needed_u7 {
+            self.act_u7.resize(needed_u7, 0);
+        }
+        if self.act_scales.len() < tok_rows {
+            self.act_scales.resize(tok_rows, 0.0);
+            self.act_mins.resize(tok_rows, 0.0);
+        }
+        let max_n_pad16 = max_n.div_ceil(16) * 16;
+        if self.attn_mask_bias.len() < max_n_pad16 {
+            self.attn_mask_bias.resize(max_n_pad16, -1e9);
+        }
+        if self.attn_probs.len() < 4 * max_n_pad16 {
+            self.attn_probs.resize(4 * max_n_pad16, 0.0);
+        }
+        if self.attn_kt.len() < self.max_hd * max_n_pad16 {
+            self.attn_kt.resize(self.max_hd * max_n_pad16, 0.0);
+        }
+        if self.attn_vh.len() < max_n * self.max_hd {
+            self.attn_vh.resize(max_n * self.max_hd, 0.0);
+        }
+        self.moe.ensure_capacity(
+            tok_rows,
+            d,
+            self.num_routed_experts,
+            self.top_k,
+            self.shared_d_ff,
+            self.expert_d_ff,
+        );
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PackedMoeLayerFp32 {
     norm1: AlignedBuf,
@@ -2375,6 +2901,30 @@ impl CpuV4MoeNet {
     #[inline]
     fn net_ptr(&self) -> usize {
         self as *const Self as usize
+    }
+
+    /// Seeds a keyed `TrunkCache` slot in `scratch` from precomputed final normalized trunk
+    /// tokens (e.g. `CpuV4MoeNetBatchScratch::state_tokens(i)`), setting `active_slot` so
+    /// subsequent `forward_value`, `forward_policy_q_into`, and `forward_trunk_cached` hits work
+    /// with 0 allocs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_keyed_trunk_slot(
+        &self,
+        scratch: &mut CpuV4MoeNetScratch,
+        state_hash: u64,
+        goal_hash: u64,
+        n_entities: usize,
+        h_normed: &[f32],
+        entity_mask: &[f32],
+    ) -> usize {
+        scratch.v4.insert_keyed_trunk_slot(
+            self.net_ptr(),
+            state_hash,
+            goal_hash,
+            n_entities,
+            h_normed,
+            entity_mask,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3187,6 +3737,496 @@ impl CpuV4MoeNet {
         );
         (&scratch.v4.policy_logits[..n_act], &scratch.v4.sibling_q[..n_act])
     }
+
+    /// Evaluates the FP32 Sparse MoE Transformer trunk across `inputs.len()` independent states
+    /// (supporting mixed entity counts `N_i`) by concatenating token rows into batched GEMMs +
+    /// one batched MoE FFN per layer and chunking internally for L2 locality. Populates
+    /// `scratch.tokens()` / `scratch.state_tokens(i)`.
+    pub fn forward_trunk_batch(
+        &self,
+        inputs: &[V4StateRef<'_>],
+        scratch: &mut CpuV4MoeNetBatchScratch,
+    ) {
+        let b_total = inputs.len();
+        if b_total == 0 {
+            scratch.batch_len = 0;
+            scratch.total_tokens = 0;
+            scratch.offsets[0] = 0;
+            return;
+        }
+        let d = self.config.base.d_model;
+        if scratch.offsets.len() < b_total + 1 {
+            scratch.offsets.resize(b_total + 1, 0);
+        }
+        scratch.offsets[0] = 0;
+        let mut total_m = 0usize;
+        for (i, s) in inputs.iter().enumerate() {
+            total_m += s.entity_mask.len();
+            scratch.offsets[i + 1] = total_m;
+        }
+        if scratch.h.len() < total_m * d {
+            scratch.h.resize(total_m * d, 0.0);
+        }
+
+        let max_b = scratch.max_batch;
+        let max_tok = scratch.max_chunk_tokens;
+        let mut start = 0usize;
+        while start < b_total {
+            let (end, chunk_m, max_n) = next_batch_chunk_end(inputs, start, max_b, max_tok);
+            let tok_base = scratch.offsets[start];
+            self.run_trunk_chunk_into_h(
+                &inputs[start..end],
+                tok_base,
+                chunk_m,
+                max_n,
+                true,
+                scratch,
+            );
+            start = end;
+        }
+        scratch.batch_len = b_total;
+        scratch.total_tokens = total_m;
+    }
+
+    /// Evaluates FP32 Sparse MoE trunk + value head across `inputs.len()` independent states
+    /// (supporting mixed entity counts `N_i`) into `out[..inputs.len()]` with **0 steady-state
+    /// heap allocations**, compounding batched MoE expert routing with Wave 22 final-layer `H[0]`
+    /// pruning and automatic chunk rollover when `inputs.len() > scratch.max_batch`.
+    pub fn eval_batch(
+        &self,
+        inputs: &[V4StateRef<'_>],
+        scratch: &mut CpuV4MoeNetBatchScratch,
+        out: &mut [CpuV4Value],
+    ) {
+        let b_total = inputs.len();
+        assert!(
+            out.len() >= b_total,
+            "CpuV4MoeNet::eval_batch: output slice len {} < inputs len {}",
+            out.len(),
+            b_total
+        );
+        if b_total == 0 {
+            return;
+        }
+
+        let base = &self.config.base;
+        let d = base.d_model;
+        let tier = self.tier;
+        let val_out_pad = self.val_out_pad;
+        let fn_g = self.final_norm.as_slice();
+        let max_b = scratch.max_batch;
+        let max_tok = scratch.max_chunk_tokens;
+
+        let mut start = 0usize;
+        while start < b_total {
+            let (end, chunk_m, max_n) = next_batch_chunk_end(inputs, start, max_b, max_tok);
+            let chunk_b = end - start;
+            if scratch.h.len() < chunk_m * d {
+                scratch.h.resize(chunk_m * d, 0.0);
+            }
+            self.run_trunk_chunk_into_h(
+                &inputs[start..end],
+                0,
+                chunk_m,
+                max_n,
+                false,
+                scratch,
+            );
+
+            simd::rms_norm_batch_inplace(
+                tier,
+                chunk_b,
+                d,
+                &mut scratch.val_h0_batch[..chunk_b * d],
+                fn_g,
+                RMS_NORM_EPS,
+            );
+
+            simd::gemm_packed64(
+                tier,
+                chunk_b,
+                d,
+                d,
+                &scratch.val_h0_batch[..chunk_b * d],
+                self.val_fc1.w.as_slice(),
+                self.val_fc1.b.as_slice(),
+                &mut scratch.val_h_batch[..chunk_b * d],
+            );
+            simd::silu_inplace(tier, &mut scratch.val_h_batch[..chunk_b * d]);
+            simd::gemm_packed64(
+                tier,
+                chunk_b,
+                d,
+                val_out_pad,
+                &scratch.val_h_batch[..chunk_b * d],
+                self.val_fc2_w_pad.as_slice(),
+                self.val_fc2_b_pad.as_slice(),
+                &mut scratch.val_out_batch[..chunk_b * val_out_pad],
+            );
+
+            for b in 0..chunk_b {
+                out[start + b] = decode_v4_value(
+                    base,
+                    &scratch.val_out_batch[b * val_out_pad..(b + 1) * val_out_pad],
+                );
+            }
+            start = end;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_trunk_chunk_into_h(
+        &self,
+        chunk: &[V4StateRef<'_>],
+        tok_base: usize,
+        chunk_m: usize,
+        max_n: usize,
+        apply_final_norm: bool,
+        scratch: &mut CpuV4MoeNetBatchScratch,
+    ) {
+        let base = &self.config.base;
+        let chunk_b = chunk.len();
+        let d = base.d_model;
+        let entity_dim = base.entity_dim;
+        let goal_dim = base.goal_dim;
+        let n_heads = base.n_heads;
+        let head_dim = base.head_dim();
+        let lut_entries = base.pair_lut_entries();
+        let tier = self.tier;
+
+        scratch.ensure_chunk_capacity(chunk_b, chunk_m, max_n);
+
+        // Validate inputs, build local token offsets [0..=chunk_b], and concatenate entity masks.
+        scratch.chunk_offsets[0] = 0;
+        let mut cursor = 0usize;
+        for (b, s) in chunk.iter().enumerate() {
+            let n_b = s.entity_mask.len();
+            assert!(n_b >= 1, "at least GlobalSummary token 0 is required");
+            assert_eq!(s.entities_flat.len(), n_b * entity_dim);
+            assert_eq!(s.pair_codes.len(), n_b * n_b);
+            if goal_dim > 0 {
+                assert_eq!(s.goal.len(), goal_dim);
+            }
+            scratch.chunk_mask[cursor..cursor + n_b].copy_from_slice(s.entity_mask);
+            scratch.chunk_tok0_mask[b] = s.entity_mask[0];
+            cursor += n_b;
+            scratch.chunk_offsets[b + 1] = cursor;
+        }
+        debug_assert_eq!(cursor, chunk_m);
+
+        // 0. Batched Goal-FiLM: [chunk_b, goal_dim] -> [chunk_b, film_dim]
+        let film_dim = if goal_dim > 0 { base.film_out_dim() } else { 0 };
+        let has_film = if let Some(ref film_lin) = self.film_proj {
+            let goals_src: &[f32] = if chunk_b == 1 {
+                chunk[0].goal
+            } else {
+                for (b, s) in chunk.iter().enumerate() {
+                    scratch.goals_batch[b * goal_dim..(b + 1) * goal_dim].copy_from_slice(s.goal);
+                }
+                &scratch.goals_batch[..chunk_b * goal_dim]
+            };
+            simd::gemm_packed64(
+                tier,
+                chunk_b,
+                goal_dim,
+                film_dim,
+                goals_src,
+                film_lin.w.as_slice(),
+                film_lin.b.as_slice(),
+                &mut scratch.film_batch[..chunk_b * film_dim],
+            );
+            true
+        } else {
+            false
+        };
+
+        let zero_b = self.zero_bias.as_slice();
+        let h_buf = &mut scratch.h[tok_base * d..(tok_base + chunk_m) * d];
+
+        // 1. Batched input projection: H = entities @ enc_w ([chunk_m, entity_dim] -> [chunk_m, d])
+        let entities_src: &[f32] = if chunk_b == 1 {
+            chunk[0].entities_flat
+        } else {
+            for (b, s) in chunk.iter().enumerate() {
+                let off = scratch.chunk_offsets[b];
+                let n_b = scratch.chunk_offsets[b + 1] - off;
+                scratch.entities_batch[off * entity_dim..(off + n_b) * entity_dim]
+                    .copy_from_slice(s.entities_flat);
+            }
+            &scratch.entities_batch[..chunk_m * entity_dim]
+        };
+        simd::gemm_packed64(
+            tier,
+            chunk_m,
+            entity_dim,
+            d,
+            entities_src,
+            self.enc_w.as_slice(),
+            zero_b,
+            h_buf,
+        );
+
+        let qkv_stride = 3 * d;
+        let lut1_total = base.baked_pair_lut_single_len();
+
+        // 2. Transformer layers: batched QKV/o_proj + per-state Self-Attn + ONE batched MoE FFN.
+        let last_layer = self.layers.len() - 1;
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let film_base = l_idx * 4 * d;
+            let prune_to_tok0 = !apply_final_norm && l_idx == last_layer;
+
+            // 2a. Pre-RMSNorm (+ per-state Goal-FiLM) for Self-Attention
+            let n1_g = layer.norm1.as_slice();
+            if has_film {
+                for b in 0..chunk_b {
+                    let off = scratch.chunk_offsets[b];
+                    let end_off = scratch.chunk_offsets[b + 1];
+                    let n_b = end_off - off;
+                    let f_off = b * film_dim + film_base;
+                    let fg = &scratch.film_batch[f_off..f_off + d];
+                    let fb = &scratch.film_batch[f_off + d..f_off + 2 * d];
+                    simd::rms_norm_film_batch_into(
+                        tier,
+                        n_b,
+                        d,
+                        &h_buf[off * d..end_off * d],
+                        n1_g,
+                        fg,
+                        fb,
+                        RMS_NORM_EPS,
+                        &mut scratch.buf_d0[off * d..end_off * d],
+                    );
+                }
+            } else {
+                simd::rms_norm_batch_into(
+                    tier,
+                    chunk_m,
+                    d,
+                    h_buf,
+                    n1_g,
+                    RMS_NORM_EPS,
+                    &mut scratch.buf_d0[..chunk_m * d],
+                );
+            }
+
+            // Batched QKV projection: [chunk_m, d] -> [chunk_m, 3*d]
+            simd::gemm_packed64(
+                tier,
+                chunk_m,
+                d,
+                qkv_stride,
+                &scratch.buf_d0[..chunk_m * d],
+                layer.qkv_w.as_slice(),
+                zero_b,
+                &mut scratch.qkv[..chunk_m * qkv_stride],
+            );
+
+            // Per-state Smolgen + 2D PairBias Self-Attention (h_buf still holds pre-layer tokens!)
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &self.baked_pair_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut2_slice = layer.smolgen.as_ref().map(|_| {
+                &self.baked_pair_lut
+                    [lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len]
+            });
+
+            for (b, s) in chunk.iter().enumerate() {
+                let off = scratch.chunk_offsets[b];
+                let n_b = scratch.chunk_offsets[b + 1] - off;
+                let n_pad16 = n_b.div_ceil(16) * 16;
+
+                let lut_layer2 = if let (Some(sg), Some(l2)) = (layer.smolgen.as_ref(), lut2_slice)
+                {
+                    let h0 = &h_buf[off * d..(off + 1) * d];
+                    let wt = sg.w_t.as_slice();
+                    let sb = sg.b.as_slice();
+                    for head in 0..n_heads {
+                        let (d0, d1) = simd::dot2_f32(
+                            tier,
+                            h0,
+                            &wt[head * d..(head + 1) * d],
+                            &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                        );
+                        let alpha = d0 + sb[head];
+                        let beta = d1 + sb[n_heads + head];
+                        scratch.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                        scratch.smolgen_g2[head] = 0.5 * beta.tanh();
+                    }
+                    Some((
+                        l2,
+                        &scratch.smolgen_g1[..n_heads],
+                        &scratch.smolgen_g2[..n_heads],
+                    ))
+                } else {
+                    None
+                };
+
+                for j in 0..n_b {
+                    scratch.attn_mask_bias[j] = (1.0 - s.entity_mask[j]) * (-1e9f32);
+                }
+                scratch.attn_mask_bias[n_b..n_pad16].fill(-1e9f32);
+
+                if prune_to_tok0 {
+                    simd::self_attend_v4_query0(
+                        tier,
+                        n_b,
+                        n_heads,
+                        head_dim,
+                        &scratch.qkv[off * qkv_stride..(off + n_b) * qkv_stride],
+                        &s.pair_codes[..n_b],
+                        lut_layer1,
+                        lut_layer2,
+                        lut_entries,
+                        &scratch.attn_mask_bias[..n_pad16],
+                        &mut scratch.attn_probs,
+                        &mut scratch.buf_d0[b * d..(b + 1) * d],
+                    );
+                    scratch.val_h0_batch[b * d..(b + 1) * d]
+                        .copy_from_slice(&h_buf[off * d..(off + 1) * d]);
+                } else {
+                    simd::self_attend_v4(
+                        tier,
+                        n_b,
+                        n_heads,
+                        head_dim,
+                        &scratch.qkv[off * qkv_stride..(off + n_b) * qkv_stride],
+                        s.pair_codes,
+                        lut_layer1,
+                        lut_layer2,
+                        lut_entries,
+                        &scratch.attn_mask_bias[..n_pad16],
+                        &mut scratch.attn_kt,
+                        &mut scratch.attn_vh,
+                        &mut scratch.attn_probs,
+                        &mut scratch.buf_d0[off * d..(off + n_b) * d],
+                    );
+                }
+            }
+
+            if prune_to_tok0 {
+                // Compacted final-layer o_proj + residual + norm2 + MoE FFN on ONLY chunk_b rows!
+                let h0_out = &mut scratch.val_h0_batch[..chunk_b * d];
+                simd::gemm_packed64(
+                    tier,
+                    chunk_b,
+                    d,
+                    d,
+                    &scratch.buf_d0[..chunk_b * d],
+                    layer.o_w.as_slice(),
+                    zero_b,
+                    &mut scratch.buf_d1[..chunk_b * d],
+                );
+                simd::add_inplace(tier, h0_out, &scratch.buf_d1[..chunk_b * d]);
+
+                let n2_g = layer.norm2.as_slice();
+                if has_film {
+                    for b in 0..chunk_b {
+                        let f_off = b * film_dim + film_base;
+                        let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
+                        let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
+                        simd::rms_norm_film_batch_into(
+                            tier,
+                            1,
+                            d,
+                            &h0_out[b * d..(b + 1) * d],
+                            n2_g,
+                            fg,
+                            fb,
+                            RMS_NORM_EPS,
+                            &mut scratch.buf_d0[b * d..(b + 1) * d],
+                        );
+                    }
+                } else {
+                    simd::rms_norm_batch_into(
+                        tier,
+                        chunk_b,
+                        d,
+                        h0_out,
+                        n2_g,
+                        RMS_NORM_EPS,
+                        &mut scratch.buf_d0[..chunk_b * d],
+                    );
+                }
+
+                layer.ffn.forward(
+                    &scratch.buf_d0[..chunk_b * d],
+                    Some(&scratch.chunk_tok0_mask[..chunk_b]),
+                    &mut scratch.buf_d1[..chunk_b * d],
+                    None,
+                    &mut scratch.moe,
+                );
+                simd::add_inplace(tier, h0_out, &scratch.buf_d1[..chunk_b * d]);
+            } else {
+                // Batched output projection + residual
+                simd::gemm_packed64(
+                    tier,
+                    chunk_m,
+                    d,
+                    d,
+                    &scratch.buf_d0[..chunk_m * d],
+                    layer.o_w.as_slice(),
+                    zero_b,
+                    &mut scratch.buf_d1[..chunk_m * d],
+                );
+                simd::add_inplace(tier, h_buf, &scratch.buf_d1[..chunk_m * d]);
+
+                // 2b. Pre-RMSNorm (+ per-state Goal-FiLM) for MoE FFN
+                let n2_g = layer.norm2.as_slice();
+                if has_film {
+                    for b in 0..chunk_b {
+                        let off = scratch.chunk_offsets[b];
+                        let end_off = scratch.chunk_offsets[b + 1];
+                        let n_b = end_off - off;
+                        let f_off = b * film_dim + film_base;
+                        let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
+                        let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
+                        simd::rms_norm_film_batch_into(
+                            tier,
+                            n_b,
+                            d,
+                            &h_buf[off * d..end_off * d],
+                            n2_g,
+                            fg,
+                            fb,
+                            RMS_NORM_EPS,
+                            &mut scratch.buf_d0[off * d..end_off * d],
+                        );
+                    }
+                } else {
+                    simd::rms_norm_batch_into(
+                        tier,
+                        chunk_m,
+                        d,
+                        h_buf,
+                        n2_g,
+                        RMS_NORM_EPS,
+                        &mut scratch.buf_d0[..chunk_m * d],
+                    );
+                }
+
+                // ONE single batched MoE FFN across ALL chunk_m tokens of the chunk!
+                layer.ffn.forward(
+                    &scratch.buf_d0[..chunk_m * d],
+                    Some(&scratch.chunk_mask[..chunk_m]),
+                    &mut scratch.buf_d1[..chunk_m * d],
+                    None,
+                    &mut scratch.moe,
+                );
+                simd::add_inplace(tier, h_buf, &scratch.buf_d1[..chunk_m * d]);
+            }
+        }
+
+        if apply_final_norm {
+            simd::rms_norm_batch_inplace(
+                tier,
+                chunk_m,
+                d,
+                h_buf,
+                self.final_norm.as_slice(),
+                RMS_NORM_EPS,
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3414,6 +4454,30 @@ impl CpuV4VnniMoeNet {
     #[inline]
     fn net_ptr(&self) -> usize {
         self as *const Self as usize
+    }
+
+    /// Seeds a keyed `TrunkCache` slot in `scratch` from precomputed final normalized trunk
+    /// tokens (e.g. `CpuV4VnniMoeNetBatchScratch::state_tokens(i)`), setting `active_slot` so
+    /// subsequent `forward_value`, `forward_policy_q_into`, and `forward_trunk_cached` hits work
+    /// with 0 allocs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_keyed_trunk_slot(
+        &self,
+        scratch: &mut CpuV4VnniMoeNetScratch,
+        state_hash: u64,
+        goal_hash: u64,
+        n_entities: usize,
+        h_normed: &[f32],
+        entity_mask: &[f32],
+    ) -> usize {
+        scratch.vnni.insert_keyed_trunk_slot(
+            self.net_ptr(),
+            state_hash,
+            goal_hash,
+            n_entities,
+            h_normed,
+            entity_mask,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4385,6 +5449,607 @@ impl CpuV4VnniMoeNet {
             &scratch.vnni.v4.policy_logits[..n_act],
             &scratch.vnni.v4.sibling_q[..n_act],
         )
+    }
+
+    /// Evaluates the `W8/u7` Sparse MoE Transformer trunk across `inputs.len()` independent states
+    /// (supporting mixed entity counts `N_i`) using batched `W8/u7` GEMMs, L1-fused row-local u7
+    /// quantization, and ONE batched `CpuV4VnniMoeFfn` per layer. Populates `scratch.tokens()` /
+    /// `scratch.state_tokens(i)` **0 ULP bit-identically** to single-state `forward_trunk`.
+    pub fn forward_trunk_batch(
+        &self,
+        inputs: &[V4StateRef<'_>],
+        scratch: &mut CpuV4VnniMoeNetBatchScratch,
+    ) {
+        let b_total = inputs.len();
+        if b_total == 0 {
+            scratch.batch_len = 0;
+            scratch.total_tokens = 0;
+            scratch.offsets[0] = 0;
+            return;
+        }
+        let d = self.config.base.d_model;
+        if scratch.offsets.len() < b_total + 1 {
+            scratch.offsets.resize(b_total + 1, 0);
+        }
+        scratch.offsets[0] = 0;
+        let mut total_m = 0usize;
+        for (i, s) in inputs.iter().enumerate() {
+            total_m += s.entity_mask.len();
+            scratch.offsets[i + 1] = total_m;
+        }
+        if scratch.h.len() < total_m * d {
+            scratch.h.resize(total_m * d, 0.0);
+        }
+
+        let max_b = scratch.max_batch;
+        let max_tok = scratch.max_chunk_tokens;
+        let mut start = 0usize;
+        while start < b_total {
+            let (end, chunk_m, max_n) = next_batch_chunk_end(inputs, start, max_b, max_tok);
+            let tok_base = scratch.offsets[start];
+            self.run_trunk_chunk_into_h(
+                &inputs[start..end],
+                tok_base,
+                chunk_m,
+                max_n,
+                true,
+                scratch,
+            );
+            start = end;
+        }
+        scratch.batch_len = b_total;
+        scratch.total_tokens = total_m;
+    }
+
+    /// Evaluates `W8/u7` Sparse MoE trunk + value head (`val_fc1` in `W8/u7`, `val_fc2` in FP32)
+    /// across `inputs.len()` independent states into `out[..inputs.len()]` with **0 steady-state
+    /// heap allocations**, Wave 22 final-layer `H[0]` pruning (`gemm_w8u7_ob_range` Q-only on
+    /// token 0), and **0 ULP bit-exact** parity with single-state `eval_value_only`.
+    pub fn eval_batch(
+        &self,
+        inputs: &[V4StateRef<'_>],
+        scratch: &mut CpuV4VnniMoeNetBatchScratch,
+        out: &mut [CpuV4Value],
+    ) {
+        let b_total = inputs.len();
+        assert!(
+            out.len() >= b_total,
+            "CpuV4VnniMoeNet::eval_batch: output slice len {} < inputs len {}",
+            out.len(),
+            b_total
+        );
+        if b_total == 0 {
+            return;
+        }
+
+        let base = &self.config.base;
+        let d = base.d_model;
+        let d_pad4 = self.val_fc1.w.k_pad4;
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        let val_out_pad = self.val_out_pad;
+        let fn_g = self.final_norm.as_slice();
+        let max_b = scratch.max_batch;
+        let max_tok = scratch.max_chunk_tokens;
+
+        let mut start = 0usize;
+        while start < b_total {
+            let (end, chunk_m, max_n) = next_batch_chunk_end(inputs, start, max_b, max_tok);
+            let chunk_b = end - start;
+            if scratch.h.len() < chunk_m * d {
+                scratch.h.resize(chunk_m * d, 0.0);
+            }
+            self.run_trunk_chunk_into_h(
+                &inputs[start..end],
+                0,
+                chunk_m,
+                max_n,
+                false,
+                scratch,
+            );
+
+            // L1-fused final RMSNorm -> u7 on the compacted post-layer-(L-1) token-0 rows.
+            rms_norm_batch_u7(
+                tier,
+                backend,
+                chunk_b,
+                d,
+                d_pad4,
+                &scratch.val_h0_batch[..chunk_b * d],
+                fn_g,
+                RMS_NORM_EPS,
+                &mut scratch.norm_row[..d],
+                &mut scratch.act_u7[..chunk_b * d_pad4],
+                &mut scratch.act_scales[..chunk_b],
+                &mut scratch.act_mins[..chunk_b],
+            );
+
+            // Batched W8/u7 val_fc1 -> FP32 SiLU -> FP32 val_fc2
+            gemm_w8u7(
+                backend,
+                chunk_b,
+                &self.val_fc1.w,
+                &scratch.act_u7,
+                &scratch.act_scales,
+                &scratch.act_mins,
+                Some(self.val_fc1.b.as_slice()),
+                &mut scratch.val_h_batch[..chunk_b * d],
+            );
+            simd::silu_inplace(tier, &mut scratch.val_h_batch[..chunk_b * d]);
+            simd::gemm_packed64(
+                tier,
+                chunk_b,
+                d,
+                val_out_pad,
+                &scratch.val_h_batch[..chunk_b * d],
+                self.val_fc2_w_pad.as_slice(),
+                self.val_fc2_b_pad.as_slice(),
+                &mut scratch.val_out_batch[..chunk_b * val_out_pad],
+            );
+
+            for b in 0..chunk_b {
+                out[start + b] = decode_v4_value(
+                    base,
+                    &scratch.val_out_batch[b * val_out_pad..(b + 1) * val_out_pad],
+                );
+            }
+            start = end;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_trunk_chunk_into_h(
+        &self,
+        chunk: &[V4StateRef<'_>],
+        tok_base: usize,
+        chunk_m: usize,
+        max_n: usize,
+        apply_final_norm: bool,
+        scratch: &mut CpuV4VnniMoeNetBatchScratch,
+    ) {
+        let base = &self.config.base;
+        let chunk_b = chunk.len();
+        let d = base.d_model;
+        let entity_dim = base.entity_dim;
+        let goal_dim = base.goal_dim;
+        let n_heads = base.n_heads;
+        let head_dim = base.head_dim();
+        let lut_entries = base.pair_lut_entries();
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        let baked_lut = self.baked_pair_lut.as_slice();
+
+        scratch.ensure_chunk_capacity(chunk_b, chunk_m, max_n);
+
+        // Validate inputs, build local token offsets [0..=chunk_b], and concatenate entity masks.
+        scratch.chunk_offsets[0] = 0;
+        let mut cursor = 0usize;
+        for (b, s) in chunk.iter().enumerate() {
+            let n_b = s.entity_mask.len();
+            assert!(n_b >= 1, "at least GlobalSummary token 0 is required");
+            assert_eq!(s.entities_flat.len(), n_b * entity_dim);
+            assert_eq!(s.pair_codes.len(), n_b * n_b);
+            if goal_dim > 0 {
+                assert_eq!(s.goal.len(), goal_dim);
+            }
+            scratch.chunk_mask[cursor..cursor + n_b].copy_from_slice(s.entity_mask);
+            scratch.chunk_tok0_mask[b] = s.entity_mask[0];
+            cursor += n_b;
+            scratch.chunk_offsets[b + 1] = cursor;
+        }
+        debug_assert_eq!(cursor, chunk_m);
+
+        // 0. Batched W8/u7 Goal-FiLM (exact FP32 bias)
+        let film_dim = if goal_dim > 0 { base.film_out_dim() } else { 0 };
+        let has_film = if let Some(ref film_lin) = self.film_proj {
+            let goals_src: &[f32] = if chunk_b == 1 {
+                chunk[0].goal
+            } else {
+                for (b, s) in chunk.iter().enumerate() {
+                    scratch.goals_batch[b * goal_dim..(b + 1) * goal_dim].copy_from_slice(s.goal);
+                }
+                &scratch.goals_batch[..chunk_b * goal_dim]
+            };
+            quantize_activations_u7(
+                backend,
+                chunk_b,
+                goal_dim,
+                goals_src,
+                &mut scratch.act_u7,
+                &mut scratch.act_scales,
+                &mut scratch.act_mins,
+            );
+            gemm_w8u7(
+                backend,
+                chunk_b,
+                &film_lin.w,
+                &scratch.act_u7,
+                &scratch.act_scales,
+                &scratch.act_mins,
+                Some(film_lin.b.as_slice()),
+                &mut scratch.film_batch[..chunk_b * film_dim],
+            );
+            true
+        } else {
+            false
+        };
+
+        let h_buf = &mut scratch.h[tok_base * d..(tok_base + chunk_m) * d];
+
+        // 1. Direct per-state u7 quantization into contiguous act_u7 -> one batched enc_proj GEMM.
+        let enc_k_pad4 = self.enc_proj.k_pad4;
+        for (b, s) in chunk.iter().enumerate() {
+            let off = scratch.chunk_offsets[b];
+            let n_b = scratch.chunk_offsets[b + 1] - off;
+            quantize_activations_u7(
+                backend,
+                n_b,
+                entity_dim,
+                s.entities_flat,
+                &mut scratch.act_u7[off * enc_k_pad4..(off + n_b) * enc_k_pad4],
+                &mut scratch.act_scales[off..off + n_b],
+                &mut scratch.act_mins[off..off + n_b],
+            );
+        }
+        gemm_w8u7(
+            backend,
+            chunk_m,
+            &self.enc_proj,
+            &scratch.act_u7,
+            &scratch.act_scales,
+            &scratch.act_mins,
+            None,
+            h_buf,
+        );
+
+        let qkv_stride = 3 * d;
+        let lut1_total = base.baked_pair_lut_single_len();
+
+        // 2. Transformer layers: batched W8/u7 QKV/o_proj + per-state Attn + ONE batched VNNI MoE FFN.
+        let last_layer = self.layers.len() - 1;
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let film_base = l_idx * 4 * d;
+            let prune_to_tok0 = !apply_final_norm && l_idx == last_layer;
+
+            // 2a. L1-fused exact FP32 Pre-RMSNorm (+ per-state FiLM) -> u7 quantize
+            let n1_g = layer.norm1.as_slice();
+            let d_pad4 = layer.qkv.k_pad4;
+            let row_buf = &mut scratch.norm_row[..d];
+            if has_film {
+                for b in 0..chunk_b {
+                    let off = scratch.chunk_offsets[b];
+                    let end_off = scratch.chunk_offsets[b + 1];
+                    let n_b = end_off - off;
+                    let f_off = b * film_dim + film_base;
+                    let fg = &scratch.film_batch[f_off..f_off + d];
+                    let fb = &scratch.film_batch[f_off + d..f_off + 2 * d];
+                    rms_norm_film_batch_u7(
+                        tier,
+                        backend,
+                        n_b,
+                        d,
+                        d_pad4,
+                        &h_buf[off * d..end_off * d],
+                        n1_g,
+                        fg,
+                        fb,
+                        RMS_NORM_EPS,
+                        row_buf,
+                        &mut scratch.act_u7[off * d_pad4..end_off * d_pad4],
+                        &mut scratch.act_scales[off..end_off],
+                        &mut scratch.act_mins[off..end_off],
+                    );
+                }
+            } else {
+                rms_norm_batch_u7(
+                    tier,
+                    backend,
+                    chunk_m,
+                    d,
+                    d_pad4,
+                    h_buf,
+                    n1_g,
+                    RMS_NORM_EPS,
+                    row_buf,
+                    &mut scratch.act_u7[..chunk_m * d_pad4],
+                    &mut scratch.act_scales[..chunk_m],
+                    &mut scratch.act_mins[..chunk_m],
+                );
+            }
+
+            // Batched W8/u7 QKV projection: in final-layer value-only mode, skip Q for non-0 tokens!
+            if prune_to_tok0 {
+                let d_ob = d / 16;
+                gemm_w8u7_ob_range(
+                    backend,
+                    chunk_m,
+                    &layer.qkv,
+                    d_ob,
+                    3 * d_ob,
+                    qkv_stride,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    &mut scratch.qkv[..chunk_m * qkv_stride],
+                );
+                if chunk_b == 1 {
+                    gemm_w8u7_ob_range(
+                        backend,
+                        1,
+                        &layer.qkv,
+                        0,
+                        d_ob,
+                        qkv_stride,
+                        &scratch.act_u7,
+                        &scratch.act_scales,
+                        &scratch.act_mins,
+                        None,
+                        &mut scratch.qkv[..d],
+                    );
+                } else {
+                    // Compact token-0 rows in-place at front of act_u7 (off >= b always holds).
+                    for b in 1..chunk_b {
+                        let off = scratch.chunk_offsets[b];
+                        scratch
+                            .act_u7
+                            .copy_within(off * d_pad4..(off + 1) * d_pad4, b * d_pad4);
+                        scratch.act_scales[b] = scratch.act_scales[off];
+                        scratch.act_mins[b] = scratch.act_mins[off];
+                    }
+                    gemm_w8u7_ob_range(
+                        backend,
+                        chunk_b,
+                        &layer.qkv,
+                        0,
+                        d_ob,
+                        d,
+                        &scratch.act_u7,
+                        &scratch.act_scales,
+                        &scratch.act_mins,
+                        None,
+                        &mut scratch.buf_d0[..chunk_b * d],
+                    );
+                    for b in 0..chunk_b {
+                        let off = scratch.chunk_offsets[b];
+                        scratch.qkv[off * qkv_stride..off * qkv_stride + d]
+                            .copy_from_slice(&scratch.buf_d0[b * d..(b + 1) * d]);
+                    }
+                }
+            } else {
+                gemm_w8u7(
+                    backend,
+                    chunk_m,
+                    &layer.qkv,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    &mut scratch.qkv[..chunk_m * qkv_stride],
+                );
+            }
+
+            // Per-state exact FP32 Smolgen + 2D PairBias Self-Attention (h_buf is pre-layer!)
+            let layer_lut_off = l_idx * n_heads * lut_entries;
+            let layer_lut_len = n_heads * lut_entries;
+            let lut_layer1 = &baked_lut[layer_lut_off..layer_lut_off + layer_lut_len];
+            let lut2_slice = layer.smolgen.as_ref().map(|_| {
+                &baked_lut[lut1_total + layer_lut_off..lut1_total + layer_lut_off + layer_lut_len]
+            });
+
+            for (b, s) in chunk.iter().enumerate() {
+                let off = scratch.chunk_offsets[b];
+                let n_b = scratch.chunk_offsets[b + 1] - off;
+                let n_pad16 = n_b.div_ceil(16) * 16;
+
+                let lut_layer2 = if let (Some(sg), Some(l2)) = (layer.smolgen.as_ref(), lut2_slice)
+                {
+                    let h0 = &h_buf[off * d..(off + 1) * d];
+                    let wt = sg.w_t.as_slice();
+                    let sb = sg.b.as_slice();
+                    for head in 0..n_heads {
+                        let (d0, d1) = simd::dot2_f32(
+                            tier,
+                            h0,
+                            &wt[head * d..(head + 1) * d],
+                            &wt[(n_heads + head) * d..(n_heads + head + 1) * d],
+                        );
+                        let alpha = d0 + sb[head];
+                        let beta = d1 + sb[n_heads + head];
+                        scratch.smolgen_g1[head] = 1.0 + 0.5 * alpha.tanh();
+                        scratch.smolgen_g2[head] = 0.5 * beta.tanh();
+                    }
+                    Some((
+                        l2,
+                        &scratch.smolgen_g1[..n_heads],
+                        &scratch.smolgen_g2[..n_heads],
+                    ))
+                } else {
+                    None
+                };
+
+                for j in 0..n_b {
+                    scratch.attn_mask_bias[j] = (1.0 - s.entity_mask[j]) * (-1e9f32);
+                }
+                scratch.attn_mask_bias[n_b..n_pad16].fill(-1e9f32);
+
+                if prune_to_tok0 {
+                    simd::self_attend_v4_query0(
+                        tier,
+                        n_b,
+                        n_heads,
+                        head_dim,
+                        &scratch.qkv[off * qkv_stride..(off + n_b) * qkv_stride],
+                        &s.pair_codes[..n_b],
+                        lut_layer1,
+                        lut_layer2,
+                        lut_entries,
+                        &scratch.attn_mask_bias[..n_pad16],
+                        &mut scratch.attn_probs,
+                        &mut scratch.buf_d0[b * d..(b + 1) * d],
+                    );
+                    scratch.val_h0_batch[b * d..(b + 1) * d]
+                        .copy_from_slice(&h_buf[off * d..(off + 1) * d]);
+                } else {
+                    simd::self_attend_v4(
+                        tier,
+                        n_b,
+                        n_heads,
+                        head_dim,
+                        &scratch.qkv[off * qkv_stride..(off + n_b) * qkv_stride],
+                        s.pair_codes,
+                        lut_layer1,
+                        lut_layer2,
+                        lut_entries,
+                        &scratch.attn_mask_bias[..n_pad16],
+                        &mut scratch.attn_kt,
+                        &mut scratch.attn_vh,
+                        &mut scratch.attn_probs,
+                        &mut scratch.buf_d0[off * d..(off + n_b) * d],
+                    );
+                }
+            }
+
+            if prune_to_tok0 {
+                // Compacted final-layer o_proj + residual + norm2 + MoE FFN on ONLY chunk_b rows!
+                let h0_out = &mut scratch.val_h0_batch[..chunk_b * d];
+                quantize_activations_u7(
+                    backend,
+                    chunk_b,
+                    d,
+                    &scratch.buf_d0[..chunk_b * d],
+                    &mut scratch.act_u7,
+                    &mut scratch.act_scales,
+                    &mut scratch.act_mins,
+                );
+                gemm_w8u7_add_residual(
+                    backend,
+                    chunk_b,
+                    &layer.o_proj,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    h0_out,
+                );
+
+                // Exact FP32 Pre-RMSNorm (+ per-state FiLM) for FP32 router + single-u7 MoE FFN
+                let n2_g = layer.norm2.as_slice();
+                if has_film {
+                    for b in 0..chunk_b {
+                        let f_off = b * film_dim + film_base;
+                        let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
+                        let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
+                        simd::rms_norm_film_batch_into(
+                            tier,
+                            1,
+                            d,
+                            &h0_out[b * d..(b + 1) * d],
+                            n2_g,
+                            fg,
+                            fb,
+                            RMS_NORM_EPS,
+                            &mut scratch.buf_d0[b * d..(b + 1) * d],
+                        );
+                    }
+                } else {
+                    simd::rms_norm_batch_into(
+                        tier,
+                        chunk_b,
+                        d,
+                        h0_out,
+                        n2_g,
+                        RMS_NORM_EPS,
+                        &mut scratch.buf_d0[..chunk_b * d],
+                    );
+                }
+
+                layer.ffn.forward(
+                    &scratch.buf_d0[..chunk_b * d],
+                    Some(&scratch.chunk_tok0_mask[..chunk_b]),
+                    &mut scratch.buf_d1[..chunk_b * d],
+                    None,
+                    &mut scratch.moe,
+                );
+                simd::add_inplace(tier, h0_out, &scratch.buf_d1[..chunk_b * d]);
+            } else {
+                // Batched W8/u7 output projection + fused FP32 residual directly into h_buf
+                quantize_activations_u7(
+                    backend,
+                    chunk_m,
+                    d,
+                    &scratch.buf_d0[..chunk_m * d],
+                    &mut scratch.act_u7,
+                    &mut scratch.act_scales,
+                    &mut scratch.act_mins,
+                );
+                gemm_w8u7_add_residual(
+                    backend,
+                    chunk_m,
+                    &layer.o_proj,
+                    &scratch.act_u7,
+                    &scratch.act_scales,
+                    &scratch.act_mins,
+                    None,
+                    h_buf,
+                );
+
+                // 2b. Exact FP32 Pre-RMSNorm (+ per-state FiLM) for FP32 router + single-u7 MoE FFN
+                let n2_g = layer.norm2.as_slice();
+                if has_film {
+                    for b in 0..chunk_b {
+                        let off = scratch.chunk_offsets[b];
+                        let end_off = scratch.chunk_offsets[b + 1];
+                        let n_b = end_off - off;
+                        let f_off = b * film_dim + film_base;
+                        let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
+                        let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
+                        simd::rms_norm_film_batch_into(
+                            tier,
+                            n_b,
+                            d,
+                            &h_buf[off * d..end_off * d],
+                            n2_g,
+                            fg,
+                            fb,
+                            RMS_NORM_EPS,
+                            &mut scratch.buf_d0[off * d..end_off * d],
+                        );
+                    }
+                } else {
+                    simd::rms_norm_batch_into(
+                        tier,
+                        chunk_m,
+                        d,
+                        h_buf,
+                        n2_g,
+                        RMS_NORM_EPS,
+                        &mut scratch.buf_d0[..chunk_m * d],
+                    );
+                }
+
+                // ONE single batched VNNI MoE FFN across ALL chunk_m tokens of the chunk!
+                layer.ffn.forward(
+                    &scratch.buf_d0[..chunk_m * d],
+                    Some(&scratch.chunk_mask[..chunk_m]),
+                    &mut scratch.buf_d1[..chunk_m * d],
+                    None,
+                    &mut scratch.moe,
+                );
+                simd::add_inplace(tier, h_buf, &scratch.buf_d1[..chunk_m * d]);
+            }
+        }
+
+        if apply_final_norm {
+            simd::rms_norm_batch_inplace(
+                tier,
+                chunk_m,
+                d,
+                h_buf,
+                self.final_norm.as_slice(),
+                RMS_NORM_EPS,
+            );
+        }
     }
 }
 
@@ -5645,6 +7310,687 @@ mod tests {
                 "  N={n:2} A={a} VAL0 | FP32 dense={best_df_val:6.2} us  MoE={best_mf_val:6.2} us ({:4.2}x) | VNNI dense={best_dv_val:6.2} us  MoE={best_mv_val:6.2} us ({:4.2}x)",
                 best_df_val / best_mf_val,
                 best_dv_val / best_mv_val,
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_v4_moe_net_and_vnni_batch_parity() {
+        use crate::v4_config::{MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS};
+
+        let configs = [
+            ("L3_static_film", V4Config::tactical_192x3().with_moe(8, 2, 128, 128)),
+            (
+                "L3_smolgen_film",
+                V4Config::tactical_192x3()
+                    .with_smolgen(true)
+                    .with_moe(8, 2, 128, 128),
+            ),
+            (
+                "L2_static_nofilm",
+                V4Config::for_domain(32, 24, 0, 16, 96, 2, 3, 256, 64).with_moe(4, 2, 64, 64),
+            ),
+            (
+                "L1_static_film",
+                V4Config::for_domain(32, 24, 8, 16, 96, 1, 3, 256, 64).with_moe(4, 2, 64, 64),
+            ),
+            (
+                "L1_smolgen_nofilm",
+                V4Config::for_domain(32, 24, 0, 16, 96, 1, 3, 256, 64)
+                    .with_smolgen(true)
+                    .with_moe(4, 2, 64, 64),
+            ),
+        ];
+
+        let ns = [16usize, 24, 32, 7, 19, 12, 32, 16];
+        let zero_val = CpuV4Value {
+            value_unit: 0.0,
+            aux_probs: [0.0; MAX_V4_AUX_PROBS],
+            aux_probs_len: 0,
+            aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+            aux_scalars_len: 0,
+        };
+
+        for (cfg_idx, (label, cfg)) in configs.into_iter().enumerate() {
+            let base = &cfg.base;
+            let net = make_nonzero_moe_net(cfg, 30_800 + cfg_idx as u64);
+
+            let mut rng = SplitMix64::new(30_900 + cfg_idx as u64);
+            type OwnedState = (Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>);
+            let owned: Vec<OwnedState> = ns
+                .iter()
+                .map(|&n| {
+                    let ent = (0..n * base.entity_dim)
+                        .map(|_| rng.next_f32() * 2.0 - 1.0)
+                        .collect();
+                    let mut mask = vec![1.0f32; n];
+                    if n >= 4 {
+                        mask[n - 1] = 0.0;
+                        if n >= 12 {
+                            mask[n - 2] = 0.0;
+                        }
+                    }
+                    let pairs = (0..n * n)
+                        .map(|k| (k % base.pair_lut_entries()) as u32)
+                        .collect();
+                    let goal = (0..base.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+                    (ent, mask, pairs, goal)
+                })
+                .collect();
+            let refs: Vec<V4StateRef<'_>> = owned
+                .iter()
+                .map(|(ent, mask, pairs, goal)| V4StateRef {
+                    entities_flat: ent,
+                    entity_mask: mask,
+                    pair_codes: pairs,
+                    goal,
+                })
+                .collect();
+
+            // 1. FP32 across ALL SimdTiers (< 1e-5 vs single-state forward_trunk / eval_value_only)
+            for tier in supported_tiers() {
+                let nt = net.clone().with_tier(tier);
+                let mut sc1 = CpuV4MoeNetScratch::for_config(&cfg, 32, 8, 4);
+                let mut ref_vals = Vec::with_capacity(refs.len());
+                let mut ref_toks = Vec::with_capacity(refs.len());
+                for s in &refs {
+                    nt.forward_trunk(s.entities_flat, s.entity_mask, s.pair_codes, s.goal, &mut sc1);
+                    ref_toks.push(sc1.active_tokens().to_vec());
+                    ref_vals.push(nt.eval_value_only(
+                        s.entities_flat,
+                        s.entity_mask,
+                        s.pair_codes,
+                        s.goal,
+                        &mut sc1,
+                    ));
+                }
+
+                // Test BOTH normal chunking and forced rollover (max_batch=3 < 8, chunk_cap=48)
+                for &(max_b, cap) in &[(refs.len(), DEFAULT_MOE_FP32_BATCH_CHUNK_TOKENS), (3, 48)] {
+                    let mut bsc = CpuV4MoeNetBatchScratch::for_net(&nt, max_b, 32)
+                        .with_max_chunk_tokens(cap);
+                    // Empty batch smoke check
+                    nt.forward_trunk_batch(&[], &mut bsc);
+                    assert_eq!(bsc.batch_len(), 0);
+                    let mut out = vec![zero_val; refs.len()];
+                    nt.eval_batch(&[], &mut bsc, &mut out);
+
+                    nt.eval_batch(&refs, &mut bsc, &mut out);
+                    for (i, (got, exp)) in out.iter().zip(ref_vals.iter()).enumerate() {
+                        assert!(
+                            (got.value_unit - exp.value_unit).abs() < 1e-5,
+                            "{label} FP32 {tier:?} max_b={max_b} cap={cap} state {i} val diff: {} vs {}",
+                            got.value_unit,
+                            exp.value_unit
+                        );
+                        for k in 0..base.aux_probs {
+                            assert!((got.aux_probs[k] - exp.aux_probs[k]).abs() < 1e-5);
+                        }
+                        for k in 0..base.aux_scalars {
+                            assert!((got.aux_scalars[k] - exp.aux_scalars[k]).abs() < 1e-5);
+                        }
+                    }
+
+                    nt.forward_trunk_batch(&refs, &mut bsc);
+                    assert_eq!(bsc.batch_len(), refs.len());
+                    for (i, exp_tok) in ref_toks.iter().enumerate() {
+                        let got_tok = bsc.state_tokens(i);
+                        assert_eq!(got_tok.len(), exp_tok.len());
+                        let max_err = got_tok
+                            .iter()
+                            .zip(exp_tok.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_err < 1e-5,
+                            "{label} FP32 {tier:?} max_b={max_b} cap={cap} state {i} trunk max_err={max_err}"
+                        );
+                    }
+                }
+
+                // Verify seed_keyed_trunk_slot roundtrip
+                let mut bsc = CpuV4MoeNetBatchScratch::for_net(&nt, refs.len(), 32);
+                nt.forward_trunk_batch(&refs, &mut bsc);
+                nt.seed_keyed_trunk_slot(
+                    &mut sc1,
+                    777,
+                    888,
+                    refs[2].entity_mask.len(),
+                    bsc.state_tokens(2),
+                    refs[2].entity_mask,
+                );
+                let hit = nt.forward_trunk_cached(
+                    777,
+                    888,
+                    refs[2].entities_flat,
+                    refs[2].entity_mask,
+                    refs[2].pair_codes,
+                    refs[2].goal,
+                    &mut sc1,
+                );
+                assert!(hit, "{label} FP32 seed_keyed_trunk_slot must hit cache");
+                let v_seeded = nt.forward_value(&mut sc1);
+                assert!((v_seeded.value_unit - ref_vals[2].value_unit).abs() < 1e-5);
+            }
+
+            // 2. VNNI 0 ULP bit-exact vs Scalar single-state across ALL 4 VnniBackends!
+            let vnni_base = net.to_vnni().with_fp32_tier(simd::active_tier());
+            let vnni_scalar = vnni_base.clone().with_backend(VnniBackend::Scalar);
+            let mut vsc1 = CpuV4VnniMoeNetScratch::for_config(&cfg, 32, 8, 4);
+            let mut vref_vals = Vec::with_capacity(refs.len());
+            let mut vref_toks = Vec::with_capacity(refs.len());
+            for s in &refs {
+                vnni_scalar.forward_trunk(
+                    s.entities_flat,
+                    s.entity_mask,
+                    s.pair_codes,
+                    s.goal,
+                    &mut vsc1,
+                );
+                vref_toks.push(vsc1.active_tokens().to_vec());
+                vref_vals.push(vnni_scalar.eval_value_only(
+                    s.entities_flat,
+                    s.entity_mask,
+                    s.pair_codes,
+                    s.goal,
+                    &mut vsc1,
+                ));
+            }
+
+            for backend in supported_vnni_backends() {
+                let vn = vnni_base.clone().with_backend(backend);
+                for &(max_b, cap) in &[(refs.len(), DEFAULT_MOE_VNNI_BATCH_CHUNK_TOKENS), (3, 48)] {
+                    let mut vbsc = CpuV4VnniMoeNetBatchScratch::for_net(&vn, max_b, 32)
+                        .with_max_chunk_tokens(cap);
+                    let mut out = vec![zero_val; refs.len()];
+                    vn.eval_batch(&refs, &mut vbsc, &mut out);
+                    for (i, (got, exp)) in out.iter().zip(vref_vals.iter()).enumerate() {
+                        assert_eq!(
+                            got.value_unit.to_bits(),
+                            exp.value_unit.to_bits(),
+                            "{label} VNNI {backend:?} max_b={max_b} cap={cap} state {i} value_unit bit mismatch: {} vs {}",
+                            got.value_unit,
+                            exp.value_unit
+                        );
+                        for k in 0..base.aux_probs {
+                            assert_eq!(
+                                got.aux_probs[k].to_bits(),
+                                exp.aux_probs[k].to_bits(),
+                                "{label} VNNI {backend:?} state {i} aux_probs[{k}] bit mismatch"
+                            );
+                        }
+                        for k in 0..base.aux_scalars {
+                            assert_eq!(
+                                got.aux_scalars[k].to_bits(),
+                                exp.aux_scalars[k].to_bits(),
+                                "{label} VNNI {backend:?} state {i} aux_scalars[{k}] bit mismatch"
+                            );
+                        }
+                    }
+
+                    vn.forward_trunk_batch(&refs, &mut vbsc);
+                    assert_eq!(vbsc.batch_len(), refs.len());
+                    for (i, exp_tok) in vref_toks.iter().enumerate() {
+                        let got_tok = vbsc.state_tokens(i);
+                        assert_eq!(got_tok.len(), exp_tok.len());
+                        for (j, (&a, &b)) in got_tok.iter().zip(exp_tok.iter()).enumerate() {
+                            assert_eq!(
+                                a.to_bits(),
+                                b.to_bits(),
+                                "{label} VNNI {backend:?} max_b={max_b} cap={cap} state {i} tok[{j}] bit mismatch: {a} vs {b}"
+                            );
+                        }
+                    }
+                }
+
+                // Verify seed_keyed_trunk_slot 0 ULP bit-exact on VNNI
+                let mut vbsc = CpuV4VnniMoeNetBatchScratch::for_net(&vn, refs.len(), 32);
+                vn.forward_trunk_batch(&refs, &mut vbsc);
+                vn.seed_keyed_trunk_slot(
+                    &mut vsc1,
+                    999,
+                    555,
+                    refs[3].entity_mask.len(),
+                    vbsc.state_tokens(3),
+                    refs[3].entity_mask,
+                );
+                let hit = vn.forward_trunk_cached(
+                    999,
+                    555,
+                    refs[3].entities_flat,
+                    refs[3].entity_mask,
+                    refs[3].pair_codes,
+                    refs[3].goal,
+                    &mut vsc1,
+                );
+                assert!(hit, "{label} VNNI seed_keyed_trunk_slot must hit cache");
+                let v_seeded = vn.forward_value(&mut vsc1);
+                vnni_scalar.forward_trunk(
+                    refs[3].entities_flat,
+                    refs[3].entity_mask,
+                    refs[3].pair_codes,
+                    refs[3].goal,
+                    &mut vsc1,
+                );
+                let v_full = vnni_scalar.forward_value(&mut vsc1);
+                assert_eq!(
+                    v_seeded.value_unit.to_bits(),
+                    v_full.value_unit.to_bits(),
+                    "{label} VNNI {backend:?} seed_keyed_trunk_slot value bit mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Wave 30B Zen-5 1T+16T Dense vs Sparse MoE eval_batch benchmark: RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn v4_wave30b_moe_batch_cpu_bench -- --ignored --nocapture"]
+    fn v4_wave30b_moe_batch_cpu_bench() {
+        use crate::v4_config::{MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS};
+        use crate::v4_cpu::{CpuV4BatchScratch, CpuV4Net};
+        use crate::v4_vnni::{CpuV4VnniBatchScratch, CpuV4VnniNet};
+        use std::sync::Barrier;
+
+        let dense_cfg = V4Config::tactical_192x3();
+        let moe_cfg = dense_cfg.with_moe(8, 2, 128, 128);
+
+        let dense_fp32 = CpuV4Net::deterministic_init(dense_cfg, 30_200).expect("dense init");
+        let dense_vnni = CpuV4VnniNet::from_cpu_v4(dense_fp32.clone());
+
+        let mut moe_fp32 = CpuV4MoeNet::deterministic_init(moe_cfg, 30_201).expect("moe init");
+        // Gently balance per-layer routing biases to reflect trained uniform expert routing.
+        let mut rng = SplitMix64::new(30_202);
+        let cal_x: Vec<f32> = (0..128 * dense_cfg.d_model)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let mut cal_out = vec![0.0f32; cal_x.len()];
+        let mut cal_sc = CpuV4MoeScratch::for_config(&moe_cfg, 128);
+        let mut cal_cnt = vec![0u64; moe_cfg.num_routed_experts];
+        for l in 0..dense_cfg.n_layers {
+            for _ in 0..60 {
+                moe_fp32
+                    .layer_ffn(l)
+                    .forward(&cal_x, None, &mut cal_out, Some(&mut cal_cnt), &mut cal_sc);
+                update_routing_bias(moe_fp32.layer_ffn_mut(l).routing_bias_mut(), &cal_cnt, 0.005);
+            }
+        }
+        let moe_vnni = moe_fp32.to_vnni();
+
+        eprintln!(
+            "[Wave 30B Batched MoE CPU Bench] tier={:?} vnni={:?} | Dense 192x3={} params ({} B VNNI) vs MoE K=8 top2 128/128={} params ({:.2}x cap, {} B VNNI) | default caps FP32={} VNNI={}",
+            simd::active_tier(),
+            active_vnni_backend(),
+            dense_cfg.param_count(),
+            dense_vnni.resident_bytes(),
+            moe_cfg.total_model_params(),
+            moe_cfg.total_model_capacity_ratio(),
+            moe_vnni.resident_bytes(),
+            DEFAULT_MOE_FP32_BATCH_CHUNK_TOKENS,
+            DEFAULT_MOE_VNNI_BATCH_CHUNK_TOKENS,
+        );
+
+        let zero_val = CpuV4Value {
+            value_unit: 0.0,
+            aux_probs: [0.0; MAX_V4_AUX_PROBS],
+            aux_probs_len: 0,
+            aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+            aux_scalars_len: 0,
+        };
+
+        type OwnedState = (Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>);
+        let make_states = |n: usize, b: usize, seed: u64| -> Vec<OwnedState> {
+            let mut r = SplitMix64::new(seed);
+            (0..b)
+                .map(|_| {
+                    let ent = (0..n * dense_cfg.entity_dim)
+                        .map(|_| r.next_f32() * 2.0 - 1.0)
+                        .collect();
+                    let mask = vec![1.0f32; n];
+                    let pairs = (0..n * n).map(|k| (k % 2304) as u32).collect();
+                    let goal = (0..dense_cfg.goal_dim).map(|_| r.next_f32() - 0.5).collect();
+                    (ent, mask, pairs, goal)
+                })
+                .collect()
+        };
+
+        // 1. Interleaved chunk-cap sweep (128 vs 192 vs 256) on N=16xB=16 (M=256) and N=32xB=8 (M=256)
+        eprintln!("\n--- Interleaved Chunk-Cap Sweep (1T & 16T, us/state) ---");
+        let sweep_caps = [128usize, 192, 256];
+        for &(n, b, iters_1t, iters_16t) in &[(16usize, 16usize, 120usize, 80usize), (32, 8, 120, 80)]
+        {
+            let owned = make_states(n, b, 30_300 + n as u64);
+            let refs: Vec<V4StateRef<'_>> = owned
+                .iter()
+                .map(|(ent, mask, pairs, goal)| V4StateRef {
+                    entities_flat: ent,
+                    entity_mask: mask,
+                    pair_codes: pairs,
+                    goal,
+                })
+                .collect();
+
+            let mut sc_mfs: Vec<_> = sweep_caps
+                .iter()
+                .map(|&cap| {
+                    CpuV4MoeNetBatchScratch::for_net(&moe_fp32, b, n).with_max_chunk_tokens(cap)
+                })
+                .collect();
+            let mut sc_mvs: Vec<_> = sweep_caps
+                .iter()
+                .map(|&cap| {
+                    CpuV4VnniMoeNetBatchScratch::for_net(&moe_vnni, b, n).with_max_chunk_tokens(cap)
+                })
+                .collect();
+            let mut out = vec![zero_val; b];
+            let mut best_fp_1t = [f64::INFINITY; 3];
+            let mut best_vn_1t = [f64::INFINITY; 3];
+            for _ in 0..7 {
+                for ci in 0..sweep_caps.len() {
+                    let t0 = Instant::now();
+                    for _ in 0..iters_1t {
+                        moe_fp32.eval_batch(black_box(&refs), &mut sc_mfs[ci], &mut out);
+                        black_box(out[0].value_unit);
+                    }
+                    best_fp_1t[ci] =
+                        best_fp_1t[ci].min(t0.elapsed().as_secs_f64() * 1e6 / (iters_1t * b) as f64);
+
+                    let t1 = Instant::now();
+                    for _ in 0..iters_1t {
+                        moe_vnni.eval_batch(black_box(&refs), &mut sc_mvs[ci], &mut out);
+                        black_box(out[0].value_unit);
+                    }
+                    best_vn_1t[ci] =
+                        best_vn_1t[ci].min(t1.elapsed().as_secs_f64() * 1e6 / (iters_1t * b) as f64);
+                }
+            }
+            eprint!("  N={n:2}xB={b:2} (M={:3}) 1T : ", n * b);
+            for (ci, &cap) in sweep_caps.iter().enumerate() {
+                eprint!("cap={cap}:(FP={:5.2},VN={:5.2}) ", best_fp_1t[ci], best_vn_1t[ci]);
+            }
+            eprintln!();
+
+            let threads = 16usize;
+            let mut best_fp_16t = [f64::INFINITY; 3];
+            let mut best_vn_16t = [f64::INFINITY; 3];
+            for _ in 0..5 {
+                for (ci, &cap) in sweep_caps.iter().enumerate() {
+                    let bar = Barrier::new(threads);
+                    let elapsed_fp = std::thread::scope(|s| {
+                        let handles: Vec<_> = (0..threads)
+                            .map(|_| {
+                                s.spawn(|| {
+                                    let mut sc = CpuV4MoeNetBatchScratch::for_net(&moe_fp32, b, n)
+                                        .with_max_chunk_tokens(cap);
+                                    let mut out = vec![zero_val; b];
+                                    moe_fp32.eval_batch(&refs, &mut sc, &mut out);
+                                    bar.wait();
+                                    let t0 = Instant::now();
+                                    for _ in 0..iters_16t {
+                                        moe_fp32.eval_batch(black_box(&refs), &mut sc, &mut out);
+                                        black_box(out[0].value_unit);
+                                    }
+                                    t0.elapsed().as_secs_f64()
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap())
+                            .fold(0.0f64, f64::max)
+                    });
+                    best_fp_16t[ci] = best_fp_16t[ci]
+                        .min(elapsed_fp * 1e6 / (threads * iters_16t * b) as f64);
+
+                    let bar2 = Barrier::new(threads);
+                    let elapsed_vn = std::thread::scope(|s| {
+                        let handles: Vec<_> = (0..threads)
+                            .map(|_| {
+                                s.spawn(|| {
+                                    let mut sc =
+                                        CpuV4VnniMoeNetBatchScratch::for_net(&moe_vnni, b, n)
+                                            .with_max_chunk_tokens(cap);
+                                    let mut out = vec![zero_val; b];
+                                    moe_vnni.eval_batch(&refs, &mut sc, &mut out);
+                                    bar2.wait();
+                                    let t0 = Instant::now();
+                                    for _ in 0..iters_16t {
+                                        moe_vnni.eval_batch(black_box(&refs), &mut sc, &mut out);
+                                        black_box(out[0].value_unit);
+                                    }
+                                    t0.elapsed().as_secs_f64()
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap())
+                            .fold(0.0f64, f64::max)
+                    });
+                    best_vn_16t[ci] = best_vn_16t[ci]
+                        .min(elapsed_vn * 1e6 / (threads * iters_16t * b) as f64);
+                }
+            }
+            eprint!("  N={n:2}xB={b:2} (M={:3}) 16T: ", n * b);
+            for (ci, &cap) in sweep_caps.iter().enumerate() {
+                eprint!("cap={cap}:(FP={:5.2},VN={:4.2}) ", best_fp_16t[ci], best_vn_16t[ci]);
+            }
+            eprintln!();
+        }
+
+        // 2. Interleaved A/B Dense vs Sparse MoE (1T & 16T) across all 5 target shapes
+        let shapes = [
+            (16usize, 8usize, 200usize, 120usize),
+            (16, 16, 120, 80),
+            (32, 4, 200, 120),
+            (32, 8, 120, 80),
+            (64, 2, 200, 120),
+        ];
+
+        eprintln!("\n--- 1T Interleaved A/B eval_batch (Dense 1.57M vs Sparse MoE 2.68M = 1.71x cap) ---");
+        for &(n, b, iters_1t, _) in &shapes {
+            let owned = make_states(n, b, 30_400 + (n * 31 + b) as u64);
+            let refs: Vec<V4StateRef<'_>> = owned
+                .iter()
+                .map(|(ent, mask, pairs, goal)| V4StateRef {
+                    entities_flat: ent,
+                    entity_mask: mask,
+                    pair_codes: pairs,
+                    goal,
+                })
+                .collect();
+
+            let mut sc_df = CpuV4BatchScratch::for_net(&dense_fp32, b, n);
+            let mut sc_mf = CpuV4MoeNetBatchScratch::for_net(&moe_fp32, b, n);
+            let mut sc_dv = CpuV4VnniBatchScratch::for_net(&dense_vnni, b, n);
+            let mut sc_mv = CpuV4VnniMoeNetBatchScratch::for_net(&moe_vnni, b, n);
+            let mut out = vec![zero_val; b];
+
+            let mut best_df = f64::INFINITY;
+            let mut best_mf = f64::INFINITY;
+            let mut best_dv = f64::INFINITY;
+            let mut best_mv = f64::INFINITY;
+
+            for _ in 0..7 {
+                let t0 = Instant::now();
+                for _ in 0..iters_1t {
+                    dense_fp32.eval_batch(black_box(&refs), &mut sc_df, &mut out);
+                    black_box(out[0].value_unit);
+                }
+                best_df = best_df.min(t0.elapsed().as_secs_f64() * 1e6 / (iters_1t * b) as f64);
+
+                let t1 = Instant::now();
+                for _ in 0..iters_1t {
+                    moe_fp32.eval_batch(black_box(&refs), &mut sc_mf, &mut out);
+                    black_box(out[0].value_unit);
+                }
+                best_mf = best_mf.min(t1.elapsed().as_secs_f64() * 1e6 / (iters_1t * b) as f64);
+
+                let t2 = Instant::now();
+                for _ in 0..iters_1t {
+                    dense_vnni.eval_batch(black_box(&refs), &mut sc_dv, &mut out);
+                    black_box(out[0].value_unit);
+                }
+                best_dv = best_dv.min(t2.elapsed().as_secs_f64() * 1e6 / (iters_1t * b) as f64);
+
+                let t3 = Instant::now();
+                for _ in 0..iters_1t {
+                    moe_vnni.eval_batch(black_box(&refs), &mut sc_mv, &mut out);
+                    black_box(out[0].value_unit);
+                }
+                best_mv = best_mv.min(t3.elapsed().as_secs_f64() * 1e6 / (iters_1t * b) as f64);
+            }
+
+            eprintln!(
+                "  N={n:2}xB={b:2} (M={:3}) | FP32 dense={best_df:6.2} us ({:6.0}/s)  MoE={best_mf:6.2} us ({:6.0}/s, {:4.2}x) | VNNI dense={best_dv:5.2} us ({:6.0}/s)  MoE={best_mv:5.2} us ({:6.0}/s, {:4.2}x)",
+                n * b,
+                1e6 / best_df,
+                1e6 / best_mf,
+                best_df / best_mf,
+                1e6 / best_dv,
+                1e6 / best_mv,
+                best_dv / best_mv,
+            );
+        }
+
+        eprintln!("\n--- 16T Interleaved A/B eval_batch (Dense 1.57M vs Sparse MoE 2.68M = 1.71x cap) ---");
+        let threads = 16usize;
+        for &(n, b, _, iters_16t) in &shapes {
+            let owned = make_states(n, b, 30_500 + (n * 31 + b) as u64);
+            let refs: Vec<V4StateRef<'_>> = owned
+                .iter()
+                .map(|(ent, mask, pairs, goal)| V4StateRef {
+                    entities_flat: ent,
+                    entity_mask: mask,
+                    pair_codes: pairs,
+                    goal,
+                })
+                .collect();
+
+            let mut best_df = f64::INFINITY;
+            let mut best_mf = f64::INFINITY;
+            let mut best_dv = f64::INFINITY;
+            let mut best_mv = f64::INFINITY;
+
+            for _ in 0..5 {
+                // Run each variant with per-thread scratch cleanly inside scope
+                let el_df = {
+                    let bar = Barrier::new(threads);
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = (0..threads)
+                            .map(|_| {
+                                s.spawn(|| {
+                                    let mut sc = CpuV4BatchScratch::for_net(&dense_fp32, b, n);
+                                    let mut out = vec![zero_val; b];
+                                    dense_fp32.eval_batch(&refs, &mut sc, &mut out);
+                                    bar.wait();
+                                    let t0 = Instant::now();
+                                    for _ in 0..iters_16t {
+                                        dense_fp32.eval_batch(black_box(&refs), &mut sc, &mut out);
+                                        black_box(out[0].value_unit);
+                                    }
+                                    t0.elapsed().as_secs_f64()
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap())
+                            .fold(0.0f64, f64::max)
+                    })
+                };
+                best_df = best_df.min(el_df * 1e6 / (threads * iters_16t * b) as f64);
+
+                let el_mf = {
+                    let bar = Barrier::new(threads);
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = (0..threads)
+                            .map(|_| {
+                                s.spawn(|| {
+                                    let mut sc = CpuV4MoeNetBatchScratch::for_net(&moe_fp32, b, n);
+                                    let mut out = vec![zero_val; b];
+                                    moe_fp32.eval_batch(&refs, &mut sc, &mut out);
+                                    bar.wait();
+                                    let t0 = Instant::now();
+                                    for _ in 0..iters_16t {
+                                        moe_fp32.eval_batch(black_box(&refs), &mut sc, &mut out);
+                                        black_box(out[0].value_unit);
+                                    }
+                                    t0.elapsed().as_secs_f64()
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap())
+                            .fold(0.0f64, f64::max)
+                    })
+                };
+                best_mf = best_mf.min(el_mf * 1e6 / (threads * iters_16t * b) as f64);
+
+                let el_dv = {
+                    let bar = Barrier::new(threads);
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = (0..threads)
+                            .map(|_| {
+                                s.spawn(|| {
+                                    let mut sc = CpuV4VnniBatchScratch::for_net(&dense_vnni, b, n);
+                                    let mut out = vec![zero_val; b];
+                                    dense_vnni.eval_batch(&refs, &mut sc, &mut out);
+                                    bar.wait();
+                                    let t0 = Instant::now();
+                                    for _ in 0..iters_16t {
+                                        dense_vnni.eval_batch(black_box(&refs), &mut sc, &mut out);
+                                        black_box(out[0].value_unit);
+                                    }
+                                    t0.elapsed().as_secs_f64()
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap())
+                            .fold(0.0f64, f64::max)
+                    })
+                };
+                best_dv = best_dv.min(el_dv * 1e6 / (threads * iters_16t * b) as f64);
+
+                let el_mv = {
+                    let bar = Barrier::new(threads);
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = (0..threads)
+                            .map(|_| {
+                                s.spawn(|| {
+                                    let mut sc =
+                                        CpuV4VnniMoeNetBatchScratch::for_net(&moe_vnni, b, n);
+                                    let mut out = vec![zero_val; b];
+                                    moe_vnni.eval_batch(&refs, &mut sc, &mut out);
+                                    bar.wait();
+                                    let t0 = Instant::now();
+                                    for _ in 0..iters_16t {
+                                        moe_vnni.eval_batch(black_box(&refs), &mut sc, &mut out);
+                                        black_box(out[0].value_unit);
+                                    }
+                                    t0.elapsed().as_secs_f64()
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap())
+                            .fold(0.0f64, f64::max)
+                    })
+                };
+                best_mv = best_mv.min(el_mv * 1e6 / (threads * iters_16t * b) as f64);
+            }
+
+            eprintln!(
+                "  N={n:2}xB={b:2} (M={:3}) | FP32 dense={best_df:5.2} us ({:7.0}/s)  MoE={best_mf:5.2} us ({:7.0}/s, {:4.2}x) | VNNI dense={best_dv:4.2} us ({:7.0}/s)  MoE={best_mv:4.2} us ({:7.0}/s, {:4.2}x)",
+                n * b,
+                1e6 / best_df,
+                1e6 / best_mf,
+                best_df / best_mf,
+                1e6 / best_dv,
+                1e6 / best_mv,
+                best_dv / best_mv,
             );
         }
     }
