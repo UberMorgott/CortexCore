@@ -1152,7 +1152,11 @@ impl StochasticMcts {
             } else {
                 (0, root.eval_value - e.cost, true)
             };
-            if visits > 0 && q_val > max_q {
+            // Compute `max_q` across ALL finite Q-values entering the softmax below (including
+            // unvisited edges). Computing `max_q` over visited edges only overflows `f32::exp()`
+            // to `+inf` -> `inf * 0.0 = NaN` whenever visited edges take large negative penalties
+            // (e.g. `zero_cost_cycle_penalty = -1000.0`) while an unvisited edge stays near `eval_value`.
+            if q_val.is_finite() && q_val > max_q {
                 max_q = q_val;
             }
             out.root_stats.push(StochasticActionStat {
@@ -1166,24 +1170,28 @@ impl StochasticMcts {
             });
         }
 
-        if !max_q.is_finite() {
-            max_q = out
-                .root_stats
-                .iter()
-                .map(|s| s.q_value)
-                .fold(f32::NEG_INFINITY, f32::max);
-        }
         let tau = cfg.policy_temp.max(1e-4);
         let mut sum_w = 0.0f32;
-        for s in &mut out.root_stats {
-            let w = ((s.q_value - max_q) / tau).exp();
-            s.prob = w;
-            sum_w += w;
+        if max_q.is_finite() {
+            for s in &mut out.root_stats {
+                let w = if s.q_value.is_finite() {
+                    ((s.q_value - max_q) / tau).exp()
+                } else {
+                    0.0
+                };
+                s.prob = w;
+                sum_w += w;
+            }
         }
-        if sum_w > 0.0 {
+        if sum_w.is_finite() && sum_w > 0.0 {
             let inv = 1.0 / sum_w;
             for s in &mut out.root_stats {
                 s.prob *= inv;
+            }
+        } else if !out.root_stats.is_empty() {
+            let u = 1.0 / (out.root_stats.len() as f32);
+            for s in &mut out.root_stats {
+                s.prob = u;
             }
         }
 
@@ -1864,5 +1872,94 @@ mod tests {
             c_res.best_value,
             c_res.best_value.to_bits()
         );
+    }
+
+    #[test]
+    fn mcts_root_softmax_no_nan_when_visited_edges_hit_large_negative_penalty() {
+        // Reproduces PoE2 self-play regression: visited edge hits `zero_cost_cycle_penalty = -1000.0`
+        // while another root edge remains unvisited (`visits == 0`, `q = root.eval_value - cost`),
+        // which previously overflowed `((q - max_visited) / tau).exp()` to `+inf -> NaN`.
+        #[derive(Clone)]
+        struct CyclePenaltyEnv(u8);
+        impl Env for CyclePenaltyEnv {
+            type Action = u8;
+            type Goal = ();
+            fn legal_actions_into(&self, out: &mut Vec<u8>) {
+                out.clear();
+                if self.0 == 0 {
+                    out.push(0);
+                    out.push(1);
+                }
+            }
+            fn apply(&mut self, a: &u8) -> Result<(), &'static str> {
+                if *a == 1 {
+                    self.0 = 2;
+                }
+                Ok(())
+            }
+            fn is_terminal(&self) -> bool {
+                self.0 == 2
+            }
+            fn terminal_metrics(&self) -> TerminalMetrics {
+                TerminalMetrics::default()
+            }
+            fn state_hash(&self) -> u64 {
+                self.0 as u64
+            }
+            fn default_goal(&self) {}
+        }
+        impl ChanceEnv for CyclePenaltyEnv {
+            type Outcome = u8;
+            fn action_cost(&self, _a: &u8) -> f32 {
+                0.0
+            }
+            fn outcomes_into(&self, a: &u8, out: &mut Vec<(u8, f32)>) -> OutcomeMode {
+                out.clear();
+                out.push((if *a == 0 { 0 } else { 2 }, 1.0));
+                OutcomeMode::Exact
+            }
+            fn sample_outcome(&self, a: &u8, _rng: &mut u64) -> u8 {
+                if *a == 0 { 0 } else { 2 }
+            }
+            fn apply_outcome(&mut self, _a: &u8, o: u8) {
+                self.0 = o;
+            }
+        }
+        struct SkewedPriorEval;
+        impl Evaluator<CyclePenaltyEnv> for SkewedPriorEval {
+            fn eval_state(&self, _s: &CyclePenaltyEnv, _g: &()) -> EvalScore {
+                EvalScore::scalar(0.0)
+            }
+            fn prior_actions(&self, _s: &CyclePenaltyEnv, acts: &[u8], _g: &(), out: &mut Vec<f32>) {
+                out.clear();
+                for &a in acts {
+                    out.push(if a == 0 { 100.0 } else { -100.0 });
+                }
+            }
+        }
+
+        let cfg = StochasticMctsConfig {
+            simulations: 1, // visits action 0 (zero-cost self-loop -> -1000.0), leaves action 1 unvisited (0.0)
+            policy_temp: 1.0,
+            zero_cost_cycle_penalty: -1000.0,
+            rng_seed: 7,
+            ..Default::default()
+        };
+        let res = StochasticMcts::search(&CyclePenaltyEnv(0), &(), &SkewedPriorEval, &cfg);
+        assert_eq!(res.root_stats.len(), 2);
+        assert_eq!(res.root_stats[0].visits, 1);
+        assert_eq!(res.root_stats[1].visits, 0);
+        assert!(res.root_stats[0].q_value <= -500.0);
+        let sum_p: f32 = res.root_stats.iter().map(|s| s.prob).sum();
+        for s in &res.root_stats {
+            assert!(
+                s.prob.is_finite() && (0.0..=1.0).contains(&s.prob),
+                "non-finite prob={} for action={} q={}",
+                s.prob,
+                s.action,
+                s.q_value
+            );
+        }
+        assert!((sum_p - 1.0).abs() < 1e-5, "sum_p={sum_p}");
     }
 }
