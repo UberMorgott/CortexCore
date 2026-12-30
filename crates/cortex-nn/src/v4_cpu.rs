@@ -2,8 +2,24 @@
 //! mirroring Burn `V4Model` with 1-lookup baked 2D PairBias LUT, lazy policy K/V cache,
 //! and a ring-buffered `TrunkCache` keyed by `u64` state hash.
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::io;
 use std::path::Path;
+
+static NEXT_MODEL_GEN: AtomicUsize = AtomicUsize::new(1);
+
+/// Allocates a globally unique, non-zero monotonic generation ID for CPU V4/MoE models.
+/// Called only on construction, `Clone`, successful weight refresh, tier/backend change,
+/// and mutable FFN access — never on the per-evaluation hot path.
+#[inline]
+pub(crate) fn next_model_gen() -> usize {
+    loop {
+        let id = NEXT_MODEL_GEN.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 
 use cortex_env::SplitMix64;
 
@@ -198,8 +214,7 @@ impl PackedV4Weights {
     }
 
     /// Zero-allocation in-place repack for live Burn -> CPU weight sync.
-    fn update_from_flat(&mut self, cfg: &V4Config, flat: &[f32]) {
-        let layout = V4WeightLayout::compute(*cfg);
+    fn update_from_flat(&mut self, cfg: &V4Config, layout: &V4WeightLayout, flat: &[f32]) {
         assert_eq!(flat.len(), layout.total_params);
 
         let upd_mat = |dst: &mut AlignedBuf, sl: MatrixSlice| {
@@ -698,7 +713,7 @@ impl CpuV4BatchScratch {
 pub(crate) struct TrunkSlotKey {
     pub(crate) state_hash: u64,
     pub(crate) goal_hash: u64,
-    pub(crate) net_ptr: usize,
+    pub(crate) model_gen: usize,
     pub(crate) valid: bool,
     pub(crate) keyed: bool,
 }
@@ -716,6 +731,7 @@ pub(crate) struct TrunkCacheSlot {
     /// Lazy policy/Q entity projections (computed only on first `forward_policy_q` call for this slot).
     pub(crate) kv_valid: bool,
     pub(crate) kv_tier: SimdTier,
+    pub(crate) kv_model_gen: usize,
     /// Prepacked per-head transposed keys `[n_pol_heads * pol_head_dim * max_e_pad16]`.
     pub(crate) pol_kt: Vec<f32>,
     /// Prepacked per-head contiguous values `[n_pol_heads * max_e * pol_head_dim]`.
@@ -735,6 +751,7 @@ impl TrunkCacheSlot {
             entity_mask: vec![0.0; max_entities],
             kv_valid: false,
             kv_tier: SimdTier::Scalar,
+            kv_model_gen: 0,
             pol_kt: vec![0.0; d_pol * max_e_pad16],
             pol_vh: vec![0.0; max_entities * d_pol],
             pol_mask_bias: vec![-1e9; max_e_pad16],
@@ -901,6 +918,7 @@ impl CpuV4Scratch {
         }
         for slot in &mut self.slots {
             slot.kv_valid = false;
+            slot.kv_model_gen = 0;
         }
         self.active_slot = 0;
         self.next_evict = 0;
@@ -951,7 +969,7 @@ impl CpuV4Scratch {
     #[allow(clippy::too_many_arguments)]
     pub fn insert_keyed_trunk_slot(
         &mut self,
-        net_ptr: usize,
+        model_gen: usize,
         state_hash: u64,
         goal_hash: u64,
         n_entities: usize,
@@ -976,7 +994,7 @@ impl CpuV4Scratch {
         let slot_idx = if let Some(idx) = self.slot_keys.iter().position(|key| {
             key.valid
                 && key.keyed
-                && key.net_ptr == net_ptr
+                && key.model_gen == model_gen
                 && key.state_hash == state_hash
                 && key.goal_hash == goal_hash
         }) {
@@ -995,10 +1013,11 @@ impl CpuV4Scratch {
         slot.entity_mask[..n_entities].copy_from_slice(&entity_mask[..n_entities]);
         slot.n_entities = n_entities;
         slot.kv_valid = false;
+        slot.kv_model_gen = 0;
         let key = &mut self.slot_keys[slot_idx];
         key.valid = true;
         key.keyed = true;
-        key.net_ptr = net_ptr;
+        key.model_gen = model_gen;
         key.state_hash = state_hash;
         key.goal_hash = goal_hash;
         self.active_slot = slot_idx;
@@ -1081,13 +1100,29 @@ impl CpuV4Scratch {
 }
 
 /// Portable SIMD CPU inference engine for PPNN v4 Transformer + 2D PairBias + Action Cross-Attn + Sibling Q-Head.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CpuV4Net {
     config: V4Config,
+    layout: V4WeightLayout,
     weights: Vec<f32>,
     baked_pair_lut: Vec<f32>,
     pub(crate) packed: PackedV4Weights,
     tier: SimdTier,
+    model_gen: usize,
+}
+
+impl Clone for CpuV4Net {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config,
+            layout: self.layout.clone(),
+            weights: self.weights.clone(),
+            baked_pair_lut: self.baked_pair_lut.clone(),
+            packed: self.packed.clone(),
+            tier: self.tier,
+            model_gen: next_model_gen(),
+        }
+    }
 }
 
 impl CpuV4Net {
@@ -1101,6 +1136,9 @@ impl CpuV4Net {
                 weights.len(),
                 layout.total_params
             ));
+        }
+        if let Some(idx) = weights.iter().position(|v| !v.is_finite()) {
+            return Err(format!("v4 weight at index {idx} is non-finite (NaN or Inf)"));
         }
         let pt = &weights[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len];
         let mut baked_pair_lut =
@@ -1117,10 +1155,12 @@ impl CpuV4Net {
         let packed = PackedV4Weights::from_flat(&config, &weights);
         Ok(Self {
             config,
+            layout,
             weights,
             baked_pair_lut,
             packed,
             tier: simd::active_tier(),
+            model_gen: next_model_gen(),
         })
     }
 
@@ -1131,7 +1171,8 @@ impl CpuV4Net {
         baked_pair_lut: Vec<f32>,
     ) -> Result<Self, String> {
         config.validate()?;
-        let expected_params = config.param_count();
+        let layout = config.layout();
+        let expected_params = layout.total_params;
         if weights.len() != expected_params {
             return Err(format!(
                 "v4 weight length {} != expected {}",
@@ -1147,25 +1188,41 @@ impl CpuV4Net {
                 expected_lut
             ));
         }
+        if let Some(idx) = weights.iter().position(|v| !v.is_finite()) {
+            return Err(format!("v4 weight at index {idx} is non-finite (NaN or Inf)"));
+        }
+        if let Some(idx) = baked_pair_lut.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "v4 baked_pair_lut at index {idx} is non-finite (NaN or Inf)"
+            ));
+        }
         let packed = PackedV4Weights::from_flat(&config, &weights);
         Ok(Self {
             config,
+            layout,
             weights,
             baked_pair_lut,
             packed,
             tier: simd::active_tier(),
+            model_gen: next_model_gen(),
         })
     }
 
     /// Updates weights and re-bakes the pair-bias LUT **in-place with 0 heap allocations**.
+    ///
+    /// Transactional: validates length and finiteness of all weights before mutating any field
+    /// or bumping [`Self::model_gen`], preserving previous weights and generation on `Err`.
     pub fn update_weights_inplace(&mut self, weights: &[f32]) -> Result<(), String> {
-        let layout = self.config.layout();
+        let layout = &self.layout;
         if weights.len() != layout.total_params {
             return Err(format!(
                 "v4 weight length {} != expected {}",
                 weights.len(),
                 layout.total_params
             ));
+        }
+        if let Some(idx) = weights.iter().position(|v| !v.is_finite()) {
+            return Err(format!("v4 weight at index {idx} is non-finite (NaN or Inf)"));
         }
         self.weights.copy_from_slice(weights);
         let pt = &weights[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len];
@@ -1186,7 +1243,8 @@ impl CpuV4Net {
                 &mut self.baked_pair_lut[single_len..2 * single_len],
             );
         }
-        self.packed.update_from_flat(&self.config, weights);
+        self.packed.update_from_flat(&self.config, &self.layout, weights);
+        self.model_gen = next_model_gen();
         Ok(())
     }
 
@@ -1296,18 +1354,25 @@ impl CpuV4Net {
     /// Forces a specific SIMD tier (`Scalar`, `Avx2`, `Avx512`) for parity testing.
     #[inline]
     pub fn with_tier(mut self, tier: SimdTier) -> Self {
-        self.tier = tier;
+        if self.tier != tier {
+            self.tier = tier;
+            self.model_gen = next_model_gen();
+        }
         self
     }
 
     #[inline]
     pub fn set_tier(&mut self, tier: SimdTier) {
-        self.tier = tier;
+        if self.tier != tier {
+            self.tier = tier;
+            self.model_gen = next_model_gen();
+        }
     }
 
+    /// Monotonic generation ID uniquely identifying this model instance and weight version.
     #[inline]
-    fn net_ptr(&self) -> usize {
-        self as *const Self as usize
+    pub const fn model_gen(&self) -> usize {
+        self.model_gen
     }
 
     /// Seeds a keyed `TrunkCache` slot in `scratch` from precomputed final normalized trunk
@@ -1324,7 +1389,7 @@ impl CpuV4Net {
         entity_mask: &[f32],
     ) -> usize {
         scratch.insert_keyed_trunk_slot(
-            self.net_ptr(),
+            self.model_gen,
             state_hash,
             goal_hash,
             n_entities,
@@ -1347,11 +1412,11 @@ impl CpuV4Net {
         goal: &[f32],
         scratch: &mut CpuV4Scratch,
     ) -> bool {
-        let ptr = self.net_ptr();
+        let model_gen = self.model_gen;
         for (idx, key) in scratch.slot_keys.iter().enumerate() {
             if key.valid
                 && key.keyed
-                && key.net_ptr == ptr
+                && key.model_gen == model_gen
                 && key.state_hash == state_hash
                 && key.goal_hash == goal_hash
             {
@@ -1419,15 +1484,15 @@ impl CpuV4Net {
         let lut_entries = self.config.pair_lut_entries();
         let tier = self.tier;
 
-        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
-        debug_assert_eq!(entities_flat.len(), n * self.config.entity_dim);
-        debug_assert_eq!(pair_codes.len(), n * n);
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * self.config.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
 
         scratch.ensure_trunk_capacity(n);
         scratch.slots[slot_idx].ensure_entities(n, d, self.config.d_pol);
 
         let has_film = if let Some(ref film_lin) = self.packed.film_proj {
-            debug_assert_eq!(goal.len(), self.config.goal_dim);
+            assert_eq!(goal.len(), self.config.goal_dim);
             let film_dim = self.config.film_out_dim();
             if scratch.film.len() < film_dim {
                 scratch.film.resize(film_dim, 0.0);
@@ -1647,10 +1712,11 @@ impl CpuV4Net {
         slot.entity_mask[..n].copy_from_slice(entity_mask);
         slot.n_entities = n;
         slot.kv_valid = false;
+        slot.kv_model_gen = 0;
         let key = &mut scratch.slot_keys[slot_idx];
         key.valid = true;
         key.keyed = keyed;
-        key.net_ptr = self.net_ptr();
+        key.model_gen = self.model_gen;
         key.state_hash = state_hash;
         key.goal_hash = goal_hash;
         scratch.active_slot = slot_idx;
@@ -1661,7 +1727,7 @@ impl CpuV4Net {
     pub fn forward_value(&self, scratch: &mut CpuV4Scratch) -> CpuV4Value {
         let d = self.config.d_model;
         let tier = self.tier;
-        debug_assert!(
+        assert!(
             scratch.slot_keys[scratch.active_slot].valid,
             "forward_trunk must run before forward_value"
         );
@@ -1719,18 +1785,19 @@ impl CpuV4Net {
         let lut_entries = self.config.pair_lut_entries();
         let tier = self.tier;
 
-        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
-        debug_assert_eq!(entities_flat.len(), n * self.config.entity_dim);
-        debug_assert_eq!(pair_codes.len(), n * n);
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * self.config.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
 
         scratch.ensure_trunk_capacity(n);
         scratch.slots[0].ensure_entities(n, d, self.config.d_pol);
         scratch.slot_keys[0].valid = false;
         scratch.slot_keys[0].keyed = false;
         scratch.slots[0].kv_valid = false;
+        scratch.slots[0].kv_model_gen = 0;
 
         let has_film = if let Some(ref film_lin) = self.packed.film_proj {
-            debug_assert_eq!(goal.len(), self.config.goal_dim);
+            assert_eq!(goal.len(), self.config.goal_dim);
             let film_dim = self.config.film_out_dim();
             if scratch.film.len() < film_dim {
                 scratch.film.resize(film_dim, 0.0);
@@ -2050,10 +2117,11 @@ impl CpuV4Net {
         slot.entity_mask[..n].copy_from_slice(entity_mask);
         slot.n_entities = n;
         slot.kv_valid = false;
+        slot.kv_model_gen = 0;
         let key = &mut scratch.slot_keys[0];
         key.valid = true;
         key.keyed = false;
-        key.net_ptr = self.net_ptr();
+        key.model_gen = self.model_gen;
         key.state_hash = 0;
         key.goal_hash = 0;
         scratch.active_slot = 0;
@@ -2090,6 +2158,7 @@ impl CpuV4Net {
         scratch.slot_keys[0].valid = false;
         scratch.slot_keys[0].keyed = false;
         scratch.slots[0].kv_valid = false;
+        scratch.slots[0].kv_model_gen = 0;
 
         let has_film = self.prepare_layer0_incremental(
             entities_flat,
@@ -2179,7 +2248,7 @@ impl CpuV4Net {
         }
 
         let has_film = self.packed.film_proj.is_some();
-        let hit = delta.prepare_dirty_rows(self.net_ptr(), goal_hash, n, entity_sigs);
+        let hit = delta.prepare_dirty_rows(self.model_gen, goal_hash, n, entity_sigs);
 
         if hit {
             let k = delta.dirty_idx.len();
@@ -3112,11 +3181,15 @@ impl CpuV4Net {
     fn ensure_policy_kv(&self, scratch: &mut CpuV4Scratch) {
         let tier = self.tier;
         let active = scratch.active_slot;
-        debug_assert!(
+        assert!(
             scratch.slot_keys[active].valid,
             "forward_trunk must run before forward_policy_q"
         );
-        if scratch.slots[active].kv_valid && scratch.slots[active].kv_tier == tier {
+        if scratch.slots[active].kv_valid
+            && scratch.slots[active].kv_tier == tier
+            && scratch.slots[active].kv_model_gen == self.model_gen
+            && scratch.slot_keys[active].model_gen == self.model_gen
+        {
             return;
         }
         let n = scratch.slots[active].n_entities;
@@ -3165,6 +3238,7 @@ impl CpuV4Net {
             slot.pol_target[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_t..src_t + d_pol]);
         }
         slot.kv_tier = tier;
+        slot.kv_model_gen = self.model_gen;
         slot.kv_valid = true;
     }
 
@@ -3177,8 +3251,12 @@ impl CpuV4Net {
         scratch: &mut CpuV4Scratch,
     ) {
         let n_act = actor_indices.len();
-        debug_assert_eq!(target_indices.len(), n_act);
-        debug_assert_eq!(actions_flat.len(), n_act * self.config.action_dim);
+        assert_eq!(target_indices.len(), n_act, "target_indices length mismatch");
+        assert_eq!(
+            actions_flat.len(),
+            n_act * self.config.action_dim,
+            "actions_flat length mismatch"
+        );
 
         self.ensure_policy_kv(scratch);
         scratch.ensure_action_capacity(n_act);
@@ -3278,7 +3356,10 @@ impl CpuV4Net {
         out_q: &mut [f32],
     ) {
         let n_act = actor_indices.len();
-        debug_assert!(out_policy.len() >= n_act && out_q.len() >= n_act);
+        assert!(
+            out_policy.len() >= n_act && out_q.len() >= n_act,
+            "forward_policy_q_into output slice too short"
+        );
         if n_act == 0 {
             return;
         }
@@ -3333,5 +3414,286 @@ impl CpuV4Net {
             &mut scratch.sibling_q[..n_act],
         );
         (&scratch.policy_logits[..n_act], &scratch.sibling_q[..n_act])
+    }
+}
+
+#[cfg(test)]
+mod wave40a_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    type Wave40aInputs = (
+        Vec<f32>,
+        Vec<f32>,
+        Vec<u32>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<i16>,
+        Vec<i16>,
+        Vec<u64>,
+    );
+
+    fn make_inputs(cfg: &V4Config, n: usize, a: usize, seed: u64) -> Wave40aInputs {
+        let mut rng = SplitMix64::new(seed);
+        let entities: Vec<f32> = (0..n * cfg.entity_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let mut mask = vec![1.0f32; n];
+        mask[n - 1] = 0.0;
+        let pair_codes: Vec<u32> = (0..n * n)
+            .map(|k| (k % cfg.pair_lut_entries()) as u32)
+            .collect();
+        let goal: Vec<f32> = (0..cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+        let actions: Vec<f32> = (0..a * cfg.action_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let actor_idx: Vec<i16> = (0..a).map(|i| (i % (n - 1)) as i16).collect();
+        let target_idx: Vec<i16> = (0..a).map(|i| ((i + 2) % (n - 1)) as i16).collect();
+        let sigs: Vec<u64> = (0..n as u64).map(|i| 100 + i).collect();
+        (entities, mask, pair_codes, goal, actions, actor_idx, target_idx, sigs)
+    }
+
+    fn assert_slice_bits_eq(got: &[f32], expected: &[f32], label: &str) {
+        assert_eq!(got.len(), expected.len(), "{label}: length mismatch");
+        for (i, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{label}[{i}] bit mismatch: got={a} ({:#010x}) != expected={b} ({:#010x})",
+                a.to_bits(),
+                b.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn wave40a_cpu_v4_monotonic_gen_refresh_clone_same_addr_and_transactional_reject() {
+        let cfg = V4Config::student_96x2().with_smolgen(true);
+        let (entities, mask, pair_codes, goal, actions, actor_idx, target_idx, sigs) =
+            make_inputs(&cfg, 8, 5, 40_001);
+        let a = actor_idx.len();
+
+        let mut net = CpuV4Net::deterministic_init(cfg, 40_100).expect("init net1");
+        let net2 = CpuV4Net::deterministic_init(cfg, 40_200).expect("init net2");
+        let w1 = net.weights().to_vec();
+        let w2 = net2.weights().to_vec();
+
+        let mut scratch = CpuV4Scratch::for_config(&cfg, 8, a, 4);
+        let mut delta: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, 8);
+        let mut pol_reused = vec![0.0f32; a];
+        let mut q_reused = vec![0.0f32; a];
+
+        // Warm trunk cache, delta cache, and lazy policy K/V under net1.
+        let hit0 = net.forward_trunk_cached(11, 22, &entities, &mask, &pair_codes, &goal, &mut scratch);
+        assert!(!hit0);
+        let hit1 = net.forward_trunk_cached(11, 22, &entities, &mask, &pair_codes, &goal, &mut scratch);
+        assert!(hit1);
+        let v1_before = net.forward_value(&mut scratch);
+        net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut scratch, &mut pol_reused, &mut q_reused);
+        assert!(scratch.active_kv_cached());
+        net.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 22, &sigs, &mut delta, &mut scratch);
+        let recomputes_before = delta.stats().full_recomputes;
+        // Re-populate keyed slot (incremental overwrote slot 0) with warm K/V for post-refresh tests.
+        let _ = net.forward_trunk_cached(11, 22, &entities, &mask, &pair_codes, &goal, &mut scratch);
+        assert!(net.forward_trunk_cached(11, 22, &entities, &mask, &pair_codes, &goal, &mut scratch));
+        net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut scratch, &mut pol_reused, &mut q_reused);
+        let pol_before = pol_reused.clone();
+        let q_before = q_reused.clone();
+
+        // 1. Transactional non-finite rejection must NOT mutate weights, LUT, or model_gen.
+        let gen_before = net.model_gen();
+        let lut_before = net.baked_pair_lut().to_vec();
+        let layout = cfg.layout();
+        for (bad_val, bad_idx) in [
+            (f32::NAN, layout.pair_table.off),
+            (f32::INFINITY, layout.enc_proj.w_off + 3),
+            (f32::NEG_INFINITY, layout.pol_fc2.b_off),
+        ] {
+            let mut bad_w = w2.clone();
+            bad_w[bad_idx] = bad_val;
+            assert!(
+                net.update_weights_inplace(&bad_w).is_err(),
+                "expected Err for non-finite weight {bad_val} at idx {bad_idx}"
+            );
+            assert_eq!(net.model_gen(), gen_before);
+            assert_slice_bits_eq(net.weights(), &w1, "weights preserved on reject");
+            assert_slice_bits_eq(net.baked_pair_lut(), &lut_before, "lut preserved on reject");
+        }
+        // Outputs & cache hit remain bit-exact after rejected reload.
+        assert!(net.forward_trunk_cached(11, 22, &entities, &mask, &pair_codes, &goal, &mut scratch));
+        let v_after_reject = net.forward_value(&mut scratch);
+        assert_eq!(v_after_reject.value_unit.to_bits(), v1_before.value_unit.to_bits());
+        net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut scratch, &mut pol_reused, &mut q_reused);
+        assert_slice_bits_eq(&pol_reused, &pol_before, "policy preserved after reject");
+        assert_slice_bits_eq(&q_reused, &q_before, "q preserved after reject");
+
+        // Construction also rejects non-finite cleanly.
+        let mut bad_ctor = w1.clone();
+        bad_ctor[0] = f32::NAN;
+        assert!(CpuV4Net::from_weights(cfg, bad_ctor).is_err());
+
+        // 2. Successful in-place refresh (same address, same hashes & entity sigs) bumps model_gen
+        //    and invalidates trunk cache, Layer0DeltaCache, AND lazy K/V cache.
+        net.update_weights_inplace(&w2).expect("valid refresh");
+        assert_ne!(net.model_gen(), gen_before);
+
+        // Fresh reference outputs under w2.
+        let mut fresh_sc = CpuV4Scratch::for_config(&cfg, 8, a, 2);
+        let mut pol_fresh = vec![0.0f32; a];
+        let mut q_fresh = vec![0.0f32; a];
+        net.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut fresh_sc);
+        let v2_fresh = net.forward_value(&mut fresh_sc);
+        net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut fresh_sc, &mut pol_fresh, &mut q_fresh);
+        let h2_fresh = fresh_sc.active_tokens().to_vec();
+        assert_ne!(v2_fresh.value_unit.to_bits(), v1_before.value_unit.to_bits());
+
+        // Direct lazy K/V check before re-running trunk: active slot's old K/V must NOT be reused!
+        let old_slot_tokens = scratch.active_tokens().to_vec();
+        net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut scratch, &mut pol_reused, &mut q_reused);
+        let mut kv_ref_sc = CpuV4Scratch::for_config(&cfg, 8, a, 2);
+        net.seed_keyed_trunk_slot(&mut kv_ref_sc, 999, 999, 8, &old_slot_tokens, &mask);
+        let mut pol_kv_ref = vec![0.0f32; a];
+        let mut q_kv_ref = vec![0.0f32; a];
+        net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut kv_ref_sc, &mut pol_kv_ref, &mut q_kv_ref);
+        assert_slice_bits_eq(&pol_reused, &pol_kv_ref, "lazy kv recomputed after gen bump (pol)");
+        assert_slice_bits_eq(&q_reused, &q_kv_ref, "lazy kv recomputed after gen bump (q)");
+
+        // Reused trunk cache MUST miss and match fresh scratch bit-for-bit.
+        let hit_after_refresh =
+            net.forward_trunk_cached(11, 22, &entities, &mask, &pair_codes, &goal, &mut scratch);
+        assert!(!hit_after_refresh, "same hash after refresh must miss TrunkCache");
+        assert_slice_bits_eq(scratch.active_tokens(), &h2_fresh, "trunk after refresh");
+        let v2_reused = net.forward_value(&mut scratch);
+        assert_eq!(v2_reused.value_unit.to_bits(), v2_fresh.value_unit.to_bits());
+        net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut scratch, &mut pol_reused, &mut q_reused);
+        assert_slice_bits_eq(&pol_reused, &pol_fresh, "policy after refresh");
+        assert_slice_bits_eq(&q_reused, &q_fresh, "q after refresh");
+
+        // Reused Layer0DeltaCache with identical entity_sigs MUST force full recompute and match fresh.
+        net.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 22, &sigs, &mut delta, &mut scratch);
+        assert!(delta.stats().full_recomputes > recomputes_before);
+        assert_slice_bits_eq(scratch.active_tokens(), &h2_fresh, "delta trunk after refresh");
+        let v2_inc = net.eval_value_incremental(&entities, &mask, &pair_codes, &goal, 22, &sigs, &mut delta, &mut scratch);
+        let v2_val_only_fresh = net.eval_value_only(&entities, &mask, &pair_codes, &goal, &mut fresh_sc);
+        assert_eq!(v2_inc.value_unit.to_bits(), v2_val_only_fresh.value_unit.to_bits());
+
+        // 3. Clone gets a distinct generation and does not alias original's caches.
+        let cloned = net.clone();
+        assert_ne!(cloned.model_gen(), net.model_gen());
+        let _ = net.forward_trunk_cached(77, 88, &entities, &mask, &pair_codes, &goal, &mut scratch);
+        assert!(
+            !cloned.forward_trunk_cached(77, 88, &entities, &mask, &pair_codes, &goal, &mut scratch),
+            "clone must not hit original's TrunkCache slot"
+        );
+
+        // 4. Same-address replacement (*boxed = other) must NOT alias cached trunk or delta rows.
+        let mut boxed = Box::new(CpuV4Net::deterministic_init(cfg, 40_300).expect("box a"));
+        let addr_before = (&*boxed as *const CpuV4Net) as usize;
+        let _ = boxed.forward_trunk_cached(55, 66, &entities, &mask, &pair_codes, &goal, &mut scratch);
+        boxed.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 66, &sigs, &mut delta, &mut scratch);
+        let v_box_a = boxed.forward_value(&mut scratch);
+
+        *boxed = CpuV4Net::deterministic_init(cfg, 40_400).expect("box b");
+        assert_eq!((&*boxed as *const CpuV4Net) as usize, addr_before);
+
+        let mut fresh_b = CpuV4Scratch::for_config(&cfg, 8, a, 2);
+        boxed.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut fresh_b);
+        let v_box_b_ref = boxed.forward_value(&mut fresh_b);
+        let h_box_b_ref = fresh_b.active_tokens().to_vec();
+        assert_ne!(v_box_b_ref.value_unit.to_bits(), v_box_a.value_unit.to_bits());
+
+        assert!(
+            !boxed.forward_trunk_cached(55, 66, &entities, &mask, &pair_codes, &goal, &mut scratch),
+            "same-address replacement must miss TrunkCache"
+        );
+        assert_slice_bits_eq(scratch.active_tokens(), &h_box_b_ref, "same-addr trunk");
+        assert_eq!(
+            boxed.forward_value(&mut scratch).value_unit.to_bits(),
+            v_box_b_ref.value_unit.to_bits()
+        );
+        boxed.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 66, &sigs, &mut delta, &mut scratch);
+        assert_slice_bits_eq(scratch.active_tokens(), &h_box_b_ref, "same-addr delta trunk");
+    }
+
+    #[test]
+    fn wave40a_cpu_v4_malformed_input_bounds_panic_cleanly() {
+        let cfg = V4Config::student_96x2();
+        let net = CpuV4Net::deterministic_init(cfg, 40_500).expect("init");
+        let (entities, mask, pair_codes, goal, actions, actor_idx, target_idx, _) =
+            make_inputs(&cfg, 6, 4, 40_501);
+        let mut scratch = CpuV4Scratch::for_config(&cfg, 6, 4, 2);
+        net.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut scratch);
+
+        let mut out_pol = [0.0f32; 4];
+        let mut out_q = [0.0f32; 4];
+
+        // Short actions_flat
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                net.forward_policy_q_into(
+                    &actions[..actions.len() - 1],
+                    &actor_idx,
+                    &target_idx,
+                    &mut scratch,
+                    &mut out_pol,
+                    &mut out_q,
+                );
+            }))
+            .is_err()
+        );
+        // Mismatched target_indices
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                net.forward_policy_q_into(
+                    &actions,
+                    &actor_idx,
+                    &target_idx[..target_idx.len() - 1],
+                    &mut scratch,
+                    &mut out_pol,
+                    &mut out_q,
+                );
+            }))
+            .is_err()
+        );
+        // Short out_policy
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                net.forward_policy_q_into(
+                    &actions,
+                    &actor_idx,
+                    &target_idx,
+                    &mut scratch,
+                    &mut out_pol[..3],
+                    &mut out_q,
+                );
+            }))
+            .is_err()
+        );
+        // Short entities_flat
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                net.forward_trunk(
+                    &entities[..entities.len() - 1],
+                    &mask,
+                    &pair_codes,
+                    &goal,
+                    &mut scratch,
+                );
+            }))
+            .is_err()
+        );
+        // Short pair_codes
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                net.eval_value_only(
+                    &entities,
+                    &mask,
+                    &pair_codes[..pair_codes.len() - 1],
+                    &goal,
+                    &mut scratch,
+                );
+            }))
+            .is_err()
+        );
     }
 }

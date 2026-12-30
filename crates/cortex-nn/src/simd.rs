@@ -173,8 +173,12 @@ pub(crate) fn gemv_pad16(
     out: &mut [f32],
 ) {
     let d_out = out.len();
-    debug_assert_eq!(d_out % 16, 0);
-    debug_assert!(w.len() >= input.len() * d_out && b.len() >= d_out);
+    assert!(
+        d_out.is_multiple_of(16)
+            && w.len() >= input.len().checked_mul(d_out).expect("gemv_pad16: overflow")
+            && b.len() >= d_out,
+        "gemv_pad16: invalid dimensions or buffer length"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::gemv_pad16(input, w, b, out) },
@@ -198,8 +202,12 @@ pub(crate) fn gemv_add_scaled_pad16(
     acc_out: &mut [f32],
 ) {
     let d_out = acc_out.len();
-    debug_assert_eq!(d_out % 16, 0);
-    debug_assert!(w.len() >= input.len() * d_out && b.len() >= d_out);
+    assert!(
+        d_out.is_multiple_of(16)
+            && w.len() >= input.len().checked_mul(d_out).expect("gemv_add_scaled_pad16: overflow")
+            && b.len() >= d_out,
+        "gemv_add_scaled_pad16: invalid dimensions or buffer length"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe {
@@ -227,8 +235,16 @@ pub(crate) fn gemm_tiled_pad16(
     b: &[f32],
     out: &mut [f32],
 ) {
-    debug_assert!(inputs.len() >= n * d_in && w.len() >= d_in * d_out && b.len() >= d_out);
-    debug_assert!(out.len() >= n * d_out);
+    let in_needed = n.checked_mul(d_in).expect("gemm_tiled_pad16: n * d_in overflow");
+    let w_needed = d_in.checked_mul(d_out).expect("gemm_tiled_pad16: d_in * d_out overflow");
+    let out_needed = n.checked_mul(d_out).expect("gemm_tiled_pad16: n * d_out overflow");
+    assert!(
+        inputs.len() >= in_needed && w.len() >= w_needed && b.len() >= d_out && out.len() >= out_needed,
+        "gemm_tiled_pad16: buffer too short"
+    );
+    if n == 0 || d_out == 0 {
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe {
@@ -257,8 +273,22 @@ pub(crate) fn gemm_packed64(
     b: &[f32],
     out: &mut [f32],
 ) {
-    debug_assert!(inputs.len() >= n * d_in && b.len() >= d_out && out.len() >= n * d_out);
-    debug_assert!(w_packed.len() >= pack_o64_len(d_in, d_out));
+    let in_needed = n.checked_mul(d_in).expect("gemm_packed64: n * d_in overflow");
+    let out_needed = n.checked_mul(d_out).expect("gemm_packed64: n * d_out overflow");
+    assert!(
+        inputs.len() >= in_needed
+            && b.len() >= d_out
+            && out.len() >= out_needed
+            && w_packed.len() >= pack_o64_len(d_in, d_out),
+        "gemm_packed64: buffer too short (n={n}, d_in={d_in}, d_out={d_out}, inputs={}, w={}, b={}, out={})",
+        inputs.len(),
+        w_packed.len(),
+        b.len(),
+        out.len()
+    );
+    if n == 0 || d_out == 0 {
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe {
@@ -292,10 +322,24 @@ pub(crate) fn score_priors_batch(
     b2: f32,
     out: &mut [f32],
 ) {
-    debug_assert_eq!(d_model % 16, 0);
-    debug_assert!(actions_flat.len() >= n_actions * action_dim);
-    debug_assert!(w_act.len() >= action_dim * d_model);
-    debug_assert!(prior_base.len() >= d_model && w2.len() >= d_model && out.len() >= n_actions);
+    let act_needed = n_actions
+        .checked_mul(action_dim)
+        .expect("score_priors_batch: n_actions * action_dim overflow");
+    let w_needed = action_dim
+        .checked_mul(d_model)
+        .expect("score_priors_batch: action_dim * d_model overflow");
+    assert!(
+        d_model.is_multiple_of(16)
+            && actions_flat.len() >= act_needed
+            && w_act.len() >= w_needed
+            && prior_base.len() >= d_model
+            && w2.len() >= d_model
+            && out.len() >= n_actions,
+        "score_priors_batch: invalid dimensions or buffer too short"
+    );
+    if n_actions == 0 {
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe {
@@ -355,7 +399,7 @@ pub(crate) fn score_priors_batch(
 
 #[inline]
 pub(crate) fn dot_f32(tier: SimdTier, a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), b.len(), "dot_f32: slice length mismatch");
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::dot_f32(a, b) },
@@ -372,8 +416,8 @@ pub(crate) fn dot_f32(tier: SimdTier, a: &[f32], b: &[f32]) -> f32 {
 /// Fused 2-output dot product `(dot(x, w0), dot(x, w1))` loading `x` once.
 #[inline]
 pub(crate) fn dot2_f32(tier: SimdTier, x: &[f32], w0: &[f32], w1: &[f32]) -> (f32, f32) {
-    debug_assert_eq!(x.len(), w0.len());
-    debug_assert_eq!(x.len(), w1.len());
+    assert_eq!(x.len(), w0.len(), "dot2_f32: w0 length mismatch");
+    assert_eq!(x.len(), w1.len(), "dot2_f32: w1 length mismatch");
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::dot2_f32(x, w0, w1) },
@@ -389,7 +433,7 @@ pub(crate) fn dot2_f32(tier: SimdTier, x: &[f32], w0: &[f32], w1: &[f32]) -> (f3
 
 #[inline]
 pub(crate) fn gelu_inplace(tier: SimdTier, buf: &mut [f32]) {
-    debug_assert_eq!(buf.len() % 16, 0);
+    assert!(buf.len().is_multiple_of(16), "gelu_inplace: len must be multiple of 16");
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::gelu_inplace(buf) },
@@ -405,8 +449,10 @@ pub(crate) fn gelu_inplace(tier: SimdTier, buf: &mut [f32]) {
 
 #[inline]
 pub(crate) fn standardize(tier: SimdTier, x: &[f32], out: &mut [f32]) {
-    debug_assert_eq!(x.len(), out.len());
-    debug_assert_eq!(x.len() % 16, 0);
+    assert!(
+        x.len() == out.len() && x.len().is_multiple_of(16),
+        "standardize: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::standardize(x, out) },
@@ -422,8 +468,13 @@ pub(crate) fn standardize(tier: SimdTier, x: &[f32], out: &mut [f32]) {
 
 #[inline]
 pub(crate) fn affine(tier: SimdTier, x: &[f32], g: &[f32], b: &[f32], out: &mut [f32]) {
-    debug_assert_eq!(x.len(), out.len());
-    debug_assert_eq!(x.len() % 16, 0);
+    assert!(
+        x.len() == out.len()
+            && x.len().is_multiple_of(16)
+            && g.len() >= x.len()
+            && b.len() >= x.len(),
+        "affine: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::affine(x, g, b, out) },
@@ -439,7 +490,10 @@ pub(crate) fn affine(tier: SimdTier, x: &[f32], g: &[f32], b: &[f32], out: &mut 
 
 #[inline]
 pub(crate) fn layer_norm_inplace(tier: SimdTier, buf: &mut [f32], g: &[f32], b: &[f32]) {
-    debug_assert_eq!(buf.len() % 16, 0);
+    assert!(
+        buf.len().is_multiple_of(16) && g.len() >= buf.len() && b.len() >= buf.len(),
+        "layer_norm_inplace: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::layer_norm_inplace(buf, g, b, false) },
@@ -463,8 +517,13 @@ pub(crate) fn layer_norm_gelu_pool_inplace(
     mask: f32,
     pool: &mut [f32],
 ) {
-    debug_assert_eq!(buf.len() % 16, 0);
-    debug_assert_eq!(buf.len(), pool.len());
+    assert!(
+        buf.len().is_multiple_of(16)
+            && buf.len() == pool.len()
+            && g.len() >= buf.len()
+            && b.len() >= buf.len(),
+        "layer_norm_gelu_pool_inplace: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe {
@@ -483,8 +542,10 @@ pub(crate) fn layer_norm_gelu_pool_inplace(
 /// Vectorized FiLM modulation: `h[j] = (1.0 + film[j]) * h[j] + film[d + j]`.
 #[inline]
 pub(crate) fn film_apply(tier: SimdTier, h: &mut [f32], film: &[f32]) {
-    debug_assert_eq!(h.len() % 16, 0);
-    debug_assert!(film.len() >= h.len() * 2);
+    assert!(
+        h.len().is_multiple_of(16) && film.len() >= h.len() * 2,
+        "film_apply: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::film_apply(h, film) },
@@ -1137,6 +1198,7 @@ pub(crate) fn attend_shared_kv(
 
 #[inline]
 pub(crate) fn axpy_f32(tier: SimdTier, scale: f32, x: &[f32], acc: &mut [f32]) {
+    assert_eq!(x.len(), acc.len(), "axpy_f32: slice length mismatch");
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::axpy_f32(scale, x, acc) },
@@ -1153,7 +1215,7 @@ pub(crate) fn axpy_f32(tier: SimdTier, scale: f32, x: &[f32], acc: &mut [f32]) {
 /// Elementwise `acc[i] += delta[i]`.
 #[inline]
 pub(crate) fn add_inplace(tier: SimdTier, acc: &mut [f32], delta: &[f32]) {
-    debug_assert_eq!(acc.len(), delta.len());
+    assert_eq!(acc.len(), delta.len(), "add_inplace: slice length mismatch");
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::add_inplace(acc, delta) },
@@ -1176,9 +1238,10 @@ pub(crate) fn rms_norm_into(
     eps: f32,
     out: &mut [f32],
 ) {
-    debug_assert_eq!(x.len(), out.len());
-    debug_assert_eq!(x.len() % 16, 0);
-    debug_assert!(gamma.len() >= x.len());
+    assert!(
+        x.len() == out.len() && x.len().is_multiple_of(16) && gamma.len() >= x.len(),
+        "rms_norm_into: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::rms_norm_into(x, gamma, eps, out) },
@@ -1196,8 +1259,10 @@ pub(crate) fn rms_norm_into(
 #[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 pub(crate) fn rms_norm_inplace(tier: SimdTier, buf: &mut [f32], gamma: &[f32], eps: f32) {
-    debug_assert_eq!(buf.len() % 16, 0);
-    debug_assert!(gamma.len() >= buf.len());
+    assert!(
+        buf.len().is_multiple_of(16) && gamma.len() >= buf.len(),
+        "rms_norm_inplace: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::rms_norm_inplace(buf, gamma, eps) },
@@ -1224,9 +1289,14 @@ pub(crate) fn rms_norm_film_into(
     eps: f32,
     out: &mut [f32],
 ) {
-    debug_assert_eq!(x.len(), out.len());
-    debug_assert_eq!(x.len() % 16, 0);
-    debug_assert!(gamma.len() >= x.len() && film_g.len() >= x.len() && film_b.len() >= x.len());
+    assert!(
+        x.len() == out.len()
+            && x.len().is_multiple_of(16)
+            && gamma.len() >= x.len()
+            && film_g.len() >= x.len()
+            && film_b.len() >= x.len(),
+        "rms_norm_film_into: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe {
@@ -1263,8 +1333,10 @@ pub(crate) fn silu_inplace(tier: SimdTier, buf: &mut [f32]) {
 #[inline]
 pub(crate) fn swiglu_into(tier: SimdTier, gate_up: &[f32], out: &mut [f32]) {
     let d_ff = out.len();
-    debug_assert_eq!(d_ff % 16, 0);
-    debug_assert!(gate_up.len() >= 2 * d_ff);
+    assert!(
+        d_ff.is_multiple_of(16) && gate_up.len() >= 2 * d_ff,
+        "swiglu_into: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::swiglu_into(gate_up, out) },
@@ -1289,8 +1361,11 @@ pub(crate) fn rms_norm_batch_into(
     eps: f32,
     out: &mut [f32],
 ) {
-    debug_assert_eq!(d % 16, 0);
-    debug_assert!(x.len() >= n * d && out.len() >= n * d && gamma.len() >= d);
+    let total = n.checked_mul(d).expect("rms_norm_batch_into: n * d overflow");
+    assert!(
+        d.is_multiple_of(16) && x.len() >= total && out.len() >= total && gamma.len() >= d,
+        "rms_norm_batch_into: invalid lengths"
+    );
     if n == 0 {
         return;
     }
@@ -1317,8 +1392,11 @@ pub(crate) fn rms_norm_batch_inplace(
     gamma: &[f32],
     eps: f32,
 ) {
-    debug_assert_eq!(d % 16, 0);
-    debug_assert!(buf.len() >= n * d && gamma.len() >= d);
+    let total = n.checked_mul(d).expect("rms_norm_batch_inplace: n * d overflow");
+    assert!(
+        d.is_multiple_of(16) && buf.len() >= total && gamma.len() >= d,
+        "rms_norm_batch_inplace: invalid lengths"
+    );
     if n == 0 {
         return;
     }
@@ -1349,13 +1427,15 @@ pub(crate) fn rms_norm_film_batch_into(
     eps: f32,
     out: &mut [f32],
 ) {
-    debug_assert_eq!(d % 16, 0);
-    debug_assert!(
-        x.len() >= n * d
-            && out.len() >= n * d
+    let total = n.checked_mul(d).expect("rms_norm_film_batch_into: n * d overflow");
+    assert!(
+        d.is_multiple_of(16)
+            && x.len() >= total
+            && out.len() >= total
             && gamma.len() >= d
             && film_g.len() >= d
-            && film_b.len() >= d
+            && film_b.len() >= d,
+        "rms_norm_film_batch_into: invalid lengths"
     );
     if n == 0 {
         return;
@@ -1388,8 +1468,12 @@ pub(crate) fn swiglu_batch_into(
     gate_up: &[f32],
     out: &mut [f32],
 ) {
-    debug_assert_eq!(d_ff % 16, 0);
-    debug_assert!(gate_up.len() >= n * 2 * d_ff && out.len() >= n * d_ff);
+    let out_needed = n.checked_mul(d_ff).expect("swiglu_batch_into: n * d_ff overflow");
+    let in_needed = out_needed.checked_mul(2).expect("swiglu_batch_into: n * 2 * d_ff overflow");
+    assert!(
+        d_ff.is_multiple_of(16) && gate_up.len() >= in_needed && out.len() >= out_needed,
+        "swiglu_batch_into: invalid lengths"
+    );
     if n == 0 {
         return;
     }
@@ -1421,8 +1505,11 @@ pub(crate) fn dot2_batch_bias(
     out0: &mut [f32],
     out1: &mut [f32],
 ) {
-    debug_assert!(x.len() >= n * d && w0.len() >= d && w1.len() >= d);
-    debug_assert!(out0.len() >= n && out1.len() >= n);
+    let x_needed = n.checked_mul(d).expect("dot2_batch_bias: n * d overflow");
+    assert!(
+        x.len() >= x_needed && w0.len() >= d && w1.len() >= d && out0.len() >= n && out1.len() >= n,
+        "dot2_batch_bias: buffer too short"
+    );
     if n == 0 {
         return;
     }
@@ -1450,9 +1537,10 @@ pub(crate) fn rms_norm_row_with_minmax(
     eps: f32,
     out: &mut [f32],
 ) -> (f32, f32) {
-    debug_assert_eq!(x.len(), out.len());
-    debug_assert_eq!(x.len() % 16, 0);
-    debug_assert!(gamma.len() >= x.len());
+    assert!(
+        x.len() == out.len() && x.len().is_multiple_of(16) && gamma.len() >= x.len(),
+        "rms_norm_row_with_minmax: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::rms_norm_row_with_minmax(x, gamma, eps, out) },
@@ -1478,9 +1566,14 @@ pub(crate) fn rms_norm_film_row_with_minmax(
     eps: f32,
     out: &mut [f32],
 ) -> (f32, f32) {
-    debug_assert_eq!(x.len(), out.len());
-    debug_assert_eq!(x.len() % 16, 0);
-    debug_assert!(gamma.len() >= x.len() && film_g.len() >= x.len() && film_b.len() >= x.len());
+    assert!(
+        x.len() == out.len()
+            && x.len().is_multiple_of(16)
+            && gamma.len() >= x.len()
+            && film_g.len() >= x.len()
+            && film_b.len() >= x.len(),
+        "rms_norm_film_row_with_minmax: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe {
@@ -1512,9 +1605,15 @@ pub(crate) fn layer_norm_batch_out(
     b: &[f32],
     out: &mut [f32],
 ) {
-    debug_assert_eq!(d % 16, 0);
-    debug_assert!(x.len() >= rows * d && out.len() >= rows * d);
-    debug_assert!(g.len() >= d && b.len() >= d);
+    let total = rows.checked_mul(d).expect("layer_norm_batch_out: rows * d overflow");
+    assert!(
+        d.is_multiple_of(16)
+            && x.len() >= total
+            && out.len() >= total
+            && g.len() >= d
+            && b.len() >= d,
+        "layer_norm_batch_out: invalid lengths"
+    );
     if rows == 0 || d == 0 {
         return;
     }
@@ -1546,10 +1645,19 @@ pub(crate) fn layer_norm_batch_out_with_minmax(
     out_mins: &mut [f32],
     out_maxs: &mut [f32],
 ) {
-    debug_assert_eq!(d % 16, 0);
-    debug_assert!(x.len() >= rows * d && out.len() >= rows * d);
-    debug_assert!(g.len() >= d && b.len() >= d);
-    debug_assert!(out_mins.len() >= rows && out_maxs.len() >= rows);
+    let total = rows
+        .checked_mul(d)
+        .expect("layer_norm_batch_out_with_minmax: rows * d overflow");
+    assert!(
+        d.is_multiple_of(16)
+            && x.len() >= total
+            && out.len() >= total
+            && g.len() >= d
+            && b.len() >= d
+            && out_mins.len() >= rows
+            && out_maxs.len() >= rows,
+        "layer_norm_batch_out_with_minmax: invalid lengths"
+    );
     if rows == 0 || d == 0 {
         return;
     }
@@ -1576,8 +1684,10 @@ pub(crate) fn layer_norm_batch_out_with_minmax(
 #[inline]
 pub(crate) fn swiglu_row_with_minmax(tier: SimdTier, gate_up: &[f32], out: &mut [f32]) -> (f32, f32) {
     let d_ff = out.len();
-    debug_assert_eq!(d_ff % 16, 0);
-    debug_assert!(gate_up.len() >= 2 * d_ff);
+    assert!(
+        d_ff.is_multiple_of(16) && gate_up.len() >= 2 * d_ff,
+        "swiglu_row_with_minmax: invalid lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { avx512::swiglu_row_with_minmax(gate_up, out) },

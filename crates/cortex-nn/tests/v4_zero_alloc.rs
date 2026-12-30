@@ -1893,3 +1893,94 @@ fn cpu_dense_net_mlp_and_simba_film_zero_heap_allocations() {
         }
     }
 }
+
+#[test]
+fn wave40a_warmed_weight_refresh_and_inference_zero_heap_allocations() {
+    use std::hint::black_box;
+
+    let cfg = V4Config::student_96x2().with_smolgen(true);
+    let mut fp_net = CpuV4Net::deterministic_init(cfg, 40_901).expect("init fp");
+    let fp_alt = CpuV4Net::deterministic_init(cfg, 40_902).expect("init fp alt");
+    let w_a = fp_net.weights().to_vec();
+    let w_b = fp_alt.weights().to_vec();
+    let mut vn_net = CpuV4VnniNet::from_cpu_v4(fp_net.clone());
+
+    let n = 16usize;
+    let a = 8usize;
+    let mut rng = SplitMix64::new(40_903);
+    let entities: Vec<f32> = (0..n * cfg.entity_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let mut mask = vec![1.0f32; n];
+    mask[n - 1] = 0.0;
+    let pair_codes: Vec<u32> = (0..n * n)
+        .map(|k| (k % cfg.pair_lut_entries()) as u32)
+        .collect();
+    let goal: Vec<f32> = (0..cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+    let actions: Vec<f32> = (0..a * cfg.action_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let actor_idx: Vec<i16> = (0..a).map(|i| (i % (n - 1)) as i16).collect();
+    let target_idx: Vec<i16> = (0..a).map(|i| ((i + 2) % (n - 1)) as i16).collect();
+    let sigs: Vec<u64> = (0..n as u64).collect();
+
+    let mut sc_fp = CpuV4Scratch::for_config(&cfg, n, a, 4);
+    let mut sc_vn = CpuV4VnniScratch::for_config(&cfg, n, a, 4);
+    let mut delta_fp: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n);
+    let mut delta_vn: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&cfg, n);
+    let mut out_pol = vec![0.0f32; a];
+    let mut out_q = vec![0.0f32; a];
+
+    // Warm up refresh + cached/incremental trunk + value + policy/Q.
+    fp_net.update_weights_inplace(&w_b).expect("warmup fp refresh");
+    fp_net.forward_trunk_cached(1, 2, &entities, &mask, &pair_codes, &goal, &mut sc_fp);
+    let _ = fp_net.forward_value(&mut sc_fp);
+    fp_net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+    fp_net.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 2, &sigs, &mut delta_fp, &mut sc_fp);
+    let _ = fp_net.eval_value_incremental(&entities, &mask, &pair_codes, &goal, 2, &sigs, &mut delta_fp, &mut sc_fp);
+
+    vn_net.update_weights_inplace(&w_b).expect("warmup vnni refresh");
+    vn_net.forward_trunk_cached(1, 2, &entities, &mask, &pair_codes, &goal, &mut sc_vn);
+    let _ = vn_net.forward_value(&mut sc_vn);
+    vn_net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+    vn_net.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 2, &sigs, &mut delta_vn, &mut sc_vn);
+    let _ = vn_net.eval_value_incremental(&entities, &mask, &pair_codes, &goal, 2, &sigs, &mut delta_vn, &mut sc_vn);
+
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
+
+    let mut sink = 0.0f32;
+    for iter in 0..4usize {
+        let w_src = if iter.is_multiple_of(2) { &w_a } else { &w_b };
+
+        fp_net.update_weights_inplace(black_box(w_src)).expect("fp refresh");
+        let hit_fp0 = fp_net.forward_trunk_cached(1, 2, &entities, &mask, &pair_codes, &goal, &mut sc_fp);
+        assert!(!hit_fp0);
+        let hit_fp1 = fp_net.forward_trunk_cached(1, 2, &entities, &mask, &pair_codes, &goal, &mut sc_fp);
+        assert!(hit_fp1);
+        let v_fp = fp_net.forward_value(&mut sc_fp);
+        fp_net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+        fp_net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+        fp_net.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 2, &sigs, &mut delta_fp, &mut sc_fp);
+        let vi_fp = fp_net.eval_value_incremental(&entities, &mask, &pair_codes, &goal, 2, &sigs, &mut delta_fp, &mut sc_fp);
+        sink += black_box(v_fp.value_unit + vi_fp.value_unit + out_pol[0] + out_q[0]);
+
+        vn_net.update_weights_inplace(black_box(w_src)).expect("vnni refresh");
+        let hit_vn0 = vn_net.forward_trunk_cached(1, 2, &entities, &mask, &pair_codes, &goal, &mut sc_vn);
+        assert!(!hit_vn0);
+        let hit_vn1 = vn_net.forward_trunk_cached(1, 2, &entities, &mask, &pair_codes, &goal, &mut sc_vn);
+        assert!(hit_vn1);
+        let v_vn = vn_net.forward_value(&mut sc_vn);
+        vn_net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+        vn_net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+        vn_net.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 2, &sigs, &mut delta_vn, &mut sc_vn);
+        let vi_vn = vn_net.eval_value_incremental(&entities, &mask, &pair_codes, &goal, 2, &sigs, &mut delta_vn, &mut sc_vn);
+        sink += black_box(v_vn.value_unit + vi_vn.value_unit + out_pol[a - 1] + out_q[a - 1]);
+    }
+
+    let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+    assert!(sink.is_finite());
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations in warmed refresh + inference hot path, observed {allocs}"
+    );
+}

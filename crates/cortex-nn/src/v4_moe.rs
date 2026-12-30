@@ -22,7 +22,7 @@ use crate::simd::{self, AlignedBuf, SimdTier};
 use crate::v4_config::{MatrixSlice, PairBiasSpec, RMS_NORM_EPS, V4Config, VecSlice};
 use crate::v4_cpu::{
     CpuV4Scratch, CpuV4Value, PackedLinear, PackedSmolgen, PackedV4Weights, V4StateRef,
-    decode_v4_value, next_batch_chunk_end,
+    decode_v4_value, next_batch_chunk_end, next_model_gen,
 };
 use crate::v4_vnni::{
     CpuV4VnniScratch, PackedI8Linear, PackedI8Matrix, VnniBackend, active_vnni_backend, gemm_w8u7,
@@ -3907,7 +3907,7 @@ struct PackedMoeLayerFp32 {
 /// Zero-allocation FP32 end-to-end Sparse MoE Transformer (`CpuV4Net` encoder, FiLM,
 /// PairBias/Smolgen attention, Wave 22 `H[0]` value pruning, value & policy/Q heads,
 /// with `CpuV4MoeFfn` in every transformer layer).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CpuV4MoeNet {
     config: V4MoeConfig,
     trunk_weights: Vec<f32>,
@@ -3929,6 +3929,35 @@ pub struct CpuV4MoeNet {
     pol_fc2_b: [f32; 2],
     zero_bias: AlignedBuf,
     tier: SimdTier,
+    model_gen: usize,
+}
+
+impl Clone for CpuV4MoeNet {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config,
+            trunk_weights: self.trunk_weights.clone(),
+            baked_pair_lut: self.baked_pair_lut.clone(),
+            enc_w: self.enc_w.clone(),
+            film_proj: self.film_proj.clone(),
+            layers: self.layers.clone(),
+            final_norm: self.final_norm.clone(),
+            val_fc1: self.val_fc1.clone(),
+            val_fc2_w_pad: self.val_fc2_w_pad.clone(),
+            val_fc2_b_pad: self.val_fc2_b_pad.clone(),
+            val_out_pad: self.val_out_pad,
+            act_proj: self.act_proj.clone(),
+            pol_kvat_w: self.pol_kvat_w.clone(),
+            pol_o: self.pol_o.clone(),
+            pol_fc1: self.pol_fc1.clone(),
+            pol_fc2_w0: self.pol_fc2_w0.clone(),
+            pol_fc2_w1: self.pol_fc2_w1.clone(),
+            pol_fc2_b: self.pol_fc2_b,
+            zero_bias: self.zero_bias.clone(),
+            tier: self.tier,
+            model_gen: next_model_gen(),
+        }
+    }
 }
 
 impl CpuV4MoeNet {
@@ -4007,6 +4036,11 @@ impl CpuV4MoeNet {
                 "v4 MoE trunk weight len {} != expected {}",
                 trunk_weights.len(),
                 layout.total_trunk_params
+            ));
+        }
+        if let Some(idx) = trunk_weights.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "v4 MoE trunk weight at index {idx} is non-finite (NaN or Inf)"
             ));
         }
         if layer_ffns.len() != base.n_layers {
@@ -4127,6 +4161,7 @@ impl CpuV4MoeNet {
             pol_fc2_b,
             zero_bias: AlignedBuf::zeros(zero_len),
             tier,
+            model_gen: next_model_gen(),
         })
     }
 
@@ -4152,7 +4187,9 @@ impl CpuV4MoeNet {
 
     #[inline]
     pub fn layer_ffn_mut(&mut self, layer: usize) -> &mut CpuV4MoeFfn {
-        &mut self.layers[layer].ffn
+        let ffn = &mut self.layers[layer].ffn;
+        self.model_gen = next_model_gen();
+        ffn
     }
 
     #[inline]
@@ -4162,9 +4199,12 @@ impl CpuV4MoeNet {
 
     #[inline]
     pub fn with_tier(mut self, tier: SimdTier) -> Self {
-        self.tier = tier;
-        for layer in &mut self.layers {
-            layer.ffn.tier = tier;
+        if self.tier != tier {
+            self.tier = tier;
+            for layer in &mut self.layers {
+                layer.ffn.tier = tier;
+            }
+            self.model_gen = next_model_gen();
         }
         self
     }
@@ -4192,9 +4232,10 @@ impl CpuV4MoeNet {
         load_cbin_v6_moe_net(path, expected_schema_hash)
     }
 
+    /// Monotonic generation ID uniquely identifying this model instance and weight/routing state.
     #[inline]
-    fn net_ptr(&self) -> usize {
-        self as *const Self as usize
+    pub const fn model_gen(&self) -> usize {
+        self.model_gen
     }
 
     /// Seeds a keyed `TrunkCache` slot in `scratch` from precomputed final normalized trunk
@@ -4212,7 +4253,7 @@ impl CpuV4MoeNet {
         entity_mask: &[f32],
     ) -> usize {
         scratch.v4.insert_keyed_trunk_slot(
-            self.net_ptr(),
+            self.model_gen,
             state_hash,
             goal_hash,
             n_entities,
@@ -4232,11 +4273,11 @@ impl CpuV4MoeNet {
         goal: &[f32],
         scratch: &mut CpuV4MoeNetScratch,
     ) -> bool {
-        let ptr = self.net_ptr();
+        let model_gen = self.model_gen;
         for (idx, key) in scratch.v4.slot_keys.iter().enumerate() {
             if key.valid
                 && key.keyed
-                && key.net_ptr == ptr
+                && key.model_gen == model_gen
                 && key.state_hash == state_hash
                 && key.goal_hash == goal_hash
             {
@@ -4303,16 +4344,16 @@ impl CpuV4MoeNet {
         let lut_entries = base.pair_lut_entries();
         let tier = self.tier;
 
-        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
-        debug_assert_eq!(entities_flat.len(), n * base.entity_dim);
-        debug_assert_eq!(pair_codes.len(), n * n);
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * base.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
 
         let v4 = &mut scratch.v4;
         v4.ensure_trunk_capacity(n);
         v4.slots[slot_idx].ensure_entities(n, d, base.d_pol);
 
         let has_film = if let Some(ref film_lin) = self.film_proj {
-            debug_assert_eq!(goal.len(), base.goal_dim);
+            assert_eq!(goal.len(), base.goal_dim);
             let film_dim = base.film_out_dim();
             if v4.film.len() < film_dim {
                 v4.film.resize(film_dim, 0.0);
@@ -4500,10 +4541,11 @@ impl CpuV4MoeNet {
         slot.entity_mask[..n].copy_from_slice(entity_mask);
         slot.n_entities = n;
         slot.kv_valid = false;
+        slot.kv_model_gen = 0;
         let key = &mut v4.slot_keys[slot_idx];
         key.valid = true;
         key.keyed = keyed;
-        key.net_ptr = self.net_ptr();
+        key.model_gen = self.model_gen;
         key.state_hash = state_hash;
         key.goal_hash = goal_hash;
         v4.active_slot = slot_idx;
@@ -4514,7 +4556,7 @@ impl CpuV4MoeNet {
         let d = base.d_model;
         let tier = self.tier;
         let v4 = &mut scratch.v4;
-        debug_assert!(
+        assert!(
             v4.slot_keys[v4.active_slot].valid,
             "forward_trunk must run before forward_value"
         );
@@ -4566,9 +4608,9 @@ impl CpuV4MoeNet {
         let lut_entries = base.pair_lut_entries();
         let tier = self.tier;
 
-        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
-        debug_assert_eq!(entities_flat.len(), n * base.entity_dim);
-        debug_assert_eq!(pair_codes.len(), n * n);
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * base.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
 
         let v4 = &mut scratch.v4;
         v4.ensure_trunk_capacity(n);
@@ -4576,9 +4618,10 @@ impl CpuV4MoeNet {
         v4.slot_keys[0].valid = false;
         v4.slot_keys[0].keyed = false;
         v4.slots[0].kv_valid = false;
+        v4.slots[0].kv_model_gen = 0;
 
         let has_film = if let Some(ref film_lin) = self.film_proj {
-            debug_assert_eq!(goal.len(), base.goal_dim);
+            assert_eq!(goal.len(), base.goal_dim);
             let film_dim = base.film_out_dim();
             if v4.film.len() < film_dim {
                 v4.film.resize(film_dim, 0.0);
@@ -4880,10 +4923,11 @@ impl CpuV4MoeNet {
         slot.entity_mask[..n].copy_from_slice(entity_mask);
         slot.n_entities = n;
         slot.kv_valid = false;
+        slot.kv_model_gen = 0;
         let key = &mut v4.slot_keys[0];
         key.valid = true;
         key.keyed = false;
-        key.net_ptr = self.net_ptr();
+        key.model_gen = self.model_gen;
         key.state_hash = 0;
         key.goal_hash = 0;
         v4.active_slot = 0;
@@ -4920,6 +4964,7 @@ impl CpuV4MoeNet {
         scratch.v4.slot_keys[0].valid = false;
         scratch.v4.slot_keys[0].keyed = false;
         scratch.v4.slots[0].kv_valid = false;
+        scratch.v4.slots[0].kv_model_gen = 0;
 
         let has_film = self.prepare_layer0_incremental(
             entities_flat,
@@ -5009,7 +5054,7 @@ impl CpuV4MoeNet {
         }
 
         let has_film = self.film_proj.is_some();
-        let hit = delta.prepare_dirty_rows(self.net_ptr(), goal_hash, n, entity_sigs);
+        let hit = delta.prepare_dirty_rows(self.model_gen, goal_hash, n, entity_sigs);
         let v4 = &mut scratch.v4;
 
         if hit {
@@ -5388,11 +5433,15 @@ impl CpuV4MoeNet {
         let tier = self.tier;
         let v4 = &mut scratch.v4;
         let active = v4.active_slot;
-        debug_assert!(
+        assert!(
             v4.slot_keys[active].valid,
             "forward_trunk must run before forward_policy_q"
         );
-        if v4.slots[active].kv_valid && v4.slots[active].kv_tier == tier {
+        if v4.slots[active].kv_valid
+            && v4.slots[active].kv_tier == tier
+            && v4.slots[active].kv_model_gen == self.model_gen
+            && v4.slot_keys[active].model_gen == self.model_gen
+        {
             return;
         }
         let n = v4.slots[active].n_entities;
@@ -5441,6 +5490,7 @@ impl CpuV4MoeNet {
             slot.pol_target[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_t..src_t + d_pol]);
         }
         slot.kv_tier = tier;
+        slot.kv_model_gen = self.model_gen;
         slot.kv_valid = true;
     }
 
@@ -5453,8 +5503,12 @@ impl CpuV4MoeNet {
     ) {
         let base = &self.config.base;
         let n_act = actor_indices.len();
-        debug_assert_eq!(target_indices.len(), n_act);
-        debug_assert_eq!(actions_flat.len(), n_act * base.action_dim);
+        assert_eq!(target_indices.len(), n_act, "target_indices length mismatch");
+        assert_eq!(
+            actions_flat.len(),
+            n_act * base.action_dim,
+            "actions_flat length mismatch"
+        );
 
         self.ensure_policy_kv(scratch);
         let v4 = &mut scratch.v4;
@@ -5544,7 +5598,10 @@ impl CpuV4MoeNet {
         out_q: &mut [f32],
     ) {
         let n_act = actor_indices.len();
-        debug_assert!(out_policy.len() >= n_act && out_q.len() >= n_act);
+        assert!(
+            out_policy.len() >= n_act && out_q.len() >= n_act,
+            "forward_policy_q_into output slice too short"
+        );
         if n_act == 0 {
             return;
         }
@@ -6103,7 +6160,7 @@ struct PackedMoeLayerVnni {
 
 /// Zero-allocation universal `W8/u7` SIMD end-to-end Sparse MoE Transformer (`AVX-512 VNNI`,
 /// `AVX-VNNI`, `AVX2`, `Scalar`) with **0 ULP bit-exact** parity across all 4 `VnniBackend`s.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CpuV4VnniMoeNet {
     config: V4MoeConfig,
     baked_pair_lut: Vec<f32>,
@@ -6124,6 +6181,34 @@ pub struct CpuV4VnniMoeNet {
     pol_fc2_b: [f32; 2],
     backend: VnniBackend,
     fp32_tier: SimdTier,
+    model_gen: usize,
+}
+
+impl Clone for CpuV4VnniMoeNet {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config,
+            baked_pair_lut: self.baked_pair_lut.clone(),
+            enc_proj: self.enc_proj.clone(),
+            film_proj: self.film_proj.clone(),
+            layers: self.layers.clone(),
+            final_norm: self.final_norm.clone(),
+            val_fc1: self.val_fc1.clone(),
+            val_fc2_w_pad: self.val_fc2_w_pad.clone(),
+            val_fc2_b_pad: self.val_fc2_b_pad.clone(),
+            val_out_pad: self.val_out_pad,
+            act_proj: self.act_proj.clone(),
+            pol_kvat: self.pol_kvat.clone(),
+            pol_o: self.pol_o.clone(),
+            pol_fc1: self.pol_fc1.clone(),
+            pol_fc2_w0: self.pol_fc2_w0.clone(),
+            pol_fc2_w1: self.pol_fc2_w1.clone(),
+            pol_fc2_b: self.pol_fc2_b,
+            backend: self.backend,
+            fp32_tier: self.fp32_tier,
+            model_gen: next_model_gen(),
+        }
+    }
 }
 
 impl CpuV4VnniMoeNet {
@@ -6148,6 +6233,11 @@ impl CpuV4VnniMoeNet {
                 "v4 VNNI MoE trunk weight len {} != expected {}",
                 trunk_weights.len(),
                 layout.total_trunk_params
+            ));
+        }
+        if let Some(idx) = trunk_weights.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "v4 VNNI MoE trunk weight at index {idx} is non-finite (NaN or Inf)"
             ));
         }
         if layer_ffns.len() != base.n_layers {
@@ -6246,6 +6336,7 @@ impl CpuV4VnniMoeNet {
             pol_fc2_b,
             backend,
             fp32_tier,
+            model_gen: next_model_gen(),
         })
     }
 
@@ -6268,9 +6359,12 @@ impl CpuV4VnniMoeNet {
 
     #[inline]
     pub fn with_backend(mut self, backend: VnniBackend) -> Self {
-        self.backend = backend;
-        for layer in &mut self.layers {
-            layer.ffn.backend = backend;
+        if self.backend != backend {
+            self.backend = backend;
+            for layer in &mut self.layers {
+                layer.ffn.backend = backend;
+            }
+            self.model_gen = next_model_gen();
         }
         self
     }
@@ -6282,9 +6376,12 @@ impl CpuV4VnniMoeNet {
 
     #[inline]
     pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
-        self.fp32_tier = tier;
-        for layer in &mut self.layers {
-            layer.ffn.fp32_tier = tier;
+        if self.fp32_tier != tier {
+            self.fp32_tier = tier;
+            for layer in &mut self.layers {
+                layer.ffn.fp32_tier = tier;
+            }
+            self.model_gen = next_model_gen();
         }
         self
     }
@@ -6313,9 +6410,10 @@ impl CpuV4VnniMoeNet {
         total
     }
 
+    /// Monotonic generation ID uniquely identifying this model instance and weight/routing state.
     #[inline]
-    fn net_ptr(&self) -> usize {
-        self as *const Self as usize
+    pub const fn model_gen(&self) -> usize {
+        self.model_gen
     }
 
     /// Seeds a keyed `TrunkCache` slot in `scratch` from precomputed final normalized trunk
@@ -6333,7 +6431,7 @@ impl CpuV4VnniMoeNet {
         entity_mask: &[f32],
     ) -> usize {
         scratch.vnni.insert_keyed_trunk_slot(
-            self.net_ptr(),
+            self.model_gen,
             state_hash,
             goal_hash,
             n_entities,
@@ -6353,11 +6451,11 @@ impl CpuV4VnniMoeNet {
         goal: &[f32],
         scratch: &mut CpuV4VnniMoeNetScratch,
     ) -> bool {
-        let ptr = self.net_ptr();
+        let model_gen = self.model_gen;
         for (idx, key) in scratch.vnni.v4.slot_keys.iter().enumerate() {
             if key.valid
                 && key.keyed
-                && key.net_ptr == ptr
+                && key.model_gen == model_gen
                 && key.state_hash == state_hash
                 && key.goal_hash == goal_hash
             {
@@ -6426,9 +6524,9 @@ impl CpuV4VnniMoeNet {
         let backend = self.backend;
         let baked_lut = self.baked_pair_lut.as_slice();
 
-        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
-        debug_assert_eq!(entities_flat.len(), n * base.entity_dim);
-        debug_assert_eq!(pair_codes.len(), n * n);
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * base.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
 
         let max_k = d.max(base.entity_dim).max(base.goal_dim);
         scratch.vnni.ensure_vnni_capacity(n, max_k.div_ceil(4) * 4);
@@ -6440,7 +6538,7 @@ impl CpuV4VnniMoeNet {
         let act_mins = &mut scratch.vnni.act_mins;
 
         let has_film = if let Some(ref film_lin) = self.film_proj {
-            debug_assert_eq!(goal.len(), base.goal_dim);
+            assert_eq!(goal.len(), base.goal_dim);
             let film_dim = base.film_out_dim();
             if v4.film.len() < film_dim {
                 v4.film.resize(film_dim, 0.0);
@@ -6663,10 +6761,11 @@ impl CpuV4VnniMoeNet {
         slot.entity_mask[..n].copy_from_slice(entity_mask);
         slot.n_entities = n;
         slot.kv_valid = false;
+        slot.kv_model_gen = 0;
         let key = &mut v4.slot_keys[slot_idx];
         key.valid = true;
         key.keyed = keyed;
-        key.net_ptr = self.net_ptr();
+        key.model_gen = self.model_gen;
         key.state_hash = state_hash;
         key.goal_hash = goal_hash;
         v4.active_slot = slot_idx;
@@ -6679,7 +6778,7 @@ impl CpuV4VnniMoeNet {
         let backend = self.backend;
         scratch.vnni.ensure_vnni_capacity(1, d.div_ceil(4) * 4);
         let v4 = &mut scratch.vnni.v4;
-        debug_assert!(
+        assert!(
             v4.slot_keys[v4.active_slot].valid,
             "forward_trunk must run before forward_value"
         );
@@ -6743,9 +6842,9 @@ impl CpuV4VnniMoeNet {
         let backend = self.backend;
         let baked_lut = self.baked_pair_lut.as_slice();
 
-        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
-        debug_assert_eq!(entities_flat.len(), n * base.entity_dim);
-        debug_assert_eq!(pair_codes.len(), n * n);
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * base.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
 
         let max_k = d.max(base.entity_dim).max(base.goal_dim);
         scratch.vnni.ensure_vnni_capacity(n, max_k.div_ceil(4) * 4);
@@ -6755,12 +6854,13 @@ impl CpuV4VnniMoeNet {
         v4.slot_keys[0].valid = false;
         v4.slot_keys[0].keyed = false;
         v4.slots[0].kv_valid = false;
+        v4.slots[0].kv_model_gen = 0;
         let act_u7 = &mut scratch.vnni.act_u7;
         let act_scales = &mut scratch.vnni.act_scales;
         let act_mins = &mut scratch.vnni.act_mins;
 
         let has_film = if let Some(ref film_lin) = self.film_proj {
-            debug_assert_eq!(goal.len(), base.goal_dim);
+            assert_eq!(goal.len(), base.goal_dim);
             let film_dim = base.film_out_dim();
             if v4.film.len() < film_dim {
                 v4.film.resize(film_dim, 0.0);
@@ -7144,10 +7244,11 @@ impl CpuV4VnniMoeNet {
         slot.entity_mask[..n].copy_from_slice(entity_mask);
         slot.n_entities = n;
         slot.kv_valid = false;
+        slot.kv_model_gen = 0;
         let key = &mut v4.slot_keys[0];
         key.valid = true;
         key.keyed = false;
-        key.net_ptr = self.net_ptr();
+        key.model_gen = self.model_gen;
         key.state_hash = 0;
         key.goal_hash = 0;
         v4.active_slot = 0;
@@ -7187,6 +7288,7 @@ impl CpuV4VnniMoeNet {
         scratch.vnni.v4.slot_keys[0].valid = false;
         scratch.vnni.v4.slot_keys[0].keyed = false;
         scratch.vnni.v4.slots[0].kv_valid = false;
+        scratch.vnni.v4.slots[0].kv_model_gen = 0;
 
         let has_film = self.prepare_layer0_incremental(
             entities_flat,
@@ -7288,7 +7390,7 @@ impl CpuV4VnniMoeNet {
         }
 
         let has_film = self.film_proj.is_some();
-        let hit = delta.prepare_dirty_rows(self.net_ptr(), goal_hash, n, entity_sigs);
+        let hit = delta.prepare_dirty_rows(self.model_gen, goal_hash, n, entity_sigs);
 
         let act_u7 = &mut scratch.vnni.act_u7;
         let act_scales = &mut scratch.vnni.act_scales;
@@ -7785,11 +7887,15 @@ impl CpuV4VnniMoeNet {
         let pol_head_dim = base.pol_head_dim();
         let tier = self.fp32_tier;
         let active = scratch.vnni.v4.active_slot;
-        debug_assert!(
+        assert!(
             scratch.vnni.v4.slot_keys[active].valid,
             "forward_trunk must run before forward_policy_q"
         );
-        if scratch.vnni.v4.slots[active].kv_valid && scratch.vnni.v4.slots[active].kv_tier == tier {
+        if scratch.vnni.v4.slots[active].kv_valid
+            && scratch.vnni.v4.slots[active].kv_tier == tier
+            && scratch.vnni.v4.slots[active].kv_model_gen == self.model_gen
+            && scratch.vnni.v4.slot_keys[active].model_gen == self.model_gen
+        {
             return;
         }
         let n = scratch.vnni.v4.slots[active].n_entities;
@@ -7844,6 +7950,7 @@ impl CpuV4VnniMoeNet {
             slot.pol_target[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_t..src_t + d_pol]);
         }
         slot.kv_tier = tier;
+        slot.kv_model_gen = self.model_gen;
         slot.kv_valid = true;
     }
 
@@ -7856,8 +7963,12 @@ impl CpuV4VnniMoeNet {
     ) {
         let base = &self.config.base;
         let n_act = actor_indices.len();
-        debug_assert_eq!(target_indices.len(), n_act);
-        debug_assert_eq!(actions_flat.len(), n_act * base.action_dim);
+        assert_eq!(target_indices.len(), n_act, "target_indices length mismatch");
+        assert_eq!(
+            actions_flat.len(),
+            n_act * base.action_dim,
+            "actions_flat length mismatch"
+        );
 
         self.ensure_policy_kv(scratch);
         let d_pol = base.d_pol;
@@ -7980,7 +8091,10 @@ impl CpuV4VnniMoeNet {
         out_q: &mut [f32],
     ) {
         let n_act = actor_indices.len();
-        debug_assert!(out_policy.len() >= n_act && out_q.len() >= n_act);
+        assert!(
+            out_policy.len() >= n_act && out_q.len() >= n_act,
+            "forward_policy_q_into output slice too short"
+        );
         if n_act == 0 {
             return;
         }
@@ -8685,7 +8799,7 @@ struct PackedMoeLayerW4 {
 /// trunk, head, and MoE expert matrices stay natively packed at 4 bits/weight with exact
 /// per-32-element `f16` group scales, while routers, norms, biases, small output heads
 /// (`val_fc2`, `pol_fc2`), optional `smolgen_proj`, and `pair_table` stay in exact FP32.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct CpuV4W4MoeNet {
     config: V4MoeConfig,
     pair_table: Vec<f32>,
@@ -8708,6 +8822,36 @@ pub struct CpuV4W4MoeNet {
     pol_fc2_b: [f32; 2],
     backend: VnniBackend,
     fp32_tier: SimdTier,
+    model_gen: usize,
+}
+
+impl Clone for CpuV4W4MoeNet {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config,
+            pair_table: self.pair_table.clone(),
+            pair_table_dyn: self.pair_table_dyn.clone(),
+            baked_pair_lut: self.baked_pair_lut.clone(),
+            enc_proj: self.enc_proj.clone(),
+            film_proj: self.film_proj.clone(),
+            layers: self.layers.clone(),
+            final_norm: self.final_norm.clone(),
+            val_fc1: self.val_fc1.clone(),
+            val_fc2_w_pad: self.val_fc2_w_pad.clone(),
+            val_fc2_b_pad: self.val_fc2_b_pad.clone(),
+            val_out_pad: self.val_out_pad,
+            act_proj: self.act_proj.clone(),
+            pol_kvat: self.pol_kvat.clone(),
+            pol_o: self.pol_o.clone(),
+            pol_fc1: self.pol_fc1.clone(),
+            pol_fc2_w0: self.pol_fc2_w0.clone(),
+            pol_fc2_w1: self.pol_fc2_w1.clone(),
+            pol_fc2_b: self.pol_fc2_b,
+            backend: self.backend,
+            fp32_tier: self.fp32_tier,
+            model_gen: next_model_gen(),
+        }
+    }
 }
 
 impl CpuV4W4MoeNet {
@@ -8733,6 +8877,11 @@ impl CpuV4W4MoeNet {
                 "v4 W4 MoE trunk weight len {} != expected {}",
                 trunk_weights.len(),
                 layout.total_trunk_params
+            ));
+        }
+        if let Some(idx) = trunk_weights.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "v4 W4 MoE trunk weight at index {idx} is non-finite (NaN or Inf)"
             ));
         }
         if layer_ffns.len() != base.n_layers {
@@ -8852,6 +9001,7 @@ impl CpuV4W4MoeNet {
             pol_fc2_b,
             backend,
             fp32_tier,
+            model_gen: next_model_gen(),
         })
     }
 
@@ -8897,9 +9047,12 @@ impl CpuV4W4MoeNet {
 
     #[inline]
     pub fn with_backend(mut self, backend: VnniBackend) -> Self {
-        self.backend = backend;
-        for layer in &mut self.layers {
-            layer.ffn.backend = backend;
+        if self.backend != backend {
+            self.backend = backend;
+            for layer in &mut self.layers {
+                layer.ffn.backend = backend;
+            }
+            self.model_gen = next_model_gen();
         }
         self
     }
@@ -8911,9 +9064,12 @@ impl CpuV4W4MoeNet {
 
     #[inline]
     pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
-        self.fp32_tier = tier;
-        for layer in &mut self.layers {
-            layer.ffn.fp32_tier = tier;
+        if self.fp32_tier != tier {
+            self.fp32_tier = tier;
+            for layer in &mut self.layers {
+                layer.ffn.fp32_tier = tier;
+            }
+            self.model_gen = next_model_gen();
         }
         self
     }
@@ -8925,7 +9081,9 @@ impl CpuV4W4MoeNet {
 
     #[inline]
     pub fn layer_ffn_mut(&mut self, layer: usize) -> &mut CpuV4W4MoeFfn {
-        &mut self.layers[layer].ffn
+        let ffn = &mut self.layers[layer].ffn;
+        self.model_gen = next_model_gen();
+        ffn
     }
 
     /// Resident heap bytes held by all quantized W4 weight matrices across trunk, experts, and heads.
@@ -8974,9 +9132,10 @@ impl CpuV4W4MoeNet {
         total
     }
 
+    /// Monotonic generation ID uniquely identifying this model instance and weight/routing state.
     #[inline]
-    fn net_ptr(&self) -> usize {
-        self as *const Self as usize
+    pub const fn model_gen(&self) -> usize {
+        self.model_gen
     }
 
     /// Seeds a keyed `TrunkCache` slot in `scratch` from precomputed final normalized trunk
@@ -8994,7 +9153,7 @@ impl CpuV4W4MoeNet {
         entity_mask: &[f32],
     ) -> usize {
         scratch.w4.insert_keyed_trunk_slot(
-            self.net_ptr(),
+            self.model_gen,
             state_hash,
             goal_hash,
             n_entities,
@@ -9014,11 +9173,11 @@ impl CpuV4W4MoeNet {
         goal: &[f32],
         scratch: &mut CpuV4W4MoeNetScratch,
     ) -> bool {
-        let ptr = self.net_ptr();
+        let model_gen = self.model_gen;
         for (idx, key) in scratch.w4.v4.slot_keys.iter().enumerate() {
             if key.valid
                 && key.keyed
-                && key.net_ptr == ptr
+                && key.model_gen == model_gen
                 && key.state_hash == state_hash
                 && key.goal_hash == goal_hash
             {
@@ -9091,9 +9250,9 @@ impl CpuV4W4MoeNet {
         let backend = self.backend;
         let baked_lut = self.baked_pair_lut.as_slice();
 
-        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
-        debug_assert_eq!(entities_flat.len(), n * base.entity_dim);
-        debug_assert_eq!(pair_codes.len(), n * n);
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * base.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
 
         let max_k = d.max(base.entity_dim).max(base.goal_dim);
         scratch.w4.ensure_w4_capacity(n, max_k.div_ceil(32) * 32);
@@ -9106,7 +9265,7 @@ impl CpuV4W4MoeNet {
         let act_neg_gsum = &mut scratch.w4.act_neg_gsum;
 
         let has_film = if let Some(ref film_lin) = self.film_proj {
-            debug_assert_eq!(goal.len(), base.goal_dim);
+            assert_eq!(goal.len(), base.goal_dim);
             let film_dim = base.film_out_dim();
             if v4.film.len() < film_dim {
                 v4.film.resize(film_dim, 0.0);
@@ -9358,10 +9517,11 @@ impl CpuV4W4MoeNet {
         slot.entity_mask[..n].copy_from_slice(entity_mask);
         slot.n_entities = n;
         slot.kv_valid = false;
+        slot.kv_model_gen = 0;
         let key = &mut v4.slot_keys[slot_idx];
         key.valid = true;
         key.keyed = keyed;
-        key.net_ptr = self.net_ptr();
+        key.model_gen = self.model_gen;
         key.state_hash = state_hash;
         key.goal_hash = goal_hash;
         v4.active_slot = slot_idx;
@@ -9374,7 +9534,7 @@ impl CpuV4W4MoeNet {
         let backend = self.backend;
         scratch.w4.ensure_w4_capacity(1, d.div_ceil(32) * 32);
         let v4 = &mut scratch.w4.v4;
-        debug_assert!(
+        assert!(
             v4.slot_keys[v4.active_slot].valid,
             "forward_trunk must run before forward_value"
         );
@@ -9441,9 +9601,9 @@ impl CpuV4W4MoeNet {
         let backend = self.backend;
         let baked_lut = self.baked_pair_lut.as_slice();
 
-        debug_assert!(n >= 1, "at least GlobalSummary token 0 is required");
-        debug_assert_eq!(entities_flat.len(), n * base.entity_dim);
-        debug_assert_eq!(pair_codes.len(), n * n);
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(entities_flat.len(), n * base.entity_dim);
+        assert_eq!(pair_codes.len(), n * n);
 
         let max_k = d.max(base.entity_dim).max(base.goal_dim);
         scratch.w4.ensure_w4_capacity(n, max_k.div_ceil(32) * 32);
@@ -9453,13 +9613,14 @@ impl CpuV4W4MoeNet {
         v4.slot_keys[0].valid = false;
         v4.slot_keys[0].keyed = false;
         v4.slots[0].kv_valid = false;
+        v4.slots[0].kv_model_gen = 0;
         let act_u7 = &mut scratch.w4.act_u7;
         let act_scales = &mut scratch.w4.act_scales;
         let act_mins = &mut scratch.w4.act_mins;
         let act_neg_gsum = &mut scratch.w4.act_neg_gsum;
 
         let has_film = if let Some(ref film_lin) = self.film_proj {
-            debug_assert_eq!(goal.len(), base.goal_dim);
+            assert_eq!(goal.len(), base.goal_dim);
             let film_dim = base.film_out_dim();
             if v4.film.len() < film_dim {
                 v4.film.resize(film_dim, 0.0);
@@ -9866,10 +10027,11 @@ impl CpuV4W4MoeNet {
         slot.entity_mask[..n].copy_from_slice(entity_mask);
         slot.n_entities = n;
         slot.kv_valid = false;
+        slot.kv_model_gen = 0;
         let key = &mut v4.slot_keys[0];
         key.valid = true;
         key.keyed = false;
-        key.net_ptr = self.net_ptr();
+        key.model_gen = self.model_gen;
         key.state_hash = 0;
         key.goal_hash = 0;
         v4.active_slot = 0;
@@ -9909,6 +10071,7 @@ impl CpuV4W4MoeNet {
         scratch.w4.v4.slot_keys[0].valid = false;
         scratch.w4.v4.slot_keys[0].keyed = false;
         scratch.w4.v4.slots[0].kv_valid = false;
+        scratch.w4.v4.slots[0].kv_model_gen = 0;
 
         let has_film = self.prepare_layer0_incremental(
             entities_flat,
@@ -10015,7 +10178,7 @@ impl CpuV4W4MoeNet {
         }
 
         let has_film = self.film_proj.is_some();
-        let hit = delta.prepare_dirty_rows(self.net_ptr(), goal_hash, n, entity_sigs);
+        let hit = delta.prepare_dirty_rows(self.model_gen, goal_hash, n, entity_sigs);
 
         let act_u7 = &mut scratch.w4.act_u7;
         let act_scales = &mut scratch.w4.act_scales;
@@ -10575,11 +10738,15 @@ impl CpuV4W4MoeNet {
         let pol_head_dim = base.pol_head_dim();
         let tier = self.fp32_tier;
         let active = scratch.w4.v4.active_slot;
-        debug_assert!(
+        assert!(
             scratch.w4.v4.slot_keys[active].valid,
             "forward_trunk must run before forward_policy_q"
         );
-        if scratch.w4.v4.slots[active].kv_valid && scratch.w4.v4.slots[active].kv_tier == tier {
+        if scratch.w4.v4.slots[active].kv_valid
+            && scratch.w4.v4.slots[active].kv_tier == tier
+            && scratch.w4.v4.slots[active].kv_model_gen == self.model_gen
+            && scratch.w4.v4.slot_keys[active].model_gen == self.model_gen
+        {
             return;
         }
         let n = scratch.w4.v4.slots[active].n_entities;
@@ -10636,6 +10803,7 @@ impl CpuV4W4MoeNet {
             slot.pol_target[dst..dst + d_pol].copy_from_slice(&pol_kvat[src_t..src_t + d_pol]);
         }
         slot.kv_tier = tier;
+        slot.kv_model_gen = self.model_gen;
         slot.kv_valid = true;
     }
 
@@ -10648,8 +10816,12 @@ impl CpuV4W4MoeNet {
     ) {
         let base = &self.config.base;
         let n_act = actor_indices.len();
-        debug_assert_eq!(target_indices.len(), n_act);
-        debug_assert_eq!(actions_flat.len(), n_act * base.action_dim);
+        assert_eq!(target_indices.len(), n_act, "target_indices length mismatch");
+        assert_eq!(
+            actions_flat.len(),
+            n_act * base.action_dim,
+            "actions_flat length mismatch"
+        );
 
         self.ensure_policy_kv(scratch);
         let d_pol = base.d_pol;
@@ -10779,7 +10951,10 @@ impl CpuV4W4MoeNet {
         out_q: &mut [f32],
     ) {
         let n_act = actor_indices.len();
-        debug_assert!(out_policy.len() >= n_act && out_q.len() >= n_act);
+        assert!(
+            out_policy.len() >= n_act && out_q.len() >= n_act,
+            "forward_policy_q_into output slice too short"
+        );
         if n_act == 0 {
             return;
         }
@@ -12240,6 +12415,7 @@ pub fn load_cbin_v6_w4_moe_net(
         pol_fc2_b,
         backend,
         fp32_tier,
+        model_gen: next_model_gen(),
     })
 }
 
@@ -15430,6 +15606,257 @@ mod tests {
                 "  T={t:3} W4 MoE: old={:6.2} (med {:6.2}) -> new={:6.2} (med {:6.2}) us | {:.2}x (med {:.2}x)",
                 w4_old[0], w4_old[rounds / 2], w4_new[0], w4_new[rounds / 2],
                 w4_old[0] / w4_new[0], w4_old[rounds / 2] / w4_new[rounds / 2],
+            );
+        }
+    }
+
+    #[test]
+    fn wave40a_moe_routing_bias_flip_same_addr_clone_and_bounds() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let cfg = V4Config::student_96x2()
+            .with_moe(4, 1, 64, 64)
+            .with_bias_update_rate(0.01);
+        let base = &cfg.base;
+        let n = 8usize;
+        let a = 5usize;
+        let mut rng = SplitMix64::new(40_801);
+        let entities: Vec<f32> = (0..n * base.entity_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let mut mask = vec![1.0f32; n];
+        mask[n - 1] = 0.0;
+        let pair_codes: Vec<u32> = (0..n * n)
+            .map(|k| (k % base.pair_lut_entries()) as u32)
+            .collect();
+        let goal: Vec<f32> = (0..base.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+        let actions: Vec<f32> = (0..a * base.action_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let actor_idx: Vec<i16> = (0..a).map(|i| (i % (n - 1)) as i16).collect();
+        let target_idx: Vec<i16> = (0..a).map(|i| ((i + 2) % (n - 1)) as i16).collect();
+        let sigs: Vec<u64> = (0..n as u64).map(|i| 800 + i).collect();
+
+        // --- 1. CpuV4MoeNet: routing_bias winner flip + Clone + same-address Box replacement + bounds ---
+        {
+            let mut net = CpuV4MoeNet::deterministic_init(cfg, 40_810).expect("moe fp32");
+            let mut sc = CpuV4MoeNetScratch::for_config(&cfg, n, a, 4);
+            let mut delta: Layer0DeltaCache<u64> = Layer0DeltaCache::new(base, n);
+            let mut pol = vec![0.0f32; a];
+            let mut q = vec![0.0f32; a];
+
+            assert!(!net.forward_trunk_cached(10, 20, &entities, &mask, &pair_codes, &goal, &mut sc));
+            assert!(net.forward_trunk_cached(10, 20, &entities, &mask, &pair_codes, &goal, &mut sc));
+            let v_before = net.forward_value(&mut sc);
+            net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc, &mut pol, &mut q);
+            net.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 20, &sigs, &mut delta, &mut sc);
+            let _ = net.forward_trunk_cached(10, 20, &entities, &mask, &pair_codes, &goal, &mut sc);
+            assert!(net.forward_trunk_cached(10, 20, &entities, &mask, &pair_codes, &goal, &mut sc));
+
+            // Flip routing winners by forcing expert 3 strongly positive & others strongly negative.
+            let gen_before = net.model_gen();
+            let bias = net.layer_ffn_mut(0).routing_bias_mut();
+            bias[0] = -50.0;
+            bias[1] = -50.0;
+            bias[2] = -50.0;
+            bias[3] = 50.0;
+            assert_ne!(net.model_gen(), gen_before);
+
+            let mut fresh = CpuV4MoeNetScratch::for_config(&cfg, n, a, 2);
+            let mut pol_ref = vec![0.0f32; a];
+            let mut q_ref = vec![0.0f32; a];
+            net.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut fresh);
+            let v_ref = net.forward_value(&mut fresh);
+            net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut fresh, &mut pol_ref, &mut q_ref);
+            let h_ref = fresh.v4.active_tokens().to_vec();
+            assert_ne!(v_ref.value_unit.to_bits(), v_before.value_unit.to_bits());
+
+            assert!(
+                !net.forward_trunk_cached(10, 20, &entities, &mask, &pair_codes, &goal, &mut sc),
+                "MoE FP32 routing_bias flip must miss TrunkCache"
+            );
+            assert_eq!(
+                sc.v4.active_tokens().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                h_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(net.forward_value(&mut sc).value_unit.to_bits(), v_ref.value_unit.to_bits());
+            net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc, &mut pol, &mut q);
+            assert_eq!(
+                pol.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                pol_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                q.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                q_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            net.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 20, &sigs, &mut delta, &mut sc);
+            assert_eq!(
+                sc.v4.active_tokens().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                h_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            // Clone & same-address replacement.
+            let cloned = net.clone();
+            assert_ne!(cloned.model_gen(), net.model_gen());
+            let _ = net.forward_trunk_cached(10, 20, &entities, &mask, &pair_codes, &goal, &mut sc);
+            assert!(!cloned.forward_trunk_cached(10, 20, &entities, &mask, &pair_codes, &goal, &mut sc));
+
+            let mut boxed = Box::new(net);
+            let addr = (&*boxed as *const CpuV4MoeNet) as usize;
+            let _ = boxed.forward_trunk_cached(30, 40, &entities, &mask, &pair_codes, &goal, &mut sc);
+            *boxed = CpuV4MoeNet::deterministic_init(cfg, 40_820).expect("moe fp32 b");
+            assert_eq!((&*boxed as *const CpuV4MoeNet) as usize, addr);
+            assert!(!boxed.forward_trunk_cached(30, 40, &entities, &mask, &pair_codes, &goal, &mut sc));
+
+            // Malformed action length panics cleanly.
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    boxed.forward_policy_q_into(
+                        &actions[..actions.len() - 1],
+                        &actor_idx,
+                        &target_idx,
+                        &mut sc,
+                        &mut pol,
+                        &mut q,
+                    );
+                }))
+                .is_err()
+            );
+        }
+
+        // --- 2. CpuV4VnniMoeNet: Clone + same-address Box replacement + bounds ---
+        {
+            let a_net = CpuV4MoeNet::deterministic_init(cfg, 40_830).expect("a").to_vnni();
+            let b_net = CpuV4MoeNet::deterministic_init(cfg, 40_840).expect("b").to_vnni();
+            let mut boxed = Box::new(a_net);
+            let addr = (&*boxed as *const CpuV4VnniMoeNet) as usize;
+            let mut sc = CpuV4VnniMoeNetScratch::for_config(&cfg, n, a, 4);
+            let mut delta: Layer0DeltaCache<u64> = Layer0DeltaCache::new(base, n);
+            let mut pol = vec![0.0f32; a];
+            let mut q = vec![0.0f32; a];
+
+            assert!(!boxed.forward_trunk_cached(50, 60, &entities, &mask, &pair_codes, &goal, &mut sc));
+            let v_a = boxed.forward_value(&mut sc);
+            boxed.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 60, &sigs, &mut delta, &mut sc);
+            let cloned = boxed.as_ref().clone();
+            assert_ne!(cloned.model_gen(), boxed.model_gen());
+            let _ = boxed.forward_trunk_cached(50, 60, &entities, &mask, &pair_codes, &goal, &mut sc);
+            assert!(!cloned.forward_trunk_cached(50, 60, &entities, &mask, &pair_codes, &goal, &mut sc));
+
+            *boxed = b_net;
+            assert_eq!((&*boxed as *const CpuV4VnniMoeNet) as usize, addr);
+
+            let mut fresh = CpuV4VnniMoeNetScratch::for_config(&cfg, n, a, 2);
+            boxed.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut fresh);
+            let v_b = boxed.forward_value(&mut fresh);
+            let h_b = fresh.vnni.v4.active_tokens().to_vec();
+            assert_ne!(v_b.value_unit.to_bits(), v_a.value_unit.to_bits());
+
+            assert!(!boxed.forward_trunk_cached(50, 60, &entities, &mask, &pair_codes, &goal, &mut sc));
+            assert_eq!(boxed.forward_value(&mut sc).value_unit.to_bits(), v_b.value_unit.to_bits());
+            boxed.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 60, &sigs, &mut delta, &mut sc);
+            assert_eq!(
+                sc.vnni.v4.active_tokens().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                h_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    boxed.forward_policy_q_into(
+                        &actions[..actions.len() - 1],
+                        &actor_idx,
+                        &target_idx,
+                        &mut sc,
+                        &mut pol,
+                        &mut q,
+                    );
+                }))
+                .is_err()
+            );
+        }
+
+        // --- 3. CpuV4W4MoeNet: routing_bias winner flip + Clone + same-address Box replacement + bounds ---
+        {
+            let mut net = CpuV4MoeNet::deterministic_init(cfg, 40_850).expect("a").to_w4();
+            let mut sc = CpuV4W4MoeNetScratch::for_config(&cfg, n, a, 4);
+            let mut delta: Layer0DeltaCache<u64> = Layer0DeltaCache::new(base, n);
+            let mut pol = vec![0.0f32; a];
+            let mut q = vec![0.0f32; a];
+
+            assert!(!net.forward_trunk_cached(70, 80, &entities, &mask, &pair_codes, &goal, &mut sc));
+            assert!(net.forward_trunk_cached(70, 80, &entities, &mask, &pair_codes, &goal, &mut sc));
+            let v_before = net.forward_value(&mut sc);
+            net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc, &mut pol, &mut q);
+            net.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 80, &sigs, &mut delta, &mut sc);
+            let _ = net.forward_trunk_cached(70, 80, &entities, &mask, &pair_codes, &goal, &mut sc);
+            assert!(net.forward_trunk_cached(70, 80, &entities, &mask, &pair_codes, &goal, &mut sc));
+
+            let gen_before = net.model_gen();
+            let bias = net.layer_ffn_mut(0).routing_bias_mut();
+            bias[0] = -50.0;
+            bias[1] = -50.0;
+            bias[2] = -50.0;
+            bias[3] = 50.0;
+            assert_ne!(net.model_gen(), gen_before);
+
+            let mut fresh = CpuV4W4MoeNetScratch::for_config(&cfg, n, a, 2);
+            let mut pol_ref = vec![0.0f32; a];
+            let mut q_ref = vec![0.0f32; a];
+            net.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut fresh);
+            let v_ref = net.forward_value(&mut fresh);
+            net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut fresh, &mut pol_ref, &mut q_ref);
+            let h_ref = fresh.w4.v4.active_tokens().to_vec();
+            assert_ne!(v_ref.value_unit.to_bits(), v_before.value_unit.to_bits());
+
+            assert!(
+                !net.forward_trunk_cached(70, 80, &entities, &mask, &pair_codes, &goal, &mut sc),
+                "MoE W4 routing_bias flip must miss TrunkCache"
+            );
+            assert_eq!(
+                sc.w4.v4.active_tokens().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                h_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(net.forward_value(&mut sc).value_unit.to_bits(), v_ref.value_unit.to_bits());
+            net.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc, &mut pol, &mut q);
+            assert_eq!(
+                pol.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                pol_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                q.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                q_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+            net.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 80, &sigs, &mut delta, &mut sc);
+            assert_eq!(
+                sc.w4.v4.active_tokens().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                h_ref.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            // Clone & same-address replacement.
+            let cloned = net.clone();
+            assert_ne!(cloned.model_gen(), net.model_gen());
+            let _ = net.forward_trunk_cached(70, 80, &entities, &mask, &pair_codes, &goal, &mut sc);
+            assert!(!cloned.forward_trunk_cached(70, 80, &entities, &mask, &pair_codes, &goal, &mut sc));
+
+            let mut boxed = Box::new(net);
+            let addr = (&*boxed as *const CpuV4W4MoeNet) as usize;
+            let _ = boxed.forward_trunk_cached(90, 91, &entities, &mask, &pair_codes, &goal, &mut sc);
+            *boxed = CpuV4MoeNet::deterministic_init(cfg, 40_860).expect("b").to_w4();
+            assert_eq!((&*boxed as *const CpuV4W4MoeNet) as usize, addr);
+            assert!(!boxed.forward_trunk_cached(90, 91, &entities, &mask, &pair_codes, &goal, &mut sc));
+
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    boxed.forward_policy_q_into(
+                        &actions[..actions.len() - 1],
+                        &actor_idx,
+                        &target_idx,
+                        &mut sc,
+                        &mut pol,
+                        &mut q,
+                    );
+                }))
+                .is_err()
             );
         }
     }
