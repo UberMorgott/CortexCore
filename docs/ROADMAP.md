@@ -6,12 +6,20 @@ We keep the existing **4-crate architecture** (`cortex-env`, `cortex-nn`, `corte
 
 ---
 
-## 1. Core vs. Consumer Boundary
+## 1. Core vs. Consumer Boundary & Modular Deployment Contract
 
 | Layer | Owns | Does NOT Own |
 |---|---|---|
-| **`CortexCore` (4 crates)** | Reusable model families & layers (`V4` Entity/Graph Transformer, Sparse MoE, and consumer-driven dense/SimBa/FiLM or temporal/conv/attention blocks when needed); pluggable encoders/conditions/decoders/objectives; supervised / self-supervised / distillation / RL training loops; portable CPU SIMD (`default=[]`, 0-ULP `W8/u7` & native `W4Group32`), `burn-ndarray` reference, `gpu-wgpu` (AMD/NVIDIA) & `gpu-cuda` (NVIDIA); versioned schema-hashed `.cbin` artifacts; zero-alloc inference, batching, calibration, pruning, and perf telemetry. | Consumer recipes/grammars, deterministic compilers/procedural renderers/physics, datasets, proprietary assets/weights, gameplay rules, reward functions. |
+| **`CortexCore` (4 crates)** | Reusable model families & layers (`V4` Entity/Graph Transformer, Sparse MoE, and consumer-driven dense/SimBa/FiLM or temporal/conv/attention blocks when needed); pluggable encoders/conditions/decoders/objectives; supervised / self-supervised / distillation / RL training loops; portable CPU SIMD (`default=[]`, 0-ULP `W8/u7` & native `W4Group32`), `burn-ndarray` reference, `gpu-wgpu` (AMD/NVIDIA) & `gpu-cuda` (NVIDIA); versioned schema-hashed `.cbin` artifacts + manifest/I/O contracts; zero-alloc inference, batching, calibration, pruning, and perf telemetry. | Consumer recipes/grammars, deterministic compilers/procedural renderers/physics, datasets, proprietary assets/weights, gameplay rules, reward functions. |
 | **Consumer Projects** | Domain state/action/recipe representations, deterministic renderers & gameplay-affecting physics, simulators, datasets, asset pipelines, reward/loss specs, and domain-specific integration harnesses (`PhoenixPoint`, `poe`, `Aegis`, `CodeDungeon`, `ItemForge`, future creative/simulation apps). | Low-level SIMD/CUDA kernels, quantized weight packing, `.cbin` binary codecs, generic replay/distillation/optimizer primitives. |
+
+**Modular multi-checkpoint architecture (never one monolithic multimodal model):**
+- One reusable `CortexCore` factory/runtime produces **multiple small, specialized checkpoints per domain** with independent versioning, schema-hashed manifests/I/O contracts, independent retraining, and deterministic fallback.
+- Related tasks may share a conditioned model family (e.g. a motion model conditioned on morphology, limb count, mass, and action phase), while keeping deployment cadence and versioning decoupled:
+  - **Asset / graph recipes**: generated offline or on-demand (pre-encounter).
+  - **Motion / animation**: batched per visual tick (`60 Hz`).
+  - **Visual environment surrogates**: low/appropriate update rates.
+- **Deterministic Core mediation**: all cross-domain interactions pass exclusively through deterministic consumer game/app state (never hidden neural state shared directly between models).
 
 ---
 
@@ -48,10 +56,15 @@ No domain capability is claimed as working until built, tested, and measured aga
    - Target real consumers: `CodeDungeon` 60 Hz continuous humanoid motion controller (`~15–60K` params, `H=64..128 × 2..3`, continuous pose regression + contact logits, `cd-godot` zero-alloc CPU) and `ItemForge` frozen-base/recipe dense MLP (`768→1344→32`, `batch=1` GEMV).
    - Reuse existing verified `PackedI8Matrix` (`W8/u7`), `PackedW4Group32Matrix` (`W4Group32` `1×64` GEMV), Burn 0.21 supervised/distill objectives (`MSE`/`Huber`/`BCE`), and a clean versioned `.cbin` header without entity-attention overhead.
 
-### Stage 2 — Optional Visual-Only Physics Surrogate Pilot
-- **Scope**: Compact learned surrogate for **visual-only** surface waves / contact disturbances (water/sand/cloth visuals) driven by deterministic input state.
-- **Hard invariant**: All gameplay-affecting physics (density, drag, collisions, hitboxes, deterministic simulation) remain 100% deterministic in the consumer engine; the neural surrogate affects rendering only.
-- Add small convolutional / recurrent / temporal blocks to `cortex-nn` only when this pilot demonstrates a clear layout and quality/speed advantage over deterministic approximations.
+### Stage 2 — Optional Pilots *(Candidate Directions Pending Design Review)*
+1. **Visual-Only Physics Surrogate Pilot**:
+   - Compact learned surrogate for **visual-only** surface waves / contact disturbances (water/sand/cloth visuals) driven by deterministic input state at low/appropriate update rates.
+   - **Hard invariant**: All gameplay-affecting physics (density, drag, collisions, hitboxes, deterministic simulation) remain 100% deterministic in the consumer engine; the neural surrogate affects rendering only.
+   - Add small convolutional / recurrent / temporal blocks to `cortex-nn` only when this pilot demonstrates a clear layout and quality/speed advantage over deterministic approximations.
+2. **Typed Behavior-Graph Proposal Pilot (Candidate Direction — Design Review Required Before Implementation)**:
+   - For consumers with a canonical behavior-graph VM (e.g. `CodeDungeon` player/enemy "Brain" graph): enemies keep the **exact same graph grammar, VM, and legal actions** — never replacing the Brain VM with an opaque direct tactical NN.
+   - Optional `CortexCore` typed graph/AST generator or candidate ranker/search proposes seeded, varied enemy graph patterns conditioned on species, archetype, anatomy, gear, and difficulty — running **offline or pre-encounter** (not per-tick neural execution or online retraining).
+   - **Hard deterministic invariants**: enforce legal vocabulary/actions, reachable graph, cost/memory/node limits, zero omniscience, and zero invalid loops; validate every candidate in the deterministic simulator for diversity, fairness, and absence of impossible exploits; persist `(accepted graph, seed, model/schema version)` for exact replay.
 
 ### Stage 3 — Long-Term Multi-Modal Horizons *(Not Immediate Implementation)*
 - **Typed Procedural 3D Recipe Generation** (items, characters, rigs, environments): typed parameter/AST synthesis paired with consumer deterministic procedural compilers & renderers.
