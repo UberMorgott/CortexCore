@@ -2659,7 +2659,7 @@ pub(crate) mod avx512 {
     #[allow(clippy::excessive_precision)]
     #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn silu_zmm_x2(x0: __m512, x1: __m512) -> (__m512, __m512) {
+    pub(crate) unsafe fn silu_zmm_x2(x0: __m512, x1: __m512) -> (__m512, __m512) {
         let one = _mm512_set1_ps(1.0);
         let zero = _mm512_setzero_ps();
         let abs_mask = _mm512_set1_epi32(0x7fff_ffffu32 as i32);
@@ -3311,13 +3311,12 @@ pub(crate) mod avx512 {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Preloads a `<= 16`-entry per-head PairBias LUT (or Smolgen-blended `g1*lut1 + g2*lut2`)
+    /// into one ZMM register with fault-suppressing `_mm512_maskz_loadu_ps`, enabling 1-instruction
+    /// `vpermps` (`_mm512_permutexvar_ps`) lookups inside `load_bias_16`.
     #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn load_bias_16<const BIAS_MODE: u8>(
-        pair_row: *const u32,
-        jb: usize,
-        valid: usize,
+    unsafe fn preload_small_lut<const BIAS_MODE: u8>(
         lut1: *const f32,
         lut2: *const f32,
         max_code: usize,
@@ -3327,9 +3326,51 @@ pub(crate) mod avx512 {
         if BIAS_MODE == BIAS_NONE {
             return _mm512_setzero_ps();
         }
+        debug_assert!(max_code < 16);
+        let lut_mask: __mmask16 = u16::MAX >> (15 - max_code);
+        unsafe {
+            let v1 = _mm512_maskz_loadu_ps(lut_mask, lut1);
+            if BIAS_MODE == BIAS_STATIC {
+                v1
+            } else {
+                let v2 = _mm512_maskz_loadu_ps(lut_mask, lut2);
+                _mm512_fmadd_ps(_mm512_set1_ps(g1), v1, _mm512_mul_ps(_mm512_set1_ps(g2), v2))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn load_bias_16<const BIAS_MODE: u8, const SMALL_LUT: bool>(
+        pair_row: *const u32,
+        jb: usize,
+        valid: usize,
+        lut1: *const f32,
+        lut2: *const f32,
+        lut_eff: __m512,
+        max_code: usize,
+        g1: f32,
+        g2: f32,
+    ) -> __m512 {
+        if BIAS_MODE == BIAS_NONE {
+            return _mm512_setzero_ps();
+        }
         unsafe {
             let p = pair_row.add(jb);
-            if max_code <= i32::MAX as usize {
+            if SMALL_LUT {
+                let vmax = _mm512_set1_epi32(max_code as i32);
+                if valid == 16 {
+                    let codes = _mm512_loadu_si512(p.cast::<__m512i>());
+                    let clamped = _mm512_min_epu32(codes, vmax);
+                    _mm512_permutexvar_ps(clamped, lut_eff)
+                } else {
+                    let m: __mmask16 = (1u16 << valid) - 1;
+                    let codes = _mm512_maskz_loadu_epi32(m, p.cast::<i32>());
+                    let clamped = _mm512_min_epu32(codes, vmax);
+                    _mm512_maskz_permutexvar_ps(m, clamped, lut_eff)
+                }
+            } else if max_code <= i32::MAX as usize {
                 let vmax = _mm512_set1_epi32(max_code as i32);
                 let (clamped, kmask) = if valid == 16 {
                     let codes = _mm512_loadu_si512(p.cast::<__m512i>());
@@ -3388,7 +3429,7 @@ pub(crate) mod avx512 {
     /// to `probs_ptr` ONCE before `P@V` (eliminating 2 full scratch round-trips).
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn attend_head_core_reg<const BIAS_MODE: u8, const N_CHUNKS: usize>(
+    unsafe fn attend_head_core_reg<const BIAS_MODE: u8, const SMALL_LUT: bool, const N_CHUNKS: usize>(
         n_q: usize,
         n_k: usize,
         hd: usize,
@@ -3412,6 +3453,11 @@ pub(crate) mod avx512 {
         let tail_mask: __mmask16 = if tail_valid < 16 { (1u16 << tail_valid) - 1 } else { 0xFFFF };
         let v_scale = _mm512_set1_ps(1.0f32 / (hd as f32).sqrt());
         let v_neg_inf = _mm512_set1_ps(f32::NEG_INFINITY);
+        let lut_eff = if SMALL_LUT {
+            unsafe { preload_small_lut::<BIAS_MODE>(lut1, lut2, max_code, g1, g2) }
+        } else {
+            _mm512_setzero_ps()
+        };
 
         unsafe {
             let p0_ptr = probs_ptr;
@@ -3467,10 +3513,10 @@ pub(crate) mod avx512 {
                         v2 = _mm512_fmadd_ps(v2, v_scale, mb);
                         v3 = _mm512_fmadd_ps(v3, v_scale, mb);
                     } else {
-                        let b0 = load_bias_16::<BIAS_MODE>(pair_codes.add(i * n_k), 0, tail_valid, lut1, lut2, max_code, g1, g2);
-                        let b1 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 1) * n_k), 0, tail_valid, lut1, lut2, max_code, g1, g2);
-                        let b2 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 2) * n_k), 0, tail_valid, lut1, lut2, max_code, g1, g2);
-                        let b3 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 3) * n_k), 0, tail_valid, lut1, lut2, max_code, g1, g2);
+                        let b0 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add(i * n_k), 0, tail_valid, lut1, lut2, lut_eff, max_code, g1, g2);
+                        let b1 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add((i + 1) * n_k), 0, tail_valid, lut1, lut2, lut_eff, max_code, g1, g2);
+                        let b2 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add((i + 2) * n_k), 0, tail_valid, lut1, lut2, lut_eff, max_code, g1, g2);
+                        let b3 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add((i + 3) * n_k), 0, tail_valid, lut1, lut2, lut_eff, max_code, g1, g2);
                         v0 = _mm512_add_ps(_mm512_fmadd_ps(v0, v_scale, b0), mb);
                         v1 = _mm512_add_ps(_mm512_fmadd_ps(v1, v_scale, b1), mb);
                         v2 = _mm512_add_ps(_mm512_fmadd_ps(v2, v_scale, b2), mb);
@@ -3535,10 +3581,10 @@ pub(crate) mod avx512 {
                             s2[ch] = _mm512_fmadd_ps(s2[ch], v_scale, mb);
                             s3[ch] = _mm512_fmadd_ps(s3[ch], v_scale, mb);
                         } else {
-                            let b0 = load_bias_16::<BIAS_MODE>(pair_codes.add(i * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
-                            let b1 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 1) * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
-                            let b2 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 2) * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
-                            let b3 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 3) * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
+                            let b0 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add(i * n_k), jb, valid, lut1, lut2, lut_eff, max_code, g1, g2);
+                            let b1 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add((i + 1) * n_k), jb, valid, lut1, lut2, lut_eff, max_code, g1, g2);
+                            let b2 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add((i + 2) * n_k), jb, valid, lut1, lut2, lut_eff, max_code, g1, g2);
+                            let b3 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add((i + 3) * n_k), jb, valid, lut1, lut2, lut_eff, max_code, g1, g2);
                             s0[ch] = _mm512_add_ps(_mm512_fmadd_ps(s0[ch], v_scale, b0), mb);
                             s1[ch] = _mm512_add_ps(_mm512_fmadd_ps(s1[ch], v_scale, b1), mb);
                             s2[ch] = _mm512_add_ps(_mm512_fmadd_ps(s2[ch], v_scale, b2), mb);
@@ -3693,12 +3739,13 @@ pub(crate) mod avx512 {
                     if BIAS_MODE == BIAS_NONE {
                         s[ch] = _mm512_fmadd_ps(s[ch], v_scale, mb);
                     } else {
-                        let b = load_bias_16::<BIAS_MODE>(
+                        let b = load_bias_16::<BIAS_MODE, SMALL_LUT>(
                             pair_codes.add(i * n_k),
                             jb,
                             valid,
                             lut1,
                             lut2,
+                            lut_eff,
                             max_code,
                             g1,
                             g2,
@@ -3769,7 +3816,7 @@ pub(crate) mod avx512 {
     /// 4-query tiled AVX-512 attention core for one head (shared by self-attn & cross-attn).
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn attend_head_core<const BIAS_MODE: u8>(
+    unsafe fn attend_head_core<const BIAS_MODE: u8, const SMALL_LUT: bool>(
         n_q: usize,
         n_k: usize,
         hd: usize,
@@ -3792,19 +3839,19 @@ pub(crate) mod avx512 {
             let n_chunks = n_k.div_ceil(16);
             unsafe {
                 match n_chunks {
-                    1 => attend_head_core_reg::<BIAS_MODE, 1>(
+                    1 => attend_head_core_reg::<BIAS_MODE, SMALL_LUT, 1>(
                         n_q, n_k, hd, q_base, q_stride, out_base, out_stride, kt_ptr, vh_ptr,
                         mask_bias, probs_ptr, pair_codes, lut1, lut2, max_code, g1, g2,
                     ),
-                    2 => attend_head_core_reg::<BIAS_MODE, 2>(
+                    2 => attend_head_core_reg::<BIAS_MODE, SMALL_LUT, 2>(
                         n_q, n_k, hd, q_base, q_stride, out_base, out_stride, kt_ptr, vh_ptr,
                         mask_bias, probs_ptr, pair_codes, lut1, lut2, max_code, g1, g2,
                     ),
-                    3 => attend_head_core_reg::<BIAS_MODE, 3>(
+                    3 => attend_head_core_reg::<BIAS_MODE, SMALL_LUT, 3>(
                         n_q, n_k, hd, q_base, q_stride, out_base, out_stride, kt_ptr, vh_ptr,
                         mask_bias, probs_ptr, pair_codes, lut1, lut2, max_code, g1, g2,
                     ),
-                    4 => attend_head_core_reg::<BIAS_MODE, 4>(
+                    4 => attend_head_core_reg::<BIAS_MODE, SMALL_LUT, 4>(
                         n_q, n_k, hd, q_base, q_stride, out_base, out_stride, kt_ptr, vh_ptr,
                         mask_bias, probs_ptr, pair_codes, lut1, lut2, max_code, g1, g2,
                     ),
@@ -3816,6 +3863,11 @@ pub(crate) mod avx512 {
         let n_pad = n_k.div_ceil(16) * 16;
         let v_scale = _mm512_set1_ps(1.0f32 / (hd as f32).sqrt());
         let v_neg_inf = _mm512_set1_ps(f32::NEG_INFINITY);
+        let lut_eff = if SMALL_LUT {
+            unsafe { preload_small_lut::<BIAS_MODE>(lut1, lut2, max_code, g1, g2) }
+        } else {
+            _mm512_setzero_ps()
+        };
 
         unsafe {
             let p0_ptr = probs_ptr;
@@ -3880,10 +3932,10 @@ pub(crate) mod avx512 {
                         s2 = _mm512_fmadd_ps(s2, v_scale, mb);
                         s3 = _mm512_fmadd_ps(s3, v_scale, mb);
                     } else {
-                        let b0 = load_bias_16::<BIAS_MODE>(pair_codes.add(i * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
-                        let b1 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 1) * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
-                        let b2 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 2) * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
-                        let b3 = load_bias_16::<BIAS_MODE>(pair_codes.add((i + 3) * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
+                        let b0 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add(i * n_k), jb, valid, lut1, lut2, lut_eff, max_code, g1, g2);
+                        let b1 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add((i + 1) * n_k), jb, valid, lut1, lut2, lut_eff, max_code, g1, g2);
+                        let b2 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add((i + 2) * n_k), jb, valid, lut1, lut2, lut_eff, max_code, g1, g2);
+                        let b3 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add((i + 3) * n_k), jb, valid, lut1, lut2, lut_eff, max_code, g1, g2);
                         s0 = _mm512_add_ps(_mm512_fmadd_ps(s0, v_scale, b0), mb);
                         s1 = _mm512_add_ps(_mm512_fmadd_ps(s1, v_scale, b1), mb);
                         s2 = _mm512_add_ps(_mm512_fmadd_ps(s2, v_scale, b2), mb);
@@ -4072,7 +4124,7 @@ pub(crate) mod avx512 {
                     if BIAS_MODE == BIAS_NONE {
                         s0 = _mm512_fmadd_ps(s0, v_scale, mb);
                     } else {
-                        let b0 = load_bias_16::<BIAS_MODE>(pair_codes.add(i * n_k), jb, valid, lut1, lut2, max_code, g1, g2);
+                        let b0 = load_bias_16::<BIAS_MODE, SMALL_LUT>(pair_codes.add(i * n_k), jb, valid, lut1, lut2, lut_eff, max_code, g1, g2);
                         s0 = _mm512_add_ps(_mm512_fmadd_ps(s0, v_scale, b0), mb);
                     }
                     if valid < 16 {
@@ -4180,8 +4232,51 @@ pub(crate) mod avx512 {
                     vh_buf.as_mut_ptr(),
                 );
                 let lut1 = lut_layer1.as_ptr().add(head * lut_entries);
+                let small_lut = lut_entries <= 16;
                 if let Some((l2, g1s, g2s)) = lut_layer2 {
-                    attend_head_core::<BIAS_SMOLGEN>(
+                    if small_lut {
+                        attend_head_core::<BIAS_SMOLGEN, true>(
+                            n,
+                            n,
+                            head_dim,
+                            qkv.as_ptr().add(h_off),
+                            qkv_stride,
+                            attn_ctx.as_mut_ptr().add(h_off),
+                            d,
+                            kt_buf.as_ptr(),
+                            vh_buf.as_ptr(),
+                            mask_bias.as_ptr(),
+                            probs_buf.as_mut_ptr(),
+                            pair_codes.as_ptr(),
+                            lut1,
+                            l2.as_ptr().add(head * lut_entries),
+                            max_code,
+                            g1s[head],
+                            g2s[head],
+                        );
+                    } else {
+                        attend_head_core::<BIAS_SMOLGEN, false>(
+                            n,
+                            n,
+                            head_dim,
+                            qkv.as_ptr().add(h_off),
+                            qkv_stride,
+                            attn_ctx.as_mut_ptr().add(h_off),
+                            d,
+                            kt_buf.as_ptr(),
+                            vh_buf.as_ptr(),
+                            mask_bias.as_ptr(),
+                            probs_buf.as_mut_ptr(),
+                            pair_codes.as_ptr(),
+                            lut1,
+                            l2.as_ptr().add(head * lut_entries),
+                            max_code,
+                            g1s[head],
+                            g2s[head],
+                        );
+                    }
+                } else if small_lut {
+                    attend_head_core::<BIAS_STATIC, true>(
                         n,
                         n,
                         head_dim,
@@ -4195,13 +4290,13 @@ pub(crate) mod avx512 {
                         probs_buf.as_mut_ptr(),
                         pair_codes.as_ptr(),
                         lut1,
-                        l2.as_ptr().add(head * lut_entries),
+                        lut1,
                         max_code,
-                        g1s[head],
-                        g2s[head],
+                        1.0,
+                        0.0,
                     );
                 } else {
-                    attend_head_core::<BIAS_STATIC>(
+                    attend_head_core::<BIAS_STATIC, false>(
                         n,
                         n,
                         head_dim,
@@ -4285,7 +4380,7 @@ pub(crate) mod avx512 {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn attend_query0_head<const BIAS_MODE: u8>(
+    unsafe fn attend_query0_head<const BIAS_MODE: u8, const SMALL_LUT: bool>(
         n: usize,
         hd: usize,
         q0: *const f32,
@@ -4305,6 +4400,11 @@ pub(crate) mod avx512 {
         let n_pad = n.div_ceil(16) * 16;
         let v_scale = _mm512_set1_ps(1.0f32 / (hd as f32).sqrt());
         let v_neg_inf = _mm512_set1_ps(f32::NEG_INFINITY);
+        let lut_eff = if SMALL_LUT {
+            unsafe { preload_small_lut::<BIAS_MODE>(lut1, lut2, max_code, g1, g2) }
+        } else {
+            _mm512_setzero_ps()
+        };
 
         unsafe {
             let mut vmax0 = v_neg_inf;
@@ -4383,8 +4483,8 @@ pub(crate) mod avx512 {
                         }
                         _mm512_loadu_ps(tmp.as_ptr())
                     };
-                    let b0 = load_bias_16::<BIAS_MODE>(
-                        pair_row0, jb, valid, lut1, lut2, max_code, g1, g2,
+                    let b0 = load_bias_16::<BIAS_MODE, SMALL_LUT>(
+                        pair_row0, jb, valid, lut1, lut2, lut_eff, max_code, g1, g2,
                     );
                     let mb = _mm512_loadu_ps(mask_bias.add(jb));
                     s0 = _mm512_add_ps(_mm512_fmadd_ps(s0, v_scale, b0), mb);
@@ -4421,8 +4521,8 @@ pub(crate) mod avx512 {
                         *tmp.get_unchecked_mut(jj) = dot;
                     }
                     let mut s0 = _mm512_loadu_ps(tmp.as_ptr());
-                    let b0 = load_bias_16::<BIAS_MODE>(
-                        pair_row0, jb, valid, lut1, lut2, max_code, g1, g2,
+                    let b0 = load_bias_16::<BIAS_MODE, SMALL_LUT>(
+                        pair_row0, jb, valid, lut1, lut2, lut_eff, max_code, g1, g2,
                     );
                     let mb = _mm512_loadu_ps(mask_bias.add(jb));
                     s0 = _mm512_add_ps(_mm512_fmadd_ps(s0, v_scale, b0), mb);
@@ -4532,12 +4632,51 @@ pub(crate) mod avx512 {
         let d = n_heads * head_dim;
         let qkv_stride = 3 * d;
         let max_code = lut_entries - 1;
+        let small_lut = lut_entries <= 16;
         unsafe {
             for head in 0..n_heads {
                 let h_off = head * head_dim;
                 let lut1 = lut_layer1.as_ptr().add(head * lut_entries);
                 if let Some((l2, g1s, g2s)) = lut_layer2 {
-                    attend_query0_head::<BIAS_SMOLGEN>(
+                    if small_lut {
+                        attend_query0_head::<BIAS_SMOLGEN, true>(
+                            n,
+                            head_dim,
+                            qkv.as_ptr().add(h_off),
+                            qkv.as_ptr().add(d + h_off),
+                            qkv.as_ptr().add(2 * d + h_off),
+                            qkv_stride,
+                            pair_codes_row0.as_ptr(),
+                            lut1,
+                            l2.as_ptr().add(head * lut_entries),
+                            max_code,
+                            g1s[head],
+                            g2s[head],
+                            mask_bias.as_ptr(),
+                            probs_buf.as_mut_ptr(),
+                            attn_ctx_row0.as_mut_ptr().add(h_off),
+                        );
+                    } else {
+                        attend_query0_head::<BIAS_SMOLGEN, false>(
+                            n,
+                            head_dim,
+                            qkv.as_ptr().add(h_off),
+                            qkv.as_ptr().add(d + h_off),
+                            qkv.as_ptr().add(2 * d + h_off),
+                            qkv_stride,
+                            pair_codes_row0.as_ptr(),
+                            lut1,
+                            l2.as_ptr().add(head * lut_entries),
+                            max_code,
+                            g1s[head],
+                            g2s[head],
+                            mask_bias.as_ptr(),
+                            probs_buf.as_mut_ptr(),
+                            attn_ctx_row0.as_mut_ptr().add(h_off),
+                        );
+                    }
+                } else if small_lut {
+                    attend_query0_head::<BIAS_STATIC, true>(
                         n,
                         head_dim,
                         qkv.as_ptr().add(h_off),
@@ -4546,16 +4685,16 @@ pub(crate) mod avx512 {
                         qkv_stride,
                         pair_codes_row0.as_ptr(),
                         lut1,
-                        l2.as_ptr().add(head * lut_entries),
+                        lut1,
                         max_code,
-                        g1s[head],
-                        g2s[head],
+                        1.0,
+                        0.0,
                         mask_bias.as_ptr(),
                         probs_buf.as_mut_ptr(),
                         attn_ctx_row0.as_mut_ptr().add(h_off),
                     );
                 } else {
-                    attend_query0_head::<BIAS_STATIC>(
+                    attend_query0_head::<BIAS_STATIC, false>(
                         n,
                         head_dim,
                         qkv.as_ptr().add(h_off),
@@ -4610,7 +4749,7 @@ pub(crate) mod avx512 {
                     kt_buf.as_mut_ptr(),
                     vh_buf.as_mut_ptr(),
                 );
-                attend_head_core::<BIAS_NONE>(
+                attend_head_core::<BIAS_NONE, false>(
                     n_queries,
                     n_keys,
                     head_dim,
@@ -4688,7 +4827,7 @@ pub(crate) mod avx512 {
         unsafe {
             for head in 0..num_heads {
                 let h_off = head * head_dim;
-                attend_head_core::<BIAS_NONE>(
+                attend_head_core::<BIAS_NONE, false>(
                     n_queries,
                     n_keys,
                     head_dim,
@@ -7621,6 +7760,368 @@ pub(crate) mod scalar {
                     let vh = &vh_head[j * head_dim..(j + 1) * head_dim];
                     axpy_f32(w, vh, ch);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod wave32b_simd_tests {
+    use super::*;
+    use cortex_env::SplitMix64;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    #[test]
+    fn wave32b_vpermd_small_lut_and_query0_reg_parity() {
+        if active_tier() != SimdTier::Avx512 {
+            return;
+        }
+        let mut rng = SplitMix64::new(0x32B0_51AD);
+        for &lut_entries in &[1usize, 2, 7, 8, 13, 15, 16] {
+            for &(n, n_heads, hd) in &[
+                (1usize, 4usize, 32usize),
+                (7, 3, 32),
+                (15, 4, 32),
+                (16, 4, 32),
+                (17, 6, 32),
+                (32, 4, 32),
+                (48, 4, 32),
+                (63, 3, 32),
+                (64, 4, 32),
+                (80, 4, 32),
+                (20, 3, 16),
+                (35, 2, 48),
+            ] {
+                let d = n_heads * hd;
+                let n_pad = n.div_ceil(16) * 16;
+                let qkv: Vec<f32> = (0..n * 3 * d).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let mut pair_codes: Vec<u32> = (0..n * n)
+                    .map(|k| {
+                        if k % 19 == 0 {
+                            u32::MAX
+                        } else if k % 13 == 0 {
+                            (lut_entries + 7) as u32
+                        } else {
+                            (rng.next_u64() as usize % lut_entries) as u32
+                        }
+                    })
+                    .collect();
+                if n > 0 {
+                    pair_codes[0] = (lut_entries - 1) as u32;
+                }
+                // Clamped codes + padded 17-entry LUT forces `SMALL_LUT = false` (vgatherdps)
+                // with mathematically identical inputs so we verify 0-ULP bit-exact parity!
+                let pair_codes_clamped: Vec<u32> = pair_codes
+                    .iter()
+                    .map(|&c| c.min((lut_entries - 1) as u32))
+                    .collect();
+
+                let lut1: Vec<f32> = (0..n_heads * lut_entries)
+                    .map(|_| (rng.next_f32() - 0.5) * 1.5)
+                    .collect();
+                let lut2: Vec<f32> = (0..n_heads * lut_entries)
+                    .map(|_| (rng.next_f32() - 0.5) * 1.5)
+                    .collect();
+                let pad_entries = 17usize;
+                let mut lut1_pad = vec![0.0f32; n_heads * pad_entries];
+                let mut lut2_pad = vec![0.0f32; n_heads * pad_entries];
+                for h in 0..n_heads {
+                    lut1_pad[h * pad_entries..h * pad_entries + lut_entries]
+                        .copy_from_slice(&lut1[h * lut_entries..(h + 1) * lut_entries]);
+                    lut2_pad[h * pad_entries..h * pad_entries + lut_entries]
+                        .copy_from_slice(&lut2[h * lut_entries..(h + 1) * lut_entries]);
+                }
+                let g1s: Vec<f32> = (0..n_heads).map(|_| rng.next_f32() * 1.2 - 0.6).collect();
+                let g2s: Vec<f32> = (0..n_heads).map(|_| rng.next_f32() * 1.2 - 0.6).collect();
+
+                let mut mask_bias = vec![-1e9f32; n_pad];
+                for (j, mb) in mask_bias.iter_mut().enumerate().take(n) {
+                    *mb = if j == 0 || j % 7 != 6 { 0.0 } else { -1e9 };
+                }
+
+                let mut kt = vec![0.0f32; hd * n_pad];
+                let mut vh = vec![0.0f32; n * hd];
+                let mut probs = vec![0.0f32; 4 * n_pad];
+
+                for is_smolgen in [false, true] {
+                    let mut out_vpermd = vec![0.0f32; n * d];
+                    let mut out_gather = vec![0.0f32; n * d];
+                    let mut out_scalar = vec![0.0f32; n * d];
+                    let sm_v = if is_smolgen {
+                        Some((lut2.as_slice(), g1s.as_slice(), g2s.as_slice()))
+                    } else {
+                        None
+                    };
+                    let sm_g = if is_smolgen {
+                        Some((lut2_pad.as_slice(), g1s.as_slice(), g2s.as_slice()))
+                    } else {
+                        None
+                    };
+
+                    self_attend_v4(
+                        SimdTier::Avx512,
+                        n,
+                        n_heads,
+                        hd,
+                        &qkv,
+                        &pair_codes,
+                        &lut1,
+                        sm_v,
+                        lut_entries,
+                        &mask_bias,
+                        &mut kt,
+                        &mut vh,
+                        &mut probs,
+                        &mut out_vpermd,
+                    );
+                    self_attend_v4(
+                        SimdTier::Avx512,
+                        n,
+                        n_heads,
+                        hd,
+                        &qkv,
+                        &pair_codes_clamped,
+                        &lut1_pad,
+                        sm_g,
+                        pad_entries,
+                        &mask_bias,
+                        &mut kt,
+                        &mut vh,
+                        &mut probs,
+                        &mut out_gather,
+                    );
+                    self_attend_v4(
+                        SimdTier::Scalar,
+                        n,
+                        n_heads,
+                        hd,
+                        &qkv,
+                        &pair_codes,
+                        &lut1,
+                        sm_v,
+                        lut_entries,
+                        &mask_bias,
+                        &mut kt,
+                        &mut vh,
+                        &mut probs,
+                        &mut out_scalar,
+                    );
+
+                    for (idx, (&a, &b)) in out_vpermd.iter().zip(&out_gather).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "vpermd vs gather self_attend_v4 mismatch: lut={lut_entries} n={n} hd={hd} smolgen={is_smolgen} idx={idx}: {a} vs {b}"
+                        );
+                    }
+                    let max_diff_sc = out_vpermd
+                        .iter()
+                        .zip(&out_scalar)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_diff_sc < 1e-5,
+                        "vpermd vs scalar diff {max_diff_sc} (lut={lut_entries} n={n} hd={hd} smolgen={is_smolgen})"
+                    );
+
+                    // query0: compare vpermd+reg vs gather+reg (0 ULP) and vs scalar (< 1e-5)
+                    let mut q0_vpermd = vec![0.0f32; d];
+                    let mut q0_gather = vec![0.0f32; d];
+                    let mut q0_scalar = vec![0.0f32; d];
+                    self_attend_v4_query0(
+                        SimdTier::Avx512,
+                        n,
+                        n_heads,
+                        hd,
+                        &qkv,
+                        &pair_codes[..n],
+                        &lut1,
+                        sm_v,
+                        lut_entries,
+                        &mask_bias,
+                        &mut probs[..n_pad],
+                        &mut q0_vpermd,
+                    );
+                    self_attend_v4_query0(
+                        SimdTier::Avx512,
+                        n,
+                        n_heads,
+                        hd,
+                        &qkv,
+                        &pair_codes_clamped[..n],
+                        &lut1_pad,
+                        sm_g,
+                        pad_entries,
+                        &mask_bias,
+                        &mut probs[..n_pad],
+                        &mut q0_gather,
+                    );
+                    self_attend_v4_query0(
+                        SimdTier::Scalar,
+                        n,
+                        n_heads,
+                        hd,
+                        &qkv,
+                        &pair_codes[..n],
+                        &lut1,
+                        sm_v,
+                        lut_entries,
+                        &mask_bias,
+                        &mut probs[..n_pad],
+                        &mut q0_scalar,
+                    );
+
+                    for (idx, (&a, &b)) in q0_vpermd.iter().zip(&q0_gather).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "vpermd vs gather query0 mismatch: lut={lut_entries} n={n} hd={hd} smolgen={is_smolgen} idx={idx}: {a} vs {b}"
+                        );
+                    }
+                    let q0_diff = q0_vpermd
+                        .iter()
+                        .zip(&q0_scalar)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        q0_diff < 1e-5,
+                        "query0 reg vs scalar diff {q0_diff} (lut={lut_entries} n={n} hd={hd} smolgen={is_smolgen})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Wave 32B interleaved SIMD A/B microbench (vpermd vs gather, query0 reg vs multipass): RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn wave32b_simd_ab_bench -- --ignored --nocapture"]
+    fn wave32b_simd_ab_bench() {
+        if active_tier() != SimdTier::Avx512 {
+            eprintln!("skip: requires AVX-512");
+            return;
+        }
+        let mut rng = SplitMix64::new(0x32B0_AB01);
+        let n_heads = 6usize;
+        let hd = 32usize;
+        let d = n_heads * hd;
+
+        eprintln!("\n=== Interleaved A/B: self_attend_v4 vpermd (lut=16) vs vgatherdps (lut=17) ===");
+        for &is_smolgen in &[false, true] {
+            let tag = if is_smolgen { "smolgen" } else { "static " };
+            for &(n, iters) in &[(16usize, 4000usize), (32, 2000), (48, 1200), (64, 800)] {
+                let n_pad = n.div_ceil(16) * 16;
+                let qkv: Vec<f32> = (0..n * 3 * d).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let pair_codes: Vec<u32> = (0..n * n).map(|_| (rng.next_u64() % 16) as u32).collect();
+                let lut1: Vec<f32> = (0..n_heads * 16).map(|_| rng.next_f32() - 0.5).collect();
+                let lut2: Vec<f32> = (0..n_heads * 16).map(|_| rng.next_f32() - 0.5).collect();
+                let mut lut1_17 = vec![0.0f32; n_heads * 17];
+                let mut lut2_17 = vec![0.0f32; n_heads * 17];
+                for h in 0..n_heads {
+                    lut1_17[h * 17..h * 17 + 16].copy_from_slice(&lut1[h * 16..(h + 1) * 16]);
+                    lut2_17[h * 17..h * 17 + 16].copy_from_slice(&lut2[h * 16..(h + 1) * 16]);
+                }
+                let g1s = vec![0.7f32; n_heads];
+                let g2s = vec![-0.3f32; n_heads];
+                let mask_bias = vec![0.0f32; n_pad];
+                let mut kt = vec![0.0f32; hd * n_pad];
+                let mut vh = vec![0.0f32; n * hd];
+                let mut probs = vec![0.0f32; 4 * n_pad];
+                let mut out = vec![0.0f32; n * d];
+                let sm16 = if is_smolgen { Some((lut2.as_slice(), g1s.as_slice(), g2s.as_slice())) } else { None };
+                let sm17 = if is_smolgen { Some((lut2_17.as_slice(), g1s.as_slice(), g2s.as_slice())) } else { None };
+
+                let rounds = 15usize;
+                let mut t_gather = Vec::with_capacity(rounds);
+                let mut t_vpermd = Vec::with_capacity(rounds);
+                for _ in 0..rounds {
+                    let ta = Instant::now();
+                    for _ in 0..iters {
+                        self_attend_v4(
+                            SimdTier::Avx512, n, n_heads, hd, black_box(&qkv), black_box(&pair_codes),
+                            black_box(&lut1_17), sm17, 17, &mask_bias, &mut kt, &mut vh, &mut probs, &mut out,
+                        );
+                        black_box(out[0]);
+                    }
+                    t_gather.push(ta.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let tb = Instant::now();
+                    for _ in 0..iters {
+                        self_attend_v4(
+                            SimdTier::Avx512, n, n_heads, hd, black_box(&qkv), black_box(&pair_codes),
+                            black_box(&lut1), sm16, 16, &mask_bias, &mut kt, &mut vh, &mut probs, &mut out,
+                        );
+                        black_box(out[0]);
+                    }
+                    t_vpermd.push(tb.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                }
+                t_gather.sort_by(|a, b| a.total_cmp(b));
+                t_vpermd.sort_by(|a, b| a.total_cmp(b));
+                eprintln!(
+                    "  {tag} N={n:2}: gather min={:5.2} (med={:5.2}) us -> vpermd min={:5.2} (med={:5.2}) us | {:.2}x (med {:.2}x)",
+                    t_gather[0], t_gather[rounds / 2],
+                    t_vpermd[0], t_vpermd[rounds / 2],
+                    t_gather[0] / t_vpermd[0],
+                    t_gather[rounds / 2] / t_vpermd[rounds / 2],
+                );
+            }
+        }
+
+        eprintln!("\n=== Interleaved A/B: self_attend_v4_query0 vpermd (lut=16) vs vgatherdps (lut=17) ===");
+        for &is_smolgen in &[false, true] {
+            let tag = if is_smolgen { "smolgen" } else { "static " };
+            for &(n, iters) in &[(16usize, 20000usize), (32, 12000), (48, 8000), (64, 6000)] {
+                let n_pad = n.div_ceil(16) * 16;
+                let qkv: Vec<f32> = (0..n * 3 * d).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let pair_codes: Vec<u32> = (0..n).map(|_| (rng.next_u64() % 16) as u32).collect();
+                let lut1_16: Vec<f32> = (0..n_heads * 16).map(|_| rng.next_f32() - 0.5).collect();
+                let lut2_16: Vec<f32> = (0..n_heads * 16).map(|_| rng.next_f32() - 0.5).collect();
+                let mut lut1_17 = vec![0.0f32; n_heads * 17];
+                let mut lut2_17 = vec![0.0f32; n_heads * 17];
+                for h in 0..n_heads {
+                    lut1_17[h * 17..h * 17 + 16].copy_from_slice(&lut1_16[h * 16..(h + 1) * 16]);
+                    lut2_17[h * 17..h * 17 + 16].copy_from_slice(&lut2_16[h * 16..(h + 1) * 16]);
+                }
+                let g1s = vec![0.7f32; n_heads];
+                let g2s = vec![-0.3f32; n_heads];
+                let mask_bias = vec![0.0f32; n_pad];
+                let mut probs = vec![0.0f32; n_pad];
+                let mut out = vec![0.0f32; d];
+                let sm16 = if is_smolgen { Some((lut2_16.as_slice(), g1s.as_slice(), g2s.as_slice())) } else { None };
+                let sm17 = if is_smolgen { Some((lut2_17.as_slice(), g1s.as_slice(), g2s.as_slice())) } else { None };
+
+                let rounds = 15usize;
+                let mut t_gather = Vec::with_capacity(rounds);
+                let mut t_vpermd = Vec::with_capacity(rounds);
+                for _ in 0..rounds {
+                    let ta = Instant::now();
+                    for _ in 0..iters {
+                        self_attend_v4_query0(
+                            SimdTier::Avx512, n, n_heads, hd, black_box(&qkv), black_box(&pair_codes),
+                            black_box(&lut1_17), sm17, 17, &mask_bias, &mut probs, &mut out,
+                        );
+                        black_box(out[0]);
+                    }
+                    t_gather.push(ta.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let tb = Instant::now();
+                    for _ in 0..iters {
+                        self_attend_v4_query0(
+                            SimdTier::Avx512, n, n_heads, hd, black_box(&qkv), black_box(&pair_codes),
+                            black_box(&lut1_16), sm16, 16, &mask_bias, &mut probs, &mut out,
+                        );
+                        black_box(out[0]);
+                    }
+                    t_vpermd.push(tb.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                }
+                t_gather.sort_by(|a, b| a.total_cmp(b));
+                t_vpermd.sort_by(|a, b| a.total_cmp(b));
+                eprintln!(
+                    "  query0 {tag} N={n:2}: gather={:5.3} (med {:5.3}) -> vpermd={:5.3} (med {:5.3}) us | {:.2}x (med {:.2}x)",
+                    t_gather[0], t_gather[rounds / 2],
+                    t_vpermd[0], t_vpermd[rounds / 2],
+                    t_gather[0] / t_vpermd[0],
+                    t_gather[rounds / 2] / t_vpermd[rounds / 2],
+                );
             }
         }
     }
