@@ -1009,3 +1009,32 @@ Zen-5 AMD Ryzen 7 9800X3D (`RUSTFLAGS="-C target-cpu=native"`, 2 interleaved rel
 | **CodeDungeon `1 × 128 → 48`** | `0.258 / 0.264 us` | **`0.093 / 0.093 us`** | **`2.76× / 2.84×`** | **`0.090 / 0.101 us`** | **`2.86× / 2.62×`** | `33.0 KB → 6.7 KB (4.90×) / 3.8 KB (8.58×)` | `0.00095 / 0.99998` \| `0.00962 / 0.99771` |
 | **CodeDungeon `64 × 128 → 48`** | `5.04 / 4.98 us` (`0.079 / 0.078 us/u`) | **`2.44 / 2.24 us`** (`0.038 / 0.035 us/u`) | **`2.07× / 2.23×`** | **`2.68 / 2.38 us`** (`0.042 / 0.037 us/u`) | **`1.88× / 2.09×`** | `33.0 KB → 6.7 KB (4.90×) / 3.8 KB (8.58×)` | `0.00113 / 0.99997` \| `0.00934 / 0.99780` |
 
+
+---
+
+### Wave 34B — GPU/Burn Fused CubeCL Sparse MoE Top-K Routing & Interleaved `gate_up` Weighted-SwiGLU (`v4_moe_cuda.rs`, `v4_moe_burn.rs`)
+
+Eliminated the ~17-op Burn routing chain + `[T, K, K]` 3D pairwise tie-break materialization per MoE layer AND eliminated `2*(K+1)` expert weight slices + redundant `Tensor::cat` + duplicate `gate`/`up` GEMMs in `V4MoeFfn` via a dedicated CubeCL CUDA module `crates/cortex-nn/src/v4_moe_cuda.rs` (0 new deps, 0 `.cbin` v6 / Burn `Record` changes, 0 host syncs):
+
+- **Kernel #1 — Fused Sparse MoE Top-K Routing (`try_fused_moe_routing`)**:
+  - Replaces `sigmoid` + `routing_bias` add + `[T, K, K]` pairwise rank matrix + mask broadcast + `sum_dim(0)` counts + `selected_scores / denom.clamp_min(1e-20)` with a single `burn-fusion` `OperationIr::Custom` forward op and 1-launch analytic `Backward<Cuda, 1>` across `Autodiff<Cuda>`, `Cuda`, and `Cuda<bf16, i32>` (`1 <= K <= 32, 1 <= top_k <= 8`).
+  - Pure register-only fast paths for `top_k == 1` and `top_k == 2` (exact deterministic lowest-index tie-breaking via `idx == k || b > best`), SMEM-backed exact `3 <= top_k < k` & `top_k >= k` paths, native `{F32, BF16}` mask support (`> 0.0` valid), and warp-uniform `plane_sum(u32)` + 2-stage atomic-free exact integer `counts_dev: [K]` (`F32`, exact above 256 verified at odd `307`).
+  - Saves only a compact `[T]` `U32` `sel_bits` bitmask for backward (`128 KB` at `T=32,768`), computing exact `(dw - dot_w) * w * (1 - s)` for `denom > 1e-20` and exact clamp derivative `dw * (s * 1e20) * (1 - s)` for `denom <= 1e-20` (`9.46e-8` fwd / `6.02e-8` bwd vs FP64, `2.14e-5` central FD).
+  - Isolated 3-layer microbenchmark (`K=8, top_k=2`, fwd+bwd): **`1.87–2.04×`** at `T=8,192` (`1.65–1.88 → 0.88–0.92 ms`), **`1.63–2.24×`** at `T=16,384` (`2.25–3.04 → 1.36–1.39 ms`), **`1.40–1.46×`** at `T=32,768` (`3.86–3.95 → 2.71–2.75 ms`); standalone full-model gain **`1.03–1.19×`**.
+- **Kernel #2 — Fused Interleaved `gate_up` MoE Weighted-SwiGLU (`try_fused_moe_weighted_swiglu_interleaved`)**:
+  - Concatenates the `K+1` (or `K`) `[d, 2*e_ff]` `gate_up` weights once (`Tensor::cat(w_gus, 1)`), performs **1** larger GEMM producing contiguous `[T, E, 2*e_ff]`, and consumes `[gate | up]` per expert row in 128-bit `Vector<bf16, 8>` / `Vector<f32, 4>` with `w == 0.0` short-circuit and warp `plane_sum` exact FP32 `d_w` (`1.97e-7` fwd / `3.81e-7` bwd vs FP64). Eliminates `18` weight slices, `1` 9-way `cat`, `1` BF16 weight cast, and `3` GEMMs (1 fwd + 2 bwd) per MoE layer.
+- **Verification**:
+  - `wave34b_isolated_routing_fp64_and_fd_parity` (`K ∈ {4,8,16,32} × top_k ∈ {1,2,4}`, exact ties, zero-mask, `denom < 1e-20`, odd `307 > 256`, `T=4097` multi-CTA), `wave34b_cuda_v4_moe_parity` (FP32, AMP-BF16, pure `Cuda<bf16>`, static+Smolgen, 5-step `V4FusedAdamW`), `wave31b_cuda_v4_moe_parity` regression, `burn-ndarray` `v4_moe` (incl. `v4_moe_forward_device_static_zero_host_sync_audit`), and `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` all PASS.
+
+Synced RTX 5070 Ti (`sm_120`, 2 warm release interleaved A/B runs + separate-process `nvidia-smi` VRAM deltas, `V4MoeModel` `192×3, K=8, top_k=2, 128/128, 2.68M` params, `B=512, A=16`, `AMP-BF16 + W28 + W31B + V4FusedAdamW` & pure `Cuda<bf16>`):
+
+| Benchmark (`B=512, A=16`, min / med ms) | Baseline (`W31B`) | `+route` | **`Wave 34B (all)`** | Speedup (R1 / R2 / iso) | Peak `samp/s` | Separate-Process dVRAM (`N=64`) |
+|---|---:|---:|---:|---:|---:|---|
+| **Train `static N=16` (R1 / R2)** | `30.03 / 23.14 ms` | `25.32 / 21.38 ms` | **`23.28 / 18.11 ms`** (min `15.85`) | **`1.29× / 1.28×`** | **`32,303`** | — |
+| **Train `static N=32` (R1 / R2)** | `36.45 / 32.25 ms` | `37.78 / 31.08 ms` | **`34.92 / 26.41 ms`** (min `22.44`) | **`1.04× / 1.22×`** | **`22,816`** | — |
+| **Train `static N=64` (R1 / R2 / iso)** | `48.44 / 53.91 / 49.82 ms` | `47.72 / 54.28 / 47.05 ms` | **`39.00 / 44.80 / 39.14 ms`** (min `37.46`) | **`1.24× / 1.20× / 1.27×`** | **`13,668`** | `4,185 → 4,175 MiB` after (`-10 MiB`, pool parity) |
+| **Train `smolgen N=16` (R1 / R2)** | `20.55 / 24.63 ms` | `18.88 / 22.23 ms` | **`16.28 / 19.21 ms`** (min `15.13`) | **`1.26× / 1.28×`** | **`33,840`** | — |
+| **Train `smolgen N=32` (R1 / R2)** | `28.35 / 33.85 ms` | `27.62 / 33.05 ms` | **`22.95 / 27.23 ms`** (min `22.19`) | **`1.24× / 1.24×`** | **`23,073`** | — |
+| **Train `smolgen N=64` (R1 / R2 / iso)** | `48.59 / 57.77 / 48.73 ms` | `47.37 / 56.16 / 49.39 ms` | **`39.58 / 45.89 / 40.36 ms`** (min `39.16`) | **`1.23× / 1.26× / 1.21×`** | **`13,075`** | `2,147 → 2,093 MiB` (**`-54 MiB`**) |
+| **Pure `BF16` `static N=16 / 32 / 64(iso)`** | `9.49 / 9.17 / 12.48 ms` | `8.68 / 8.63 / — ms` | **`6.61 / 6.80 / 9.38 ms`** (min `4.82`) | **`1.44× / 1.35× / 1.33×`** | **`106,224` / `54,592`** | `1,558 → 1,596 MiB` (pool parity) |
+| **Pure `BF16` `smolgen N=16 / 32 / 64`** | `7.71 / 9.79 / 13.87 ms` | `8.09 / 9.23 / 13.71 ms` | **`6.17 / 7.09 / 10.87 ms`** (min `5.08`) | **`1.25× / 1.38× / 1.28×`** | **`100,787` / `51,874`** | — |
