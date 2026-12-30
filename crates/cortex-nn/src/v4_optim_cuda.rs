@@ -327,6 +327,11 @@ impl<B: AutodiffBackend> V4FusedAdamW<B> {
     }
 
     /// Performs one optimizer step using any [`GradProvider`].
+    ///
+    /// Note on zero-host-sync non-finite grad guards: host-side `ema_steps` and per-param `step`
+    /// counters advance without GPU->CPU sync even if a tensor's gradient contains `NaN`/`Inf`
+    /// (or overflows `g*g`), while the device kernel skips mutating `p`, `m`, `v`, and `ema` so
+    /// weights and EMA stay finite and uncorrupted.
     pub fn step_with<M: AutodiffModule<B>, G: GradProvider<B>>(
         &mut self,
         lr: f64,
@@ -834,6 +839,10 @@ fn dispatch_ema_only<Inner: Backend, const D: usize>(
     ema_in * eff_decay + p.reshape([len]) * one_minus
 }
 
+/// Max per-element `|g|` whose square (`1e36`) stays safely below `f32::MAX` (`~3.4e38`)
+/// so `g * g` in AdamW's second moment `v` cannot overflow to `+Inf` / `NaN`.
+const MAX_SAFE_GRAD_FOR_SQ: f32 = 1e18f32;
+
 /// Generic Burn tensor fallback (exact mathematical reference matching `V4FusedAdamW` CUDA).
 #[allow(clippy::type_complexity)]
 fn burn_fallback_step_param<Inner: Backend, const D: usize>(
@@ -854,35 +863,58 @@ fn burn_fallback_step_param<Inner: Backend, const D: usize>(
     let p_flat = p.reshape([len]);
     let g_flat = grad.reshape([len]);
 
-    let g_clipped = if let Some(max_norm) = s.max_grad_norm {
+    let (g_clipped, valid_mask) = if let Some(max_norm) = s.max_grad_norm {
         let norm_sq = g_flat.clone().square().sum();
-        let norm = (norm_sq + CLIP_NORM_SQ_EPS).sqrt();
+        let is_finite = norm_sq
+            .clone()
+            .greater_equal_elem(0.0f32)
+            .bool_and(norm_sq.clone().lower_equal_elem(f32::MAX));
+        let safe_norm_sq = norm_sq.mask_fill(is_finite.clone().bool_not(), 0.0f32);
+        let norm = (safe_norm_sq.clone() + CLIP_NORM_SQ_EPS).sqrt();
         let scale = (norm.recip() * max_norm.max(0.0)).clamp_max(1.0);
-        g_flat * scale
+        // Also ensure post-clip `g_scaled^2` cannot overflow `f32` when `max_norm` is huge.
+        let post_clip_sq_ok = (safe_norm_sq * scale.clone().square())
+            .lower_equal_elem(MAX_SAFE_GRAD_FOR_SQ * MAX_SAFE_GRAD_FOR_SQ);
+        let valid_mask = is_finite.bool_and(post_clip_sq_ok).expand([len]);
+        // Zero non-finite grads BEFORE multiplying by scale so `0.0 * Inf` never yields `NaN`.
+        let g_safe = g_flat.mask_fill(valid_mask.clone().bool_not(), 0.0f32);
+        (g_safe * scale, valid_mask)
     } else {
-        g_flat
+        // Reject `NaN`, `±Inf`, and finite `|g| > 1e18` whose `g * g` would overflow `v` to `+Inf`.
+        let valid_mask = g_flat
+            .clone()
+            .greater_equal_elem(-MAX_SAFE_GRAD_FOR_SQ)
+            .bool_and(g_flat.clone().lower_equal_elem(MAX_SAFE_GRAD_FOR_SQ));
+        let g_safe = g_flat.mask_fill(valid_mask.clone().bool_not(), 0.0f32);
+        (g_safe, valid_mask)
     };
 
-    let (m_new, v_new) = match (m_in, v_in) {
+    let (m_prev, v_prev, m_cand, v_cand) = match (m_in, v_in) {
         (Some(m), Some(v)) => {
-            let mn = m * s.beta1 + g_clipped.clone() * s.one_minus_b1;
-            let vn = v * s.beta2 + g_clipped.square() * s.one_minus_b2;
-            (mn, vn)
+            let mn = m.clone() * s.beta1 + g_clipped.clone() * s.one_minus_b1;
+            let vn = v.clone() * s.beta2 + g_clipped.square() * s.one_minus_b2;
+            (m, v, mn, vn)
         }
         _ => {
+            let z = p_flat.zeros_like();
             let mn = g_clipped.clone() * s.one_minus_b1;
             let vn = g_clipped.square() * s.one_minus_b2;
-            (mn, vn)
+            (z.clone(), z, mn, vn)
         }
     };
 
-    let denom = (v_new.clone() * s.inv_bc2).sqrt() + s.eps;
-    let p_new_flat = p_flat.clone() * s.wd_scale - (m_new.clone() * s.step_size) / denom;
+    let denom = (v_cand.clone() * s.inv_bc2).sqrt() + s.eps;
+    let p_cand = p_flat.clone() * s.wd_scale - (m_cand.clone() * s.step_size) / denom;
+
+    let m_new = m_prev.mask_where(valid_mask.clone(), m_cand);
+    let v_new = v_prev.mask_where(valid_mask.clone(), v_cand);
+    let p_new_flat = p_flat.clone().mask_where(valid_mask.clone(), p_cand);
 
     let ema_out = s.ema_eff_decay.map(|eff_decay| {
         let one_minus = 1.0f32 - eff_decay;
         let prev_ema = ema_in.unwrap_or(p_flat);
-        prev_ema * eff_decay + p_new_flat.clone() * one_minus
+        let ema_cand = prev_ema.clone() * eff_decay + p_new_flat.clone() * one_minus;
+        prev_ema.mask_where(valid_mask, ema_cand)
     });
 
     (p_new_flat.reshape(dims), m_new, v_new, ema_out)
@@ -917,6 +949,121 @@ mod cubecl_impl {
             2
         } else {
             1
+        }
+    }
+
+    /// Returns `true` iff `x` is finite (`exp != 0xFF`, i.e., neither `NaN` nor `±Inf`).
+    /// Uses IEEE-754 integer bit inspection (`u32::reinterpret`) so it is 100% immune to
+    /// fast-math / NaN comparison quirks across CUDA, Vulkan/SPIR-V, DX12, and Metal.
+    #[cube]
+    fn is_finite_bits_f32(x: f32) -> bool {
+        let exp_bits = u32::reinterpret(x) & 0x7F80_0000u32;
+        exp_bits < 0x7F80_0000u32
+    }
+
+    /// Returns `true` iff `x` is finite and `|x| < 2^60` (~1.15e18) so `x * x` stays strictly
+    /// below `2^120` (~1.33e36 < `f32::MAX`), preventing `v` overflow to `+Inf` / `NaN`.
+    #[cube]
+    fn is_safe_grad_f32(x: f32) -> bool {
+        let exp_bits = u32::reinterpret(x) & 0x7F80_0000u32;
+        exp_bits < 0x5D80_0000u32
+    }
+
+    /// Returns `true` iff every lane in `v` is finite and safe to square (`|x| < 2^60`).
+    #[cube]
+    fn vec_all_safe_grad<N: Size>(v: Vector<f32, N>) -> bool {
+        let mut ok = true;
+        let vs = comptime!(v.size());
+        #[unroll]
+        for k in 0..vs {
+            if !is_safe_grad_f32(v[k]) {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// Returns `1u32` if any lane in `v` is `NaN` or `±Inf`, else `0u32`.
+    #[cube]
+    fn vec_any_non_finite_u32<N: Size>(v: Vector<f32, N>) -> u32 {
+        let mut bad = 0u32;
+        let vs = comptime!(v.size());
+        #[unroll]
+        for k in 0..vs {
+            if !is_finite_bits_f32(v[k]) {
+                bad = 1u32;
+            }
+        }
+        bad
+    }
+
+    /// Computes clip scale in `[0.0, 1.0]` from `norm_sq >= 0.0`, or `-1.0` sentinel when
+    /// `norm_sq` is `NaN`/`Inf`/negative or post-clip `g_scaled^2` would exceed `2^120` (`~1.33e36`).
+    /// Uses pure integer bit inspection + imperative `let mut` (portable across CUDA & WGSL/SPIR-V).
+    #[cube]
+    fn safe_clip_scale(norm_sq: f32, max_norm: f32) -> f32 {
+        let mut out = f32::new(-1.0f32);
+        let bits = u32::reinterpret(norm_sq);
+        let exp_bits = bits & 0x7F80_0000u32;
+        let sign_bit = bits & 0x8000_0000u32;
+        if exp_bits < 0x7F80_0000u32 {
+            if sign_bit == 0u32 {
+                let s = max_norm / (norm_sq + 1e-12f32).sqrt();
+                let mut s_clamped = f32::new(1.0f32);
+                if s < 1.0f32 {
+                    s_clamped = s;
+                }
+                let scaled_sq = s_clamped * s_clamped * norm_sq;
+                let scaled_exp = u32::reinterpret(scaled_sq) & 0x7F80_0000u32;
+                if scaled_exp < 0x7B80_0000u32 {
+                    out = s_clamped;
+                }
+            }
+        }
+        out
+    }
+
+    /// 256-thread portable shared-memory bitwise-OR reduction broadcast to all 256 threads.
+    #[cube]
+    fn block_or_256_broadcast(val: u32) -> u32 {
+        let tid = UNIT_POS_X as usize;
+        let mut smem = SharedMemory::<u32>::new(256usize);
+        smem[tid] = val;
+        sync_cube();
+        #[unroll]
+        for shift in 0..7u32 {
+            let stride = comptime!(128usize >> shift);
+            if tid < stride {
+                smem[tid] = smem[tid] | smem[tid + stride];
+            }
+            sync_cube();
+        }
+        if tid == 0usize {
+            smem[0] = smem[0] | smem[1];
+        }
+        sync_cube();
+        smem[0]
+    }
+
+    /// 256-thread portable shared-memory bitwise-OR reduction returned on thread 0.
+    #[cube]
+    fn block_or_256_to_lane0(val: u32) -> u32 {
+        let tid = UNIT_POS_X as usize;
+        let mut smem = SharedMemory::<u32>::new(256usize);
+        smem[tid] = val;
+        sync_cube();
+        #[unroll]
+        for shift in 0..7u32 {
+            let stride = comptime!(128usize >> shift);
+            if tid < stride {
+                smem[tid] = smem[tid] | smem[tid + stride];
+            }
+            sync_cube();
+        }
+        if tid == 0usize {
+            smem[0] | smem[1]
+        } else {
+            u32::new(0i64)
         }
     }
 
@@ -983,8 +1130,10 @@ mod cubecl_impl {
     // Kernel 1A / 1B: Single-Workgroup (`len <= 4096`) Fused NormSq + Clip + AdamW [+ EMA]
     // ------------------------------------------------------------------------
 
+    // Kernel names carry a `_v2` suffix to invalidate CubeCL 0.10's on-disk PTX cache
+    // (keyed by kernel struct name + comptime args, without hashing kernel body IR).
     #[cube(launch_unchecked)]
-    fn fused_adamw_small_kernel<N: Size>(
+    fn fused_adamw_small_v2_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -1009,19 +1158,26 @@ mod cubecl_impl {
 
         let clip_scale = if comptime!(has_clip) {
             let mut sq_vec = Vector::<f32, N>::new(0.0f32);
+            let mut local_bad = 0u32;
             let mut i = tid;
             while i < len_vec {
                 let g = grad[i];
+                local_bad = local_bad | vec_any_non_finite_u32(g);
                 sq_vec += g * g;
                 i += 256;
             }
+            let any_bad = block_or_256_broadcast(local_bad);
             let norm_sq = block_sum_256_broadcast(vec_sum_lanes(sq_vec));
-            let s = max_norm / (norm_sq + 1e-12f32).sqrt();
-            if s < 1.0f32 { s } else { f32::new(1.0f32) }
+            let mut sc = f32::new(-1.0f32);
+            if any_bad == 0u32 {
+                sc = safe_clip_scale(norm_sq, max_norm);
+            }
+            sc
         } else {
             f32::new(1.0f32)
         };
 
+        let zero_v = Vector::<f32, N>::new(0.0f32);
         let clip_v = Vector::<f32, N>::new(clip_scale);
         let b1_v = Vector::<f32, N>::new(beta1);
         let omb1_v = Vector::<f32, N>::new(one_minus_b1);
@@ -1032,34 +1188,93 @@ mod cubecl_impl {
         let eps_v = Vector::<f32, N>::new(eps);
         let wd_v = Vector::<f32, N>::new(wd_scale);
 
-        let mut i = tid;
-        while i < len_vec {
-            let g = if comptime!(has_clip) {
-                grad[i] * clip_v
+        if comptime!(has_clip) {
+            if clip_scale < 0.0f32 {
+                let mut i = tid;
+                while i < len_vec {
+                    p_out[i] = p_in[i];
+                    m_out[i] = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                    v_out[i] = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                    i += 256;
+                }
             } else {
-                grad[i]
-            };
-            let m_new = if comptime!(init_mv) {
-                g * omb1_v
-            } else {
-                m_in[i] * b1_v + g * omb1_v
-            };
-            let v_new = if comptime!(init_mv) {
-                g * g * omb2_v
-            } else {
-                v_in[i] * b2_v + g * g * omb2_v
-            };
-            let denom = (v_new * ibc2_v).sqrt() + eps_v;
-            let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
-            m_out[i] = m_new;
-            v_out[i] = v_new;
-            p_out[i] = p_new;
-            i += 256;
+                let mut i = tid;
+                while i < len_vec {
+                    let g = grad[i] * clip_v;
+                    let m_new = if comptime!(init_mv) {
+                        g * omb1_v
+                    } else {
+                        m_in[i] * b1_v + g * omb1_v
+                    };
+                    let v_new = if comptime!(init_mv) {
+                        g * g * omb2_v
+                    } else {
+                        v_in[i] * b2_v + g * g * omb2_v
+                    };
+                    let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    m_out[i] = m_new;
+                    v_out[i] = v_new;
+                    p_out[i] = p_new;
+                    i += 256;
+                }
+            }
+        } else {
+            let mut i = tid;
+            while i < len_vec {
+                let g_raw = grad[i];
+                if vec_all_safe_grad(g_raw) {
+                    let m_new = if comptime!(init_mv) {
+                        g_raw * omb1_v
+                    } else {
+                        m_in[i] * b1_v + g_raw * omb1_v
+                    };
+                    let v_new = if comptime!(init_mv) {
+                        g_raw * g_raw * omb2_v
+                    } else {
+                        v_in[i] * b2_v + g_raw * g_raw * omb2_v
+                    };
+                    let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    m_out[i] = m_new;
+                    v_out[i] = v_new;
+                    p_out[i] = p_new;
+                } else {
+                    let mut p_v = p_in[i];
+                    let mut m_v = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                    let mut v_v = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                    let vs = comptime!(g_raw.size());
+                    #[unroll]
+                    for k in 0..vs {
+                        let gk = g_raw[k];
+                        if is_safe_grad_f32(gk) {
+                            let mk = if comptime!(init_mv) {
+                                gk * one_minus_b1
+                            } else {
+                                m_v[k] * beta1 + gk * one_minus_b1
+                            };
+                            let vk = if comptime!(init_mv) {
+                                gk * gk * one_minus_b2
+                            } else {
+                                v_v[k] * beta2 + gk * gk * one_minus_b2
+                            };
+                            let dk = (vk * inv_bc2).sqrt() + eps;
+                            p_v[k] = p_v[k] * wd_scale - (mk * step_size) / dk;
+                            m_v[k] = mk;
+                            v_v[k] = vk;
+                        }
+                    }
+                    m_out[i] = m_v;
+                    v_out[i] = v_v;
+                    p_out[i] = p_v;
+                }
+                i += 256;
+            }
         }
     }
 
     #[cube(launch_unchecked)]
-    fn fused_adamw_small_ema_kernel<N: Size>(
+    fn fused_adamw_small_ema_v2_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -1088,19 +1303,26 @@ mod cubecl_impl {
 
         let clip_scale = if comptime!(has_clip) {
             let mut sq_vec = Vector::<f32, N>::new(0.0f32);
+            let mut local_bad = 0u32;
             let mut i = tid;
             while i < len_vec {
                 let g = grad[i];
+                local_bad = local_bad | vec_any_non_finite_u32(g);
                 sq_vec += g * g;
                 i += 256;
             }
+            let any_bad = block_or_256_broadcast(local_bad);
             let norm_sq = block_sum_256_broadcast(vec_sum_lanes(sq_vec));
-            let s = max_norm / (norm_sq + 1e-12f32).sqrt();
-            if s < 1.0f32 { s } else { f32::new(1.0f32) }
+            let mut sc = f32::new(-1.0f32);
+            if any_bad == 0u32 {
+                sc = safe_clip_scale(norm_sq, max_norm);
+            }
+            sc
         } else {
             f32::new(1.0f32)
         };
 
+        let zero_v = Vector::<f32, N>::new(0.0f32);
         let clip_v = Vector::<f32, N>::new(clip_scale);
         let b1_v = Vector::<f32, N>::new(beta1);
         let omb1_v = Vector::<f32, N>::new(one_minus_b1);
@@ -1113,31 +1335,97 @@ mod cubecl_impl {
         let ed_v = Vector::<f32, N>::new(ema_decay);
         let eom_v = Vector::<f32, N>::new(ema_one_minus);
 
-        let mut i = tid;
-        while i < len_vec {
-            let g = if comptime!(has_clip) {
-                grad[i] * clip_v
+        if comptime!(has_clip) {
+            if clip_scale < 0.0f32 {
+                let mut i = tid;
+                while i < len_vec {
+                    p_out[i] = p_in[i];
+                    m_out[i] = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                    v_out[i] = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                    ema_out[i] = ema_in[i];
+                    i += 256;
+                }
             } else {
-                grad[i]
-            };
-            let m_new = if comptime!(init_mv) {
-                g * omb1_v
-            } else {
-                m_in[i] * b1_v + g * omb1_v
-            };
-            let v_new = if comptime!(init_mv) {
-                g * g * omb2_v
-            } else {
-                v_in[i] * b2_v + g * g * omb2_v
-            };
-            let denom = (v_new * ibc2_v).sqrt() + eps_v;
-            let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
-            let e_new = ema_in[i] * ed_v + p_new * eom_v;
-            m_out[i] = m_new;
-            v_out[i] = v_new;
-            p_out[i] = p_new;
-            ema_out[i] = e_new;
-            i += 256;
+                let mut i = tid;
+                while i < len_vec {
+                    let g = grad[i] * clip_v;
+                    let m_new = if comptime!(init_mv) {
+                        g * omb1_v
+                    } else {
+                        m_in[i] * b1_v + g * omb1_v
+                    };
+                    let v_new = if comptime!(init_mv) {
+                        g * g * omb2_v
+                    } else {
+                        v_in[i] * b2_v + g * g * omb2_v
+                    };
+                    let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let e_new = ema_in[i] * ed_v + p_new * eom_v;
+                    m_out[i] = m_new;
+                    v_out[i] = v_new;
+                    p_out[i] = p_new;
+                    ema_out[i] = e_new;
+                    i += 256;
+                }
+            }
+        } else {
+            let mut i = tid;
+            while i < len_vec {
+                let g_raw = grad[i];
+                if vec_all_safe_grad(g_raw) {
+                    let m_new = if comptime!(init_mv) {
+                        g_raw * omb1_v
+                    } else {
+                        m_in[i] * b1_v + g_raw * omb1_v
+                    };
+                    let v_new = if comptime!(init_mv) {
+                        g_raw * g_raw * omb2_v
+                    } else {
+                        v_in[i] * b2_v + g_raw * g_raw * omb2_v
+                    };
+                    let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let e_new = ema_in[i] * ed_v + p_new * eom_v;
+                    m_out[i] = m_new;
+                    v_out[i] = v_new;
+                    p_out[i] = p_new;
+                    ema_out[i] = e_new;
+                } else {
+                    let mut p_v = p_in[i];
+                    let mut m_v = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                    let mut v_v = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                    let mut e_v = ema_in[i];
+                    let vs = comptime!(g_raw.size());
+                    #[unroll]
+                    for k in 0..vs {
+                        let gk = g_raw[k];
+                        if is_safe_grad_f32(gk) {
+                            let mk = if comptime!(init_mv) {
+                                gk * one_minus_b1
+                            } else {
+                                m_v[k] * beta1 + gk * one_minus_b1
+                            };
+                            let vk = if comptime!(init_mv) {
+                                gk * gk * one_minus_b2
+                            } else {
+                                v_v[k] * beta2 + gk * gk * one_minus_b2
+                            };
+                            let dk = (vk * inv_bc2).sqrt() + eps;
+                            let pk = p_v[k] * wd_scale - (mk * step_size) / dk;
+                            p_v[k] = pk;
+                            m_v[k] = mk;
+                            v_v[k] = vk;
+                            e_v[k] = e_v[k] * ema_decay + pk * ema_one_minus;
+                        }
+                    }
+                    m_out[i] = m_v;
+                    v_out[i] = v_v;
+                    p_out[i] = p_v;
+                    ema_out[i] = e_v;
+                }
+                i += 256;
+            }
         }
     }
 
@@ -1146,7 +1434,7 @@ mod cubecl_impl {
     // ------------------------------------------------------------------------
 
     #[cube(launch_unchecked)]
-    fn grad_norm_sq_partials_kernel<N: Size>(
+    fn grad_norm_sq_partials_v2_kernel<N: Size>(
         grad: &Array<Vector<f32, N>>,
         partials: &mut Array<f32>,
         len_vec: usize,
@@ -1157,15 +1445,24 @@ mod cubecl_impl {
         let stride = num_blocks * 256;
 
         let mut sq_vec = Vector::<f32, N>::new(0.0f32);
+        let mut local_bad = 0u32;
         let mut i = block * 256 + tid;
         while i < len_vec {
             let g = grad[i];
+            local_bad = local_bad | vec_any_non_finite_u32(g);
             sq_vec += g * g;
             i += stride;
         }
+        let any_bad = block_or_256_to_lane0(local_bad);
         let bsum = block_sum_256_to_lane0(vec_sum_lanes(sq_vec));
         if tid == 0usize {
-            partials[block] = bsum;
+            let mut out = f32::new(-1.0f32);
+            if any_bad == 0u32 {
+                if is_finite_bits_f32(bsum) {
+                    out = bsum;
+                }
+            }
+            partials[block] = out;
         }
     }
 
@@ -1184,12 +1481,22 @@ mod cubecl_impl {
     ) -> f32 {
         let tid = UNIT_POS_X as usize;
         let mut smem = SharedMemory::<f32>::new(32usize);
+        let mut sbad = SharedMemory::<u32>::new(32usize);
         if tid < 32usize {
-            smem[tid] = if tid < num_partials {
-                partials[tid]
-            } else {
-                f32::new(0.0f32)
-            };
+            let mut pv = f32::new(0.0f32);
+            let mut pb = 0u32;
+            if tid < num_partials {
+                let raw = partials[tid];
+                if !is_finite_bits_f32(raw) {
+                    pb = 1u32;
+                } else if raw < 0.0f32 {
+                    pb = 1u32;
+                } else {
+                    pv = raw;
+                }
+            }
+            smem[tid] = pv;
+            sbad[tid] = pb;
         }
         sync_cube();
         #[unroll]
@@ -1197,20 +1504,25 @@ mod cubecl_impl {
             let stride = comptime!(16usize >> shift);
             if tid < stride {
                 smem[tid] = smem[tid] + smem[tid + stride];
+                sbad[tid] = sbad[tid] | sbad[tid + stride];
             }
             sync_cube();
         }
         if tid == 0usize {
+            let total_bad = sbad[0] | sbad[1];
             let total_sq = smem[0] + smem[1];
-            let s = max_norm / (total_sq + 1e-12f32).sqrt();
-            smem[0] = if s < 1.0f32 { s } else { f32::new(1.0f32) };
+            let mut sc = f32::new(-1.0f32);
+            if total_bad == 0u32 {
+                sc = safe_clip_scale(total_sq, max_norm);
+            }
+            smem[0] = sc;
         }
         sync_cube();
         smem[0]
     }
 
     #[cube(launch_unchecked)]
-    fn fused_adamw_large_kernel<N: Size>(
+    fn fused_adamw_large_v2_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -1246,34 +1558,91 @@ mod cubecl_impl {
             terminate!();
         }
 
-        let g = if comptime!(has_clip) {
-            grad[idx] * Vector::<f32, N>::new(clip_scale)
-        } else {
-            grad[idx]
-        };
-        let omb1_v = Vector::<f32, N>::new(one_minus_b1);
-        let omb2_v = Vector::<f32, N>::new(one_minus_b2);
-        let m_new = if comptime!(init_mv) {
-            g * omb1_v
-        } else {
-            m_in[idx] * Vector::<f32, N>::new(beta1) + g * omb1_v
-        };
-        let v_new = if comptime!(init_mv) {
-            g * g * omb2_v
-        } else {
-            v_in[idx] * Vector::<f32, N>::new(beta2) + g * g * omb2_v
-        };
-        let denom = (v_new * Vector::<f32, N>::new(inv_bc2)).sqrt() + Vector::<f32, N>::new(eps);
-        let p_new = p_in[idx] * Vector::<f32, N>::new(wd_scale)
-            - (m_new * Vector::<f32, N>::new(step_size)) / denom;
+        let zero_v = Vector::<f32, N>::new(0.0f32);
+        if comptime!(has_clip) {
+            if clip_scale < 0.0f32 {
+                p_out[idx] = p_in[idx];
+                m_out[idx] = if comptime!(init_mv) { zero_v } else { m_in[idx] };
+                v_out[idx] = if comptime!(init_mv) { zero_v } else { v_in[idx] };
+                terminate!();
+            }
+            let g = grad[idx] * Vector::<f32, N>::new(clip_scale);
+            let omb1_v = Vector::<f32, N>::new(one_minus_b1);
+            let omb2_v = Vector::<f32, N>::new(one_minus_b2);
+            let m_new = if comptime!(init_mv) {
+                g * omb1_v
+            } else {
+                m_in[idx] * Vector::<f32, N>::new(beta1) + g * omb1_v
+            };
+            let v_new = if comptime!(init_mv) {
+                g * g * omb2_v
+            } else {
+                v_in[idx] * Vector::<f32, N>::new(beta2) + g * g * omb2_v
+            };
+            let denom = (v_new * Vector::<f32, N>::new(inv_bc2)).sqrt() + Vector::<f32, N>::new(eps);
+            let p_new = p_in[idx] * Vector::<f32, N>::new(wd_scale)
+                - (m_new * Vector::<f32, N>::new(step_size)) / denom;
 
-        m_out[idx] = m_new;
-        v_out[idx] = v_new;
-        p_out[idx] = p_new;
+            m_out[idx] = m_new;
+            v_out[idx] = v_new;
+            p_out[idx] = p_new;
+        } else {
+            let g_raw = grad[idx];
+            if vec_all_safe_grad(g_raw) {
+                let omb1_v = Vector::<f32, N>::new(one_minus_b1);
+                let omb2_v = Vector::<f32, N>::new(one_minus_b2);
+                let m_new = if comptime!(init_mv) {
+                    g_raw * omb1_v
+                } else {
+                    m_in[idx] * Vector::<f32, N>::new(beta1) + g_raw * omb1_v
+                };
+                let v_new = if comptime!(init_mv) {
+                    g_raw * g_raw * omb2_v
+                } else {
+                    v_in[idx] * Vector::<f32, N>::new(beta2) + g_raw * g_raw * omb2_v
+                };
+                let denom =
+                    (v_new * Vector::<f32, N>::new(inv_bc2)).sqrt() + Vector::<f32, N>::new(eps);
+                let p_new = p_in[idx] * Vector::<f32, N>::new(wd_scale)
+                    - (m_new * Vector::<f32, N>::new(step_size)) / denom;
+
+                m_out[idx] = m_new;
+                v_out[idx] = v_new;
+                p_out[idx] = p_new;
+            } else {
+                let mut p_v = p_in[idx];
+                let mut m_v = if comptime!(init_mv) { zero_v } else { m_in[idx] };
+                let mut v_v = if comptime!(init_mv) { zero_v } else { v_in[idx] };
+                let vs = comptime!(g_raw.size());
+                #[unroll]
+                for k in 0..vs {
+                    let gk = g_raw[k];
+                    if is_safe_grad_f32(gk) {
+                        let mk = if comptime!(init_mv) {
+                            gk * one_minus_b1
+                        } else {
+                            m_v[k] * beta1 + gk * one_minus_b1
+                        };
+                        let vk = if comptime!(init_mv) {
+                            gk * gk * one_minus_b2
+                        } else {
+                            v_v[k] * beta2 + gk * gk * one_minus_b2
+                        };
+                        let dk = (vk * inv_bc2).sqrt() + eps;
+                        p_v[k] = p_v[k] * wd_scale - (mk * step_size) / dk;
+                        m_v[k] = mk;
+                        v_v[k] = vk;
+                    }
+                }
+                m_out[idx] = m_v;
+                v_out[idx] = v_v;
+                p_out[idx] = p_v;
+            }
+        }
     }
 
     #[cube(launch_unchecked)]
-    fn fused_adamw_large_ema_kernel<N: Size>(
+    fn fused_adamw_large_ema_v2_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -1313,33 +1682,98 @@ mod cubecl_impl {
             terminate!();
         }
 
-        let g = if comptime!(has_clip) {
-            grad[idx] * Vector::<f32, N>::new(clip_scale)
-        } else {
-            grad[idx]
-        };
-        let omb1_v = Vector::<f32, N>::new(one_minus_b1);
-        let omb2_v = Vector::<f32, N>::new(one_minus_b2);
-        let m_new = if comptime!(init_mv) {
-            g * omb1_v
-        } else {
-            m_in[idx] * Vector::<f32, N>::new(beta1) + g * omb1_v
-        };
-        let v_new = if comptime!(init_mv) {
-            g * g * omb2_v
-        } else {
-            v_in[idx] * Vector::<f32, N>::new(beta2) + g * g * omb2_v
-        };
-        let denom = (v_new * Vector::<f32, N>::new(inv_bc2)).sqrt() + Vector::<f32, N>::new(eps);
-        let p_new = p_in[idx] * Vector::<f32, N>::new(wd_scale)
-            - (m_new * Vector::<f32, N>::new(step_size)) / denom;
-        let e_new = ema_in[idx] * Vector::<f32, N>::new(ema_decay)
-            + p_new * Vector::<f32, N>::new(ema_one_minus);
+        let zero_v = Vector::<f32, N>::new(0.0f32);
+        if comptime!(has_clip) {
+            if clip_scale < 0.0f32 {
+                p_out[idx] = p_in[idx];
+                m_out[idx] = if comptime!(init_mv) { zero_v } else { m_in[idx] };
+                v_out[idx] = if comptime!(init_mv) { zero_v } else { v_in[idx] };
+                ema_out[idx] = ema_in[idx];
+                terminate!();
+            }
+            let g = grad[idx] * Vector::<f32, N>::new(clip_scale);
+            let omb1_v = Vector::<f32, N>::new(one_minus_b1);
+            let omb2_v = Vector::<f32, N>::new(one_minus_b2);
+            let m_new = if comptime!(init_mv) {
+                g * omb1_v
+            } else {
+                m_in[idx] * Vector::<f32, N>::new(beta1) + g * omb1_v
+            };
+            let v_new = if comptime!(init_mv) {
+                g * g * omb2_v
+            } else {
+                v_in[idx] * Vector::<f32, N>::new(beta2) + g * g * omb2_v
+            };
+            let denom = (v_new * Vector::<f32, N>::new(inv_bc2)).sqrt() + Vector::<f32, N>::new(eps);
+            let p_new = p_in[idx] * Vector::<f32, N>::new(wd_scale)
+                - (m_new * Vector::<f32, N>::new(step_size)) / denom;
+            let e_new = ema_in[idx] * Vector::<f32, N>::new(ema_decay)
+                + p_new * Vector::<f32, N>::new(ema_one_minus);
 
-        m_out[idx] = m_new;
-        v_out[idx] = v_new;
-        p_out[idx] = p_new;
-        ema_out[idx] = e_new;
+            m_out[idx] = m_new;
+            v_out[idx] = v_new;
+            p_out[idx] = p_new;
+            ema_out[idx] = e_new;
+        } else {
+            let g_raw = grad[idx];
+            if vec_all_safe_grad(g_raw) {
+                let omb1_v = Vector::<f32, N>::new(one_minus_b1);
+                let omb2_v = Vector::<f32, N>::new(one_minus_b2);
+                let m_new = if comptime!(init_mv) {
+                    g_raw * omb1_v
+                } else {
+                    m_in[idx] * Vector::<f32, N>::new(beta1) + g_raw * omb1_v
+                };
+                let v_new = if comptime!(init_mv) {
+                    g_raw * g_raw * omb2_v
+                } else {
+                    v_in[idx] * Vector::<f32, N>::new(beta2) + g_raw * g_raw * omb2_v
+                };
+                let denom =
+                    (v_new * Vector::<f32, N>::new(inv_bc2)).sqrt() + Vector::<f32, N>::new(eps);
+                let p_new = p_in[idx] * Vector::<f32, N>::new(wd_scale)
+                    - (m_new * Vector::<f32, N>::new(step_size)) / denom;
+                let e_new = ema_in[idx] * Vector::<f32, N>::new(ema_decay)
+                    + p_new * Vector::<f32, N>::new(ema_one_minus);
+
+                m_out[idx] = m_new;
+                v_out[idx] = v_new;
+                p_out[idx] = p_new;
+                ema_out[idx] = e_new;
+            } else {
+                let mut p_v = p_in[idx];
+                let mut m_v = if comptime!(init_mv) { zero_v } else { m_in[idx] };
+                let mut v_v = if comptime!(init_mv) { zero_v } else { v_in[idx] };
+                let mut e_v = ema_in[idx];
+                let vs = comptime!(g_raw.size());
+                #[unroll]
+                for k in 0..vs {
+                    let gk = g_raw[k];
+                    if is_safe_grad_f32(gk) {
+                        let mk = if comptime!(init_mv) {
+                            gk * one_minus_b1
+                        } else {
+                            m_v[k] * beta1 + gk * one_minus_b1
+                        };
+                        let vk = if comptime!(init_mv) {
+                            gk * gk * one_minus_b2
+                        } else {
+                            v_v[k] * beta2 + gk * gk * one_minus_b2
+                        };
+                        let dk = (vk * inv_bc2).sqrt() + eps;
+                        let pk = p_v[k] * wd_scale - (mk * step_size) / dk;
+                        p_v[k] = pk;
+                        m_v[k] = mk;
+                        v_v[k] = vk;
+                        e_v[k] = e_v[k] * ema_decay + pk * ema_one_minus;
+                    }
+                }
+                m_out[idx] = m_v;
+                v_out[idx] = v_v;
+                p_out[idx] = p_v;
+                ema_out[idx] = e_v;
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -1453,7 +1887,7 @@ mod cubecl_impl {
                     let cube_count = CubeCount::Static(1, 1, 1);
                     if let (Some(ema_o), Some(eff_decay)) = (ema_out.as_ref(), s.ema_eff_decay) {
                         unsafe {
-                            fused_adamw_small_ema_kernel::launch_unchecked(
+                            fused_adamw_small_ema_v2_kernel::launch_unchecked(
                                 &p_out.client,
                                 cube_count,
                                 cube_dim,
@@ -1485,7 +1919,7 @@ mod cubecl_impl {
                         }
                     } else {
                         unsafe {
-                            fused_adamw_small_kernel::launch_unchecked(
+                            fused_adamw_small_v2_kernel::launch_unchecked(
                                 &p_out.client,
                                 cube_count,
                                 cube_dim,
@@ -1522,7 +1956,7 @@ mod cubecl_impl {
                             DType::F32,
                         );
                         unsafe {
-                            grad_norm_sq_partials_kernel::launch_unchecked(
+                            grad_norm_sq_partials_v2_kernel::launch_unchecked(
                                 &p_out.client,
                                 CubeCount::Static(k as u32, 1, 1),
                                 cube_dim,
@@ -1542,7 +1976,7 @@ mod cubecl_impl {
                     let grid = CubeCount::Static(len_vec.div_ceil(256) as u32, 1, 1);
                     if let (Some(ema_o), Some(eff_decay)) = (ema_out.as_ref(), s.ema_eff_decay) {
                         unsafe {
-                            fused_adamw_large_ema_kernel::launch_unchecked(
+                            fused_adamw_large_ema_v2_kernel::launch_unchecked(
                                 &p_out.client,
                                 grid,
                                 cube_dim,
@@ -1576,7 +2010,7 @@ mod cubecl_impl {
                         }
                     } else {
                         unsafe {
-                            fused_adamw_large_kernel::launch_unchecked(
+                            fused_adamw_large_v2_kernel::launch_unchecked(
                                 &p_out.client,
                                 grid,
                                 cube_dim,
@@ -2039,6 +2473,233 @@ mod tests {
         }
     }
 
+    fn verify_non_finite_grad_guards<B: AutodiffBackend>(device: &B::Device, tol: f32) {
+        // Covers both small (single-workgroup, len <= 4096) and large (2-stage partials, len > 4096)
+        // kernels, with and without EMA, with and without L2 grad clipping, across NaN, +Inf, -Inf,
+        // overflow-to-Inf (1e30^2), and normal/zero finite gradients.
+        for &len in &[32usize, 63, 16384] {
+            for &clip_opt in &[Some(1.0f32), None] {
+                for &ema_opt in &[Some(0.95f32), None] {
+                    let cfg = V4FusedAdamWConfig::new()
+                        .with_beta1(0.9)
+                        .with_beta2(0.999)
+                        .with_eps(1e-8)
+                        .with_weight_decay(1e-2)
+                        .with_max_grad_norm(clip_opt)
+                        .with_ema_decay(ema_opt);
+
+                    let init_w = rand_vec(len, 500 + len as u64, 0.5);
+                    let mut model = DummyParamModule::<B> {
+                        w: Param::from_tensor(
+                            Tensor::<B, 1>::from_data(TensorData::new(init_w.clone(), [len]), device)
+                                .require_grad(),
+                        ),
+                        frozen: Param::from_tensor(
+                            Tensor::<B, 1>::from_data(TensorData::new(vec![1.0f32; 4], [4]), device)
+                                .require_grad(),
+                        ),
+                    };
+                    let mut optim = cfg.init::<B>();
+
+                    // Step 1: normal finite step so m, v, and EMA are non-trivial.
+                    let g_ok = rand_vec(len, 701 + len as u64, 0.25);
+                    let mut gp = MapGradProvider::<B::InnerBackend> {
+                        map: HashMap::new(),
+                    };
+                    gp.map.insert(
+                        model.w.id,
+                        Tensor::<B::InnerBackend, 1>::from_data(
+                            TensorData::new(g_ok.clone(), [len]),
+                            device,
+                        ),
+                    );
+                    model = optim.step_with(3e-3, model, &mut gp);
+
+                    let mut ref_p = init_w.clone();
+                    let mut ref_m = vec![0.0f32; len];
+                    let mut ref_v = vec![0.0f32; len];
+                    let mut ref_ema = init_w.clone();
+                    cpu_ref_adamw_step(
+                        &mut ref_p,
+                        &g_ok,
+                        &mut ref_m,
+                        &mut ref_v,
+                        ema_opt.map(|_| ref_ema.as_mut_slice()),
+                        &cfg,
+                        3e-3,
+                        1,
+                        ema_opt.map(|d| d.min((1.0 + 1.0) / (10.0 + 1.0))),
+                    );
+                    let p_step1: Vec<f32> = model
+                        .w
+                        .val()
+                        .into_data()
+                        .convert::<f32>()
+                        .to_vec()
+                        .unwrap();
+                    assert!(
+                        max_abs_diff(&p_step1, &ref_p) < tol,
+                        "step 1 parity failed len={len} clip={clip_opt:?} ema={ema_opt:?}"
+                    );
+
+                    let snapshot_p = p_step1;
+                    let snapshot_ema: Option<Vec<f32>> = ema_opt.map(|_| {
+                        optim.states[&model.w.id]
+                            .ema
+                            .as_ref()
+                            .expect("ema state")
+                            .clone()
+                            .into_data()
+                            .convert::<f32>()
+                            .to_vec()
+                            .unwrap()
+                    });
+
+                    // Inject NaN (single + all), +Inf, -Inf, and huge finite (1e20 -> g*g = +Inf).
+                    let mut g_single_nan = vec![0.1f32; len];
+                    g_single_nan[len / 2] = f32::NAN;
+                    let g_all_nan = vec![f32::NAN; len];
+                    let mut g_pos_inf = vec![0.1f32; len];
+                    g_pos_inf[0] = f32::INFINITY;
+                    let mut g_neg_inf = vec![0.1f32; len];
+                    g_neg_inf[len - 1] = f32::NEG_INFINITY;
+                    let mut g_overflow = vec![0.1f32; len];
+                    g_overflow[1] = 1e20f32;
+
+                    let bad_grads: [(&str, Vec<f32>, Option<usize>); 5] = [
+                        ("single_nan", g_single_nan, Some(len / 2)),
+                        ("all_nan", g_all_nan, None),
+                        ("pos_inf", g_pos_inf, Some(0)),
+                        ("neg_inf", g_neg_inf, Some(len - 1)),
+                        ("overflow_inf", g_overflow, Some(1)),
+                    ];
+
+                    for (tag, g_bad, bad_idx) in bad_grads {
+                        let before_p: Vec<f32> = model
+                            .w
+                            .val()
+                            .into_data()
+                            .convert::<f32>()
+                            .to_vec()
+                            .unwrap();
+                        let before_ema: Option<Vec<f32>> = ema_opt.map(|_| {
+                            optim.states[&model.w.id]
+                                .ema
+                                .as_ref()
+                                .expect("ema state")
+                                .clone()
+                                .into_data()
+                                .convert::<f32>()
+                                .to_vec()
+                                .unwrap()
+                        });
+
+                        let mut gp = MapGradProvider::<B::InnerBackend> {
+                            map: HashMap::new(),
+                        };
+                        gp.map.insert(
+                            model.w.id,
+                            Tensor::<B::InnerBackend, 1>::from_data(
+                                TensorData::new(g_bad, [len]),
+                                device,
+                            ),
+                        );
+                        model = optim.step_with(3e-3, model, &mut gp);
+
+                        let after_p: Vec<f32> = model
+                            .w
+                            .val()
+                            .into_data()
+                            .convert::<f32>()
+                            .to_vec()
+                            .unwrap();
+                        assert!(
+                            after_p.iter().all(|v| v.is_finite()),
+                            "non-finite weight after {tag} (len={len}, clip={clip_opt:?}, ema={ema_opt:?})"
+                        );
+                        if clip_opt.is_some() {
+                            assert_eq!(
+                                after_p, snapshot_p,
+                                "clipped {tag} must leave all weights unchanged (len={len})"
+                            );
+                        } else if let Some(bi) = bad_idx {
+                            assert_eq!(
+                                after_p[bi], before_p[bi],
+                                "unclipped {tag} must leave bad lane unchanged (len={len})"
+                            );
+                        } else {
+                            assert_eq!(
+                                after_p, before_p,
+                                "unclipped all_nan must leave all weights unchanged (len={len})"
+                            );
+                        }
+
+                        if let Some(ref snap_e) = snapshot_ema {
+                            let after_e: Vec<f32> = optim.states[&model.w.id]
+                                .ema
+                                .as_ref()
+                                .expect("ema state")
+                                .clone()
+                                .into_data()
+                                .convert::<f32>()
+                                .to_vec()
+                                .unwrap();
+                            assert!(
+                                after_e.iter().all(|v| v.is_finite()),
+                                "non-finite EMA after {tag} (len={len}, clip={clip_opt:?})"
+                            );
+                            if clip_opt.is_some() {
+                                assert_eq!(
+                                    after_e, *snap_e,
+                                    "clipped {tag} must leave EMA unchanged (len={len})"
+                                );
+                            } else if let Some(bi) = bad_idx {
+                                let prev_e = before_ema.as_ref().unwrap();
+                                assert_eq!(
+                                    after_e[bi], prev_e[bi],
+                                    "unclipped {tag} must leave bad EMA lane unchanged (len={len})"
+                                );
+                            }
+                        }
+                    }
+
+                    // Final all-zero gradient step must still succeed cleanly with finite outputs.
+                    let mut gp = MapGradProvider::<B::InnerBackend> {
+                        map: HashMap::new(),
+                    };
+                    gp.map.insert(
+                        model.w.id,
+                        Tensor::<B::InnerBackend, 1>::from_data(
+                            TensorData::new(vec![0.0f32; len], [len]),
+                            device,
+                        ),
+                    );
+                    model = optim.step_with(3e-3, model, &mut gp);
+                    let final_p: Vec<f32> = model
+                        .w
+                        .val()
+                        .into_data()
+                        .convert::<f32>()
+                        .to_vec()
+                        .unwrap();
+                    assert!(
+                        final_p.iter().all(|v| v.is_finite()),
+                        "all-zero grad after non-finite steps must remain finite (len={len})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn v4_optim_ndarray_non_finite_grad_guards() {
+        use burn_ndarray::NdArray;
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+        verify_non_finite_grad_guards::<B>(&device, 1e-6);
+    }
+
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn v4_optim_ndarray_parity_and_checkpoint_roundtrip() {
@@ -2259,6 +2920,12 @@ mod tests {
         fn v4_optim_cuda_scalar_tails_and_edge_cases() {
             let device = CudaDevice::default();
             verify_scalar_lengths_and_edge_cases::<AdCuda>(&device, 1e-6);
+        }
+
+        #[test]
+        fn v4_optim_cuda_non_finite_grad_guards() {
+            let device = CudaDevice::default();
+            verify_non_finite_grad_guards::<AdCuda>(&device, 1e-6);
         }
 
         #[test]
