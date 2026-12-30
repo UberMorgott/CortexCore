@@ -1629,3 +1629,15 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
   - **Truncated path (`n_actions > cap`)**: Shared `select_top_k_action_indices` (`select_nth_unstable_by` + `sort_unstable`, deterministic lowest-index tie-break, reusing per-episode buffers in `pipeline.rs` & `ReplayScratch::top_act_indices` in `replay.rs`) retains the exact top-`cap` actions in ascending original-index order with aligned `action_dim` features and probabilities, renormalizing retained mass in `f64` to sum `1.0`.
   - **Zero-mass / invalid suppression**: If retained mass `<= 1e-12`, non-finite, negative, or `cap == 0`, zeros retained probabilities and suppresses `prior_weight = 0.0` / `policy_mask = 0.0`.
 - **Verification**: `clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test -p cortex-train --all-targets` (**30/30 PASS** incl. 64→32 mass, dominant index 63 alignment, ties, zero/subnormal/NaN/negative suppression, dirty-buffer NaN-poison reuse, 200-call zero-reallocation under truncation), `replay_zero_alloc` (**3/3 = 0 allocs**).
+
+
+---
+
+## 58. Wave 41A — `.cbin` v5/v6 Non-Finite Validation & Fallible W4 FP16 Scale-Overflow Hardening (`v4_vnni.rs`, `v4_w4_vnni.rs`, `v4_moe.rs`)
+
+- **Goal**: Close all remaining `.cbin` v5/v6 FP32 remainder non-finite acceptance holes, MoE constructor non-finite inputs, and fallible W4 FP16 group-scale overflow panics while keeping valid checkpoint bytes & inference bits 100% unchanged.
+- **Changes**:
+  - **`.cbin` v5/v6 FP32 remainder validation**: Added `read_finite_f32_vec` (`v4_vnni.rs`, returning `io::ErrorKind::InvalidData` on any `NaN`/`±Inf` or byte-len overflow) across `load_cbin_v5_vnni`, `load_cbin_v5_w4_native`, `load_cbin_v6_w4_moe_net`, `load_cbin_v6_moe_net`, `CpuV4MoeFfn::read_payload_from`, and `CpuV4W4MoeFfn::read_w4_payload_from`; hardened save paths against non-finite inputs & FP16 scale overflow.
+  - **MoE constructor finiteness**: Added upfront `check_finite_slice` checks in `CpuV4MoeFfn::from_parts` and per-layer `routing_bias` / FFN dim checks in `CpuV4MoeNet::from_parts`, `CpuV4VnniMoeNet::from_parts`, and `CpuV4W4MoeNet::from_parts`.
+  - **Fallible W4 FP16 scale-overflow conversion**: Added `try_from_concat4_f32`, `PackedW4Linear::try_from_f32`, `CpuV4W4Net::try_from_v4_net`, `CpuV4W4MoeFfn::try_from_fp32`, `CpuV4MoeFfn::try_to_w4`, `CpuV4W4MoeNet::try_from_fp32`, and `CpuV4MoeNet::try_to_w4`, routing all `Result`-returning W4 / W4-MoE constructors & loaders through fallible conversion (finite `1e6f32` scale overflow now returns `Err` / `InvalidData` with 0 panics).
+- **Verification**: `clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test -p cortex-nn --all-targets` (**78/78 PASS** incl. 3 new `wave41a_*` tests + 3 `#[should_panic]` tests), `v4_zero_alloc` (**19/19 = 0 allocs**), valid `.cbin` v5/v6 bytes & outputs bit-identical.

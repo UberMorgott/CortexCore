@@ -26,7 +26,7 @@ use crate::v4_cpu::{
 };
 use crate::v4_vnni::{
     CpuV4VnniScratch, PackedI8Linear, PackedI8Matrix, VnniBackend, active_vnni_backend, gemm_w8u7,
-    gemm_w8u7_add_residual, gemm_w8u7_ob_range, quantize_activations_u7,
+    gemm_w8u7_add_residual, gemm_w8u7_ob_range, quantize_activations_u7, read_finite_f32_vec,
     rms_norm_batch_fp32_and_u7, rms_norm_batch_u7, rms_norm_film_batch_fp32_and_u7,
     rms_norm_film_batch_u7, swiglu_batch_u7,
 };
@@ -234,6 +234,13 @@ pub(crate) fn validate_moe_dims(
         return Err(format!(
             "bias_update_rate ({bias_update_rate}) must be finite and >= 0.0"
         ));
+    }
+    Ok(())
+}
+
+fn check_finite_slice(sl: &[f32], label: &str) -> Result<(), String> {
+    if let Some(idx) = sl.iter().position(|v| !v.is_finite()) {
+        return Err(format!("{label} at index {idx} is non-finite (NaN or Inf)"));
     }
     Ok(())
 }
@@ -1054,6 +1061,23 @@ impl CpuV4MoeFfn {
                 return Err(format!("routed expert {i} weight len mismatch"));
             }
         }
+        check_finite_slice(router_w, "router_w")?;
+        check_finite_slice(router_bias, "router_bias")?;
+        check_finite_slice(routing_bias, "routing_bias")?;
+        check_finite_slice(shared.0, "shared.gate_up")?;
+        check_finite_slice(shared.1, "shared.down")?;
+        for (i, &(gu, dn)) in routed.iter().enumerate() {
+            if let Some(idx) = gu.iter().position(|v| !v.is_finite()) {
+                return Err(format!(
+                    "routed expert {i} gate_up at index {idx} is non-finite (NaN or Inf)"
+                ));
+            }
+            if let Some(idx) = dn.iter().position(|v| !v.is_finite()) {
+                return Err(format!(
+                    "routed expert {i} down at index {idx} is non-finite (NaN or Inf)"
+                ));
+            }
+        }
 
         let k_pad16 = num_routed_experts.div_ceil(16) * 16;
         let router_w_packed = pack_router_w(router_w, d_model, num_routed_experts, k_pad16);
@@ -1151,6 +1175,12 @@ impl CpuV4MoeFfn {
     /// Quantizes this FP32 MoE FFN into a single-representation `CpuV4VnniMoeFfn` (`W8/u7` experts + FP32 router).
     pub fn to_vnni(&self) -> CpuV4VnniMoeFfn {
         CpuV4VnniMoeFfn::from_fp32(self)
+    }
+
+    /// Fallibly quantizes this FP32 MoE FFN into a native `W4Group32 / u7` `CpuV4W4MoeFfn`,
+    /// returning `Err` on non-finite values or FP16 group-scale overflow.
+    pub fn try_to_w4(&self) -> Result<CpuV4W4MoeFfn, String> {
+        CpuV4W4MoeFfn::try_from_fp32(self)
     }
 
     /// Quantizes this FP32 MoE FFN into a native `W4Group32 / u7` `CpuV4W4MoeFfn` (`W4Group32` experts + FP32 router).
@@ -1334,21 +1364,11 @@ impl CpuV4MoeFfn {
         expert_d_ff: usize,
         bias_update_rate: f32,
     ) -> io::Result<Self> {
-        let read_f32s = |r: &mut R, count: usize| -> io::Result<Vec<f32>> {
-            let mut raw = vec![0u8; count * 4];
-            r.read_exact(&mut raw)?;
-            let mut out = Vec::with_capacity(count);
-            for &chunk in raw.as_chunks::<4>().0 {
-                out.push(f32::from_le_bytes(chunk));
-            }
-            Ok(out)
-        };
-
-        let router_w = read_f32s(r, d * k)?;
-        let router_bias = read_f32s(r, k)?;
-        let routing_bias = read_f32s(r, k)?;
-        let shared_gu = read_f32s(r, d * 2 * shared_d_ff)?;
-        let shared_dn = read_f32s(r, shared_d_ff * d)?;
+        let router_w = read_finite_f32_vec(r, d * k, "v6 MoE router_w")?;
+        let router_bias = read_finite_f32_vec(r, k, "v6 MoE router_bias")?;
+        let routing_bias = read_finite_f32_vec(r, k, "v6 MoE routing_bias")?;
+        let shared_gu = read_finite_f32_vec(r, d * 2 * shared_d_ff, "v6 MoE shared.gate_up")?;
+        let shared_dn = read_finite_f32_vec(r, shared_d_ff * d, "v6 MoE shared.down")?;
 
         let mut routed_vecs = Vec::with_capacity(k);
         for e in 0..k {
@@ -1361,8 +1381,8 @@ impl CpuV4MoeFfn {
                     format!("v6 MoE routed expert index mismatch: got {idx}, expected {e}"),
                 ));
             }
-            let gu = read_f32s(r, d * 2 * expert_d_ff)?;
-            let dn = read_f32s(r, expert_d_ff * d)?;
+            let gu = read_finite_f32_vec(r, d * 2 * expert_d_ff, "v6 MoE routed.gate_up")?;
+            let dn = read_finite_f32_vec(r, expert_d_ff * d, "v6 MoE routed.down")?;
             routed_vecs.push((gu, dn));
         }
 
@@ -2046,30 +2066,39 @@ pub struct CpuV4W4MoeFfn {
 }
 
 impl CpuV4W4MoeFfn {
-    /// Quantizes a `CpuV4MoeFfn` into native `W4Group32 / u7` expert panels while keeping the
-    /// router weights, router bias, and load-balancing `routing_bias` in exact FP32.
-    pub fn from_fp32(src: &CpuV4MoeFfn) -> Self {
+    /// Fallibly quantizes a `CpuV4MoeFfn` into native `W4Group32 / u7` expert panels while keeping
+    /// the router weights, router bias, and load-balancing `routing_bias` in exact FP32. Returns
+    /// `Err` if any router/expert weight is non-finite or overflows the FP16 per-32-group scale.
+    pub fn try_from_fp32(src: &CpuV4MoeFfn) -> Result<Self, String> {
         let d = src.d_model;
+        check_finite_slice(src.router_w.as_slice(), "router_w")?;
+        check_finite_slice(&src.router_bias.as_slice()[..src.num_routed_experts], "router_bias")?;
+        check_finite_slice(&src.routing_bias, "routing_bias")?;
+
         let shared_gu = unpack_matrix_o64(src.shared.gate_up_w.as_slice(), d, 2 * src.shared_d_ff);
         let shared_dn = unpack_matrix_o64(src.shared.down_w.as_slice(), src.shared_d_ff, d);
         let shared = PackedW4Expert {
-            gate_up: PackedW4Group32Matrix::from_f32(&shared_gu, d, 2 * src.shared_d_ff),
-            down: PackedW4Group32Matrix::from_f32(&shared_dn, src.shared_d_ff, d),
+            gate_up: PackedW4Group32Matrix::try_from_f32(&shared_gu, d, 2 * src.shared_d_ff)
+                .map_err(String::from)?,
+            down: PackedW4Group32Matrix::try_from_f32(&shared_dn, src.shared_d_ff, d)
+                .map_err(String::from)?,
         };
         let routed = src
             .routed
             .iter()
-            .map(|e| {
+            .map(|e| -> Result<PackedW4Expert, String> {
                 let gu = unpack_matrix_o64(e.gate_up_w.as_slice(), d, 2 * src.expert_d_ff);
                 let dn = unpack_matrix_o64(e.down_w.as_slice(), src.expert_d_ff, d);
-                PackedW4Expert {
-                    gate_up: PackedW4Group32Matrix::from_f32(&gu, d, 2 * src.expert_d_ff),
-                    down: PackedW4Group32Matrix::from_f32(&dn, src.expert_d_ff, d),
-                }
+                Ok(PackedW4Expert {
+                    gate_up: PackedW4Group32Matrix::try_from_f32(&gu, d, 2 * src.expert_d_ff)
+                        .map_err(String::from)?,
+                    down: PackedW4Group32Matrix::try_from_f32(&dn, src.expert_d_ff, d)
+                        .map_err(String::from)?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
-        Self {
+        Ok(Self {
             d_model: src.d_model,
             num_routed_experts: src.num_routed_experts,
             k_pad16: src.k_pad16,
@@ -2084,7 +2113,14 @@ impl CpuV4W4MoeFfn {
             routed,
             backend: active_vnni_backend(),
             fp32_tier: src.tier,
-        }
+        })
+    }
+
+    /// Quantizes a `CpuV4MoeFfn` into native `W4Group32 / u7` expert panels while keeping the
+    /// router weights, router bias, and load-balancing `routing_bias` in exact FP32.
+    pub fn from_fp32(src: &CpuV4MoeFfn) -> Self {
+        Self::try_from_fp32(src)
+            .unwrap_or_else(|err| panic!("CpuV4W4MoeFfn::from_fp32: {err}"))
     }
 
     /// Loads a `.cbin` v6 FFN-only MoE checkpoint and quantizes expert weights straight to native
@@ -2094,7 +2130,7 @@ impl CpuV4W4MoeFfn {
         expected_schema_hash: Option<u64>,
     ) -> io::Result<Self> {
         let fp32 = CpuV4MoeFfn::load_cbin_v6(path, expected_schema_hash)?;
-        Ok(Self::from_fp32(&fp32))
+        Self::try_from_fp32(&fp32).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     #[inline]
@@ -2615,18 +2651,9 @@ impl CpuV4W4MoeFfn {
     ) -> io::Result<Self> {
         let k = num_routed_experts;
         let k_pad16 = k.div_ceil(16) * 16;
-        let read_f32_vec = |r: &mut R, n: usize| -> io::Result<Vec<f32>> {
-            let mut raw = vec![0u8; n * 4];
-            r.read_exact(&mut raw)?;
-            let mut out = Vec::with_capacity(n);
-            for &chunk in raw.as_chunks::<4>().0 {
-                out.push(f32::from_le_bytes(chunk));
-            }
-            Ok(out)
-        };
-        let router_w_raw = read_f32_vec(r, d_model * k)?;
-        let router_bias_raw = read_f32_vec(r, k)?;
-        let routing_bias = read_f32_vec(r, k)?;
+        let router_w_raw = read_finite_f32_vec(r, d_model * k, "v6 W4 MoE router_w")?;
+        let router_bias_raw = read_finite_f32_vec(r, k, "v6 W4 MoE router_bias")?;
+        let routing_bias = read_finite_f32_vec(r, k, "v6 W4 MoE routing_bias")?;
 
         let shared = PackedW4Expert {
             gate_up: PackedW4Group32Matrix::read_cbin_v5_w4_group32(r, d_model, 2 * shared_d_ff)?,
@@ -4059,6 +4086,7 @@ impl CpuV4MoeNet {
             {
                 return Err(format!("v4 MoE layer {l} FFN dimensions mismatch config"));
             }
+            check_finite_slice(&ffn.routing_bias, "v4 MoE layer FFN routing_bias")?;
         }
 
         let flat = trunk_weights.as_slice();
@@ -4213,6 +4241,12 @@ impl CpuV4MoeNet {
     /// [`CpuV4VnniMoeNet`] (FP32 routers/norms/Smolgen/output heads, `W8/u7` trunk & experts).
     pub fn to_vnni(&self) -> CpuV4VnniMoeNet {
         CpuV4VnniMoeNet::from_fp32(self)
+    }
+
+    /// Fallibly quantizes this FP32 full-trunk MoE network into a native `W4Group32 / u7`
+    /// [`CpuV4W4MoeNet`], returning `Err` on non-finite values or FP16 group-scale overflow.
+    pub fn try_to_w4(&self) -> Result<CpuV4W4MoeNet, String> {
+        CpuV4W4MoeNet::try_from_fp32(self)
     }
 
     /// Quantizes this FP32 full-trunk MoE network into a single-representation native `W4Group32 / u7`
@@ -6246,6 +6280,17 @@ impl CpuV4VnniMoeNet {
                 layer_ffns.len(),
                 base.n_layers
             ));
+        }
+        for (l, ffn) in layer_ffns.iter().enumerate() {
+            if ffn.d_model != base.d_model
+                || ffn.num_routed_experts != config.num_routed_experts
+                || ffn.top_k != config.top_k
+                || ffn.shared_d_ff != config.shared_d_ff
+                || ffn.expert_d_ff != config.expert_d_ff
+            {
+                return Err(format!("v4 VNNI MoE layer {l} FFN dimensions mismatch config"));
+            }
+            check_finite_slice(&ffn.routing_bias, "v4 VNNI MoE layer FFN routing_bias")?;
         }
 
         let flat = trunk_weights;
@@ -8857,11 +8902,20 @@ impl Clone for CpuV4W4MoeNet {
 impl CpuV4W4MoeNet {
     /// Quantizes an FP32 [`CpuV4MoeNet`] into a single-representation native `W4Group32 / u7`
     /// `CpuV4W4MoeNet`.
-    pub fn from_fp32(src: &CpuV4MoeNet) -> Self {
-        let layer_ffns = src.layers.iter().map(|l| l.ffn.to_w4()).collect();
+    /// Fallibly quantizes an FP32 [`CpuV4MoeNet`] into a native `W4Group32 / u7` [`CpuV4W4MoeNet`],
+    /// returning `Err` if any weight is non-finite or overflows the FP16 per-32-group scale.
+    pub fn try_from_fp32(src: &CpuV4MoeNet) -> Result<Self, String> {
+        let layer_ffns = src
+            .layers
+            .iter()
+            .map(|l| l.ffn.try_to_w4())
+            .collect::<Result<Vec<_>, _>>()?;
         Self::from_parts(src.config, &src.trunk_weights, layer_ffns)
-            .expect("valid CpuV4MoeNet weights")
-            .with_fp32_tier(src.tier)
+            .map(|net| net.with_fp32_tier(src.tier))
+    }
+
+    pub fn from_fp32(src: &CpuV4MoeNet) -> Self {
+        Self::try_from_fp32(src).unwrap_or_else(|err| panic!("CpuV4W4MoeNet::from_fp32: {err}"))
     }
 
     pub fn from_parts(
@@ -8900,6 +8954,7 @@ impl CpuV4W4MoeNet {
             {
                 return Err(format!("v4 W4 MoE layer {l} FFN dimensions mismatch config"));
             }
+            check_finite_slice(&ffn.routing_bias, "v4 W4 MoE layer FFN routing_bias")?;
         }
 
         let flat = trunk_weights;
@@ -8912,20 +8967,22 @@ impl CpuV4W4MoeNet {
         let backend = active_vnni_backend();
         let fp32_tier = simd::active_tier();
 
-        let q_mat = |sl: MatrixSlice| {
-            PackedW4Group32Matrix::from_f32(
+        let q_mat = |sl: MatrixSlice| -> Result<PackedW4Group32Matrix, String> {
+            PackedW4Group32Matrix::try_from_f32(
                 &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
                 sl.d_in,
                 sl.d_out,
             )
+            .map_err(String::from)
         };
-        let q_lin = |sl: LinearSlice| {
-            PackedW4Linear::from_f32(
+        let q_lin = |sl: LinearSlice| -> Result<PackedW4Linear, String> {
+            PackedW4Linear::try_from_f32(
                 &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
                 &flat[sl.b_off..sl.b_off + sl.d_out],
                 sl.d_in,
                 sl.d_out,
             )
+            .map_err(String::from)
         };
         let pack_vec =
             |sl: VecSlice| AlignedBuf::from_slice_padded(&flat[sl.off..sl.off + sl.len]);
@@ -8935,18 +8992,20 @@ impl CpuV4W4MoeNet {
             .iter()
             .zip(layer_ffns)
             .enumerate()
-            .map(|(i, (l, ffn))| PackedMoeLayerW4 {
-                norm1: pack_vec(l.norm1),
-                qkv: q_mat(l.qkv),
-                o_proj: q_mat(l.o_proj),
-                norm2: pack_vec(l.norm2),
-                smolgen: layout
-                    .smolgen_projs
-                    .get(i)
-                    .map(|&sl| PackedSmolgen::from_flat(sl, flat)),
-                ffn: ffn.with_backend(backend).with_fp32_tier(fp32_tier),
+            .map(|(i, (l, ffn))| -> Result<PackedMoeLayerW4, String> {
+                Ok(PackedMoeLayerW4 {
+                    norm1: pack_vec(l.norm1),
+                    qkv: q_mat(l.qkv)?,
+                    o_proj: q_mat(l.o_proj)?,
+                    norm2: pack_vec(l.norm2),
+                    smolgen: layout
+                        .smolgen_projs
+                        .get(i)
+                        .map(|&sl| PackedSmolgen::from_flat(sl, flat)),
+                    ffn: ffn.with_backend(backend).with_fp32_tier(fp32_tier),
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
         let val_out = base.val_out_dim();
         let val_out_pad = val_out.div_ceil(16) * 16;
@@ -8976,16 +9035,16 @@ impl CpuV4W4MoeNet {
             pair_table,
             pair_table_dyn,
             baked_pair_lut,
-            enc_proj: q_mat(layout.enc_proj),
-            film_proj: layout.film_proj.map(q_lin),
+            enc_proj: q_mat(layout.enc_proj)?,
+            film_proj: layout.film_proj.map(q_lin).transpose()?,
             layers,
             final_norm: pack_vec(layout.final_norm),
-            val_fc1: q_lin(layout.val_fc1),
+            val_fc1: q_lin(layout.val_fc1)?,
             val_fc2_w_pad,
             val_fc2_b_pad,
             val_out_pad,
-            act_proj: q_lin(layout.act_proj),
-            pol_kvat: PackedW4Group32Matrix::from_concat4_f32(
+            act_proj: q_lin(layout.act_proj)?,
+            pol_kvat: PackedW4Group32Matrix::try_from_concat4_f32(
                 &flat[layout.pol_k.w_off..layout.pol_k.w_off + base.d_model * base.d_pol],
                 &flat[layout.pol_v.w_off..layout.pol_v.w_off + base.d_model * base.d_pol],
                 &flat[layout.actor_proj.w_off..layout.actor_proj.w_off + base.d_model * base.d_pol],
@@ -8993,9 +9052,10 @@ impl CpuV4W4MoeNet {
                     ..layout.target_proj.w_off + base.d_model * base.d_pol],
                 base.d_model,
                 base.d_pol,
-            ),
-            pol_o: q_lin(layout.pol_o),
-            pol_fc1: q_lin(layout.pol_fc1),
+            )
+            .map_err(String::from)?,
+            pol_o: q_lin(layout.pol_o)?,
+            pol_fc1: q_lin(layout.pol_fc1)?,
             pol_fc2_w0,
             pol_fc2_w1,
             pol_fc2_b,
@@ -9031,7 +9091,7 @@ impl CpuV4W4MoeNet {
             load_cbin_v6_w4_moe_net(path, expected_schema_hash)
         } else {
             let fp32 = load_cbin_v6_moe_net(path, expected_schema_hash)?;
-            Ok(fp32.to_w4())
+            Self::try_from_fp32(&fp32).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         }
     }
 
@@ -12040,12 +12100,7 @@ pub fn load_cbin_v6_moe_net(
     }
 
     let trunk_len = hdr.trunk_param_count as usize;
-    let mut raw_trunk = vec![0u8; trunk_len * 4];
-    r.read_exact(&mut raw_trunk)?;
-    let mut trunk_weights = Vec::with_capacity(trunk_len);
-    for &chunk in raw_trunk.as_chunks::<4>().0 {
-        trunk_weights.push(f32::from_le_bytes(chunk));
-    }
+    let trunk_weights = read_finite_f32_vec(&mut r, trunk_len, "v6 FP32 MoE trunk weights")?;
 
     let cfg = hdr.config;
     let mut layer_ffns = Vec::with_capacity(cfg.base.n_layers);
@@ -12234,12 +12289,7 @@ pub fn load_cbin_v6_w4_moe_net(
     let fp32_len = cbin_v6_w4_moe_net_fp32_remainder_len(&cfg).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "v6 W4 FP32 remainder len overflow")
     })?;
-    let mut raw_fp32 = vec![0u8; fp32_len * 4];
-    r.read_exact(&mut raw_fp32)?;
-    let mut fp32 = Vec::with_capacity(fp32_len);
-    for &chunk in raw_fp32.as_chunks::<4>().0 {
-        fp32.push(f32::from_le_bytes(chunk));
-    }
+    let fp32 = read_finite_f32_vec(&mut r, fp32_len, "v6 W4 MoE FP32 remainder")?;
 
     let mut cur = 0usize;
     let take = |cur: &mut usize, len: usize| -> &[f32] {
@@ -15859,5 +15909,306 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn wave41a_moe_ffn_and_net_reject_non_finite_and_w4_f16_scale_overflow() {
+        let d = 32usize;
+        let k = 4usize;
+        let top_k = 2usize;
+        let shared_ff = 32usize;
+        let expert_ff = 32usize;
+        let gamma = 0.001f32;
+        let schema = 0x4141_u64;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cortex_w41a_moe_val_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 1. CpuV4MoeFfn::from_parts rejects NaN / +Inf / -Inf in router, biases, shared & routed experts.
+        let rw_ok = vec![0.1f32; d * k];
+        let rb_ok = vec![0.05f32; k];
+        let rbias_ok = vec![0.0f32; k];
+        let sh_gu_ok = vec![0.1f32; d * 2 * shared_ff];
+        let sh_dn_ok = vec![0.1f32; shared_ff * d];
+        let rt_gu_ok: Vec<Vec<f32>> = (0..k).map(|_| vec![0.1f32; d * 2 * expert_ff]).collect();
+        let rt_dn_ok: Vec<Vec<f32>> = (0..k).map(|_| vec![0.1f32; expert_ff * d]).collect();
+
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for field in 0..7 {
+                let mut rw = rw_ok.clone();
+                let mut rb = rb_ok.clone();
+                let mut rbias = rbias_ok.clone();
+                let mut sh_gu = sh_gu_ok.clone();
+                let mut sh_dn = sh_dn_ok.clone();
+                let mut rt_gu = rt_gu_ok.clone();
+                let mut rt_dn = rt_dn_ok.clone();
+                match field {
+                    0 => rw[3] = bad_val,
+                    1 => rb[1] = bad_val,
+                    2 => rbias[2] = bad_val,
+                    3 => sh_gu[7] = bad_val,
+                    4 => sh_dn[5] = bad_val,
+                    5 => rt_gu[2][11] = bad_val,
+                    _ => rt_dn[3][9] = bad_val,
+                }
+                let refs: Vec<(&[f32], &[f32])> = rt_gu
+                    .iter()
+                    .zip(rt_dn.iter())
+                    .map(|(g, dn)| (g.as_slice(), dn.as_slice()))
+                    .collect();
+                assert!(
+                    CpuV4MoeFfn::from_parts(
+                        d, k, top_k, shared_ff, expert_ff, gamma, &rw, &rb, &rbias,
+                        (&sh_gu, &sh_dn), &refs,
+                    )
+                    .is_err(),
+                    "CpuV4MoeFfn::from_parts must reject {bad_val:?} in field {field}"
+                );
+            }
+        }
+
+        // 2. FP32 .cbin v6 FFN loader rejects NaN/±Inf AND finite 1e6f32 W4 FP16 scale overflow without panic.
+        let rt_refs_ok: Vec<(&[f32], &[f32])> = rt_gu_ok
+            .iter()
+            .zip(rt_dn_ok.iter())
+            .map(|(g, dn)| (g.as_slice(), dn.as_slice()))
+            .collect();
+        let valid_ffn = CpuV4MoeFfn::from_parts(
+            d, k, top_k, shared_ff, expert_ff, gamma, &rw_ok, &rb_ok, &rbias_ok,
+            (&sh_gu_ok, &sh_dn_ok), &rt_refs_ok,
+        )
+        .expect("valid ffn");
+        let ffn_path = tmp.join("valid_ffn.cbin");
+        valid_ffn.save_cbin_v6(&ffn_path, schema).expect("save ffn");
+        let ffn_bytes = std::fs::read(&ffn_path).expect("read ffn bytes");
+        let mut cur = std::io::Cursor::new(ffn_bytes.as_slice());
+        let _hdr = read_v6_moe_header_from(&mut cur).expect("ffn hdr");
+        let ffn_pay_off = cur.position() as usize;
+
+        let ffn_corrupt_path = tmp.join("corrupt_ffn.cbin");
+        let ffn_f32_offsets = [
+            0usize,                                                     // router_w
+            d * k * 4,                                                  // router_bias
+            (d * k + k) * 4,                                            // routing_bias
+            (d * k + 2 * k) * 4,                                        // shared.gate_up
+            (d * k + 2 * k + d * 2 * shared_ff) * 4,                    // shared.down
+            (d * k + 2 * k + d * 2 * shared_ff + shared_ff * d) * 4 + 4, // routed[0].gate_up
+        ];
+        for &rel_off in &ffn_f32_offsets {
+            for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut bytes = ffn_bytes.clone();
+                let off = ffn_pay_off + rel_off;
+                bytes[off..off + 4].copy_from_slice(&bad_val.to_le_bytes());
+                std::fs::write(&ffn_corrupt_path, &bytes).expect("write corrupt ffn");
+                assert_eq!(
+                    CpuV4MoeFfn::load_cbin_v6(&ffn_corrupt_path, Some(schema))
+                        .expect_err("CpuV4MoeFfn::load_cbin_v6 must reject non-finite")
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(
+                    CpuV4VnniMoeFfn::load_cbin_v6(&ffn_corrupt_path, Some(schema))
+                        .expect_err("CpuV4VnniMoeFfn::load_cbin_v6 must reject non-finite")
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(
+                    CpuV4W4MoeFfn::load_cbin_v6(&ffn_corrupt_path, Some(schema))
+                        .expect_err("CpuV4W4MoeFfn::load_cbin_v6 must reject non-finite")
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+        }
+
+        // Finite 1e6f32 expert weight -> valid FP32 FFN, but fallible W4 conversion & load return Err with 0 panic.
+        for expert_case in 0..2 {
+            let mut sh_gu = sh_gu_ok.clone();
+            let mut rt_gu = rt_gu_ok.clone();
+            if expert_case == 0 {
+                sh_gu[3] = 1e6f32;
+            } else {
+                rt_gu[1][9] = 1e6f32;
+            }
+            let refs: Vec<(&[f32], &[f32])> = rt_gu
+                .iter()
+                .zip(rt_dn_ok.iter())
+                .map(|(g, dn)| (g.as_slice(), dn.as_slice()))
+                .collect();
+            let big_ffn = CpuV4MoeFfn::from_parts(
+                d, k, top_k, shared_ff, expert_ff, gamma, &rw_ok, &rb_ok, &rbias_ok,
+                (&sh_gu, &sh_dn_ok), &refs,
+            )
+            .expect("finite 1e6 FP32 FFN is valid");
+            assert!(CpuV4W4MoeFfn::try_from_fp32(&big_ffn).is_err());
+            assert!(big_ffn.try_to_w4().is_err());
+            let big_ffn_path = tmp.join(format!("big_ffn_{expert_case}.cbin"));
+            big_ffn.save_cbin_v6(&big_ffn_path, schema).expect("save big ffn");
+            let err = CpuV4W4MoeFfn::load_cbin_v6(&big_ffn_path, Some(schema))
+                .expect_err("CpuV4W4MoeFfn::load_cbin_v6 must reject FP16 scale overflow");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // 3. Full-model v6 native W4 .cbin: valid roundtrip stays bit-identical, while corrupting any
+        //    FP32 remainder or per-layer router/bias field with NaN/±Inf returns Err(InvalidData).
+        let base_cfg = V4Config::student_96x2().with_smolgen(true);
+        let cfg = base_cfg.with_moe(4, 2, 64, 48);
+        let fp_net = CpuV4MoeNet::deterministic_init(cfg, 41_310).expect("fp moe net");
+        let w4_net = fp_net.try_to_w4().expect("valid try_to_w4");
+        let w4_path = tmp.join("valid_w4_moe_net.cbin");
+        w4_net.save_cbin_v6_w4(&w4_path).expect("save valid w4 moe net");
+        let w4_bytes = std::fs::read(&w4_path).expect("read valid w4 moe bytes");
+
+        let reloaded = CpuV4W4MoeNet::load_cbin_v6(&w4_path, Some(base_cfg.schema_hash))
+            .expect("reload valid w4 moe net");
+        let mut sc_a = CpuV4W4MoeNetScratch::for_config(&cfg, 4, 2, 2);
+        let mut sc_b = CpuV4W4MoeNetScratch::for_config(&cfg, 4, 2, 2);
+        let entities = vec![0.25f32; 4 * base_cfg.entity_dim];
+        let mask = vec![1.0f32; 4];
+        let pair_codes = vec![0u32; 16];
+        let goal = vec![0.1f32; base_cfg.goal_dim];
+        w4_net.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_a);
+        reloaded.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_b);
+        assert_eq!(
+            w4_net.forward_value(&mut sc_a).value_unit.to_bits(),
+            reloaded.forward_value(&mut sc_b).value_unit.to_bits()
+        );
+        let resave_path = tmp.join("resave_w4_moe_net.cbin");
+        reloaded.save_cbin_v6_w4(&resave_path).expect("resave");
+        assert_eq!(std::fs::read(&resave_path).expect("read resave"), w4_bytes);
+
+        // Locate FP32 remainder & layer-0 router FP32 offsets dynamically from the header.
+        let mut cur = std::io::Cursor::new(w4_bytes.as_slice());
+        let _mhdr = read_v6_moe_net_header_from(&mut cur).expect("v6 w4 moe hdr");
+        let rem_off = cur.position() as usize;
+        let md = base_cfg.d_model;
+        let d_pol = base_cfg.d_pol;
+        let val_out = base_cfg.val_out_dim();
+        let lh_pb = base_cfg.n_layers * base_cfg.n_heads * base_cfg.pair_buckets;
+        let sg_out = 2 * base_cfg.n_heads;
+        let rem_f32_len = cbin_v6_w4_moe_net_fp32_remainder_len(&cfg).expect("rem len");
+        let idx_film_b = 2 * lh_pb;
+        let idx_l0_norm1 = idx_film_b + base_cfg.film_out_dim();
+        let idx_l0_sg_w = idx_l0_norm1 + 2 * md;
+        let idx_final_norm = idx_l0_norm1 + base_cfg.n_layers * (2 * md + md * sg_out + sg_out);
+        let idx_val_fc2_w = idx_final_norm + 2 * md;
+        let idx_pol_fc2_b = idx_val_fc2_w + md * val_out + val_out + 3 * d_pol + 2 * d_pol;
+        assert_eq!(idx_pol_fc2_b + 2, rem_f32_len);
+
+        // Compute exact byte offset of layer 0's W4 FFN router_w / router_bias / routing_bias.
+        let trunk_w4_bytes = w4_matrix_wire_bytes(base_cfg.entity_dim, md).unwrap()
+            + w4_matrix_wire_bytes(base_cfg.goal_dim, base_cfg.film_out_dim()).unwrap()
+            + w4_matrix_wire_bytes(md, md).unwrap()
+            + w4_matrix_wire_bytes(base_cfg.action_dim, d_pol).unwrap()
+            + w4_matrix_wire_bytes(md, 4 * d_pol).unwrap()
+            + w4_matrix_wire_bytes(d_pol, d_pol).unwrap()
+            + w4_matrix_wire_bytes(d_pol, d_pol).unwrap();
+        let layer0_router_off = rem_off
+            + rem_f32_len * 4
+            + trunk_w4_bytes as usize
+            + 4
+            + w4_matrix_wire_bytes(md, 3 * md).unwrap() as usize
+            + w4_matrix_wire_bytes(md, md).unwrap() as usize;
+        let mk = cfg.num_routed_experts;
+        let corrupt_byte_offsets = [
+            rem_off,                                        // pair_table
+            rem_off + lh_pb * 4,                            // pair_table_dyn
+            rem_off + idx_film_b * 4,                       // film_b
+            rem_off + idx_l0_norm1 * 4,                     // norm1
+            rem_off + idx_l0_sg_w * 4,                      // smolgen_w
+            rem_off + idx_final_norm * 4,                   // final_norm
+            rem_off + idx_val_fc2_w * 4,                    // val_fc2_w
+            rem_off + idx_pol_fc2_b * 4,                    // pol_fc2_b[0]
+            rem_off + (idx_pol_fc2_b + 1) * 4,              // pol_fc2_b[1]
+            layer0_router_off,                              // layer0 router_w
+            layer0_router_off + md * mk * 4,                // layer0 router_bias
+            layer0_router_off + (md * mk + mk) * 4,         // layer0 routing_bias
+        ];
+
+        let bad_w4_moe_path = tmp.join("corrupt_w4_moe_net.cbin");
+        for &off in &corrupt_byte_offsets {
+            for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut bytes = w4_bytes.clone();
+                bytes[off..off + 4].copy_from_slice(&bad_val.to_le_bytes());
+                std::fs::write(&bad_w4_moe_path, &bytes).expect("write corrupt w4 moe");
+                let err = load_cbin_v6_w4_moe_net(&bad_w4_moe_path, Some(base_cfg.schema_hash))
+                    .expect_err("load_cbin_v6_w4_moe_net must reject non-finite FP32");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                let err2 = CpuV4W4MoeNet::load_cbin_v6(&bad_w4_moe_path, Some(base_cfg.schema_hash))
+                    .expect_err("CpuV4W4MoeNet::load_cbin_v6 must reject non-finite FP32");
+                assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+
+        // 4. Finite 1e6f32 FP16 scale overflow in full-model W4 MoE trunk OR expert -> Err / InvalidData, 0 panic!
+        let trunk_layout = V4MoeTrunkLayout::compute(&base_cfg);
+        for &(tag, off) in &[
+            ("enc_proj", trunk_layout.enc_proj.w_off),
+            ("qkv", trunk_layout.layers[0].qkv.w_off),
+            ("pol_k", trunk_layout.pol_k.w_off),
+            ("val_fc1", trunk_layout.val_fc1.w_off),
+        ] {
+            let mut bad_trunk = fp_net.trunk_weights.clone();
+            bad_trunk[off + 3] = 1e6f32;
+            let w4_ffns: Vec<CpuV4W4MoeFfn> = fp_net
+                .layers
+                .iter()
+                .map(|l| l.ffn.try_to_w4().expect("ffn w4"))
+                .collect();
+            assert!(
+                CpuV4W4MoeNet::from_parts(cfg, &bad_trunk, w4_ffns).is_err(),
+                "CpuV4W4MoeNet::from_parts must reject FP16 scale overflow in {tag}"
+            );
+
+            let fp_ffns: Vec<CpuV4MoeFfn> = fp_net.layers.iter().map(|l| l.ffn.clone()).collect();
+            let big_fp_net = CpuV4MoeNet::from_parts(cfg, bad_trunk, fp_ffns)
+                .expect("finite 1e6 FP32 MoE net is valid");
+            assert!(CpuV4W4MoeNet::try_from_fp32(&big_fp_net).is_err());
+            assert!(big_fp_net.try_to_w4().is_err());
+
+            if tag == "pol_k" {
+                let fp32_moe_path = tmp.join("overflow_fp32_moe.cbin");
+                big_fp_net.save_cbin_v6(&fp32_moe_path).expect("save big fp32 moe");
+                let err = CpuV4W4MoeNet::load_cbin_v6(&fp32_moe_path, Some(base_cfg.schema_hash))
+                    .expect_err("CpuV4W4MoeNet::load_cbin_v6 must reject FP16 scale overflow from FP32 v6");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+
+        // Also test finite 1e6f32 FP16 scale overflow inside a layer FFN expert of a full-model FP32 .cbin v6.
+        {
+            let mut big_ffns: Vec<CpuV4MoeFfn> = fp_net.layers.iter().map(|l| l.ffn.clone()).collect();
+            let rw = vec![0.1f32; md * mk];
+            let rb = vec![0.05f32; mk];
+            let rbias = vec![0.0f32; mk];
+            let mut sh_gu = vec![0.1f32; md * 2 * cfg.shared_d_ff];
+            let sh_dn = vec![0.1f32; cfg.shared_d_ff * md];
+            let rt_gu: Vec<Vec<f32>> = (0..mk).map(|_| vec![0.1f32; md * 2 * cfg.expert_d_ff]).collect();
+            let rt_dn: Vec<Vec<f32>> = (0..mk).map(|_| vec![0.1f32; cfg.expert_d_ff * md]).collect();
+            sh_gu[1] = 1e6f32;
+            let refs: Vec<(&[f32], &[f32])> = rt_gu
+                .iter()
+                .zip(rt_dn.iter())
+                .map(|(g, dn)| (g.as_slice(), dn.as_slice()))
+                .collect();
+            big_ffns[0] = CpuV4MoeFfn::from_parts(
+                md, mk, cfg.top_k, cfg.shared_d_ff, cfg.expert_d_ff, cfg.bias_update_rate,
+                &rw, &rb, &rbias, (&sh_gu, &sh_dn), &refs,
+            )
+            .expect("valid FP32 FFN with 1e6");
+            let big_expert_net = CpuV4MoeNet::from_parts(cfg, fp_net.trunk_weights.clone(), big_ffns)
+                .expect("valid FP32 MoE net with 1e6 expert");
+            assert!(CpuV4W4MoeNet::try_from_fp32(&big_expert_net).is_err());
+            let fp32_exp_path = tmp.join("overflow_fp32_moe_expert.cbin");
+            big_expert_net.save_cbin_v6(&fp32_exp_path).expect("save big expert moe");
+            let err = CpuV4W4MoeNet::load_cbin_v6(&fp32_exp_path, Some(base_cfg.schema_hash))
+                .expect_err("CpuV4W4MoeNet::load_cbin_v6 must reject expert FP16 scale overflow");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
