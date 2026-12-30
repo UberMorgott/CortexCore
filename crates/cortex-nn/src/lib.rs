@@ -30,6 +30,9 @@ pub(crate) mod v4_cuda_kernels;
 #[cfg(feature = "gpu-cuda")]
 pub(crate) mod v4_moe_cuda;
 
+#[cfg(feature = "gpu-wgpu")]
+pub(crate) mod v4_wgpu_kernels;
+
 #[cfg(feature = "burn-backend")]
 pub mod v4_moe_burn;
 

@@ -1162,3 +1162,41 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | **Pure `BF16` `static N=16 / 32 / 64` (R2)** | `5.82 / 7.05 / 9.82 ms` | `5.65 / 7.47 / 9.86 ms` | **`5.84 / 6.69 / 8.42 ms`** (min `7.27`, iso `8.49`) | `1.00× / 1.05× /` **`1.17×`** | **`60,322`** (`N=64` iso) | `1,564 → 533 MiB` (**`-1,031 MiB`**, `-65.9%`) |
 | **Pure `BF16` `smolgen N=16 / 32 / 64` (R2)** | `6.08 / 7.17 / 10.26 ms` | `6.28 / 7.23 / 10.12 ms` | **`6.08 / 6.67 / 8.87 ms`** (min `8.16`) | `1.00× / 1.07× /` **`1.16×`** | **`62,745`** | — |
 | **ISO MoE-FFN ×3L `T=16k / 32k` (R1)** | `17.62 / 30.49 ms` | `13.21 / 19.89 ms` | **`9.49 / 8.37 ms`** | **`1.86× / 3.64×`** | — | — |
+
+---
+
+## 41. Wave 35A — Cross-Vendor `gpu-wgpu` Portable Fused `SwiGLU` + `[ResidualAdd]+RMSNorm+[FiLM]` (`v4_wgpu_kernels.rs`)
+
+- **Goal**: Port fused F32 `SwiGLU` and `[ResidualAdd]+RMSNorm+[FiLM]` (forward + exact analytic backward) to cross-vendor `gpu-wgpu` (`WgpuRuntime`: Vulkan SPIR-V + WGSL fallback) with **zero Warp-32 / `plane_sum` / `plane_shuffle` assumptions** so every kernel is 100% portable across AMD RDNA Wave64, NVIDIA/AMD/Apple Wave32, and Intel Xe16 while leaving the `gpu-cuda` path completely untouched.
+- **Changes**:
+  - NEW `crates/cortex-nn/src/v4_wgpu_kernels.rs` (gated `#[cfg(feature = "gpu-wgpu")]`):
+    - **Fused F32 `SwiGLU`** (`try_wgpu_fused_swiglu`): `Vector<f32, 4/2/1>` coalesced grid-stride (`<= 65,535` WGs × 256 threads) forward + 3 specialized analytic backward kernels (`bwd_2`, `bwd_gate`, `bwd_up`) via `burn-fusion` `Operation<FusionCubeRuntime<WgpuRuntime>>` and generic `Backward<Wgpu<f32, i32, BT>, 2>` supporting both `Wgpu<f32, i32, u32>` and `Vulkan` (`Wgpu<f32, i32, u8>`) in `Autodiff` and plain inference modes.
+    - **Fused F32 `[ResidualAdd]+RMSNorm+[FiLM]`** (`try_wgpu_fused_rmsnorm`, `try_wgpu_fused_rmsnorm_film`, `try_wgpu_fused_res_rmsnorm_film`, `try_wgpu_fused_res_rmsnorm_only`):
+      - Forward (`D <= 256`): 1D `CubeDim::new_1d(64)` (1 WG per `(batch, tok)`, `1..=4` registers/lane, branchless `exact_d` tiers for `D ∈ {64, 128, 192, 256}`), portable 64-wide `SharedMemory<f32>` binary tree reduction (`block_sum_64_broadcast`, strictly uniform `sync_cube()`), zero global reloads, skips `x_sum` write on `final_norm` inference, returns `(x_sum, y)` preserving exact Smolgen pre-`norm1` `h0 = x_sum[:, 0:1, :]`.
+      - Backward (`D <= 256`): single-pass CTA-per-batch 1D `CubeDim::new_1d(256)` (`4 × 64` groups, uniform `tok_base` loop across all 256 threads, 4 parallel 64-wide `SharedMemory<f32>` dot trees with race-free barriers + cross-group SMEM reduction for `d_film` and `d_gamma_partials` via algebraic factorization `A[b, c] = Σ_n dy * inv_r * x_sum`, zero atomics) + 1D `CubeDim::new_1d(64)` Stage-2 `d_gamma` reduction (`block_sum_64_to_lane0`, skipped when `B == 1`).
+    - Runtime toggle (`set_wgpu_elemwise_switches(swiglu, rmsnorm)` in `v4_burn.rs`) for clean in-process parity & A/B benchmarking.
+  - `crates/cortex-nn/src/lib.rs`: added `#[cfg(feature = "gpu-wgpu")] pub(crate) mod v4_wgpu_kernels;`.
+  - `crates/cortex-nn/src/v4_burn.rs`: minimal post-CUDA dispatch hooks in `V4RmsNorm::forward`, `apply_rmsnorm_film`, `apply_res_rmsnorm_film`, `apply_res_rmsnorm_only`, and `apply_swiglu` (`gpu-cuda` path 100% untouched; `default = []` 0 Burn/CubeCL deps & `Cargo.lock` untouched).
+  - `crates/cortex-nn/tests/cross_vendor_parity.rs`: added `cross_vendor_wgpu_wave35a_v4_model_and_10step_parity` (`compact_g2` & `tactical_192x3`, `static` & `smolgen`, fwd/valid/grads/10-step `V4FusedAdamW` vs `NdArray` and vs WGPU unfused fallback) and `cross_vendor_wgpu_wave35a_ab_bench` (2-run synced solo GPU A/B bench across `base` / `swiglu` / `norm` / `both`).
+- **Verification**:
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`, `cargo check -p cortex-nn --features burn-ndarray,gpu-wgpu,gpu-cuda --tests` (plus `gpu-wgpu`-only and `gpu-cuda`-only), `cargo test --workspace --all-targets` (`default = []` 0 Burn/CubeCL deps).
+  - Isolated WGPU Vulkan SPIR-V parity (`wgpu_wave35a_isolated_swiglu_and_rmsnorm_film_parity` across `D ∈ {32, 33, 64, 65, 96, 128, 191, 192, 256}`, `N ∈ {1, 7, 16, 32, 64}`, `±FiLM`, `±Res`, all-zero inputs, `Wgpu<u32>` + `Vulkan<u8>` + plain inference + central FD): `swiglu` (`fwd=4.77e-7, dg=1.79e-7, du=2.38e-7`), `norm_film` (`fwd=9.54e-7, xsum=0.00e0, dx=3.05e-5, dg=2.86e-6, df=2.86e-6`), `central_FD=1.83e-4`.
+  - Full `V4Model` parity (`compact_g2` & `tactical_192x3`, `static` & `smolgen`, 10-step `V4FusedAdamW`): WGPU-fused vs unfused `fwd <= 2.03e-6`, `valid <= 2.03e-6`, `train_vs_valid = 0.00e0`, `grad <= 3.58e-7` (including non-zero `smolgen_proj` grads), `loss9 <= 1.56e-7`, `w10_mae <= 7.08e-8`, `ema10_mae <= 7.11e-8`; `cross_vendor_wgpu_{compact_g2,tact192_g1}` **0-bit repeatability** across 2 fresh runs. *(Note: WGPU/Vulkan parity validates WebGPU/Vulkan SPIR-V compute on the reported NVIDIA RTX 5070 Ti Vulkan adapter only and never implies ROCm or CUDA compatibility.)*
+
+Clean solo GPU 2-run synced A/B benchmarks (`NVIDIA GeForce RTX 5070 Ti`, Vulkan driver `NVIDIA 617.14`, `cubecl_spirv::compiler::SpirvCompiler`, `V4Model tactical_192x3`, `A=16`, `V4FusedAdamW` ON in all modes; `base` = Wave 34A):
+
+| Workload (`WGPU Vulkan SPIR-V`, min / med ms) | `base` (W34A, R1 \| R2) | `swiglu` (med R1 \| R2) | `norm` (med R1 \| R2) | **`both` (min / med R1 \| R2)** | **Med Speedup (R1 \| R2)** | Peak `samp/s` |
+|---|---|---|---|---|---|---:|
+| **Train `static B=128 N=16` (R2 steady)** | `16.95 / 24.02 ms` | `15.76 ms` (`1.52×`) | `14.82 ms` (`1.62×`) | **`12.46 / 18.02 ms`** | **`1.33×`** (`1.36×` min) | `7,104` |
+| **Train `static B=128 N=32`** | `17.44` \| `17.95 ms` | `17.24` \| `17.09 ms` | `15.38` \| `16.28 ms` | **`15.75/16.10`** \| **`15.12/15.41 ms`** | **`1.08×`** \| **`1.16×`** | `8,304` |
+| **Train `static B=128 N=64`** | `25.78` \| `27.16 ms` | `24.78` \| `28.91 ms` | `23.61` \| `24.80 ms` | **`22.38/23.87`** \| **`23.17/24.08 ms`** | **`1.08×`** \| **`1.13×`** | `5,363` |
+| **Train `static B=512 N=16`** | `25.20` \| `28.06 ms` | `26.41` \| `30.62 ms` | `23.11` \| `31.38 ms` | **`21.23/23.81`** \| **`22.42/23.43 ms`** | **`1.06×`** \| **`1.20×`** | **`21,848`** |
+| **Train `static B=512 N=32`** | `42.90` \| `43.06 ms` | `43.18` \| `43.00 ms` | `41.86` \| `41.86 ms` | **`40.72/41.53`** \| **`41.02/41.24 ms`** | **`1.03×`** \| **`1.04×`** | **`12,416`** |
+| **Train `static B=512 N=64`** | `77.15` \| `83.08 ms` | `77.31` \| `78.14 ms` | `81.95` \| `77.31 ms` | **`69.96/71.74`** \| **`73.14/78.21 ms`** | **`1.08×`** \| **`1.06×`** | **`7,137`** |
+| **Train `smolgen B=128 N=16`** | `17.82` \| `19.53 ms` | `23.56` \| `18.46 ms` | `19.16` \| `17.68 ms` | **`16.22/17.65`** \| **`15.23/16.59 ms`** | **`1.01×`** \| **`1.18×`** | `7,717` |
+| **Train `smolgen B=512 N=16`** | `29.35` \| `30.35 ms` | `30.04` \| `29.92 ms` | `28.09` \| `27.70 ms` | **`25.48/28.85`** \| **`26.57/27.26 ms`** | **`1.02×`** \| **`1.11×`** | **`18,785`** |
+| **Train `smolgen B=512 N=32`** | `54.60` \| `53.83 ms` | `53.74` \| `53.76 ms` | `53.89` \| `53.99 ms` | **`51.27/52.83`** \| **`50.14/51.53 ms`** | **`1.03×`** \| **`1.04×`** | **`9,935`** |
+| **Train `smolgen B=512 N=64`** | `96.68` \| `89.46 ms` | `98.87` \| `87.34 ms` | `97.20` \| `83.44 ms` | **`86.93/93.88`** \| **`76.83/83.49 ms`** | **`1.03×`** \| **`1.07×`** | **`6,133`** |
+| **Infer `static B=512 N=16 / 64`** | `12.55 (R2)` \| `26.51 (R1)` | `13.96` \| `25.83 ms` | `14.80` \| `24.53 ms` | **`7.13/10.12`** \| **`23.79/24.97 ms`** | **`1.24×`** \| **`1.06×`** | `65,855` |
+| **Infer `smolgen B=128 N=16 / 64`** | `6.66 (R1)` \| `10.59 (R2)` | `5.60` \| `9.27 ms` | `6.01` \| `10.30 ms` | **`4.44/5.04`** \| **`8.49/9.34 ms`** | **`1.32×`** \| **`1.13×`** | `25,405` |
+| **Infer `smolgen B=512 N=16 / 32 / 64` (R2)** | `7.33 / 14.80 / 28.21 ms` | `7.52 / 14.91 / 28.49` | `7.83 / 14.30 / 26.24` | **`7.11 / 14.15 / 26.78 ms`** | **`1.03× / 1.05× / 1.05×`** | **`72,020`** |
