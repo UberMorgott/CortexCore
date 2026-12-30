@@ -1224,3 +1224,54 @@ Release Zen-5 benchmarks (`RUSTFLAGS="-C target-cpu=native"`, `wave36c_dense_fac
 | **CodeDungeon `SimBaFilm` `96→128→48` `B=64`** (`64u` total) | FP32 / **W8** / **W4G32** | `115.1/110.7` \| **`53.0/50.7`** \| **`61.4/53.9 µs`** (`0.79–0.96 µs/u`) | `126.7/120.1` \| `59.1/58.1` \| `69.7/65.4 µs` | **`2.17–2.18×`** / **`1.88–2.05×`** | **`3.21×`** / **`4.91×`** RAM | `0.0182/0.9998` \| `0.1128/0.9928` |
 | **ItemForge `DenseMlp` `768→1344→32` (`b=1`, `1.08M`) `B=1`** | FP32 / **W8** / **W4G32** | `35.88/32.68` \| **`9.45/10.71`** \| **`6.61/6.48 µs`** | `38.76/35.21` \| `10.92/11.22` \| `7.73/7.64 µs` | **`3.05–3.80×`** / **`5.04–5.43×`** | `4.48/4.31` \| **`1.39/1.22`** \| **`0.94/0.76 MB`** | `0.0023/0.99996` \| `0.0211/0.9971` |
 | **ItemForge `DenseMlp` `768→1344→32` `B=16`** | FP32 / **W8** / **W4G32** | `125.7/121.8` \| **`43.9/42.2`** \| **`45.3/44.1 µs`** | `154.1/130.1` \| `45.2/44.8` \| `50.5/53.8 µs` | **`2.86–2.88×`** / `2.76–2.78×` | **`3.22×`** / **`4.79×`** RAM | `0.0029/0.99996` \| `0.0220/0.9977` |
+
+---
+
+## 43. Wave 35C — Fused CUDA `extract_row0`, Smolgen Blend, Policy `gather_pair_add`, & Blackwell Tensor-Core Rectangular Policy Cross-Attention (`v4_policy_cuda.rs`, `v4_burn.rs`)
+
+- **Goal**: Eliminate the remaining outside-trunk bottlenecks on `V4Model` (`crates/cortex-nn/src/v4_burn.rs`):
+  1. `tokens[:, 0:1, :]` in `forward_value` and 3× `x[:, 0:1, :]` in Smolgen previously materialized 4× `[B, N, D]` zero-fill + `slice_assign` + full-tensor add chains in backward.
+  2. `forward_policy_q` recomputed `pad_penalty_2d`, built two `[B, A, N]` one-hot masks, ran 2× dense batched gather-GEMMs with 4× BF16↔F32 casts, and ran unfused Policy Cross-Attention (6× `reshape+swap_dims` contiguous copies, 4× BF16↔F32 casts, materialized `[B*H, A, N]` scores/probs, and pure-BF16 `try_fused_scale_mask_softmax` bypass).
+- **Architecture (`crates/cortex-nn/src/v4_policy_cuda.rs` + minimal hooks in `v4_burn.rs` & `lib.rs`; zero edits to `v4_cuda_kernels.rs`, `v4_moe_burn.rs`, `Cargo.toml`)**:
+  - **`try_fused_extract_row0`**: Vectorized `[B, N, D] -> [B, D]` forward; backward probes `burn_autodiff::grads::Gradients::remove::<Cuda>(&probe)` + `can_mut() && is_contiguous()` to accumulate `d_y` directly in-place onto row 0 of an existing `d_x` buffer (**0 `[B, N, D]` temp allocations**), falling back to a single fused zero+row0-write kernel when `d_x` does not yet exist.
+  - **`try_fused_smolgen_blend`**: Single-kernel fused `[B, 2*H]` tanh-gate + `[1, H, pb]` dual-basis blend (1 fwd + 2 zero-atomic bwd kernels), active for `AMP-BF16` & pure `Cuda<bf16>` (`use_bf16 || ab.dtype() == DType::BF16`; kept on unfused FP32 path so `wave31b_full_v4_model_parity` stays strictly inside its `1e-3` TF32 tolerance).
+  - **`pad_penalty_2d` reuse**: Computed once in `V4Model::forward` and passed into both `forward_trunk` and `forward_policy_q_with_pad_penalty` (preserving all public signatures).
+  - **`try_fused_gather_pair_add`**: Single-op fused `act_e + gather(actor_e, actor_idx) + gather(target_e, target_idx)` with explicit upfront `assert_eq!` shape validation, OOB/negative sentinel zero-masking, zero-copy `d_act_e` pass-through, and a single zero-atomic backward kernel accumulating both `d_actor_e` and `d_target_e` (register-resident `D <= 256` + general `D > 256`, chunked 64-int SMEM for arbitrary `A`). Keeps the shared 4-way `linear_multi_3d_impl([actor_proj, target_proj, pol_k, pol_v], tokens)` intact while eliminating `n_range`, `actor_oh`, `target_oh`, 2× dense gather-GEMMs, 4× casts, and 2× `+`.
+    - *A/B-proven revert*: Pre-projection 2-op `try_fused_gather_tokens` (before `actor_proj` / `target_proj`) **regressed** on RTX 5070 Ti (`0.86×–0.97×` at `N=16/32/64 A=16`) because splitting `linear_multi_3d_impl` + running 2 separate `d_tokens [B,N,192]` scatter-adds cost more than the Tensor-Core matmul savings, so it was reverted and deleted in favor of `try_fused_gather_pair_add`.
+  - **`try_fused_policy_cross_attn`**: Rectangular `[B, A, H*32] × [B, N, H*32] -> [B, A, H*32]` (`1 <= A, N <= 64`, `head_dim == 32`, dual-dtype `{F32, BF16}` plus mixed AMP-BF16 `Q=F32, K/V/O=BF16` with `F32` `pol_logits`/`q_pred` preserved). Uses Blackwell Tensor-Core `mma.sync.aligned.m16n8k16` + `ldmatrix.x4{.trans}` for `BF16` when supported, and XOR-swizzled bank-conflict-free IEEE-FP32 scalar fallback otherwise.
+  - **Runtime A/B Toggle**: `wave35c_mode` (`0=off`, `1=row0+smolgen_blend`, `2=policy_gather+cross_attn`, `3=both`, also configurable via `W35C_MODE` env var).
+- **Verification**:
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`, `cargo check -p cortex-nn --features gpu-cuda --lib --tests`, `cargo test -p cortex-nn --features burn-ndarray v4_burn` (3/3 PASS).
+  - **Isolated CUDA parity** (`N, A ∈ {1, 7, 16, 32, 64}`, masked/all-masked, negative/OOB/duplicate/all-invalid indices, `A > 64`, `D > 256`): `row0` (`0.00e0` fwd / `5.96e-8` bwd), `smolgen_blend` (`5.96e-8` / `9.54e-7`), `gather_pair_add` (`2.38e-7` / `4.77e-7`), `cross_attn` (`FP32 1.19e-7 / 2.98e-7`, `AMP-BF16 4.12e-3 / 9.02e-3`, `pure-BF16 4.12e-3`).
+  - **Full `V4Model` parity (seeded non-zero FiLM + Smolgen weights, `192×3`)**: `FP32` (`out=2.24e-4`, `grad=4.86e-5`), `AMP-BF16` (`out=1.33e-3`, `grad=5.49e-4`), `pure-BF16` (`out=5.37e-3`), + 5-step `V4FusedAdamW` PASS.
+  - **Zero regressions**: `wave28_` (2/2 PASS), `wave31b_` (3/3 PASS incl. `wave31b_full_v4_model_parity` & `V4MoeModel`), `wave34c_` (1/1 PASS).
+
+Clean solo GPU 2-run synced RTX 5070 Ti A/B benchmarks (`V4Model tactical_192x3`, `B=512`, `W28+31B+34C+V4FusedAdamW` baseline = `off`, medians across R1 | R2):
+
+| Workload (`B=512`) | `off` med (R1 \| R2) | `row0` med (R1 \| R2) | `pol` med (R1 \| R2) | **`both` med (R1 \| R2)** | **`both` Speedup (R1 \| R2)** |
+|---|---:|---:|---:|---:|---:|
+| **Micro Policy Head `N=32 A=16`** | `2.80 \| 3.02 ms` | — | — | **`2.46 \| 2.31 ms`** | **`1.14× \| 1.30×`** |
+| **Micro Policy Head `N=64 A=16`** | `3.40 \| 3.42 ms` | — | — | **`2.50 \| 2.58 ms`** | **`1.36× \| 1.32×`** |
+| **Micro Policy Head `N=64 A=32`** | `3.50 \| 2.86 ms` | — | — | **`3.03 \| 2.48 ms`** | **`1.15× \| 1.16×`** |
+| **AMP-BF16 Train `static N=16 A=16`** | `10.39 \| 10.14 ms` | `9.73 \| 10.39 ms` | `10.18 \| 10.04 ms` | **`9.71 \| 9.77 ms`** | **`1.07× \| 1.04×`** |
+| **AMP-BF16 Train `static N=64 A=16`** | `23.01 \| 23.00 ms` | `23.55 \| 22.96 ms` | `22.98 \| 22.55 ms` | **`23.17 \| 22.45 ms`** (min `21.87 \| 21.60`) | **`0.99× \| 1.02×`** (sep `1.07×`) |
+| **AMP-BF16 Train `smolgen N=16 A=16`** | `13.85 \| 12.25 ms` | `10.35 \| 10.93 ms` | `11.86 \| 12.96 ms` | **`9.90 \| 12.20 ms`** (min `9.42 \| 9.16`) | **`1.40× \| 1.00×`** (min `1.16×`) |
+| **AMP-BF16 Train `smolgen N=32 A=16`** | `14.55 \| 16.97 ms` | `13.53 \| 13.62 ms` | `13.96 \| 15.26 ms` | **`13.49 \| 13.92 ms`** | **`1.08× \| 1.22×`** |
+| **AMP-BF16 Train `smolgen N=64 A=16`** | `24.73 \| 24.34 ms` | `23.52 \| 23.08 ms` | `24.14 \| 23.61 ms` | **`23.08 \| 22.79 ms`** | **`1.07× \| 1.07×`** (`-1.55..-1.65 ms`) |
+| **AMP-BF16 Train `smolgen N=16 A=32`** | `14.25 \| 12.57 ms` | `12.84 \| 10.56 ms` | `13.63 \| 11.21 ms` | **`11.74 \| 11.12 ms`** | **`1.21× \| 1.13×`** |
+| **AMP-BF16 Train `smolgen N=32 A=32`** | `16.56 \| 14.65 ms` | `15.25 \| 14.12 ms` | `15.52 \| 13.58 ms` | **`14.45 \| 13.48 ms`** | **`1.15× \| 1.09×`** |
+| **AMP-BF16 Train `smolgen N=64 A=32`** | `24.86 \| 24.64 ms` | `24.20 \| 23.51 ms` | `24.38 \| 24.33 ms` | **`23.45 \| 23.28 ms`** | **`1.06× \| 1.06×`** (`-1.36..-1.41 ms`) |
+| **Pure-BF16 Infer `smolgen N=16 A=16`** | `4.51 \| 4.86 ms` | `4.28 \| 4.74 ms` | `4.24 \| 4.95 ms` | **`3.87 \| 3.82 ms`** | **`1.17× \| 1.27×`** |
+| **Pure-BF16 Infer `smolgen N=64 A=16`** | `7.77 \| 7.94 ms` | `7.39 \| 7.37 ms` | `7.81 \| 7.42 ms` | **`7.23 \| 7.02 ms`** | **`1.07× \| 1.13×`** |
+| **Pure-BF16 Infer `smolgen N=64 A=32`** | `7.72 \| 7.84 ms` | `7.39 \| 7.82 ms` | `7.66 \| 7.74 ms` | **`7.14 \| 7.28 ms`** | **`1.08× \| 1.08×`** |
+
+Separate-process steady-state throughput & `nvidia-smi` VRAM delta (`B=512, N=64, A=16`, solo RTX 5070 Ti):
+
+| Mode (`B=512 N=64 A=16`) | `off` ms (s/s) | **`both` ms (s/s)** | **Speedup** | `nvidia-smi` VRAM Δ (`off → both`) |
+|---|---:|---:|---:|---|
+| **AMP-BF16 Train `static`** | `22.50 ms` (`22,757`) | **`20.94 ms` (`24,453`)** | **`1.07×` (`-1.56 ms`)** | `1368 → 1359 MiB` (`-9 MiB`) |
+| **AMP-BF16 Train `smolgen`** | `22.53 ms` (`22,723`) | **`21.51 ms` (`23,807`)** | **`1.05×` (`-1.02 ms`)** | `1335 → 1389 MiB` (`+54 MiB` pool HWM) |
+| **Pure-BF16 Infer `static`** | `6.48 ms` (`79,031`) | **`5.40 ms` (`94,832`)** | **`1.20×` (`-1.08 ms`)** | `585 → 625 MiB` (pool parity; prior solo run `573 → 511 MiB`, `-62 MiB`) |
+| **Pure-BF16 Infer `smolgen`** | `5.92 ms` (`86,494`) | **`5.44 ms` (`94,172`)** | **`1.09×` (`-0.48 ms`)** | `561 → 579 MiB` (Smolgen infer tax eliminated to **`+0.04 ms`** vs static) |
+
+*(Note: Although `try_fused_extract_row0` eliminates transient `[B, N, D]` zero-fill/slice-assign backward allocations in-place, CubeCL's steady-state VRAM pool high-water mark at `B=512 N=64` is governed by the 3-layer trunk `dW`/FFN buffers, so process-level `nvidia-smi` delta remains roughly pool-neutral.)*
