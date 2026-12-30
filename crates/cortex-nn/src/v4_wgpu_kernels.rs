@@ -1,20 +1,24 @@
-//! Wave 35A: Portable cross-vendor CubeCL `#[cube]` elementwise & normalization kernels for
-//! `gpu-wgpu` (`WgpuRuntime`: Vulkan SPIR-V + WGSL fallback) with asynchronous `burn-fusion`
-//! submission and exact analytic `burn-autodiff` `Backward` passes.
+//! Wave 35A + Wave 38A: Portable cross-vendor CubeCL `#[cube]` kernels for `gpu-wgpu`
+//! (`WgpuRuntime`: Vulkan SPIR-V + WGSL fallback) with asynchronous `burn-fusion` submission
+//! and exact analytic `burn-autodiff` `Backward` passes.
 //!
 //! Covers:
 //! - Fused `SwiGLU` (`silu(gate) * up`) fwd + bwd (`Vector<f32, 4/2/1>`).
 //! - Fused `[ResidualAdd] + RMSNorm + [FiLM]` fwd + bwd (`D <= 256`, register-resident fwd,
 //!   single-pass CTA-per-batch bwd with algebraic `A[b, c]` factorization, preserving Smolgen
 //!   pre-`norm1` `h0 = x_sum[:, 0:1, :]`).
+//! - Wave 38A: Portable FP32 `hd=32, N<=64` packed-QKV PairBias FlashAttention fwd + recomputed
+//!   bwd + atomic-free `d_weff` reduction (tactical & generic PB, static broadcast & Smolgen).
 //!
-//! **100% Wave-Agnostic Portability**: Uses ONLY 1D `SharedMemory<f32>` binary tree reductions
-//! (`CubeDim::new_1d(64)` / `CubeDim::new_1d(256)`) with strictly uniform `sync_cube()` barriers
-//! and ZERO `plane_sum` / `plane_shuffle` intrinsics — safe across AMD RDNA Wave64, NVIDIA /
-//! Apple / AMD Wave32, and Intel Xe16.
+//! **100% Wave-Agnostic Portability**: Uses ONLY 1D `SharedMemory` binary tree reductions with
+//! strictly uniform `sync_cube()` barriers, ZERO `plane_sum` / `plane_shuffle` / fixed subgroup
+//! width assumptions (safe on AMD RDNA Wave64, NVIDIA/Apple Wave32, Intel Xe16), and ZERO float
+//! atomics.
 
 use core::any::{Any, TypeId};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU32, AtomicUsize};
 
 use burn_autodiff::Autodiff;
 use burn_autodiff::checkpoint::base::Checkpointer;
@@ -22,7 +26,7 @@ use burn_autodiff::checkpoint::strategy::NoCheckpointing;
 use burn_autodiff::grads::Gradients;
 use burn_autodiff::ops::{Backward, Ops, OpsKind};
 use burn_core::tensor::backend::Backend;
-use burn_core::tensor::{Tensor, TensorPrimitive};
+use burn_core::tensor::{Int as BurnInt, Tensor, TensorPrimitive};
 use burn_cubecl::fusion::FusionCubeRuntime;
 use burn_cubecl::kernel::into_contiguous;
 use burn_cubecl::ops::numeric::empty_device_contiguous_dtype;
@@ -31,8 +35,10 @@ use burn_fusion::stream::{Operation, OperationStreams};
 use burn_fusion::FusionTensor;
 use burn_ir::{CustomOpIr, HandleContainer, OperationIr, TensorIr};
 use burn_tensor::{DType, Shape};
-use burn_wgpu::{Wgpu, WgpuRuntime};
+use burn_wgpu::{Wgpu, WgpuDevice, WgpuRuntime};
 use cubecl::prelude::*;
+
+use crate::v4_config::PairBiasSpec;
 
 type InnerWgpu = CubeBackend<WgpuRuntime, f32, i32, u8>;
 type WgpuRt = FusionCubeRuntime<WgpuRuntime>;
@@ -41,6 +47,12 @@ type AdWgpu<BT> = Autodiff<Wgpu<f32, i32, BT>, NoCheckpointing>;
 
 static ENABLE_WGPU_SWIGLU: AtomicBool = AtomicBool::new(true);
 static ENABLE_WGPU_RMSNORM: AtomicBool = AtomicBool::new(true);
+static ENABLE_WGPU_FLASH_PAIR_ATTN: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+static W38A_MAX_BINDINGS_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+static W38A_MAX_SMEM_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 
 /// Runtime toggle for Wave 35A WGPU fused kernels (used by parity tests & synced A/B benchmarks).
 #[inline]
@@ -55,6 +67,23 @@ pub(crate) fn switches() -> (bool, bool) {
         ENABLE_WGPU_SWIGLU.load(Ordering::Relaxed),
         ENABLE_WGPU_RMSNORM.load(Ordering::Relaxed),
     )
+}
+
+/// Runtime toggle for Wave 38A portable WGPU fused PairBias FlashAttention.
+#[inline]
+pub(crate) fn set_flash_attn_switch(enabled: bool) {
+    ENABLE_WGPU_FLASH_PAIR_ATTN.store(enabled, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn flash_attn_switch() -> bool {
+    ENABLE_WGPU_FLASH_PAIR_ATTN.load(Ordering::Relaxed)
+}
+
+#[cfg(all(test, feature = "burn-ndarray"))]
+pub(crate) fn set_w38a_hw_overrides(max_bindings: u32, max_smem_bytes: usize) {
+    W38A_MAX_BINDINGS_OVERRIDE.store(max_bindings, Ordering::Relaxed);
+    W38A_MAX_SMEM_OVERRIDE.store(max_smem_bytes, Ordering::Relaxed);
 }
 
 #[inline]
@@ -2101,6 +2130,1613 @@ pub(crate) fn try_wgpu_fused_res_rmsnorm_only<B: Backend>(
 }
 
 // ============================================================================
+// Kernel #3 (Wave 38A): Portable FP32 hd=32, N<=64 Packed-QKV PairBias FlashAttention
+//   - Direct tactical (exact integer unpack) & generic PairBias lookup in SMEM
+//   - Stable online softmax (1-tile BK=16/32/64 or 2-tile BK=32 for 16 KiB WebGPU floor)
+//   - Recomputed FlashAttention-2 tiled backward (13.75 KiB SMEM, 0 float atomics)
+//   - Separate Stage-2 d_weff batch reduction for static broadcast w_eff ([1, H, pb])
+//   - 100% wave-agnostic: 1D SharedMemory trees + uniform sync_cube(), ZERO plane_* ops
+// ============================================================================
+
+const W38A_FWD_SMEM_BK16: usize = 7_680;
+const W38A_FWD_SMEM_BK32: usize = 12_800;
+const W38A_FWD_SMEM_BK64: usize = 23_040;
+const W38A_BWD_SMEM_BYTES: usize = 14_080;
+// Storage buffers + 1 CubeCL metadata/info binding.
+const W38A_FWD_MIN_BINDINGS: u32 = 7;
+const W38A_BWD_MIN_BINDINGS: u32 = 10;
+
+#[inline]
+fn wgpu_hw_limits(device: &WgpuDevice) -> (u32, usize, u32, u32, u32, u32) {
+    let client = WgpuRuntime::client(device);
+    let hw = &client.properties().hardware;
+    #[cfg(test)]
+    let max_bindings = {
+        let ov = W38A_MAX_BINDINGS_OVERRIDE.load(Ordering::Relaxed);
+        if ov > 0 { ov } else { hw.max_bindings }
+    };
+    #[cfg(not(test))]
+    let max_bindings = hw.max_bindings;
+
+    #[cfg(test)]
+    let max_smem = {
+        let ov = W38A_MAX_SMEM_OVERRIDE.load(Ordering::Relaxed);
+        if ov > 0 {
+            ov
+        } else {
+            hw.max_shared_memory_size
+        }
+    };
+    #[cfg(not(test))]
+    let max_smem = hw.max_shared_memory_size;
+
+    (
+        max_bindings,
+        max_smem,
+        hw.max_units_per_cube,
+        hw.max_cube_dim.0,
+        hw.max_cube_count.0,
+        hw.max_cube_count.1,
+    )
+}
+
+#[cube]
+fn clamp_pair_code_w38a(code_i32: i32, max_code_i32: i32) -> u32 {
+    let mut c = code_i32;
+    if c < 0i32 {
+        c = 0i32;
+    }
+    if c > max_code_i32 {
+        c = max_code_i32;
+    }
+    c as u32
+}
+
+#[cube]
+fn eval_pair_bias_w38a(
+    code_i32: i32,
+    max_code_i32: i32,
+    s_weff: &SharedMemory<f32>,
+    #[comptime] is_tactical: bool,
+) -> f32 {
+    let c = clamp_pair_code_w38a(code_i32, max_code_i32);
+    if comptime!(is_tactical) {
+        let special = c & 1u32;
+        let t1 = c >> 1u32;
+        // Exact integer division `t1 / 9` for all `t1 in 0..=1151` (`c in 0..=2303`).
+        let t2 = (t1 * 58255u32) >> 19u32;
+        let elev = t1 - t2 * 9u32;
+        let b0 = (t2 >> 3u32) as usize;
+        let b1 = (16u32 + ((t2 >> 2u32) & 1u32)) as usize;
+        let b2 = (18u32 + ((t2 >> 1u32) & 1u32)) as usize;
+        let b3 = (20u32 + (t2 & 1u32)) as usize;
+        let b4 = (22u32 + elev) as usize;
+        let mut pb = s_weff[b0] + s_weff[b1] + s_weff[b2] + s_weff[b3] + s_weff[b4];
+        if special != 0u32 {
+            pb += s_weff[31usize];
+        }
+        pb
+    } else {
+        s_weff[c as usize]
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn decode_pair_bias_store_code_w38a(
+    code_i32: i32,
+    max_code_i32: i32,
+    s_weff: &SharedMemory<f32>,
+    s_codes: &mut SharedMemory<u32>,
+    code_slot: usize,
+    #[comptime] is_tactical: bool,
+    #[comptime] store_code: bool,
+) -> f32 {
+    let c = clamp_pair_code_w38a(code_i32, max_code_i32);
+    if comptime!(is_tactical) {
+        let special = c & 1u32;
+        let t1 = c >> 1u32;
+        let t2 = (t1 * 58255u32) >> 19u32;
+        let elev = t1 - t2 * 9u32;
+        let b0 = t2 >> 3u32;
+        let b1 = 16u32 + ((t2 >> 2u32) & 1u32);
+        let b2 = 18u32 + ((t2 >> 1u32) & 1u32);
+        let b3 = 20u32 + (t2 & 1u32);
+        let b4 = 22u32 + elev;
+        let mut pb = s_weff[b0 as usize]
+            + s_weff[b1 as usize]
+            + s_weff[b2 as usize]
+            + s_weff[b3 as usize]
+            + s_weff[b4 as usize];
+        if special != 0u32 {
+            pb += s_weff[31usize];
+        }
+        if comptime!(store_code) {
+            let mask = (1u32 << b0)
+                | (1u32 << b1)
+                | (1u32 << b2)
+                | (1u32 << b3)
+                | (1u32 << b4)
+                | (special << 31u32);
+            s_codes[code_slot] = mask;
+        }
+        pb
+    } else {
+        if comptime!(store_code) {
+            s_codes[code_slot] = c;
+        }
+        s_weff[c as usize]
+    }
+}
+
+/// Wave 38A portable packed-QKV PairBias FlashAttention forward (`hd=32, N<=64, pb<=64`).
+/// `CubeDim::new_1d(256)` (8 row groups × 32 lanes); 2 Q-rows per group (16 Q-rows/tile).
+/// Reuses dead `s_q` as 2×256 reduction scratch so SMEM stays <= 12.5 KiB (`bk_mode=1`, 16 KiB
+/// WebGPU floor) or <= 22.5 KiB (`bk_mode=2`, 2 blocks/SM on 48 KiB Vulkan SMs).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn wgpu_flash_pair_attn_fwd_w38a_kernel(
+    qkv: &Array<f32>,
+    pair_codes: &Array<i32>,
+    w_eff: &Array<f32>,
+    pad_penalty: &Array<f32>,
+    out: &mut Array<f32>,
+    lse_out: &mut Array<f32>,
+    scale: f32,
+    n_u32: u32,
+    n_heads_u32: u32,
+    pb_u32: u32,
+    #[comptime] is_tactical: bool,
+    #[comptime] weff_per_batch: bool,
+    #[comptime] save_lse: bool,
+    #[comptime] bk_mode: u32,
+    #[comptime] single_kv_tile: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let row_g = tid >> 5usize;
+    let lane = tid & 31usize;
+    let head_idx = CUBE_POS_X as usize;
+    let batch_idx = CUBE_POS_Y as usize;
+    let n = n_u32 as usize;
+    let n_heads = n_heads_u32 as usize;
+    let pb = pb_u32 as usize;
+    let bh_idx = batch_idx * n_heads + head_idx;
+
+    let bk_size = comptime!(if bk_mode == 0 {
+        16usize
+    } else if bk_mode == 1 {
+        32usize
+    } else {
+        64usize
+    });
+
+    let mut s_k = SharedMemory::<f32>::new(comptime!(bk_size * 32usize));
+    let mut s_v = SharedMemory::<f32>::new(comptime!(bk_size * 32usize));
+    let mut s_q = SharedMemory::<f32>::new(512usize);
+    let mut s_p = SharedMemory::<f32>::new(comptime!(16usize * bk_size));
+    let mut s_weff = SharedMemory::<f32>::new(64usize);
+    let mut s_pad = SharedMemory::<f32>::new(64usize);
+
+    let d_model = n_heads * 32usize;
+    let qkv_stride = d_model * 3usize;
+    let q_base_off = batch_idx * n * qkv_stride + head_idx * 32usize;
+    let k_base_off = q_base_off + d_model;
+    let v_base_off = q_base_off + d_model * 2usize;
+    let out_base = batch_idx * n * d_model + head_idx * 32usize;
+    let code_base = batch_idx * n * n;
+    let weff_base = if comptime!(weff_per_batch) {
+        bh_idx * pb
+    } else {
+        head_idx * pb
+    };
+    let pad_base = batch_idx * n;
+    let lse_base = bh_idx * n * 2usize;
+    let max_code_i32 = if comptime!(is_tactical) {
+        i32::new(2303i64)
+    } else {
+        (pb_u32 - 1u32) as i32
+    };
+
+    let zero = f32::new(0.0f32);
+    let one = f32::new(1.0f32);
+    let neg_inf = f32::new(-3.4028234e38f32);
+
+    if tid < pb {
+        s_weff[tid] = w_eff[weff_base + tid];
+    }
+    if tid < n {
+        s_pad[tid] = pad_penalty[pad_base + tid];
+    }
+
+    if comptime!(single_kv_tile) {
+        let steps = comptime!(bk_size / 8usize);
+        #[unroll]
+        for step in 0..steps {
+            let r = row_g + step * 8usize;
+            let sm_idx = (r << 5usize) | (lane ^ (r & 31usize));
+            if r < n {
+                let r_off = r * qkv_stride + lane;
+                s_k[sm_idx] = qkv[k_base_off + r_off];
+                s_v[sm_idx] = qkv[v_base_off + r_off];
+            } else {
+                s_k[sm_idx] = zero;
+                s_v[sm_idx] = zero;
+            }
+        }
+    }
+
+    sync_cube();
+
+    let k_lane = if comptime!(bk_mode == 0) {
+        lane & 15usize
+    } else {
+        lane
+    };
+    let k_row0 = k_lane << 5usize;
+    let k_row1 = (lane + 32usize) << 5usize;
+    let q0_sm = row_g << 5usize;
+    let q1_sm = (row_g + 8usize) << 5usize;
+    let sp_off0 = row_g * bk_size;
+    let sp_off1 = (row_g + 8usize) * bk_size;
+
+    let mut q_start = 0usize;
+    while q_start < n {
+        let i0 = q_start + row_g;
+        let i1 = q_start + row_g + 8usize;
+        let active0 = i0 < n;
+        let active1 = i1 < n;
+
+        let mut q0_reg = zero;
+        if active0 {
+            q0_reg = qkv[q_base_off + i0 * qkv_stride + lane] * scale;
+        }
+        let mut q1_reg = zero;
+        if active1 {
+            q1_reg = qkv[q_base_off + i1 * qkv_stride + lane] * scale;
+        }
+
+        let mut o0_d = zero;
+        let mut o1_d = zero;
+        let mut m0 = neg_inf;
+        let mut m1 = neg_inf;
+        let mut l0 = zero;
+        let mut l1 = zero;
+
+        let mut kv_start = 0usize;
+        while kv_start < n {
+            s_q[q0_sm + lane] = q0_reg;
+            s_q[q1_sm + lane] = q1_reg;
+
+            if comptime!(!single_kv_tile) {
+                #[unroll]
+                for step in 0usize..4usize {
+                    let r = row_g + step * 8usize;
+                    let r_glob = kv_start + r;
+                    let sm_idx = (r << 5usize) | (lane ^ r);
+                    if r_glob < n {
+                        let r_off = r_glob * qkv_stride + lane;
+                        s_k[sm_idx] = qkv[k_base_off + r_off];
+                        s_v[sm_idx] = qkv[v_base_off + r_off];
+                    } else {
+                        s_k[sm_idx] = zero;
+                        s_v[sm_idx] = zero;
+                    }
+                }
+            }
+
+            sync_cube();
+
+            let j0 = kv_start + lane;
+            let b0 = if comptime!(bk_mode == 0) {
+                lane < 16usize && j0 < n
+            } else {
+                j0 < n
+            };
+            let j1 = lane + 32usize;
+            let b1 = comptime!(bk_mode == 2) && j1 < n;
+
+            let mut acc0_0 = zero;
+            let mut acc1_0 = zero;
+            let mut acc0_1 = zero;
+            let mut acc1_1 = zero;
+            #[unroll]
+            for d in 0usize..32usize {
+                let q0v = s_q[q0_sm + d];
+                let q1v = s_q[q1_sm + d];
+                let c_swiz = d ^ k_lane;
+                let k0 = s_k[k_row0 | c_swiz];
+                acc0_0 += q0v * k0;
+                acc1_0 += q1v * k0;
+                if comptime!(bk_mode == 2) {
+                    let k1 = s_k[k_row1 | c_swiz];
+                    acc0_1 += q0v * k1;
+                    acc1_1 += q1v * k1;
+                }
+            }
+
+            let mut s0_0 = neg_inf;
+            if active0 && b0 {
+                let pb0 = eval_pair_bias_w38a(
+                    pair_codes[code_base + i0 * n + j0],
+                    max_code_i32,
+                    &s_weff,
+                    is_tactical,
+                );
+                s0_0 = acc0_0 + s_pad[j0] + pb0;
+            }
+            let mut s1_0 = neg_inf;
+            if active1 && b0 {
+                let pb0 = eval_pair_bias_w38a(
+                    pair_codes[code_base + i1 * n + j0],
+                    max_code_i32,
+                    &s_weff,
+                    is_tactical,
+                );
+                s1_0 = acc1_0 + s_pad[j0] + pb0;
+            }
+
+            let mut s0_1 = neg_inf;
+            let mut s1_1 = neg_inf;
+            if comptime!(bk_mode == 2) {
+                if active0 && b1 {
+                    let pb1 = eval_pair_bias_w38a(
+                        pair_codes[code_base + i0 * n + j1],
+                        max_code_i32,
+                        &s_weff,
+                        is_tactical,
+                    );
+                    s0_1 = acc0_1 + s_pad[j1] + pb1;
+                }
+                if active1 && b1 {
+                    let pb1 = eval_pair_bias_w38a(
+                        pair_codes[code_base + i1 * n + j1],
+                        max_code_i32,
+                        &s_weff,
+                        is_tactical,
+                    );
+                    s1_1 = acc1_1 + s_pad[j1] + pb1;
+                }
+            }
+
+            // All threads finished reading `s_q`; reuse `s_q[0..512]` for 2-row binary reductions.
+            sync_cube();
+
+            let v0 = if comptime!(bk_mode == 2) {
+                s0_0.max(s0_1)
+            } else {
+                s0_0
+            };
+            let v1 = if comptime!(bk_mode == 2) {
+                s1_0.max(s1_1)
+            } else {
+                s1_0
+            };
+            s_q[tid] = v0;
+            s_q[256usize + tid] = v1;
+            sync_cube();
+
+            #[unroll]
+            for shift in 0u32..5u32 {
+                let stride = comptime!(16usize >> shift);
+                if lane < stride {
+                    s_q[tid] = s_q[tid].max(s_q[tid + stride]);
+                    s_q[256usize + tid] = s_q[256usize + tid].max(s_q[256usize + tid + stride]);
+                }
+                sync_cube();
+            }
+
+            let mt0 = s_q[q0_sm];
+            let mt1 = s_q[256usize + q0_sm];
+            sync_cube();
+
+            if comptime!(single_kv_tile) {
+                m0 = mt0;
+                m1 = mt1;
+            } else {
+                let m0_new = m0.max(mt0);
+                let m1_new = m1.max(mt1);
+                let alpha0 = if kv_start == 0usize {
+                    zero
+                } else {
+                    (m0 - m0_new).exp()
+                };
+                let alpha1 = if kv_start == 0usize {
+                    zero
+                } else {
+                    (m1 - m1_new).exp()
+                };
+                m0 = m0_new;
+                m1 = m1_new;
+                l0 *= alpha0;
+                l1 *= alpha1;
+                o0_d *= alpha0;
+                o1_d *= alpha1;
+            }
+
+            let mut e0_0 = zero;
+            if active0 && b0 {
+                e0_0 = (s0_0 - m0).exp();
+            }
+            let mut e1_0 = zero;
+            if active1 && b0 {
+                e1_0 = (s1_0 - m1).exp();
+            }
+
+            let mut e0_1 = zero;
+            let mut e1_1 = zero;
+            if comptime!(bk_mode == 2) {
+                if active0 && b1 {
+                    e0_1 = (s0_1 - m0).exp();
+                }
+                if active1 && b1 {
+                    e1_1 = (s1_1 - m1).exp();
+                }
+            }
+
+            if comptime!(bk_mode == 0) {
+                if lane < 16usize {
+                    s_p[sp_off0 + lane] = e0_0;
+                    s_p[sp_off1 + lane] = e1_0;
+                }
+            } else if comptime!(bk_mode == 1) {
+                s_p[sp_off0 + lane] = e0_0;
+                s_p[sp_off1 + lane] = e1_0;
+            } else {
+                s_p[sp_off0 + lane] = e0_0;
+                s_p[sp_off0 + lane + 32usize] = e0_1;
+                s_p[sp_off1 + lane] = e1_0;
+                s_p[sp_off1 + lane + 32usize] = e1_1;
+            }
+
+            s_q[tid] = if comptime!(bk_mode == 2) {
+                e0_0 + e0_1
+            } else {
+                e0_0
+            };
+            s_q[256usize + tid] = if comptime!(bk_mode == 2) {
+                e1_0 + e1_1
+            } else {
+                e1_0
+            };
+            sync_cube();
+
+            #[unroll]
+            for shift in 0u32..5u32 {
+                let stride = comptime!(16usize >> shift);
+                if lane < stride {
+                    s_q[tid] = s_q[tid] + s_q[tid + stride];
+                    s_q[256usize + tid] = s_q[256usize + tid] + s_q[256usize + tid + stride];
+                }
+                sync_cube();
+            }
+
+            l0 += s_q[q0_sm];
+            l1 += s_q[256usize + q0_sm];
+
+            let mut kv_len = n - kv_start;
+            if kv_len > bk_size {
+                kv_len = usize::new(bk_size as i64);
+            }
+            let mut j = 0usize;
+            while j + 4usize <= kv_len {
+                #[unroll]
+                for u in 0usize..4usize {
+                    let ju = j + u;
+                    let v_jd = s_v[(ju << 5usize) | (lane ^ (ju & 31usize))];
+                    o0_d += s_p[sp_off0 + ju] * v_jd;
+                    o1_d += s_p[sp_off1 + ju] * v_jd;
+                }
+                j += 4usize;
+            }
+            while j < kv_len {
+                let v_jd = s_v[(j << 5usize) | (lane ^ (j & 31usize))];
+                o0_d += s_p[sp_off0 + j] * v_jd;
+                o1_d += s_p[sp_off1 + j] * v_jd;
+                j += 1usize;
+            }
+
+            sync_cube();
+            kv_start += bk_size;
+        }
+
+        let inv_l0 = if l0 > zero { one / l0 } else { zero };
+        let inv_l1 = if l1 > zero { one / l1 } else { zero };
+        if active0 {
+            out[out_base + i0 * d_model + lane] = o0_d * inv_l0;
+        }
+        if active1 {
+            out[out_base + i1 * d_model + lane] = o1_d * inv_l1;
+        }
+        if comptime!(save_lse) {
+            if lane == 0usize {
+                if active0 {
+                    let idx0 = lse_base + i0 * 2usize;
+                    lse_out[idx0] = m0;
+                    lse_out[idx0 + 1usize] = inv_l0;
+                }
+                if active1 {
+                    let idx1 = lse_base + i1 * 2usize;
+                    lse_out[idx1] = m1;
+                    lse_out[idx1 + 1usize] = inv_l1;
+                }
+            }
+        }
+
+        q_start += 16usize;
+    }
+}
+
+/// Wave 38A portable packed-QKV PairBias FlashAttention-2 recomputed backward (`hd=32, N<=64`).
+/// `CubeDim::new_1d(256)` (8 row groups × 32 lanes), strictly <= 14,080 B SMEM (fits 16 KiB
+/// WebGPU minimum & 3 blocks/SM on 48 KiB Vulkan SMs), ZERO `plane_*` ops, ZERO float atomics.
+/// Keeps 4-row `dK`/`dV` and per-bucket `d_weff` accumulators in registers; writes per-batch
+/// `d_weff[b, h, 0..pb]` reduced cleanly across `B` by `wgpu_flash_dweff_reduce_w38a_kernel`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn wgpu_flash_pair_attn_bwd_w38a_kernel(
+    qkv: &Array<f32>,
+    pair_codes: &Array<i32>,
+    w_eff: &Array<f32>,
+    pad_penalty: &Array<f32>,
+    out: &Array<f32>,
+    lse: &Array<f32>,
+    d_out: &Array<f32>,
+    d_qkv: &mut Array<f32>,
+    d_weff: &mut Array<f32>,
+    scale: f32,
+    n_u32: u32,
+    n_heads_u32: u32,
+    pb_u32: u32,
+    #[comptime] is_tactical: bool,
+    #[comptime] pb_gt_32: bool,
+    #[comptime] weff_per_batch: bool,
+    #[comptime] write_dqkv: bool,
+    #[comptime] write_dweff: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let row_g = tid >> 5usize;
+    let lane = tid & 31usize;
+    let head_idx = CUBE_POS_X as usize;
+    let batch_idx = CUBE_POS_Y as usize;
+    let n = n_u32 as usize;
+    let n_heads = n_heads_u32 as usize;
+    let pb = pb_u32 as usize;
+    let bh_idx = batch_idx * n_heads + head_idx;
+
+    let mut s_k = SharedMemory::<f32>::new(1024usize);
+    let mut s_v = SharedMemory::<f32>::new(1024usize);
+    let mut s_q = SharedMemory::<f32>::new(256usize);
+    let mut s_do = SharedMemory::<f32>::new(256usize);
+    let mut s_p = SharedMemory::<f32>::new(256usize);
+    let mut s_ds = SharedMemory::<f32>::new(256usize);
+    let mut s_codes = SharedMemory::<u32>::new(comptime!(if write_dweff { 256usize } else { 1usize }));
+    let mut s_weff = SharedMemory::<f32>::new(64usize);
+    let mut s_pad = SharedMemory::<f32>::new(64usize);
+    let mut s_di = SharedMemory::<f32>::new(64usize);
+
+    let d_model = n_heads * 32usize;
+    let qkv_stride = d_model * 3usize;
+    let q_base_off = batch_idx * n * qkv_stride + head_idx * 32usize;
+    let k_base_off = q_base_off + d_model;
+    let v_base_off = q_base_off + d_model * 2usize;
+    let out_base = batch_idx * n * d_model + head_idx * 32usize;
+    let code_base = batch_idx * n * n;
+    let weff_base = if comptime!(weff_per_batch) {
+        bh_idx * pb
+    } else {
+        head_idx * pb
+    };
+    let dweff_base = bh_idx * pb;
+    let pad_base = batch_idx * n;
+    let lse_base = bh_idx * n * 2usize;
+    let max_code_i32 = if comptime!(is_tactical) {
+        i32::new(2303i64)
+    } else {
+        (pb_u32 - 1u32) as i32
+    };
+
+    let zero = f32::new(0.0f32);
+    let q_sm_row = row_g << 5usize;
+    let kv_sm_row = lane << 5usize;
+    let lane_u32 = lane as u32;
+
+    if tid < pb {
+        s_weff[tid] = w_eff[weff_base + tid];
+    }
+    if tid < n {
+        s_pad[tid] = pad_penalty[pad_base + tid];
+    }
+
+    // Precompute `D_i = sum_d out[i, d] * d_out[i, d]` once per head so inner tiles need 0 O loads.
+    let mut i_base = 0usize;
+    while i_base < n {
+        let i = i_base + row_g;
+        let mut prod = zero;
+        if i < n {
+            let off = out_base + i * d_model + lane;
+            prod = out[off] * d_out[off];
+        }
+        s_p[tid] = prod;
+        sync_cube();
+        #[unroll]
+        for shift in 0u32..5u32 {
+            let stride = comptime!(16usize >> shift);
+            if lane < stride {
+                s_p[tid] = s_p[tid] + s_p[tid + stride];
+            }
+            sync_cube();
+        }
+        if lane == 0usize && i < n {
+            s_di[i] = s_p[q_sm_row];
+        }
+        sync_cube();
+        i_base += 8usize;
+    }
+
+    let mut r_dweff0 = zero;
+    let mut r_dweff1 = zero;
+
+    let mut kv_start = 0usize;
+    while kv_start < n {
+        #[unroll]
+        for step in 0usize..4usize {
+            let r = row_g + step * 8usize;
+            let r_glob = kv_start + r;
+            let sm_idx = (r << 5usize) | (lane ^ r);
+            if r_glob < n {
+                let r_off = r_glob * qkv_stride + lane;
+                s_k[sm_idx] = qkv[k_base_off + r_off];
+                s_v[sm_idx] = qkv[v_base_off + r_off];
+            } else {
+                s_k[sm_idx] = zero;
+                s_v[sm_idx] = zero;
+            }
+        }
+
+        let mut dk0 = zero;
+        let mut dk1 = zero;
+        let mut dk2 = zero;
+        let mut dk3 = zero;
+        let mut dv0 = zero;
+        let mut dv1 = zero;
+        let mut dv2 = zero;
+        let mut dv3 = zero;
+
+        let mut kv_len = n - kv_start;
+        if kv_len > 32usize {
+            kv_len = usize::new(32i64);
+        }
+        let j = kv_start + lane;
+        let active_j = j < n;
+
+        sync_cube();
+
+        let mut q_start = 0usize;
+        while q_start < n {
+            let i = q_start + row_g;
+            let active_i = i < n;
+            let slot = q_sm_row + lane;
+
+            if active_i {
+                s_q[slot] = qkv[q_base_off + i * qkv_stride + lane];
+                s_do[slot] = d_out[out_base + i * d_model + lane];
+            } else {
+                s_q[slot] = zero;
+                s_do[slot] = zero;
+            }
+
+            sync_cube();
+
+            let mut s_acc = zero;
+            let mut dp_acc = zero;
+            #[unroll]
+            for d in 0usize..32usize {
+                let qv = s_q[q_sm_row + d];
+                let dov = s_do[q_sm_row + d];
+                let sm = kv_sm_row | (d ^ lane);
+                s_acc += qv * s_k[sm];
+                dp_acc += dov * s_v[sm];
+            }
+
+            let mut p_val = zero;
+            let mut ds_val = zero;
+            if active_i && active_j {
+                let pb_val = decode_pair_bias_store_code_w38a(
+                    pair_codes[code_base + i * n + j],
+                    max_code_i32,
+                    &s_weff,
+                    &mut s_codes,
+                    slot,
+                    is_tactical,
+                    write_dweff,
+                );
+                let sc = s_acc * scale + s_pad[j] + pb_val;
+                let lse_idx = lse_base + i * 2usize;
+                let m_i = lse[lse_idx];
+                let inv_l_i = lse[lse_idx + 1usize];
+                p_val = (sc - m_i).exp() * inv_l_i;
+                ds_val = p_val * (dp_acc - s_di[i]);
+            } else if comptime!(write_dweff) {
+                s_codes[slot] = if comptime!(is_tactical) {
+                    0u32
+                } else {
+                    255u32
+                };
+            }
+            s_p[slot] = p_val;
+            s_ds[slot] = ds_val;
+
+            sync_cube();
+
+            if comptime!(write_dqkv) {
+                let mut q_len = n - q_start;
+                if q_len > 8usize {
+                    q_len = usize::new(8i64);
+                }
+                let mut r = 0usize;
+                while r < q_len {
+                    let base_r = r << 5usize;
+                    let q_rd = s_q[base_r + lane];
+                    let do_rd = s_do[base_r + lane];
+                    dk0 += s_ds[base_r + row_g] * q_rd;
+                    dv0 += s_p[base_r + row_g] * do_rd;
+                    dk1 += s_ds[base_r + row_g + 8usize] * q_rd;
+                    dv1 += s_p[base_r + row_g + 8usize] * do_rd;
+                    dk2 += s_ds[base_r + row_g + 16usize] * q_rd;
+                    dv2 += s_p[base_r + row_g + 16usize] * do_rd;
+                    dk3 += s_ds[base_r + row_g + 24usize] * q_rd;
+                    dv3 += s_p[base_r + row_g + 24usize] * do_rd;
+                    r += 1usize;
+                }
+
+                if active_i {
+                    let mut dq_p = zero;
+                    let mut jl = 0usize;
+                    while jl + 4usize <= kv_len {
+                        #[unroll]
+                        for u in 0usize..4usize {
+                            let ju = jl + u;
+                            dq_p += s_ds[q_sm_row + ju] * s_k[(ju << 5usize) | (lane ^ ju)];
+                        }
+                        jl += 4usize;
+                    }
+                    while jl < kv_len {
+                        dq_p += s_ds[q_sm_row + jl] * s_k[(jl << 5usize) | (lane ^ jl)];
+                        jl += 1usize;
+                    }
+                    let q_off = q_base_off + i * qkv_stride + lane;
+                    if kv_start == 0usize {
+                        d_qkv[q_off] = dq_p * scale;
+                    } else {
+                        d_qkv[q_off] = d_qkv[q_off] + dq_p * scale;
+                    }
+                }
+            }
+
+            if comptime!(write_dweff) {
+                if active_i {
+                    let mut jl = 0usize;
+                    while jl < kv_len {
+                        let ds_v = s_ds[q_sm_row + jl];
+                        let c_m = s_codes[q_sm_row + jl];
+                        if comptime!(is_tactical) {
+                            let hit = ((c_m >> lane_u32) & 1u32) as f32;
+                            r_dweff0 += hit * ds_v;
+                        } else {
+                            if c_m == lane_u32 {
+                                r_dweff0 += ds_v;
+                            }
+                            if comptime!(pb_gt_32) {
+                                if c_m == lane_u32 + 32u32 {
+                                    r_dweff1 += ds_v;
+                                }
+                            }
+                        }
+                        jl += 1usize;
+                    }
+                }
+            }
+
+            sync_cube();
+            q_start += 8usize;
+        }
+
+        if comptime!(write_dqkv) {
+            let j0 = kv_start + row_g;
+            if j0 < n {
+                let off0 = j0 * qkv_stride + lane;
+                d_qkv[k_base_off + off0] = dk0 * scale;
+                d_qkv[v_base_off + off0] = dv0;
+            }
+            let j1 = kv_start + row_g + 8usize;
+            if j1 < n {
+                let off1 = j1 * qkv_stride + lane;
+                d_qkv[k_base_off + off1] = dk1 * scale;
+                d_qkv[v_base_off + off1] = dv1;
+            }
+            let j2 = kv_start + row_g + 16usize;
+            if j2 < n {
+                let off2 = j2 * qkv_stride + lane;
+                d_qkv[k_base_off + off2] = dk2 * scale;
+                d_qkv[v_base_off + off2] = dv2;
+            }
+            let j3 = kv_start + row_g + 24usize;
+            if j3 < n {
+                let off3 = j3 * qkv_stride + lane;
+                d_qkv[k_base_off + off3] = dk3 * scale;
+                d_qkv[v_base_off + off3] = dv3;
+            }
+        }
+
+        kv_start += 32usize;
+    }
+
+    if comptime!(write_dweff) {
+        s_q[q_sm_row + lane] = r_dweff0;
+        if comptime!(!is_tactical && pb_gt_32) {
+            s_do[q_sm_row + lane] = r_dweff1;
+        }
+        sync_cube();
+
+        if row_g == 0usize {
+            if lane < pb {
+                let sum0 = s_q[lane]
+                    + s_q[32usize + lane]
+                    + s_q[64usize + lane]
+                    + s_q[96usize + lane]
+                    + s_q[128usize + lane]
+                    + s_q[160usize + lane]
+                    + s_q[192usize + lane]
+                    + s_q[224usize + lane];
+                d_weff[dweff_base + lane] = sum0;
+            }
+            if comptime!(!is_tactical && pb_gt_32) {
+                let b1 = lane + 32usize;
+                if b1 < pb {
+                    let sum1 = s_do[lane]
+                        + s_do[32usize + lane]
+                        + s_do[64usize + lane]
+                        + s_do[96usize + lane]
+                        + s_do[128usize + lane]
+                        + s_do[160usize + lane]
+                        + s_do[192usize + lane]
+                        + s_do[224usize + lane];
+                    d_weff[dweff_base + b1] = sum1;
+                }
+            }
+        }
+    }
+}
+
+/// Portable Stage-2 `d_weff[0, h, b] = sum_{bi=0..B-1} partials[bi, h, b]` for static broadcast
+/// PairBias (`CubeDim::new_1d(64)`, 1 WG per `(h, bucket)`, zero float atomics).
+#[cube(launch_unchecked)]
+fn wgpu_flash_dweff_reduce_w38a_kernel(
+    partials: &Array<f32>,
+    d_weff: &mut Array<f32>,
+    hp: usize,
+    b_len: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let col = CUBE_POS_X as usize;
+    let mut acc = f32::new(0.0f32);
+    let mut bi = tid;
+    while bi < b_len {
+        acc += partials[bi * hp + col];
+        bi += 64usize;
+    }
+    let total = block_sum_64_to_lane0(acc);
+    if tid == 0usize {
+        d_weff[col] = total;
+    }
+}
+
+#[derive(Debug)]
+struct WgpuFlashPairPackedFwdOp {
+    qkv: TensorIr,
+    pair_codes: TensorIr,
+    w_eff: TensorIr,
+    pad_penalty: TensorIr,
+    out: TensorIr,
+    lse: Option<TensorIr>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+}
+
+impl Operation<WgpuRt> for WgpuFlashPairPackedFwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerWgpu as burn_ir::BackendIr>::Handle>) {
+        let qkv = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.qkv));
+        let pair_codes = into_contiguous(handles.get_int_tensor::<InnerWgpu>(&self.pair_codes));
+        let w_eff = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.w_eff));
+        let pad = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.pad_penalty));
+
+        let out_shape = self.out.shape.clone();
+        let batch = out_shape[0];
+        let n = out_shape[1];
+        let pb = self.w_eff.shape[2];
+
+        let out = empty_device_contiguous_dtype(
+            qkv.client.clone(),
+            qkv.device.clone(),
+            out_shape,
+            DType::F32,
+        );
+        let lse_tensor = self.lse.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                qkv.client.clone(),
+                qkv.device.clone(),
+                ir.shape.clone(),
+                DType::F32,
+            )
+        });
+
+        if batch > 0 && self.n_heads > 0 && n > 0 && pb > 0 {
+            let save_lse = lse_tensor.is_some();
+            let max_smem = wgpu_hw_limits(&qkv.device).1;
+            let bk_mode: u32 = if n <= 16 {
+                0
+            } else if n <= 32 || max_smem < W38A_FWD_SMEM_BK64 {
+                1
+            } else {
+                2
+            };
+            let single_kv_tile = bk_mode != 1 || n <= 32;
+
+            let lse_arg = match lse_tensor {
+                Some(ref l) => l.clone().into_array_arg(),
+                None => empty_device_contiguous_dtype(
+                    qkv.client.clone(),
+                    qkv.device.clone(),
+                    Shape::from([1]),
+                    DType::F32,
+                )
+                .into_array_arg(),
+            };
+
+            let cube_dim = CubeDim::new_1d(256);
+            let cube_count = CubeCount::Static(self.n_heads as u32, batch as u32, 1);
+            unsafe {
+                wgpu_flash_pair_attn_fwd_w38a_kernel::launch_unchecked(
+                    &out.client,
+                    cube_count,
+                    cube_dim,
+                    qkv.into_array_arg(),
+                    pair_codes.into_array_arg(),
+                    w_eff.into_array_arg(),
+                    pad.into_array_arg(),
+                    out.clone().into_array_arg(),
+                    lse_arg,
+                    self.scale,
+                    n as u32,
+                    self.n_heads as u32,
+                    pb as u32,
+                    self.is_tactical,
+                    self.weff_per_batch,
+                    save_lse,
+                    bk_mode,
+                    single_kv_tile,
+                );
+            }
+        }
+
+        handles.register_float_tensor::<InnerWgpu>(&self.out.id, out);
+        if let (Some(ir), Some(t)) = (&self.lse, lse_tensor) {
+            handles.register_float_tensor::<InnerWgpu>(&ir.id, t);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WgpuFlashPairPackedBwdOp {
+    qkv: TensorIr,
+    pair_codes: TensorIr,
+    w_eff: TensorIr,
+    pad_penalty: TensorIr,
+    out: TensorIr,
+    lse: TensorIr,
+    d_out: TensorIr,
+    d_qkv: Option<TensorIr>,
+    d_weff: Option<TensorIr>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+    weff_reduce_batch: bool,
+}
+
+impl Operation<WgpuRt> for WgpuFlashPairPackedBwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerWgpu as burn_ir::BackendIr>::Handle>) {
+        let qkv = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.qkv));
+        let pair_codes = into_contiguous(handles.get_int_tensor::<InnerWgpu>(&self.pair_codes));
+        let w_eff = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.w_eff));
+        let pad = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.pad_penalty));
+        let out = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.out));
+        let lse = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.lse));
+        let d_out = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.d_out));
+
+        let batch = self.qkv.shape[0];
+        let n = self.qkv.shape[1];
+        let pb = self.w_eff.shape[2];
+
+        let dqkv_t = self.d_qkv.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                qkv.client.clone(),
+                qkv.device.clone(),
+                ir.shape.clone(),
+                DType::F32,
+            )
+        });
+        let dweff_t = self.d_weff.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                qkv.client.clone(),
+                qkv.device.clone(),
+                ir.shape.clone(),
+                DType::F32,
+            )
+        });
+
+        let dummy = || {
+            empty_device_contiguous_dtype(
+                qkv.client.clone(),
+                qkv.device.clone(),
+                Shape::from([1]),
+                DType::F32,
+            )
+        };
+
+        if batch > 0 && self.n_heads > 0 && n > 0 && pb > 0 {
+            let write_dqkv = dqkv_t.is_some();
+            let write_dweff = dweff_t.is_some();
+            let pb_gt_32 = pb > 32;
+
+            let partials_t = if write_dweff && self.weff_reduce_batch {
+                Some(empty_device_contiguous_dtype(
+                    qkv.client.clone(),
+                    qkv.device.clone(),
+                    Shape::from([batch, self.n_heads, pb]),
+                    DType::F32,
+                ))
+            } else {
+                None
+            };
+
+            let dqkv_arg = dqkv_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy().into_array_arg());
+            let dweff_stage1_arg = if let Some(ref p) = partials_t {
+                p.clone().into_array_arg()
+            } else if let Some(ref dw) = dweff_t {
+                dw.clone().into_array_arg()
+            } else {
+                dummy().into_array_arg()
+            };
+
+            let cube_dim = CubeDim::new_1d(256);
+            let cube_count = CubeCount::Static(self.n_heads as u32, batch as u32, 1);
+            unsafe {
+                wgpu_flash_pair_attn_bwd_w38a_kernel::launch_unchecked(
+                    &qkv.client,
+                    cube_count,
+                    cube_dim,
+                    qkv.clone().into_array_arg(),
+                    pair_codes.into_array_arg(),
+                    w_eff.into_array_arg(),
+                    pad.into_array_arg(),
+                    out.into_array_arg(),
+                    lse.into_array_arg(),
+                    d_out.into_array_arg(),
+                    dqkv_arg,
+                    dweff_stage1_arg,
+                    self.scale,
+                    n as u32,
+                    self.n_heads as u32,
+                    pb as u32,
+                    self.is_tactical,
+                    pb_gt_32,
+                    self.weff_per_batch,
+                    write_dqkv,
+                    write_dweff,
+                );
+            }
+
+            if let (Some(partials), Some(dw)) = (partials_t, &dweff_t) {
+                let hp = self.n_heads * pb;
+                let cube_dim2 = CubeDim::new_1d(64);
+                let cube_count2 = CubeCount::Static(hp as u32, 1, 1);
+                unsafe {
+                    wgpu_flash_dweff_reduce_w38a_kernel::launch_unchecked(
+                        &dw.client,
+                        cube_count2,
+                        cube_dim2,
+                        partials.into_array_arg(),
+                        dw.clone().into_array_arg(),
+                        hp,
+                        batch,
+                    );
+                }
+            }
+        }
+
+        if let (Some(ir), Some(t)) = (&self.d_qkv, dqkv_t) {
+            handles.register_float_tensor::<InnerWgpu>(&ir.id, t);
+        }
+        if let (Some(ir), Some(t)) = (&self.d_weff, dweff_t) {
+            handles.register_float_tensor::<InnerWgpu>(&ir.id, t);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wgpu_flash_pair_packed_fwd(
+    qkv: FusionTensor<WgpuRt>,
+    pair_codes: FusionTensor<WgpuRt>,
+    w_eff: FusionTensor<WgpuRt>,
+    pad_penalty: FusionTensor<WgpuRt>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+    save_lse: bool,
+) -> (FusionTensor<WgpuRt>, Option<FusionTensor<WgpuRt>>) {
+    let client = qkv.client.clone();
+    let batch = qkv.shape[0];
+    let n = qkv.shape[1];
+    let d_model = n_heads * 32;
+    let out_shape = Shape::from([batch, n, d_model]);
+    let bh = batch * n_heads;
+
+    let mut streams = OperationStreams::default();
+    streams.tensor(&qkv);
+    streams.tensor(&pair_codes);
+    streams.tensor(&w_eff);
+    streams.tensor(&pad_penalty);
+
+    let qkv_ir = qkv.into_ir();
+    let codes_ir = pair_codes.into_ir();
+    let weff_ir = w_eff.into_ir();
+    let pad_ir = pad_penalty.into_ir();
+    let out_ir = TensorIr::uninit(client.create_empty_handle(), out_shape, DType::F32);
+    let lse_ir = save_lse.then(|| {
+        TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::from([bh, n, 2]),
+            DType::F32,
+        )
+    });
+
+    let inputs = [
+        qkv_ir.clone(),
+        codes_ir.clone(),
+        weff_ir.clone(),
+        pad_ir.clone(),
+    ];
+    let mut outputs = Vec::with_capacity(2);
+    outputs.push(out_ir.clone());
+    if let Some(ref l) = lse_ir {
+        outputs.push(l.clone());
+    }
+
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_wgpu_flash_pair_packed_fwd_w38a",
+        &inputs,
+        &outputs,
+    ));
+    let op = WgpuFlashPairPackedFwdOp {
+        qkv: qkv_ir,
+        pair_codes: codes_ir,
+        w_eff: weff_ir,
+        pad_penalty: pad_ir,
+        out: out_ir,
+        lse: lse_ir,
+        scale,
+        n_heads,
+        is_tactical,
+        weff_per_batch,
+    };
+    let mut outs = client.register(streams, ir, op).into_iter();
+    let out = outs.next().unwrap();
+    let lse = if save_lse { outs.next() } else { None };
+    (out, lse)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wgpu_flash_pair_packed_bwd(
+    qkv: FusionTensor<WgpuRt>,
+    pair_codes: FusionTensor<WgpuRt>,
+    w_eff: FusionTensor<WgpuRt>,
+    pad_penalty: FusionTensor<WgpuRt>,
+    out: FusionTensor<WgpuRt>,
+    lse: FusionTensor<WgpuRt>,
+    d_out: FusionTensor<WgpuRt>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+    weff_reduce_batch: bool,
+    need_dqkv: bool,
+    need_dweff: bool,
+) -> (Option<FusionTensor<WgpuRt>>, Option<FusionTensor<WgpuRt>>) {
+    let client = qkv.client.clone();
+    let qkv_shape = qkv.shape.clone();
+    let weff_shape = w_eff.shape.clone();
+
+    let mut streams = OperationStreams::default();
+    streams.tensor(&qkv);
+    streams.tensor(&pair_codes);
+    streams.tensor(&w_eff);
+    streams.tensor(&pad_penalty);
+    streams.tensor(&out);
+    streams.tensor(&lse);
+    streams.tensor(&d_out);
+
+    let qkv_ir = qkv.into_ir();
+    let codes_ir = pair_codes.into_ir();
+    let weff_ir = w_eff.into_ir();
+    let pad_ir = pad_penalty.into_ir();
+    let out_ir = out.into_ir();
+    let lse_ir = lse.into_ir();
+    let do_ir = d_out.into_ir();
+
+    let dqkv_ir =
+        need_dqkv.then(|| TensorIr::uninit(client.create_empty_handle(), qkv_shape, DType::F32));
+    let dweff_ir =
+        need_dweff.then(|| TensorIr::uninit(client.create_empty_handle(), weff_shape, DType::F32));
+
+    let inputs = [
+        qkv_ir.clone(),
+        codes_ir.clone(),
+        weff_ir.clone(),
+        pad_ir.clone(),
+        out_ir.clone(),
+        lse_ir.clone(),
+        do_ir.clone(),
+    ];
+    let mut outputs = Vec::with_capacity(2);
+    if let Some(ref d) = dqkv_ir {
+        outputs.push(d.clone());
+    }
+    if let Some(ref d) = dweff_ir {
+        outputs.push(d.clone());
+    }
+
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_wgpu_flash_pair_packed_bwd_w38a",
+        &inputs,
+        &outputs,
+    ));
+    let op = WgpuFlashPairPackedBwdOp {
+        qkv: qkv_ir,
+        pair_codes: codes_ir,
+        w_eff: weff_ir,
+        pad_penalty: pad_ir,
+        out: out_ir,
+        lse: lse_ir,
+        d_out: do_ir,
+        d_qkv: dqkv_ir,
+        d_weff: dweff_ir,
+        scale,
+        n_heads,
+        is_tactical,
+        weff_per_batch,
+        weff_reduce_batch,
+    };
+    let mut outs = client.register(streams, ir, op).into_iter();
+    let dqkv = if need_dqkv { outs.next() } else { None };
+    let dweff = if need_dweff { outs.next() } else { None };
+    (dqkv, dweff)
+}
+
+#[derive(Clone, Debug)]
+struct WgpuFlashPairPackedState {
+    qkv: FusionTensor<WgpuRt>,
+    pair_codes: FusionTensor<WgpuRt>,
+    w_eff: FusionTensor<WgpuRt>,
+    pad_penalty: FusionTensor<WgpuRt>,
+    out: FusionTensor<WgpuRt>,
+    lse: FusionTensor<WgpuRt>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+    weff_reduce_batch: bool,
+}
+
+#[derive(Debug)]
+struct WgpuFlashPairPackedBwd;
+
+impl<BT: BoolElement> Backward<WgpuB<BT>, 2> for WgpuFlashPairPackedBwd {
+    type State = WgpuFlashPairPackedState;
+
+    fn backward(
+        self,
+        ops: Ops<Self::State, 2>,
+        grads: &mut Gradients,
+        _checkpointer: &mut Checkpointer,
+    ) {
+        let st = ops.state;
+        let d_out = grads.consume::<WgpuB<BT>>(&ops.node);
+        let [parent_qkv, parent_weff] = ops.parents;
+        let need_dqkv = parent_qkv.is_some();
+        let need_dweff = parent_weff.is_some();
+        if !need_dqkv && !need_dweff {
+            return;
+        }
+        let (dqkv, dweff) = wgpu_flash_pair_packed_bwd(
+            st.qkv,
+            st.pair_codes,
+            st.w_eff,
+            st.pad_penalty,
+            st.out,
+            st.lse,
+            d_out,
+            st.scale,
+            st.n_heads,
+            st.is_tactical,
+            st.weff_per_batch,
+            st.weff_reduce_batch,
+            need_dqkv,
+            need_dweff,
+        );
+        if let (Some(n), Some(g)) = (parent_qkv, dqkv) {
+            grads.register::<WgpuB<BT>>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_weff, dweff) {
+            grads.register::<WgpuB<BT>>(n.id, g);
+        }
+    }
+}
+
+/// Returns `true` when Wave 38A portable WGPU packed-QKV PairBias FlashAttention can run on `B`
+/// with the reported device limits (`max_bindings`, `max_shared_memory_size`, workgroup/grid dims).
+#[inline]
+pub(crate) fn can_wgpu_fused_flash_pair_bias<B: Backend>(
+    device: &B::Device,
+    batch: usize,
+    n: usize,
+    n_heads: usize,
+    head_dim: usize,
+    pair_buckets: usize,
+) -> bool {
+    if !flash_attn_switch() || !is_wgpu_backend::<B>() {
+        return false;
+    }
+    if head_dim != 32
+        || !(1..=64).contains(&n)
+        || !(1..=64).contains(&pair_buckets)
+        || batch == 0
+        || n_heads == 0
+    {
+        return false;
+    }
+    let Some(wdev) = (device as &dyn Any).downcast_ref::<WgpuDevice>() else {
+        return false;
+    };
+    let is_ad = TypeId::of::<B>() == TypeId::of::<AdWgpu<u32>>()
+        || TypeId::of::<B>() == TypeId::of::<AdWgpu<u8>>();
+    let req_bindings = if is_ad {
+        W38A_BWD_MIN_BINDINGS
+    } else {
+        W38A_FWD_MIN_BINDINGS
+    };
+    let req_smem = if is_ad {
+        W38A_BWD_SMEM_BYTES
+    } else if n <= 16 {
+        W38A_FWD_SMEM_BK16
+    } else {
+        W38A_FWD_SMEM_BK32
+    };
+    let (max_bindings, max_smem, max_units, max_dim_x, max_cnt_x, max_cnt_y) = wgpu_hw_limits(wdev);
+    max_bindings >= req_bindings
+        && max_smem >= req_smem
+        && max_units >= 256
+        && max_dim_x >= 256
+        && n_heads <= (max_cnt_x as usize)
+        && batch <= (max_cnt_y as usize)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_flash_pair_packed_ad<B: Backend, BT: BoolElement>(
+    qkv: Tensor<B, 3>,
+    pair_codes: Tensor<B, 3, BurnInt>,
+    w_eff: Tensor<B, 3>,
+    pad_penalty: Tensor<B, 2>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+    weff_reduce_batch: bool,
+) -> Tensor<B, 3> {
+    let qkv_w: Tensor<AdWgpu<BT>, 3> = try_cast(qkv).ok().unwrap();
+    let codes_w: Tensor<AdWgpu<BT>, 3, BurnInt> = try_cast(pair_codes).ok().unwrap();
+    let weff_w: Tensor<AdWgpu<BT>, 3> = try_cast(w_eff).ok().unwrap();
+    let pad_w: Tensor<AdWgpu<BT>, 2> = try_cast(pad_penalty).ok().unwrap();
+
+    let qkv_ad = qkv_w.into_primitive().tensor();
+    let weff_ad = weff_w.into_primitive().tensor();
+    let codes_prim = codes_w.into_primitive();
+    let pad_prim = pad_w.into_primitive().tensor().primitive;
+
+    let out_ad = match WgpuFlashPairPackedBwd
+        .prepare::<NoCheckpointing>([qkv_ad.node.clone(), weff_ad.node.clone()])
+        .compute_bound()
+        .stateful()
+    {
+        OpsKind::Tracked(prep) => {
+            let qkv_p = qkv_ad.primitive;
+            let weff_p = weff_ad.primitive;
+            let (out, lse) = wgpu_flash_pair_packed_fwd(
+                qkv_p.clone(),
+                codes_prim.clone(),
+                weff_p.clone(),
+                pad_prim.clone(),
+                scale,
+                n_heads,
+                is_tactical,
+                weff_per_batch,
+                true,
+            );
+            let state = WgpuFlashPairPackedState {
+                qkv: qkv_p,
+                pair_codes: codes_prim,
+                w_eff: weff_p,
+                pad_penalty: pad_prim,
+                out: out.clone(),
+                lse: lse.unwrap(),
+                scale,
+                n_heads,
+                is_tactical,
+                weff_per_batch,
+                weff_reduce_batch,
+            };
+            prep.finish(state, out)
+        }
+        OpsKind::UnTracked(prep) => {
+            let (out, _) = wgpu_flash_pair_packed_fwd(
+                qkv_ad.primitive,
+                codes_prim,
+                weff_ad.primitive,
+                pad_prim,
+                scale,
+                n_heads,
+                is_tactical,
+                weff_per_batch,
+                false,
+            );
+            prep.finish(out)
+        }
+    };
+    let out_t = Tensor::<AdWgpu<BT>, 3>::from_primitive(TensorPrimitive::Float(out_ad));
+    try_cast(out_t).ok().unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_flash_pair_packed_plain<B: Backend, BT: BoolElement>(
+    qkv: Tensor<B, 3>,
+    pair_codes: Tensor<B, 3, BurnInt>,
+    w_eff: Tensor<B, 3>,
+    pad_penalty: Tensor<B, 2>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+) -> Tensor<B, 3> {
+    let qkv_w: Tensor<WgpuB<BT>, 3> = try_cast(qkv).ok().unwrap();
+    let codes_w: Tensor<WgpuB<BT>, 3, BurnInt> = try_cast(pair_codes).ok().unwrap();
+    let weff_w: Tensor<WgpuB<BT>, 3> = try_cast(w_eff).ok().unwrap();
+    let pad_w: Tensor<WgpuB<BT>, 2> = try_cast(pad_penalty).ok().unwrap();
+
+    let (out, _) = wgpu_flash_pair_packed_fwd(
+        qkv_w.into_primitive().tensor(),
+        codes_w.into_primitive(),
+        weff_w.into_primitive().tensor(),
+        pad_w.into_primitive().tensor(),
+        scale,
+        n_heads,
+        is_tactical,
+        weff_per_batch,
+        false,
+    );
+    let out_t = Tensor::<WgpuB<BT>, 3>::from_primitive(TensorPrimitive::Float(out));
+    try_cast(out_t).ok().unwrap()
+}
+
+/// Wave 38A portable WGPU packed-QKV (`qkv: [B, N, 3*H*32]`) FP32 PairBias FlashAttention.
+/// Guards dtype (`F32`/`I32`), shapes (`hd=32, N<=64, pb<=64`), and reported device SMEM/bindings.
+#[inline]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn try_wgpu_fused_flash_pair_bias_attn_packed_qkv<B: Backend>(
+    qkv: Tensor<B, 3>,
+    pair_codes: Tensor<B, 3, BurnInt>,
+    w_eff: Tensor<B, 3>,
+    pad_penalty: Tensor<B, 2>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+) -> Result<
+    Tensor<B, 3>,
+    (
+        Tensor<B, 3>,
+        Tensor<B, 3, BurnInt>,
+        Tensor<B, 3>,
+        Tensor<B, 2>,
+    ),
+> {
+    let [batch, n, dim3] = qkv.dims();
+    let [b_eff, h_w, pb] = w_eff.dims();
+    let d_model = n_heads.saturating_mul(32);
+    let valid = can_wgpu_fused_flash_pair_bias::<B>(&qkv.device(), batch, n, n_heads, 32, pb)
+        && dim3 == d_model.saturating_mul(3)
+        && pair_codes.dims() == [batch, n, n]
+        && pad_penalty.dims() == [batch, n]
+        && h_w == n_heads
+        && (b_eff == 1 || b_eff == batch)
+        && (!is_tactical || pb == PairBiasSpec::BUCKET_COUNT)
+        && qkv.dtype() == DType::F32
+        && w_eff.dtype() == DType::F32
+        && pad_penalty.dtype() == DType::F32
+        && pair_codes.dtype() == DType::I32;
+    if !valid {
+        return Err((qkv, pair_codes, w_eff, pad_penalty));
+    }
+
+    let weff_per_batch = b_eff > 1;
+    let weff_reduce_batch = b_eff == 1 && batch > 1;
+
+    if TypeId::of::<B>() == TypeId::of::<AdWgpu<u32>>() {
+        Ok(dispatch_flash_pair_packed_ad::<B, u32>(
+            qkv,
+            pair_codes,
+            w_eff,
+            pad_penalty,
+            scale,
+            n_heads,
+            is_tactical,
+            weff_per_batch,
+            weff_reduce_batch,
+        ))
+    } else if TypeId::of::<B>() == TypeId::of::<AdWgpu<u8>>() {
+        Ok(dispatch_flash_pair_packed_ad::<B, u8>(
+            qkv,
+            pair_codes,
+            w_eff,
+            pad_penalty,
+            scale,
+            n_heads,
+            is_tactical,
+            weff_per_batch,
+            weff_reduce_batch,
+        ))
+    } else if TypeId::of::<B>() == TypeId::of::<WgpuB<u32>>() {
+        Ok(dispatch_flash_pair_packed_plain::<B, u32>(
+            qkv,
+            pair_codes,
+            w_eff,
+            pad_penalty,
+            scale,
+            n_heads,
+            is_tactical,
+            weff_per_batch,
+        ))
+    } else if TypeId::of::<B>() == TypeId::of::<WgpuB<u8>>() {
+        Ok(dispatch_flash_pair_packed_plain::<B, u8>(
+            qkv,
+            pair_codes,
+            w_eff,
+            pad_penalty,
+            scale,
+            n_heads,
+            is_tactical,
+            weff_per_batch,
+        ))
+    } else {
+        Err((qkv, pair_codes, w_eff, pad_penalty))
+    }
+}
+
+// ============================================================================
 // Isolated WGPU Wave 35A Fwd + Analytic Bwd + Central-FD Parity Tests
 // ============================================================================
 
@@ -2123,6 +3759,38 @@ mod tests {
     impl Drop for SwitchGuard {
         fn drop(&mut self) {
             set_switches(true, true);
+            set_flash_attn_switch(true);
+            set_w38a_hw_overrides(0, 0);
+        }
+    }
+
+    #[test]
+    fn wgpu_wave38a_tactical_magic_div9_exact() {
+        for c in 0u32..(PairBiasSpec::JOINT_COUNT as u32) {
+            let special = c & 1u32;
+            let t1 = c >> 1u32;
+            let t2 = (t1 * 58255u32) >> 19u32;
+            assert_eq!(t2, t1 / 9u32, "magic div9 mismatch at c={c} t1={t1}");
+            let elev = t1 - t2 * 9u32;
+            let b0 = (t2 >> 3u32) as usize;
+            let b1 = (16u32 + ((t2 >> 2u32) & 1u32)) as usize;
+            let b2 = (18u32 + ((t2 >> 1u32) & 1u32)) as usize;
+            let b3 = (20u32 + (t2 & 1u32)) as usize;
+            let b4 = (22u32 + elev) as usize;
+            let ([r0, r1, r2, r3, r4], rsp) = PairBiasSpec::bucket_indices(c);
+            assert_eq!([b0, b1, b2, b3, b4], [r0, r1, r2, r3, r4], "buckets at c={c}");
+            assert_eq!(special != 0, rsp == Some(31), "special bit at c={c}");
+
+            let mask = (1u32 << b0)
+                | (1u32 << b1)
+                | (1u32 << b2)
+                | (1u32 << b3)
+                | (1u32 << b4)
+                | (special << 31u32);
+            for bucket in 0usize..32usize {
+                let expected = [r0, r1, r2, r3, r4].contains(&bucket) || rsp == Some(bucket);
+                assert_eq!(((mask >> bucket) & 1u32) != 0, expected, "mask bit {bucket} at c={c}");
+            }
         }
     }
 
@@ -2599,5 +4267,392 @@ mod tests {
         assert!(max_norm_dg < 5e-5, "norm dg err={max_norm_dg:.2e}");
         assert!(max_norm_df < 5e-5, "norm df err={max_norm_df:.2e}");
         assert!(max_fd_err < 5e-3, "central FD err={max_fd_err:.2e}");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_pair_ref_cpu(
+        qkv: Tensor<CpuB, 3>,
+        pair_codes: &[i32],
+        w_eff: Tensor<CpuB, 3>,
+        pad_penalty: Tensor<CpuB, 2>,
+        scale: f32,
+        n_heads: usize,
+        is_tactical: bool,
+        cdev: &NdArrayDevice,
+    ) -> Tensor<CpuB, 3> {
+        let [b, n, dim3] = qkv.dims();
+        let d = dim3 / 3;
+        let hd = d / n_heads;
+        let [b_eff, _, pb] = w_eff.dims();
+        let bh = b * n_heads;
+
+        let q = qkv
+            .clone()
+            .slice([0..b, 0..n, 0..d])
+            .reshape([b, n, n_heads, hd])
+            .swap_dims(1, 2)
+            .reshape([bh, n, hd]);
+        let k_t = qkv
+            .clone()
+            .slice([0..b, 0..n, d..2 * d])
+            .reshape([b, n, n_heads, hd])
+            .swap_dims(1, 2)
+            .reshape([bh, n, hd])
+            .swap_dims(1, 2);
+        let v = qkv
+            .slice([0..b, 0..n, 2 * d..3 * d])
+            .reshape([b, n, n_heads, hd])
+            .swap_dims(1, 2)
+            .reshape([bh, n, hd]);
+
+        // Untracked indicator [B, N*N, pb] matching exact clamping & tactical factorized buckets.
+        let mut ind = vec![0.0f32; b * n * n * pb];
+        for (idx, &raw_code) in pair_codes.iter().enumerate() {
+            let base = idx * pb;
+            if is_tactical {
+                let c = raw_code.clamp(0, (PairBiasSpec::JOINT_COUNT - 1) as i32) as u32;
+                let ([b0, b1, b2, b3, b4], sp) = PairBiasSpec::bucket_indices(c);
+                ind[base + b0] = 1.0;
+                ind[base + b1] = 1.0;
+                ind[base + b2] = 1.0;
+                ind[base + b3] = 1.0;
+                ind[base + b4] = 1.0;
+                if let Some(s) = sp {
+                    ind[base + s] = 1.0;
+                }
+            } else {
+                let c = raw_code.clamp(0, (pb - 1) as i32) as usize;
+                ind[base + c] = 1.0;
+            }
+        }
+        let ind_t = Tensor::<CpuB, 3>::from_data(TensorData::new(ind, [b, n * n, pb]), cdev);
+        let w_b = if b_eff == 1 && b > 1 {
+            w_eff.expand([b, n_heads, pb])
+        } else {
+            w_eff
+        };
+        let bias = ind_t
+            .matmul(w_b.swap_dims(1, 2))
+            .swap_dims(1, 2)
+            .reshape([b, n_heads, n, n]);
+        let scores = q.matmul(k_t).reshape([b, n_heads, n, n]) * scale
+            + bias
+            + pad_penalty.reshape([b, 1, 1, n]);
+        let attn = burn_core::tensor::activation::softmax(scores, 3).reshape([bh, n, n]);
+        attn.matmul(v)
+            .reshape([b, n_heads, n, hd])
+            .swap_dims(1, 2)
+            .reshape([b, n, d])
+    }
+
+    #[test]
+    #[ignore = "Wave 38A: Isolated WGPU Vulkan SPIR-V packed-QKV PairBias FlashAttention fwd/bwd/16KiB-tiled/guard/FD parity across N={1,15,16,31,32,63,64}; run with --ignored --nocapture --test-threads=1"]
+    fn wgpu_wave38a_isolated_flash_pair_attn_parity() {
+        let _guard = SwitchGuard;
+        set_flash_attn_switch(true);
+        set_w38a_hw_overrides(0, 0);
+
+        let wdev = init_wgpu_device();
+        let cdev = NdArrayDevice::default();
+
+        // 0. Guard verification: hardware max_bindings & SMEM overrides + unsupported shapes.
+        let hw = wgpu_hw_limits(&wdev);
+        eprintln!(
+            "[Wave38A isolated] hw limits: max_bindings={} max_smem={} max_units={} max_dim_x={} max_cnt=({}, {})",
+            hw.0, hw.1, hw.2, hw.3, hw.4, hw.5
+        );
+        assert!(can_wgpu_fused_flash_pair_bias::<WgpuAd>(&wdev, 4, 64, 6, 32, 32));
+        assert!(!can_wgpu_fused_flash_pair_bias::<WgpuAd>(&wdev, 4, 65, 6, 32, 32));
+        assert!(!can_wgpu_fused_flash_pair_bias::<WgpuAd>(&wdev, 4, 32, 6, 16, 32));
+        assert!(!can_wgpu_fused_flash_pair_bias::<WgpuAd>(&wdev, 4, 32, 6, 32, 65));
+        set_w38a_hw_overrides(7, 0);
+        assert!(!can_wgpu_fused_flash_pair_bias::<WgpuAd>(&wdev, 4, 64, 6, 32, 32));
+        assert!(can_wgpu_fused_flash_pair_bias::<WgpuPlain>(&wdev, 4, 64, 6, 32, 32));
+        set_w38a_hw_overrides(0, 8_192);
+        assert!(!can_wgpu_fused_flash_pair_bias::<WgpuAd>(&wdev, 4, 64, 6, 32, 32));
+        assert!(can_wgpu_fused_flash_pair_bias::<WgpuPlain>(&wdev, 4, 16, 6, 32, 32));
+        assert!(!can_wgpu_fused_flash_pair_bias::<WgpuPlain>(&wdev, 4, 32, 6, 32, 32));
+        set_w38a_hw_overrides(0, 0);
+
+        let mut max_fwd = 0.0f32;
+        let mut max_dqkv = 0.0f32;
+        let mut max_dweff = 0.0f32;
+
+        // 1. Exhaustive N={1, 15, 16, 31, 32, 63, 64}, tactical & generic (pb<=32 and pb=48>32),
+        //    static broadcast & Smolgen per-batch, partial-masked & all-masked rows,
+        //    and simulated 16 KiB WebGPU SMEM (2-tile online softmax on N=63, 64).
+        #[allow(clippy::type_complexity)]
+        let configs: &[(usize, usize, usize, usize, bool, bool, bool, usize)] = &[
+            // (B, N, H, pb, is_tactical, per_batch_weff, all_masked_b0, smem_override)
+            (2, 1, 2, 32, true, false, false, 0),
+            (3, 1, 2, 32, true, true, true, 0),
+            (2, 15, 3, 32, true, false, false, 0),
+            (2, 15, 2, 12, false, true, true, 0),
+            (3, 16, 4, 32, true, false, false, 0),
+            (2, 16, 2, 48, false, false, false, 0),
+            (2, 31, 3, 32, true, true, false, 0),
+            (2, 31, 2, 48, false, true, true, 0),
+            (3, 32, 4, 32, true, false, true, 0),
+            (2, 63, 3, 32, true, false, false, 0),
+            (2, 63, 2, 48, false, true, true, 16_384),
+            (2, 64, 6, 32, true, false, true, 0),
+            (2, 64, 6, 32, true, true, false, 0),
+            (2, 64, 3, 32, true, false, true, 16_384),
+            (2, 64, 2, 48, false, false, false, 16_384),
+        ];
+
+        for (ci, &(b, n, h, pb, is_tactical, per_batch, all_masked_b0, smem_ov)) in
+            configs.iter().enumerate()
+        {
+            set_w38a_hw_overrides(0, smem_ov);
+            let d = h * 32;
+            let scale = 1.0f32 / (32.0f32).sqrt();
+            let b_eff = if per_batch { b } else { 1 };
+            let seed = 38_000 + (ci as u64) * 131;
+
+            let qkv_v = rand_vec(b * n * 3 * d, seed, 0.7);
+            let weff_v = rand_vec(b_eff * h * pb, seed + 1, 0.4);
+            let wout_v = rand_vec(b * n * d, seed + 2, 0.6);
+
+            let mut rng = SplitMix64::new(seed + 3);
+            let code_mod = if is_tactical {
+                PairBiasSpec::JOINT_COUNT as u64
+            } else {
+                pb as u64
+            };
+            let mut codes_v: Vec<i32> = (0..b * n * n)
+                .map(|_| (rng.next_u64() % code_mod) as i32)
+                .collect();
+            // Exercise negative & >max clamping on every case.
+            codes_v[0] = -7;
+            if let Some(last) = codes_v.last_mut() {
+                *last = (code_mod as i32) + 99;
+            }
+
+            let mut pad_v = vec![0.0f32; b * n];
+            for bi in 0..b {
+                if all_masked_b0 && bi == 0 {
+                    for j in 0..n {
+                        pad_v[bi * n + j] = -1e9f32;
+                    }
+                } else if n >= 3 {
+                    pad_v[bi * n + (n - 1)] = -1e9f32;
+                }
+            }
+
+            // CPU NdArray reference
+            let qkv_c = Tensor::<CpuB, 3>::from_data(TensorData::new(qkv_v.clone(), [b, n, 3 * d]), &cdev)
+                .require_grad();
+            let weff_c = Tensor::<CpuB, 3>::from_data(TensorData::new(weff_v.clone(), [b_eff, h, pb]), &cdev)
+                .require_grad();
+            let pad_c = Tensor::<CpuB, 2>::from_data(TensorData::new(pad_v.clone(), [b, n]), &cdev);
+            let wout_c = Tensor::<CpuB, 3>::from_data(TensorData::new(wout_v.clone(), [b, n, d]), &cdev);
+            let out_c = flash_pair_ref_cpu(
+                qkv_c.clone(),
+                &codes_v,
+                weff_c.clone(),
+                pad_c,
+                scale,
+                h,
+                is_tactical,
+                &cdev,
+            );
+            let out_c_v = out_c.clone().inner().into_data().to_vec::<f32>().unwrap();
+            let gc = (out_c * wout_c).sum().backward();
+            let dqkv_c_v = qkv_c.grad(&gc).unwrap().into_data().to_vec::<f32>().unwrap();
+            let dweff_c_v = weff_c.grad(&gc).unwrap().into_data().to_vec::<f32>().unwrap();
+
+            // WGPU Autodiff fused path
+            let qkv_w = Tensor::<WgpuAd, 3>::from_data(TensorData::new(qkv_v.clone(), [b, n, 3 * d]), &wdev)
+                .require_grad();
+            let codes_w = Tensor::<WgpuAd, 3, BurnInt>::from_data(
+                TensorData::new(codes_v.clone(), [b, n, n]),
+                &wdev,
+            );
+            let weff_w = Tensor::<WgpuAd, 3>::from_data(TensorData::new(weff_v.clone(), [b_eff, h, pb]), &wdev)
+                .require_grad();
+            let pad_w = Tensor::<WgpuAd, 2>::from_data(TensorData::new(pad_v.clone(), [b, n]), &wdev);
+            let wout_w = Tensor::<WgpuAd, 3>::from_data(TensorData::new(wout_v.clone(), [b, n, d]), &wdev);
+
+            let out_w = try_wgpu_fused_flash_pair_bias_attn_packed_qkv(
+                qkv_w.clone(),
+                codes_w.clone(),
+                weff_w.clone(),
+                pad_w.clone(),
+                scale,
+                h,
+                is_tactical,
+            )
+            .expect("WgpuAd flash pair attn must dispatch");
+            let out_w_v = out_w.clone().inner().into_data().to_vec::<f32>().unwrap();
+            let gw = (out_w * wout_w).sum().backward();
+            let dqkv_w_v = qkv_w.grad(&gw).unwrap().into_data().to_vec::<f32>().unwrap();
+            let dweff_w_v = weff_w.grad(&gw).unwrap().into_data().to_vec::<f32>().unwrap();
+
+            let e_fwd = max_abs_diff(&out_c_v, &out_w_v);
+            let e_dqkv = max_abs_diff(&dqkv_c_v, &dqkv_w_v);
+            let e_dweff = max_abs_diff(&dweff_c_v, &dweff_w_v);
+            max_fwd = max_fwd.max(e_fwd);
+            max_dqkv = max_dqkv.max(e_dqkv);
+            max_dweff = max_dweff.max(e_dweff);
+
+            assert!(
+                e_fwd < 2e-5,
+                "[case {ci} B={b} N={n} H={h} pb={pb} tact={is_tactical} per_b={per_batch} allmask={all_masked_b0} smem={smem_ov}] fwd err={e_fwd:.2e}"
+            );
+            assert!(
+                e_dqkv < 1e-4,
+                "[case {ci} B={b} N={n} H={h} pb={pb} tact={is_tactical} per_b={per_batch} allmask={all_masked_b0} smem={smem_ov}] dqkv err={e_dqkv:.2e}"
+            );
+            assert!(
+                e_dweff < 2e-4,
+                "[case {ci} B={b} N={n} H={h} pb={pb} tact={is_tactical} per_b={per_batch} allmask={all_masked_b0} smem={smem_ov}] dweff err={e_dweff:.2e}"
+            );
+
+            // Also verify plain Wgpu, Vulkan<u8> Autodiff (partial grad tracking: qkv-only & weff-only),
+            // and Vulkan<u8> plain on representative cases.
+            if ci == 0 || ci == 8 || ci == 11 || ci == 13 {
+                let out_p = try_wgpu_fused_flash_pair_bias_attn_packed_qkv(
+                    Tensor::<WgpuPlain, 3>::from_data(TensorData::new(qkv_v.clone(), [b, n, 3 * d]), &wdev),
+                    Tensor::<WgpuPlain, 3, BurnInt>::from_data(TensorData::new(codes_v.clone(), [b, n, n]), &wdev),
+                    Tensor::<WgpuPlain, 3>::from_data(TensorData::new(weff_v.clone(), [b_eff, h, pb]), &wdev),
+                    Tensor::<WgpuPlain, 2>::from_data(TensorData::new(pad_v.clone(), [b, n]), &wdev),
+                    scale,
+                    h,
+                    is_tactical,
+                )
+                .expect("WgpuPlain flash");
+                assert!(max_abs_diff(&out_c_v, &out_p.into_data().to_vec::<f32>().unwrap()) < 2e-5);
+
+                // Vulkan<u8> qkv-only tracked
+                let qvk = Tensor::<VulkanAd, 3>::from_data(TensorData::new(qkv_v.clone(), [b, n, 3 * d]), &wdev)
+                    .require_grad();
+                let cvk = Tensor::<VulkanAd, 3, BurnInt>::from_data(TensorData::new(codes_v.clone(), [b, n, n]), &wdev);
+                let wvk = Tensor::<VulkanAd, 3>::from_data(TensorData::new(weff_v.clone(), [b_eff, h, pb]), &wdev);
+                let pvk = Tensor::<VulkanAd, 2>::from_data(TensorData::new(pad_v.clone(), [b, n]), &wdev);
+                let wovk = Tensor::<VulkanAd, 3>::from_data(TensorData::new(wout_v.clone(), [b, n, d]), &wdev);
+                let ovk = try_wgpu_fused_flash_pair_bias_attn_packed_qkv(
+                    qvk.clone(),
+                    cvk.clone(),
+                    wvk,
+                    pvk.clone(),
+                    scale,
+                    h,
+                    is_tactical,
+                )
+                .expect("VulkanAd qkv-only");
+                let gvk = (ovk * wovk.clone()).sum().backward();
+                assert!(
+                    max_abs_diff(&dqkv_c_v, &qvk.grad(&gvk).unwrap().into_data().to_vec::<f32>().unwrap())
+                        < 1e-4
+                );
+
+                // Vulkan<u8> weff-only tracked
+                let qvk2 = Tensor::<VulkanAd, 3>::from_data(TensorData::new(qkv_v.clone(), [b, n, 3 * d]), &wdev);
+                let wvk2 = Tensor::<VulkanAd, 3>::from_data(TensorData::new(weff_v.clone(), [b_eff, h, pb]), &wdev)
+                    .require_grad();
+                let ovk2 = try_wgpu_fused_flash_pair_bias_attn_packed_qkv(
+                    qvk2,
+                    cvk,
+                    wvk2.clone(),
+                    pvk,
+                    scale,
+                    h,
+                    is_tactical,
+                )
+                .expect("VulkanAd weff-only");
+                let gvk2 = (ovk2 * wovk).sum().backward();
+                assert!(
+                    max_abs_diff(&dweff_c_v, &wvk2.grad(&gvk2).unwrap().into_data().to_vec::<f32>().unwrap())
+                        < 2e-4
+                );
+
+                let out_vp = try_wgpu_fused_flash_pair_bias_attn_packed_qkv(
+                    Tensor::<VulkanPlain, 3>::from_data(TensorData::new(qkv_v, [b, n, 3 * d]), &wdev),
+                    Tensor::<VulkanPlain, 3, BurnInt>::from_data(TensorData::new(codes_v, [b, n, n]), &wdev),
+                    Tensor::<VulkanPlain, 3>::from_data(TensorData::new(weff_v, [b_eff, h, pb]), &wdev),
+                    Tensor::<VulkanPlain, 2>::from_data(TensorData::new(pad_v, [b, n]), &wdev),
+                    scale,
+                    h,
+                    is_tactical,
+                )
+                .expect("VulkanPlain flash");
+                assert!(max_abs_diff(&out_c_v, &out_vp.into_data().to_vec::<f32>().unwrap()) < 2e-5);
+            }
+        }
+        set_w38a_hw_overrides(0, 0);
+
+        // 2. Central Finite-Difference gradient check on WGPU packed-QKV FlashAttention
+        let (fb, fn_, fh, fpb) = (2usize, 35usize, 2usize, 32usize);
+        let fd = fh * 32;
+        let fscale = 1.0f32 / (32.0f32).sqrt();
+        let fqkv = rand_vec(fb * fn_ * 3 * fd, 38_901, 0.5);
+        let fweff = rand_vec(fh * fpb, 38_902, 0.35);
+        let fwout = rand_vec(fb * fn_ * fd, 38_903, 0.5);
+        let mut frng = SplitMix64::new(38_904);
+        let fcodes: Vec<i32> = (0..fb * fn_ * fn_)
+            .map(|_| (frng.next_u64() % PairBiasSpec::JOINT_COUNT as u64) as i32)
+            .collect();
+        let mut fpad = vec![0.0f32; fb * fn_];
+        fpad[fn_ - 1] = -1e9f32;
+
+        let eval_fd = |qv: &[f32], wv: &[f32]| -> f64 {
+            let qt = Tensor::<WgpuPlain, 3>::from_data(TensorData::new(qv.to_vec(), [fb, fn_, 3 * fd]), &wdev);
+            let ct = Tensor::<WgpuPlain, 3, BurnInt>::from_data(TensorData::new(fcodes.clone(), [fb, fn_, fn_]), &wdev);
+            let wt = Tensor::<WgpuPlain, 3>::from_data(TensorData::new(wv.to_vec(), [1, fh, fpb]), &wdev);
+            let pt = Tensor::<WgpuPlain, 2>::from_data(TensorData::new(fpad.clone(), [fb, fn_]), &wdev);
+            let ot = try_wgpu_fused_flash_pair_bias_attn_packed_qkv(qt, ct, wt, pt, fscale, fh, true)
+                .unwrap();
+            let ov = ot.into_data().to_vec::<f32>().unwrap();
+            ov.iter()
+                .zip(fwout.iter())
+                .map(|(&a, &b)| (a as f64) * (b as f64))
+                .sum()
+        };
+
+        let qt = Tensor::<WgpuAd, 3>::from_data(TensorData::new(fqkv.clone(), [fb, fn_, 3 * fd]), &wdev)
+            .require_grad();
+        let ct = Tensor::<WgpuAd, 3, BurnInt>::from_data(TensorData::new(fcodes.clone(), [fb, fn_, fn_]), &wdev);
+        let wt = Tensor::<WgpuAd, 3>::from_data(TensorData::new(fweff.clone(), [1, fh, fpb]), &wdev)
+            .require_grad();
+        let pt = Tensor::<WgpuAd, 2>::from_data(TensorData::new(fpad.clone(), [fb, fn_]), &wdev);
+        let wot = Tensor::<WgpuAd, 3>::from_data(TensorData::new(fwout.clone(), [fb, fn_, fd]), &wdev);
+        let ot = try_wgpu_fused_flash_pair_bias_attn_packed_qkv(
+            qt.clone(),
+            ct,
+            wt.clone(),
+            pt,
+            fscale,
+            fh,
+            true,
+        )
+        .unwrap();
+        let fg = (ot * wot).sum().backward();
+        let ad_dqkv = qt.grad(&fg).unwrap().into_data().to_vec::<f32>().unwrap();
+        let ad_dweff = wt.grad(&fg).unwrap().into_data().to_vec::<f32>().unwrap();
+
+        let h_fd = 1e-3f32;
+        let mut max_fd_err = 0.0f32;
+        for &idx in &[0usize, fd + 7, 2 * fd + 31, fqkv.len() - 1] {
+            let mut qp = fqkv.clone();
+            let mut qm = fqkv.clone();
+            qp[idx] += h_fd;
+            qm[idx] -= h_fd;
+            let num = ((eval_fd(&qp, &fweff) - eval_fd(&qm, &fweff)) / (2.0 * h_fd as f64)) as f32;
+            max_fd_err = max_fd_err.max((num - ad_dqkv[idx]).abs());
+        }
+        for &idx in &[0usize, 17, 31, fweff.len() - 1] {
+            let mut wp = fweff.clone();
+            let mut wm = fweff.clone();
+            wp[idx] += h_fd;
+            wm[idx] -= h_fd;
+            let num = ((eval_fd(&fqkv, &wp) - eval_fd(&fqkv, &wm)) / (2.0 * h_fd as f64)) as f32;
+            max_fd_err = max_fd_err.max((num - ad_dweff[idx]).abs());
+        }
+
+        eprintln!(
+            "[Wave38A isolated parity] 15 configs (N=1..64, tactical+generic pb<=48, static+smolgen, all-masked, 16KiB-tiled): fwd={max_fwd:.2e} dqkv={max_dqkv:.2e} dweff={max_dweff:.2e} | central_FD={max_fd_err:.2e}"
+        );
+        assert!(max_fd_err < 5e-3, "Wave38A central FD err={max_fd_err:.2e}");
     }
 }

@@ -1495,3 +1495,34 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | **Pure `BF16` `smolgen N=64`** | `6.85 / 6.89` | `6.52 / 6.59` | `6.64 / 6.68` | **`6.32 / 6.30`** (iso **`5.82`**, `87.9k s/s`) | **`1.08× / 1.09×`** | `587 → 545 MiB` (**`-42 MiB`**) |
 | **`PreparedInfer` `static N=64`** | `6.28 / 6.20` | `6.17 / 6.24` | `5.94 / 5.89` | **`5.85 / 5.87`** | **`1.07× / 1.06×`** | — |
 | **`PreparedInfer` `smolgen N=64`** | `6.54 / 6.58` | `6.28 / 6.41` | `6.24 / 6.29` | **`5.99 / 6.07`** (iso **`5.48`**, **`93.5k s/s`**) | **`1.09× / 1.08×`** | `544 → 547 MiB` (`+3 MiB`) |
+
+
+---
+
+## 51. Wave 38A — Portable Cross-Vendor `gpu-wgpu` / Vulkan SPIR-V Fused PairBias FlashAttention (`v4_wgpu_kernels.rs`, `v4_burn.rs`, `tests/cross_vendor_parity.rs`)
+
+- **Goal**: Eliminate post-P0 WGPU Autodiff's **16× attention GEMM padding amplification** (`64×32×64` / `64×64×32` padded to `128³` = `192 MiB`/output at `B=512, H=6`) and the `256 MiB` `[B*N*N, 32]` tactical indicator buffer on cross-vendor WebGPU / Vulkan SPIR-V (`AMD RDNA Wave64` + `NVIDIA` + `Apple` + `Intel`) while leaving the `gpu-cuda` path 100% untouched.
+- **Architecture**:
+  - **`v4_wgpu_kernels.rs`**: Portable FP32 `hd=32, N<=64, pb<=64` packed-QKV PairBias FlashAttention (`wgpu_flash_pair_attn_fwd_w38a_kernel`, `wgpu_flash_pair_attn_bwd_w38a_kernel`, `wgpu_flash_dweff_reduce_w38a_kernel`):
+    - Exact integer tactical pair-code unpack (0 LUT storage binding; `wgpu_wave38a_tactical_magic_div9_exact` verified across all `0..2304`), direct static broadcast & Smolgen per-batch `weff` lookup, stable online softmax, recomputed backward, separate per-batch `d_weff` reduction.
+    - Strictly portable SPIR-V/WGSL compute: 1D `SharedMemory<f32>` binary reduction trees + uniform `sync_cube()`, **ZERO `plane_sum`/`plane_shuffle`/fixed subgroup width assumptions, ZERO float atomics**, `12.5 KiB` fwd SMEM (`bk_mode=1` for 16 KiB WebGPU floor) / `22.5 KiB` (`bk_mode=2` for 48 KiB Vulkan), `13.75 KiB` bwd SMEM, guarded by `hardware.max_bindings`, `max_shared_memory_size`, dtype (`F32`), and shape with P0-safe fallback.
+  - **`v4_burn.rs`**: Wired WGPU fused PairBias trunk (`forward_trunk_wgpu_fused_pair_bias` + `forward_after_norm1_wgpu_fused_pair_bias`) + runtime A/B switch (`set_wgpu_flash_attn_switch`) + cleaned owned Clippy warnings.
+  - **`tests/cross_vendor_parity.rs`**: Added `cross_vendor_wgpu_wave38a_v4_model_and_10step_parity`, `cross_vendor_wgpu_wave38a_ab_bench`, `cross_vendor_wgpu_wave38a_vram_probe`, and cleaned owned Clippy warnings (**0 warnings** in all 3 owned files under `--features gpu-wgpu`).
+- **Adapter & Honesty Note**: Validated live on `NVIDIA GeForce RTX 5070 Ti` (`Vulkan`, `NVIDIA 617.14`, `max_bindings=524287`, `max_smem=49152`, `SpirvCompiler`) only; WGPU/Vulkan parity validates the reported adapter and never implies AMD ROCm or CUDA compatibility.
+- **Verification**:
+  - Isolated 15-config parity (`N ∈ {1,15,16,31,32,63,64}`, tactical + generic `pb<=48`, static + Smolgen, masked & all-masked, simulated 16 KiB WebGPU 2-tile online softmax, `Wgpu<u32>`/`Vulkan<u8>`/plain, partial grads, guard fallback): `fwd=1.19e-7`, `dqkv=2.44e-6`, `dweff=5.69e-5`, `central_FD=8.24e-5`.
+  - Full `V4Model` N-sweep: vs WGPU-unfused `fwd<=1.49e-6`, `grad<=1.19e-7`; vs CPU NdArray `fwd<=1.84e-4`, `grad<=1.41e-5`.
+  - 10-step `V4FusedAdamW` + EMA (`tact192` static & Smolgen `N=32, 64`): vs WGPU-unfused `w10_mae<=4.78e-9`, `ema10_mae<=4.35e-9`; vs CPU NdArray `w10_mae<=3.45e-7`, `ema10_mae<=3.15e-7`; Wave 33A repeatability/reload `0` bit mismatches.
+
+2-run synced interleaved A/B on `NVIDIA RTX 5070 Ti` Vulkan SPIR-V (`V4Model 192×3`, post-P0 W34A+W35A unfused `base` vs **Wave 38A**, median ms: R1 / R2):
+
+| Workload (`V4Model 192×3`, Vulkan SPIR-V) | `base` (ms, R1 / R2) | **Wave 38A** (ms, R1 / R2) | Speedup (R1 / R2) | CubeCL Reserved VRAM (`B=512 N=64`) |
+|---|---:|---:|---:|---|
+| **Train `static B=128 N=16 / N=64`** | `28.64/24.08` \| `44.59/45.19` | **`13.91/12.83`** \| **`26.15/26.90`** | **`2.06/1.88×`** \| **`1.71/1.68×`** | — |
+| **Train `static B=512 N=16`** | `79.78 / 79.64` | **`34.07 / 34.40`** | **`2.34× / 2.32×`** | — |
+| **Train `static B=512 N=32`** | `109.55 / 109.55` | **`46.15 / 46.31`** | **`2.37× / 2.37×`** | — |
+| **Train `static B=512 N=64`** | `140.66 / 140.27` | **`69.81 / 70.01`** | **`2.02× / 2.00×`** | `10,868.4 → 3,370.3 MiB` (**`-7,498.1 MiB` / `3.22×` lower**) |
+| **Infer `static B=512 N=64`** | `36.33 / 35.96` | **`18.73 / 19.24`** | **`1.94× / 1.87×`** | — |
+| **Train `smolgen B=512 N=32`** | `115.24 / 115.17` | **`44.05 / 44.14`** | **`2.62× / 2.61×`** | — |
+| **Train `smolgen B=512 N=64`** | `173.83 / 216.34` | **`71.00 / 79.04`** | **`2.45× / 2.74×`** | `14,867.2 → 3,362.4 MiB` (**`-11,504.8 MiB` / `4.42×` lower**) |
+| **Infer `smolgen B=512 N=64`** | `53.10 / 52.94` | **`19.44 / 19.48`** | **`2.73× / 2.72×`** | — |
