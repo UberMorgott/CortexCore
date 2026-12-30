@@ -15,7 +15,7 @@
 
 use core::any::{Any, TypeId};
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use burn_autodiff::Autodiff;
 use burn_autodiff::checkpoint::base::Checkpointer;
@@ -58,6 +58,41 @@ static ENABLE_W35D_SKIP_ZERO_BWD: AtomicBool = AtomicBool::new(true);
 static ENABLE_W35D_SPLIT_K_MOE: AtomicBool = AtomicBool::new(true);
 #[cfg(test)]
 static ENABLE_W35D_SPARSE_GROUPED_BF16: AtomicBool = AtomicBool::new(true);
+/// Bitmask for Wave 36A A/B toggles (active_bits dropped after RTX 5070 Ti A/B showed 0.92x-1.01x):
+/// - bit 0 (1): Packed QKV in `V4MoeTransformerBlock`
+/// - bit 1 (2): Fused expert weight pack+cast (`try_fused_pack_routed_weights_bf16`)
+pub(crate) const W36A_DEFAULT_MODE: u8 = 3;
+#[cfg(test)]
+static WAVE36A_MODE: AtomicU8 = AtomicU8::new(W36A_DEFAULT_MODE);
+
+#[cfg(test)]
+pub(crate) fn set_wave36a_mode(mode: u8) {
+    WAVE36A_MODE.store(mode & 3, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn w36a_packed_qkv_enabled() -> bool {
+    #[cfg(test)]
+    {
+        (WAVE36A_MODE.load(Ordering::Relaxed) & 1) != 0
+    }
+    #[cfg(not(test))]
+    {
+        (W36A_DEFAULT_MODE & 1) != 0
+    }
+}
+
+#[inline]
+pub(crate) fn w36a_pack_weights_enabled() -> bool {
+    #[cfg(test)]
+    {
+        (WAVE36A_MODE.load(Ordering::Relaxed) & 2) != 0
+    }
+    #[cfg(not(test))]
+    {
+        (W36A_DEFAULT_MODE & 2) != 0
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn set_wave34b_switches(fused_routing: bool, interleaved_gu: bool) {
@@ -182,7 +217,7 @@ fn routing_sel_mode(k: usize, top_k: usize) -> u32 {
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if, clippy::manual_div_ceil)]
-fn moe_routing_fwd_kernel<M: Float>(
+fn moe_routing_fwd_w36a_v2_kernel<M: Float>(
     logits: &Array<f32>,
     routing_bias: &Array<f32>,
     mask: &Array<M>,
@@ -341,6 +376,8 @@ fn moe_routing_fwd_kernel<M: Float>(
                 }
             } else {
                 // General `3 <= top_k < k` (`k <= 32, top_k <= 8`), 1 sigmoid pass + exact Top-K.
+                // Wave 36A: sum `denom` in ascending expert-index order after selection (matching
+                // `moe_routing_bwd_kernel`) so the `1e-20` clamp boundary never flips fwd vs bwd.
                 let sm_base = tid * 32usize;
                 let mut j = 0usize;
                 while j < k {
@@ -349,7 +386,6 @@ fn moe_routing_fwd_kernel<M: Float>(
                     j += 1usize;
                 }
 
-                let mut denom = f32::new(0.0_f32);
                 let mut step = 0usize;
                 while step < top_k {
                     let mut best_val = f32::new(0.0_f32);
@@ -367,8 +403,16 @@ fn moe_routing_fwd_kernel<M: Float>(
                         c += 1usize;
                     }
                     sel_bits |= 1u32 << (best_idx as u32);
-                    denom += s_scores[sm_base + best_idx];
                     step += 1usize;
+                }
+
+                let mut denom = f32::new(0.0_f32);
+                let mut j_sum = 0usize;
+                while j_sum < k {
+                    if (sel_bits & (1u32 << (j_sum as u32))) != 0u32 {
+                        denom += s_scores[sm_base + j_sum];
+                    }
+                    j_sum += 1usize;
                 }
 
                 let inv_d = 1.0f32 / denom.max(ROUTING_MIN_DENOM);
@@ -626,7 +670,7 @@ impl Operation<CudaRt> for MoeRoutingFwdOp {
 
             if num_blocks == 1 {
                 unsafe {
-                    moe_routing_fwd_kernel::launch_unchecked(
+                    moe_routing_fwd_w36a_v2_kernel::launch_unchecked(
                         &client,
                         cube_count,
                         cube_dim,
@@ -654,7 +698,7 @@ impl Operation<CudaRt> for MoeRoutingFwdOp {
                     DType::F32,
                 );
                 unsafe {
-                    moe_routing_fwd_kernel::launch_unchecked(
+                    moe_routing_fwd_w36a_v2_kernel::launch_unchecked(
                         &client,
                         cube_count,
                         cube_dim,
@@ -863,7 +907,7 @@ impl Backward<Cuda, 1> for FusedMoeRoutingBwd {
     }
 }
 
-/// Attempts Wave 34B fused MoE Top-K Routing on `AdCuda`, `Cuda`, or `Cuda<bf16, i32>`.
+/// Attempts Wave 34B+36A fused MoE Top-K Routing on `AdCuda`, `Cuda`, or `Cuda<bf16, i32>`.
 ///
 /// - `logits: [T, K]` (`F32`, differentiable)
 /// - `routing_bias: Option<[K]>` (`F32`, non-differentiable; `None` = all zeros)
@@ -1940,7 +1984,7 @@ fn moe_sparse_count_blocks_kernel(
 }
 
 #[cube(launch_unchecked)]
-fn moe_sparse_prefix_sum_kernel(
+fn moe_sparse_prefix_sum_w36a_kernel(
     block_counts: &Array<u32>,
     block_offsets: &mut Array<u32>,
     expert_offsets: &mut Array<u32>,
@@ -1980,17 +2024,16 @@ fn moe_sparse_prefix_sum_kernel(
             acc_t += ct;
             j += 1usize;
         }
-        s_off[k] = acc_e;
-        s_toff[k] = acc_t;
+        // Write final sentinel `k` from lane 0 so `k == 32` is never missed by 32-lane CTA!
+        expert_offsets[k] = acc_e;
+        tile_offsets[k] = acc_t;
     }
     sync_cube();
 
-    if lane <= k {
-        expert_offsets[lane] = s_off[lane];
-        tile_offsets[lane] = s_toff[lane];
-    }
     if lane < k {
         let base = s_off[lane];
+        expert_offsets[lane] = base;
+        tile_offsets[lane] = s_toff[lane];
         let mut b = 0usize;
         while b < num_blocks {
             let idx = b * k + lane;
@@ -3033,7 +3076,7 @@ impl Operation<CudaRt> for MoeSparseRoutedFwdOp {
                     self.top_k,
                 );
                 // S2: prefix sum -> expert_offsets, tile_offsets, global block_offsets
-                moe_sparse_prefix_sum_kernel::launch_unchecked(
+                moe_sparse_prefix_sum_w36a_kernel::launch_unchecked(
                     &client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(32),
@@ -4088,6 +4131,409 @@ pub(crate) fn try_fused_moe_sparse_routed_bf16<B: Backend>(
     }
 }
 
+// ============================================================================
+// Kernel #5 (Wave 36A): Fused Expert Weight Pack + Cast to Contiguous BF16
+//   Replaces `K` unsqueezes + `Tensor::cat` + `.cast(BF16)` (and backward
+//   cast + `K` slices) with 1 coalesced CubeCL launch per <=8 experts!
+//   Preserves canonical `routed: Vec<V4MoeExpertBurn<B>>` ParamIds & Records.
+// ============================================================================
+
+const PACK_WEIGHTS_MAX_CHUNK: usize = 8;
+
+#[cube(launch_unchecked)]
+fn moe_pack_weights_bf16_w36a_kernel<F: Float, N: Size>(
+    inputs: &Sequence<Array<Vector<F, N>>>,
+    output: &mut Array<Vector<bf16, N>>,
+    elems_vec: usize,
+    dst_k_offset: usize,
+    #[define(F)] _src_dt: StorageType,
+) {
+    let idx = (CUBE_POS_X as usize) * (CUBE_DIM_X as usize) + (UNIT_POS_X as usize);
+    if idx >= elems_vec {
+        terminate!();
+    }
+    let k_local = CUBE_POS_Y as usize;
+    let out_idx = (dst_k_offset + k_local) * elems_vec + idx;
+    let count = comptime![inputs.len()];
+    #[unroll]
+    for ki in 0..count {
+        if k_local == ki {
+            let src = inputs.index(ki);
+            let v = src[idx];
+            let vs = comptime!(v.size());
+            let mut ov = Vector::<bf16, N>::new(bf16::cast_from(f32::new(0.0_f32)));
+            #[unroll]
+            for j in 0..vs {
+                ov[j] = bf16::cast_from(v[j]);
+            }
+            output[out_idx] = ov;
+        }
+    }
+}
+
+#[cube(launch_unchecked)]
+fn moe_unpack_weights_bwd_w36a_kernel<I: Float, O: Float, N: Size>(
+    d_packed: &Array<Vector<I, N>>,
+    outputs: &mut Sequence<Array<Vector<O, N>>>,
+    elems_vec: usize,
+    packed_ks_lo: u32,
+    packed_ks_hi: u32,
+    #[define(I)] _in_dt: StorageType,
+    #[define(O)] _out_dt: StorageType,
+) {
+    let idx = (CUBE_POS_X as usize) * (CUBE_DIM_X as usize) + (UNIT_POS_X as usize);
+    if idx >= elems_vec {
+        terminate!();
+    }
+    let out_local = CUBE_POS_Y as usize;
+    let count = comptime![outputs.len()];
+    #[unroll]
+    for oi in 0..count {
+        if out_local == oi {
+            let src_k = if comptime!(oi < 4) {
+                ((packed_ks_lo >> comptime!((oi * 8) as u32)) & 0xFFu32) as usize
+            } else {
+                ((packed_ks_hi >> comptime!(((oi - 4) * 8) as u32)) & 0xFFu32) as usize
+            };
+            let v = d_packed[src_k * elems_vec + idx];
+            let vs = comptime!(v.size());
+            let mut ov = Vector::<O, N>::new(O::cast_from(f32::new(0.0_f32)));
+            #[unroll]
+            for j in 0..vs {
+                ov[j] = O::cast_from(v[j]);
+            }
+            let dst = outputs.index_mut(oi);
+            dst[idx] = ov;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MoePackWeightsFwdOp {
+    inputs: Vec<TensorIr>,
+    output: TensorIr,
+}
+
+impl Operation<CudaRt> for MoePackWeightsFwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let srcs: Vec<CubeTensor<CudaRuntime>> = self
+            .inputs
+            .iter()
+            .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCuda>(ir)))
+            .collect();
+        let src_dt = srcs[0].dtype;
+        let client = srcs[0].client.clone();
+        let device = srcs[0].device.clone();
+        let r = self.output.shape[1];
+        let c = self.output.shape[2];
+        let elems = r * c;
+
+        let output = empty_device_contiguous_dtype(
+            client.clone(),
+            device.clone(),
+            self.output.shape.clone(),
+            DType::BF16,
+        );
+
+        if elems > 0 && !srcs.is_empty() {
+            let vec_size = pick_row_vec_size(elems, src_dt);
+            let elems_vec = elems / vec_size;
+            let x_blocks = elems_vec.div_ceil(128) as u32;
+            let cube_dim = CubeDim::new_1d(128);
+
+            let mut k_off = 0usize;
+            for chunk in srcs.chunks(PACK_WEIGHTS_MAX_CHUNK) {
+                let mut seq_in = SequenceArg::new();
+                for t in chunk {
+                    seq_in.push(t.clone().into_array_arg());
+                }
+                unsafe {
+                    moe_pack_weights_bf16_w36a_kernel::launch_unchecked(
+                        &client,
+                        CubeCount::Static(x_blocks, chunk.len() as u32, 1),
+                        cube_dim,
+                        vec_size,
+                        seq_in,
+                        output.clone().into_array_arg(),
+                        elems_vec,
+                        k_off,
+                        src_dt.into(),
+                    );
+                }
+                k_off += chunk.len();
+            }
+        }
+        handles.register_float_tensor::<InnerCuda>(&self.output.id, output);
+    }
+}
+
+#[derive(Debug)]
+struct MoeUnpackWeightsBwdOp {
+    d_packed: TensorIr,
+    outputs: Vec<TensorIr>,
+    tracked_ks: Vec<usize>,
+    out_dt: DType,
+}
+
+impl Operation<CudaRt> for MoeUnpackWeightsBwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let d_packed = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.d_packed));
+        let in_dt = d_packed.dtype;
+        let client = d_packed.client.clone();
+        let device = d_packed.device.clone();
+        let r = self.d_packed.shape[1];
+        let c = self.d_packed.shape[2];
+        let elems = r * c;
+
+        let dsts: Vec<CubeTensor<CudaRuntime>> = self
+            .outputs
+            .iter()
+            .map(|ir| {
+                empty_device_contiguous_dtype(
+                    client.clone(),
+                    device.clone(),
+                    ir.shape.clone(),
+                    self.out_dt,
+                )
+            })
+            .collect();
+
+        if elems > 0 && !dsts.is_empty() {
+            let vec_size = pick_row_vec_size(elems, in_dt).min(pick_row_vec_size(elems, self.out_dt));
+            let elems_vec = elems / vec_size;
+            let x_blocks = elems_vec.div_ceil(128) as u32;
+            let cube_dim = CubeDim::new_1d(128);
+
+            for (chunk_dst, chunk_ks) in dsts
+                .chunks(PACK_WEIGHTS_MAX_CHUNK)
+                .zip(self.tracked_ks.chunks(PACK_WEIGHTS_MAX_CHUNK))
+            {
+                let mut seq_out = SequenceArg::new();
+                let mut packed_lo = 0u32;
+                let mut packed_hi = 0u32;
+                for (oi, (t, &src_k)) in chunk_dst.iter().zip(chunk_ks.iter()).enumerate() {
+                    seq_out.push(t.clone().into_array_arg());
+                    if oi < 4 {
+                        packed_lo |= (src_k as u32) << ((oi * 8) as u32);
+                    } else {
+                        packed_hi |= (src_k as u32) << (((oi - 4) * 8) as u32);
+                    }
+                }
+                unsafe {
+                    moe_unpack_weights_bwd_w36a_kernel::launch_unchecked(
+                        &client,
+                        CubeCount::Static(x_blocks, chunk_dst.len() as u32, 1),
+                        cube_dim,
+                        vec_size,
+                        d_packed.clone().into_array_arg(),
+                        seq_out,
+                        elems_vec,
+                        packed_lo,
+                        packed_hi,
+                        in_dt.into(),
+                        self.out_dt.into(),
+                    );
+                }
+            }
+        }
+
+        for (ir, t) in self.outputs.iter().zip(dsts) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+    }
+}
+
+fn cuda_pack_routed_weights_bf16_fwd(inputs: Vec<FusionTensor<CudaRt>>) -> FusionTensor<CudaRt> {
+    let client = inputs[0].client.clone();
+    let k = inputs.len();
+    let r = inputs[0].shape[0];
+    let c = inputs[0].shape[1];
+
+    let mut streams = OperationStreams::default();
+    for t in &inputs {
+        streams.tensor(t);
+    }
+    let in_irs: Vec<TensorIr> = inputs.into_iter().map(|t| t.into_ir()).collect();
+    let out_ir = TensorIr::uninit(client.create_empty_handle(), Shape::from([k, r, c]), DType::BF16);
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_moe_pack_weights_bf16_fwd",
+        &in_irs,
+        core::slice::from_ref(&out_ir),
+    ));
+    client
+        .register(
+            streams,
+            ir,
+            MoePackWeightsFwdOp {
+                inputs: in_irs,
+                output: out_ir,
+            },
+        )
+        .pop()
+        .unwrap()
+}
+
+fn cuda_unpack_routed_weights_bwd(
+    d_packed: FusionTensor<CudaRt>,
+    tracked_ks: &[usize],
+    out_dt: DType,
+) -> Vec<FusionTensor<CudaRt>> {
+    let client = d_packed.client.clone();
+    let r = d_packed.shape[1];
+    let c = d_packed.shape[2];
+
+    let mut streams = OperationStreams::default();
+    streams.tensor(&d_packed);
+    let dp_ir = d_packed.into_ir();
+    let out_irs: Vec<TensorIr> = tracked_ks
+        .iter()
+        .map(|_| TensorIr::uninit(client.create_empty_handle(), Shape::from([r, c]), out_dt))
+        .collect();
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_moe_unpack_weights_bwd",
+        core::slice::from_ref(&dp_ir),
+        &out_irs,
+    ));
+    client.register(
+        streams,
+        ir,
+        MoeUnpackWeightsBwdOp {
+            d_packed: dp_ir,
+            outputs: out_irs,
+            tracked_ks: tracked_ks.to_vec(),
+            out_dt,
+        },
+    )
+}
+
+#[derive(Debug)]
+struct FusedPackWeightsBwd<const K: usize>;
+
+impl<const K: usize> Backward<Cuda, K> for FusedPackWeightsBwd<K> {
+    type State = DType;
+
+    fn backward(
+        self,
+        ops: Ops<Self::State, K>,
+        grads: &mut Gradients,
+        _checkpointer: &mut Checkpointer,
+    ) {
+        let out_dt = ops.state;
+        let d_packed = grads.consume::<Cuda>(&ops.node);
+        let mut tracked_ks = Vec::with_capacity(K);
+        let mut tracked_ids = Vec::with_capacity(K);
+        for (ki, parent_opt) in ops.parents.into_iter().enumerate() {
+            if let Some(node) = parent_opt {
+                tracked_ks.push(ki);
+                tracked_ids.push(node.id);
+            }
+        }
+        if tracked_ks.is_empty() {
+            return;
+        }
+        let d_slices = cuda_unpack_routed_weights_bwd(d_packed, &tracked_ks, out_dt);
+        for (node_id, g) in tracked_ids.into_iter().zip(d_slices) {
+            grads.register::<Cuda>(node_id, g);
+        }
+    }
+}
+
+macro_rules! dispatch_pack_ad {
+    ($weights_ad:expr, $in_dt:expr, [$($k:literal),*]) => {
+        match $weights_ad.len() {
+            $(
+                $k => {
+                    let arr: [_; $k] = $weights_ad.try_into().ok().unwrap();
+                    let nodes = core::array::from_fn(|i| arr[i].node.clone());
+                    let prims: Vec<FusionTensor<CudaRt>> =
+                        arr.into_iter().map(|t| t.primitive).collect();
+                    match FusedPackWeightsBwd::<$k>
+                        .prepare::<NoCheckpointing>(nodes)
+                        .compute_bound()
+                        .stateful()
+                    {
+                        OpsKind::Tracked(prep) => {
+                            let packed = cuda_pack_routed_weights_bf16_fwd(prims);
+                            prep.finish($in_dt, packed)
+                        }
+                        OpsKind::UnTracked(prep) => {
+                            let packed = cuda_pack_routed_weights_bf16_fwd(prims);
+                            prep.finish(packed)
+                        }
+                    }
+                }
+            )*
+            _ => unreachable!("validated 1 <= k <= 32"),
+        }
+    };
+}
+
+/// Wave 36A fused expert weight pack + cast to contiguous BF16 `[K, R, C]` on
+/// `Autodiff<Cuda>`, `Cuda`, or `Cuda<bf16, i32>` (`1 <= K <= 32`).
+#[inline]
+pub(crate) fn try_fused_pack_routed_weights_bf16<B: Backend>(
+    weights: Vec<Tensor<B, 2>>,
+) -> Result<Tensor<B, 3>, Vec<Tensor<B, 2>>> {
+    if !w36a_pack_weights_enabled() {
+        return Err(weights);
+    }
+    let k = weights.len();
+    if !(1..=32).contains(&k) {
+        return Err(weights);
+    }
+    let shape0 = weights[0].dims();
+    let in_dt = weights[0].dtype();
+    let [r, c] = shape0;
+    let elems = r.saturating_mul(c);
+    let vec_size = pick_row_vec_size(elems, in_dt);
+    let valid = r > 0
+        && c > 0
+        && matches!(in_dt, DType::F32 | DType::BF16)
+        && (elems / vec_size).div_ceil(128) <= 65_535
+        && weights.iter().all(|w| w.dims() == shape0 && w.dtype() == in_dt);
+    if !valid {
+        return Err(weights);
+    }
+
+    if TypeId::of::<B>() == TypeId::of::<AdCuda>() {
+        let ws_c: Vec<Tensor<AdCuda, 2>> = try_cast(weights).ok().unwrap();
+        let ws_ad: Vec<_> = ws_c
+            .into_iter()
+            .map(|w| w.into_primitive().tensor())
+            .collect();
+        let out_ad = dispatch_pack_ad!(
+            ws_ad,
+            in_dt,
+            [
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24, 25, 26, 27, 28, 29, 30, 31, 32
+            ]
+        );
+        let out_t = Tensor::<AdCuda, 3>::from_primitive(TensorPrimitive::Float(out_ad));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<Cuda>() {
+        let ws_c: Vec<Tensor<Cuda, 2>> = try_cast(weights).ok().unwrap();
+        let prims: Vec<FusionTensor<CudaRt>> = ws_c
+            .into_iter()
+            .map(|w| w.into_primitive().tensor())
+            .collect();
+        let out = cuda_pack_routed_weights_bf16_fwd(prims);
+        let out_t = Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(out));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<CudaBf16>() {
+        let ws_c: Vec<Tensor<CudaBf16, 2>> = try_cast(weights).ok().unwrap();
+        let prims: Vec<FusionTensor<CudaRt>> = ws_c
+            .into_iter()
+            .map(|w| w.into_primitive().tensor())
+            .collect();
+        let out = cuda_pack_routed_weights_bf16_fwd(prims);
+        let out_t = Tensor::<CudaBf16, 3>::from_primitive(TensorPrimitive::Float(out));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else {
+        Err(weights)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4100,6 +4546,7 @@ mod tests {
         fn drop(&mut self) {
             set_wave34b_switches(true, true);
             set_wave35d_switches(true, true, true);
+            set_wave36a_mode(W36A_DEFAULT_MODE);
         }
     }
 
@@ -4795,5 +5242,312 @@ mod tests {
         eprintln!(
             "[Wave35D isolated sparse MoE parity] ALL PASS: y={worst_y:.2e} dx={worst_dx:.2e} dw={worst_dw:.2e} dwgu={worst_dwgu:.2e} dwdn={worst_dwdn:.2e} dys={worst_dys:.2e}"
         );
+    }
+
+    #[test]
+    fn wave36a_isolated_pack_routing_sum_order_parity() {
+        let _guard = Wave34bResetGuard;
+        set_wave34b_switches(true, true);
+        set_wave35d_switches(true, true, true);
+        set_wave36a_mode(W36A_DEFAULT_MODE);
+        let device = CudaDevice::default();
+        let mut rng = SplitMix64::new(36_001);
+
+        // 1. Fused expert weight pack + cast (`try_fused_pack_routed_weights_bf16`):
+        //    K in {1, 2, 4, 8, 12, 16, 32}, aligned & unaligned shapes, F32->BF16 & BF16->BF16,
+        //    all-tracked, partially-frozen, and untracked, plus Cuda & CudaBf16!
+        let pack_cases: &[(usize, usize, usize, u8)] = &[
+            (1, 192, 256, 0),
+            (2, 17, 19, 0),    // unaligned scalar vec_size=1
+            (4, 34, 15, 1),    // vec_size=2, partially frozen
+            (8, 192, 256, 0),  // canonical W_gu (1 launch!)
+            (8, 128, 192, 1),  // canonical W_dn, partially frozen
+            (12, 64, 128, 2),  // chunked (8 + 4), only ends tracked
+            (16, 32, 64, 0),   // chunked (8 + 8)
+            (32, 16, 32, 1),   // max K=32 (4 chunks of 8), odd tracked
+        ];
+        for &(k, r, c, track_mode) in pack_cases {
+            let mut raw_ws: Vec<Vec<f32>> = Vec::with_capacity(k);
+            for _ in 0..k {
+                raw_ws.push(
+                    (0..r * c)
+                        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 1.25)
+                        .collect(),
+                );
+            }
+            let dy_v: Vec<f32> = (0..k * r * c)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.75)
+                .collect();
+
+            let is_tracked = |i: usize| match track_mode {
+                0 => true,
+                1 => i % 2 == 1,
+                _ => i == 0 || i + 1 == k,
+            };
+
+            // A) AMP F32 -> BF16 on AdCuda
+            let mut ws_ref = Vec::with_capacity(k);
+            let mut ws_fused = Vec::with_capacity(k);
+            for (i, v) in raw_ws.iter().enumerate() {
+                let mut tr =
+                    Tensor::<AdCuda, 2>::from_data(TensorData::new(v.clone(), [r, c]), &device);
+                let mut tf =
+                    Tensor::<AdCuda, 2>::from_data(TensorData::new(v.clone(), [r, c]), &device);
+                if is_tracked(i) {
+                    tr = tr.require_grad();
+                    tf = tf.require_grad();
+                }
+                ws_ref.push(tr);
+                ws_fused.push(tf);
+            }
+            let packed_ref = Tensor::stack::<3>(ws_ref.clone(), 0)
+                .cast(burn_core::tensor::FloatDType::BF16);
+            let packed_fused = try_fused_pack_routed_weights_bf16(ws_fused.clone())
+                .expect("fused pack AdCuda F32->BF16");
+            assert_eq!(packed_fused.dtype(), DType::BF16);
+            assert_eq!(packed_fused.dims(), [k, r, c]);
+
+            let ref_f = packed_ref
+                .clone()
+                .into_data()
+                .convert::<f32>()
+                .to_vec::<f32>()
+                .unwrap();
+            let fus_f = packed_fused
+                .clone()
+                .into_data()
+                .convert::<f32>()
+                .to_vec::<f32>()
+                .unwrap();
+            assert_eq!(ref_f, fus_f, "W36A pack fwd bit mismatch K={k} [{r},{c}]");
+
+            let dy_bf = Tensor::<AdCuda, 3>::from_data(
+                TensorData::new(dy_v.clone(), [k, r, c]),
+                (&device, DType::BF16),
+            );
+            let g_ref = (packed_ref * dy_bf.clone()).sum().backward();
+            let g_fus = (packed_fused * dy_bf).sum().backward();
+            for i in 0..k {
+                if is_tracked(i) {
+                    let gr = ws_ref[i]
+                        .grad(&g_ref)
+                        .expect("ref grad")
+                        .into_data()
+                        .to_vec::<f32>()
+                        .unwrap();
+                    let gf = ws_fused[i]
+                        .grad(&g_fus)
+                        .expect("fused grad")
+                        .into_data()
+                        .to_vec::<f32>()
+                        .unwrap();
+                    assert_eq!(
+                        gr, gf,
+                        "W36A pack bwd bit mismatch K={k} [{r},{c}] exp={i} mode={track_mode}"
+                    );
+                } else {
+                    assert!(
+                        ws_fused[i].grad(&g_fus).is_none(),
+                        "frozen expert {i} must not receive grad"
+                    );
+                }
+            }
+
+            // B) Pure Cuda<bf16, i32> BF16 -> BF16
+            let ws_bf: Vec<Tensor<CudaBf16, 2>> = raw_ws
+                .iter()
+                .map(|v| {
+                    Tensor::<CudaBf16, 2>::from_data(
+                        TensorData::new(v.clone(), [r, c]),
+                        (&device, DType::BF16),
+                    )
+                })
+                .collect();
+            let pb_ref = Tensor::stack::<3>(ws_bf.clone(), 0)
+                .into_data()
+                .convert::<f32>()
+                .to_vec::<f32>()
+                .unwrap();
+            let pb_fus = try_fused_pack_routed_weights_bf16(ws_bf)
+                .expect("fused pack CudaBf16")
+                .into_data()
+                .convert::<f32>()
+                .to_vec::<f32>()
+                .unwrap();
+            assert_eq!(pb_ref, pb_fus, "W36A pack CudaBf16 bit mismatch K={k} [{r},{c}]");
+        }
+
+        // 2. General Top-K sum order (top_k=3, 8; K=32 bit 31; exact ties; biased negative logits;
+        //    clamp +-1 ULP near 1e-20; sigmoid underflow; all-masked & empty experts)
+        for &(k, top_k) in &[(8usize, 3usize), (16, 3), (32, 3), (32, 8)] {
+            let t = 20usize;
+            let mut logits_v: Vec<f32> = (0..t * k)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 2.5)
+                .collect();
+            let mut bias_v: Vec<f32> = (0..k).map(|_| (rng.next_f32() - 0.5) * 0.6).collect();
+            logits_v[k - 1] = 4.0;
+            bias_v[k - 1] = 0.5;
+            for j in 0..k {
+                logits_v[k + j] = 0.25; // exact ties -> 0..top_k
+                logits_v[3 * k + j] = -100.0; // sigmoid underflow -> weights==0, counted
+                logits_v[4 * k + j] = -52.0 - (j % 4) as f32 * 0.1; // denom < 1e-20, w > 0
+            }
+            let target_s = (1e-20_f64 / top_k as f64) as f32;
+            let base_z = -((1.0f64 / target_s as f64 - 1.0).ln()) as f32;
+            for j in 0..k {
+                logits_v[5 * k + j] = base_z - 0.5;
+                logits_v[6 * k + j] = base_z - 0.5;
+            }
+            for s_i in 0..top_k {
+                let ej = k - 1 - s_i * 2 % k;
+                logits_v[5 * k + ej] = base_z + (s_i as f32) * 1e-5;
+                logits_v[6 * k + ej] = base_z - 2e-4 - (s_i as f32) * 1e-5;
+            }
+
+            let mut mask_v = vec![1.0f32; t];
+            mask_v[2] = 0.0;
+            let dw_v: Vec<f32> = (0..t * k)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 1.2)
+                .collect();
+
+            let lt = Tensor::<AdCuda, 2>::from_data(TensorData::new(logits_v.clone(), [t, k]), &device)
+                .require_grad();
+            let bt = Tensor::<AdCuda, 1>::from_data(TensorData::new(bias_v.clone(), [k]), &device);
+            let mt = Tensor::<AdCuda, 1>::from_data(TensorData::new(mask_v.clone(), [t]), &device);
+            let dwt = Tensor::<AdCuda, 2>::from_data(TensorData::new(dw_v.clone(), [t, k]), &device);
+            let (wt, ct) = try_fused_moe_routing(lt.clone(), Some(bt), Some(mt), top_k)
+                .expect("routing general top_k");
+            let grads = (wt.clone() * dwt).sum().backward();
+            let w_got = wt.into_data().to_vec::<f32>().unwrap();
+            let c_got = ct.into_data().to_vec::<f32>().unwrap();
+            let dl_got = lt.grad(&grads).unwrap().into_data().to_vec::<f32>().unwrap();
+
+            assert!(w_got.iter().all(|v| v.is_finite()) && dl_got.iter().all(|v| v.is_finite()));
+            assert!(w_got[k - 1] > 0.0, "bit k-1 must be selected on row 0");
+            assert_eq!(c_got.iter().sum::<f32>(), ((t - 1) * top_k) as f32);
+            assert!(w_got[3 * k..4 * k].iter().all(|&v| v == 0.0), "underflow row weights must be 0");
+            assert!(
+                (0..k).map(|j| dl_got[4 * k + j].abs()).fold(0.0f32, f32::max) > 1e-4,
+                "row 4 clamp grad must be non-zero"
+            );
+
+            for &row in &[5usize, 6usize] {
+                let mut scores = vec![0.0f32; k];
+                let mut biased = vec![0.0f32; k];
+                for j in 0..k {
+                    scores[j] = 1.0f32 / (1.0f32 + (-logits_v[row * k + j]).exp());
+                    biased[j] = scores[j] + bias_v[j];
+                }
+                let mut sel = vec![false; k];
+                for j in 0..k {
+                    let rank = (0..k)
+                        .filter(|&o| biased[o] > biased[j] || (biased[o] == biased[j] && o < j))
+                        .count();
+                    if rank < top_k {
+                        sel[j] = true;
+                    }
+                }
+                let mut denom_f32 = 0.0f32;
+                for j in 0..k {
+                    if sel[j] {
+                        denom_f32 += scores[j];
+                    }
+                }
+                let inv_d = 1.0f32 / denom_f32.max(ROUTING_MIN_DENOM);
+                let mut dot_w = 0.0f32;
+                for j in 0..k {
+                    if sel[j] {
+                        let w_ref = scores[j] * inv_d;
+                        assert!(
+                            (w_got[row * k + j] - w_ref).abs() <= 1e-5,
+                            "clamp boundary fwd mismatch K={k} tk={top_k} row={row} j={j}"
+                        );
+                        dot_w += dw_v[row * k + j] * w_ref;
+                    }
+                }
+                for j in 0..k {
+                    if sel[j] {
+                        let dl_ref = if denom_f32 > ROUTING_MIN_DENOM {
+                            (dw_v[row * k + j] - dot_w) * (scores[j] * inv_d) * (1.0 - scores[j])
+                        } else {
+                            dw_v[row * k + j] * (scores[j] * ROUTING_INV_MIN_DENOM) * (1.0 - scores[j])
+                        };
+                        let err = (dl_got[row * k + j] - dl_ref).abs();
+                        assert!(
+                            err <= 2e-5 * dl_ref.abs().max(1.0),
+                            "clamp boundary bwd flip K={k} tk={top_k} row={row} j={j}: got={} ref={} denom={denom_f32:e}",
+                            dl_got[row * k + j],
+                            dl_ref
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. K=32 (bit 31!) + top_k=3/8 + sigmoid underflow + all-masked + empty expert sparse MoE!
+        for &(t, d, k, top_k, e_ff, all_masked) in &[
+            (24usize, 64usize, 8usize, 2usize, 32usize, false),
+            (19, 64, 8, 3, 32, false),
+            (17, 64, 32, 8, 32, false),
+            (12, 64, 8, 2, 32, true),
+        ] {
+            let x_v: Vec<f32> = (0..t * d).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5).collect();
+            let ys_v: Vec<f32> = (0..t * d).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.3).collect();
+            let mut l_v: Vec<f32> = (0..t * k).map(|_| (rng.next_f32() * 2.0 - 1.0) * 2.0).collect();
+            let mut bias_v = vec![0.0f32; k];
+            bias_v[0] = -10.0;
+            bias_v[k - 1] = 0.6;
+            for j in 0..k {
+                l_v[j] = -100.0;
+                l_v[k + j] = -50.0 - (j % 3) as f32;
+            }
+            let mask_v: Vec<f32> = if all_masked {
+                vec![0.0f32; t]
+            } else {
+                (0..t).map(|i| if i == 2 { 0.0 } else { 1.0 }).collect()
+            };
+            let wgu_v: Vec<f32> = (0..k * d * 2 * e_ff)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.15)
+                .collect();
+            let wdn_v: Vec<f32> = (0..k * e_ff * d)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.15)
+                .collect();
+            let dy_v: Vec<f32> = (0..t * d).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5).collect();
+
+            let xt = Tensor::<AdCuda, 2>::from_data(TensorData::new(x_v, [t, d]), (&device, DType::BF16))
+                .require_grad();
+            let yst = Tensor::<AdCuda, 2>::from_data(TensorData::new(ys_v, [t, d]), (&device, DType::BF16))
+                .require_grad();
+            let lt = Tensor::<AdCuda, 2>::from_data(TensorData::new(l_v, [t, k]), &device)
+                .require_grad();
+            let bt = Tensor::<AdCuda, 1>::from_data(TensorData::new(bias_v, [k]), &device);
+            let mt = Tensor::<AdCuda, 1>::from_data(TensorData::new(mask_v, [t]), &device);
+            let wgut = Tensor::<AdCuda, 3>::from_data(TensorData::new(wgu_v, [k, d, 2 * e_ff]), (&device, DType::BF16))
+                .require_grad();
+            let wdnt = Tensor::<AdCuda, 3>::from_data(TensorData::new(wdn_v, [k, e_ff, d]), (&device, DType::BF16))
+                .require_grad();
+            let dyt = Tensor::<AdCuda, 2>::from_data(TensorData::new(dy_v, [t, d]), (&device, DType::BF16));
+
+            let (wt, _ct) = try_fused_moe_routing(lt.clone(), Some(bt), Some(mt), top_k).unwrap();
+            let y = try_fused_moe_sparse_routed_bf16(
+                xt.clone(),
+                wt,
+                wgut.clone(),
+                wdnt.clone(),
+                yst.clone(),
+                top_k,
+                true,
+            )
+            .unwrap();
+            let g = (y.clone() * dyt).sum().backward();
+            let y_v = y.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            let dwgu_v = wgut.grad(&g).unwrap().into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            let dwdn_v = wdnt.grad(&g).unwrap().into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            assert!(y_v.iter().all(|v| v.is_finite()));
+            assert!(dwgu_v[..d * 2 * e_ff].iter().all(|&v| v == 0.0), "empty expert 0 dW_gu non-zero");
+            assert!(dwdn_v[..e_ff * d].iter().all(|&v| v == 0.0), "empty expert 0 dW_dn non-zero");
+        }
+
+        eprintln!("[Wave36A isolated pack + routing sum-order + K=32 sparse parity] ALL PASS");
     }
 }
