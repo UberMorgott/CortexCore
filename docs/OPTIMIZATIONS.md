@@ -1376,3 +1376,28 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs, `B=512, A=16`
 | **`ItemForge 768→1344→32` `B=16`** | `W8` / `W4G32` | `44.05 / 41.17` \| `45.58 / 43.51 µs` | **`37.75 / 37.27`** \| **`39.41 / 40.11 µs`** | **`1.10–1.17×`** (`1.14×` avg) / **`1.10–1.12×`** |
 | **`CodeDungeon 96→64→48` `B=1`** | `W8` / `W4G32` | `0.801 / 0.570` \| `0.567 / 0.514 µs` | **`0.546 / 0.541`** \| **`0.461 / 0.461 µs`** | **`1.05–1.47×`** / **`1.11–1.23×`** |
 | **`CodeDungeon 96→128→48` `B=64`** | `FP32` / `W8` / `W4G32` | `110.9/105.3` \| `56.5/50.2` \| `59.8/54.0 µs` | **`101.8/102.3`** \| **`47.7/47.1`** \| **`51.5/50.7 µs`** | **`1.06×`** / **`1.13×`** / **`1.11×`** |
+
+---
+
+## 47. Wave 37A — Universal Factory (`DenseMlp`, `SimBaFilmNet`) & Legacy (`SimBaResBlock`, `EntitySetSoftMoE`) `cubek-matmul 0.2.0` GPU Safety & Cross-Vendor Runtime Parity
+
+- **Goal**: Close the remaining unguarded `Linear::forward` / raw `matmul` paths in `dense_burn.rs` and `burn_model.rs` exposed by Codex Astra's `a11392f` audit (e.g. CodeDungeon `SimBaFilmNet 96→64→48` BF16 `K=96` fwd & F32 `K=48` dX, ItemForge `DenseMlp 768→1344→32` BF16 `K=32` dX, odd-`stage_k` `dW` at `B=48/96/544`, and legacy 4D attention matmuls), prevent silent FiLM condition/goal row slicing, and verify runtime parity across `NdArray`, `WGPU/Vulkan`, and `CUDA` (F32 + BF16) under NaN-poisoned VRAM.
+- **Changes**:
+  - `crates/cortex-nn/src/dense_burn.rs`: routed all projections in `DenseMlp::forward` (`hidden_layers`, `head`) and `SimBaFilmNet::forward` (`in_proj`, `film_linear`, `head`) through `crate::v4_burn::linear_forward_2d(..., false, false)` (zero overhead on safe shapes & non-CubeCL backends); added strict `assert_eq!(c.dims(), [b, self.config.cond_dim])` before FiLM projection so excess/mismatched condition rows panic instead of silently slicing; added `.convert::<f32>()` in `push_linear`/`push_layer_norm` for BF16 `flatten_weights()` compatibility.
+  - `crates/cortex-nn/src/burn_model.rs`: routed `SimBaResBlock::forward` (`fc1`, `fc2`) and all `EntitySetSoftMoE` projections (`enc_linear`, `k_proj`, `v_proj` via `linear_forward_3d`; `q1_proj`, `o1_proj`, `q2_proj`, `o2_proj`, `film_linear`, `router`, `val_fc1`, `val_fc2`, `prior_fc2` via `linear_forward_2d`; factored `forward_prior` `ctx @ w_ctx` & `actions @ w_act` via `cubek_safe_matmul_2d`); flattened 4D cross-attention matmuls (`q1@k_t`, `attn1@v`, `q2@k_t`, `attn2@v`) to `[B*H, ...]` through `cubek_safe_matmul_3d`; added `assert_eq!(g.dims(), [b, self.config.goal_dim])` before goal FiLM; added `.convert::<f32>()` in `push_linear`/`push_layer_norm`.
+  - `crates/cortex-nn/tests/cross_vendor_parity.rs`: added `cross_vendor_dense_factory_cpu_parity` (default `burn-ndarray` repeatability, `CpuDenseNet`/`CpuNet` parity, and `cond`/`goal` mismatch panic coverage), `cross_vendor_wgpu_dense_factory_parity`, and `cross_vendor_cuda_dense_factory_and_legacy_p0_parity` across hazardous `B ∈ {1, 48, 64, 96, 512, 544}` covering forward, input/condition gradients, every parameter gradient, 3 optimizer updates, explicit finite-before-reduction assertions, and VRAM NaN/1e30 poisoning.
+- **Verification**:
+  - CPU gates: `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace --all-targets` (all pass), `cargo test -p cortex-nn --features burn-ndarray --test cross_vendor_parity` (2/2 pass), `cargo test -p cortex-nn --features burn-ndarray --lib -- dense` (9/9 pass) + `burn_model_matches_cpu_net` (1/1 pass), `cargo check -p cortex-nn --features burn-ndarray,gpu-wgpu,gpu-cuda --tests` (pass).
+  - GPU runtime parity on `NVIDIA GeForce RTX 5070 Ti` (all 54/54 model×batch×backend cases pass with **`non_finite = 0`** under NaN-poisoned VRAM; WGPU/Vulkan parity validates WebGPU/Vulkan SPIR-V on the reported adapter only):
+
+| Backend (Poisoned VRAM, `B ∈ {1,48,64,96,512,544}`) | Model | `non_finite` | Peak `fwd` err | Peak `in_g` err | Peak `p_g` err | Peak 3-step `w_mae` / `w_max` |
+|---|---|---:|---:|---:|---:|---:|
+| **WGPU Vulkan SPIR-V F32** (`V4FusedAdamW` ×3) | `DenseMlp 768→1344→32` | **0** | `4.92e-7` | `9.90e-10` | `2.05e-8` | `7.36e-10` / `2.60e-6` |
+| **WGPU Vulkan SPIR-V F32** (`V4FusedAdamW` ×3) | `SimBaFilmNet 96→64→48` | **0** | `9.54e-7` | `8.38e-9` | `1.93e-8` | `4.29e-8` / `1.71e-4` |
+| **WGPU Vulkan SPIR-V F32** (`V4FusedAdamW` ×3) | `EntitySetSoftMoE d=48` | **0** | `1.43e-6` | `1.01e-8` | `1.02e-7` | `6.04e-8` / `7.41e-5` |
+| **CUDA F32 / TF32** (`V4FusedAdamW` ×3) | `DenseMlp 768→1344→32` | **0** | `1.44e-4` | `2.53e-7` | `5.28e-6` | `8.71e-7` / `1.89e-3` |
+| **CUDA F32 / TF32** (`V4FusedAdamW` ×3) | `SimBaFilmNet 96→64→48` | **0** | `1.50e-3` | `6.01e-6` | `2.62e-5` | `1.58e-6` / `1.95e-3` |
+| **CUDA F32 / TF32** (`V4FusedAdamW` ×3) | `EntitySetSoftMoE d=48` | **0** | `2.83e-3` | `1.47e-5` | `8.37e-5` | `1.42e-5` / `2.91e-3` |
+| **CUDA BF16-cast** (`SGD` ×3, `DType::BF16`) | `DenseMlp 768→1344→32` | **0** | `2.37e-3` | `1.26e-5` | `1.37e-4` | `2.83e-5` / `2.39e-4` |
+| **CUDA BF16-cast** (`SGD` ×3, `DType::BF16`) | `SimBaFilmNet 96→64→48` | **0** | `2.17e-2` | `3.43e-4` | `8.15e-4` | `1.10e-4` / `1.05e-3` |
+| **CUDA BF16-cast** (`SGD` ×3, `DType::BF16`) | `EntitySetSoftMoE d=48` | **0** | `6.96e-2` | `4.19e-4` | `2.17e-3` | `8.76e-5` / `1.26e-3` |
