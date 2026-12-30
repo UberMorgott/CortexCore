@@ -1141,15 +1141,25 @@ impl<B: Backend> V4TransformerBlock<B> {
 
         // 2. Fused ResidualAdd + Pre-RMSNorm + optional Goal-FiLM (+ Cast->BF16) -> SwiGLU FFN
         let (x_mid, h2) = apply_res_rmsnorm_film(&self.norm2, x, o_out, film_ffn, use_bf16);
-        let [gate, up] =
-            linear_split_3d_impl::<B, 2>(&self.gate_up, h2, qat, use_bf16, use_bf16, d_ff);
         #[cfg(feature = "gpu-cuda")]
-        let swiglu = match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
-            Ok(out) => out,
-            Err((g, u)) => silu(g) * u,
+        let swiglu = if crate::v4_cuda_kernels::can_fused_swiglu_packed::<B>(use_bf16) {
+            let gu = linear_forward_3d_impl(&self.gate_up, h2, qat, use_bf16, use_bf16);
+            crate::v4_cuda_kernels::try_fused_swiglu_packed(gu, d_ff)
+                .expect("can_fused_swiglu_packed prevalidated")
+        } else {
+            let [gate, up] =
+                linear_split_3d_impl::<B, 2>(&self.gate_up, h2, qat, use_bf16, use_bf16, d_ff);
+            match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
+                Ok(out) => out,
+                Err((g, u)) => silu(g) * u,
+            }
         };
         #[cfg(not(feature = "gpu-cuda"))]
-        let swiglu = silu(gate) * up;
+        let swiglu = {
+            let [gate, up] =
+                linear_split_3d_impl::<B, 2>(&self.gate_up, h2, qat, use_bf16, use_bf16, d_ff);
+            silu(gate) * up
+        };
         let ffn = linear_forward_3d_impl(
             &self.down,
             swiglu,
@@ -1186,28 +1196,52 @@ impl<B: Backend> V4TransformerBlock<B> {
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         let keep_res_bf16 = can_fuse_res_out_bf16::<B>(b, n, d, use_bf16);
 
-        let [q_raw, k_raw, v_raw] =
-            linear_split_3d_impl::<B, 3>(&self.qkv, h, qat, use_bf16, use_bf16, d);
-        let ctx = crate::v4_cuda_kernels::try_fused_flash_pair_bias_attn_bnhd(
-            q_raw,
-            k_raw,
-            v_raw,
-            pair_codes.clone(),
-            w_eff,
-            pad_penalty_2d.clone(),
-            scale,
-            n_heads,
-            is_tactical,
-        )
-        .expect("forward_after_norm1_fused_pair_bias prevalidated by can_fused_flash_pair_bias");
+        let ctx = if crate::v4_cuda_kernels::wave35b_packed_qkv_enabled() {
+            let qkv = linear_forward_3d_impl(&self.qkv, h, qat, use_bf16, use_bf16);
+            crate::v4_cuda_kernels::try_fused_flash_pair_bias_attn_packed_qkv(
+                qkv,
+                pair_codes.clone(),
+                w_eff,
+                pad_penalty_2d.clone(),
+                scale,
+                n_heads,
+                is_tactical,
+            )
+            .expect(
+                "forward_after_norm1_fused_pair_bias prevalidated by can_fused_flash_pair_bias",
+            )
+        } else {
+            let [q_raw, k_raw, v_raw] =
+                linear_split_3d_impl::<B, 3>(&self.qkv, h, qat, use_bf16, use_bf16, d);
+            crate::v4_cuda_kernels::try_fused_flash_pair_bias_attn_bnhd(
+                q_raw,
+                k_raw,
+                v_raw,
+                pair_codes.clone(),
+                w_eff,
+                pad_penalty_2d.clone(),
+                scale,
+                n_heads,
+                is_tactical,
+            )
+            .expect(
+                "forward_after_norm1_fused_pair_bias prevalidated by can_fused_flash_pair_bias",
+            )
+        };
         let o_out = linear_forward_3d_impl(&self.o_proj, ctx, qat, use_bf16, keep_res_bf16);
 
         let (x_mid, h2) = apply_res_rmsnorm_film(&self.norm2, x, o_out, film_ffn, use_bf16);
-        let [gate, up] =
-            linear_split_3d_impl::<B, 2>(&self.gate_up, h2, qat, use_bf16, use_bf16, d_ff);
-        let swiglu = match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
-            Ok(out) => out,
-            Err((g, u)) => silu(g) * u,
+        let swiglu = if crate::v4_cuda_kernels::can_fused_swiglu_packed::<B>(use_bf16) {
+            let gu = linear_forward_3d_impl(&self.gate_up, h2, qat, use_bf16, use_bf16);
+            crate::v4_cuda_kernels::try_fused_swiglu_packed(gu, d_ff)
+                .expect("can_fused_swiglu_packed prevalidated")
+        } else {
+            let [gate, up] =
+                linear_split_3d_impl::<B, 2>(&self.gate_up, h2, qat, use_bf16, use_bf16, d_ff);
+            match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
+                Ok(out) => out,
+                Err((g, u)) => silu(g) * u,
+            }
         };
         let ffn = linear_forward_3d_impl(
             &self.down,
