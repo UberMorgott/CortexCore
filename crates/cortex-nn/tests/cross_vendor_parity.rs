@@ -1475,6 +1475,7 @@ mod wgpu_parity {
     impl Drop for WgpuElemwiseGuard {
         fn drop(&mut self) {
             cortex_nn::v4_burn::set_wgpu_elemwise_switches(true, true);
+            cortex_nn::v4_burn::set_wgpu_flash_attn_switch(true);
         }
     }
 
@@ -1585,6 +1586,7 @@ mod wgpu_parity {
                 .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.05)
                 .collect();
 
+            #[allow(clippy::type_complexity)]
             let run_10 = |backend_fused: bool| -> (Vec<f32>, Vec<f32>, Vec<(String, Vec<f32>)>, Vec<f32>, Vec<f32>, f32) {
                 cortex_nn::v4_burn::set_wgpu_elemwise_switches(backend_fused, backend_fused);
                 let mut m = V4Model::<WgpuB>::new(cfg, wdev)
@@ -1943,6 +1945,695 @@ mod wgpu_parity {
             }
         }
     }
+    #[test]
+    #[ignore = "Wave 38A: Full V4Model (tactical 192x3 static/smolgen + generic pb=16/48, N={1,15,16,31,32,63,64}, masked & all-masked) fwd+bwd+valid+10-step AdamW parity vs NdArray & WGPU unfused fallback; run with --ignored --nocapture --test-threads=1"]
+    fn cross_vendor_wgpu_wave38a_v4_model_and_10step_parity() {
+        use burn_core::module::AutodiffModule;
+        use cortex_nn::masked_t2_kl_loss;
+
+        type CpuB = Autodiff<NdArray<f32>>;
+        type WgpuB = Autodiff<Wgpu<f32, i32>>;
+
+        let _guard = WgpuElemwiseGuard;
+        cortex_nn::v4_burn::set_wgpu_elemwise_switches(true, true);
+        let hw = init_and_verify_real_wgpu_gpu();
+        let wdev = &hw.device;
+        let cdev = burn_ndarray::NdArrayDevice::default();
+
+        let opt_cfg = V4FusedAdamWConfig::new()
+            .with_beta1(0.9)
+            .with_beta2(0.999)
+            .with_eps(1e-8)
+            .with_weight_decay(1e-4)
+            .with_max_grad_norm(Some(1.0))
+            .with_ema_decay(Some(0.99));
+
+        // 1. N-sweep parity across {1, 15, 16, 31, 32, 63, 64} with tactical & generic PB,
+        //    static & Smolgen, masked & all-masked rows (fwd + valid + all grads vs unfused WGPU & CPU).
+        let sweep_cases: &[(&str, V4Config, usize, usize, bool, u64)] = &[
+            (
+                "dom_tact_n1_static_allmask",
+                V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32)
+                    .with_smolgen(false),
+                3,
+                1,
+                true,
+                38_101,
+            ),
+            (
+                "dom_gen16_n15_smolgen",
+                V4Config::for_domain(12, 10, 6, 16, 64, 2, 2, 128, 32).with_smolgen(true),
+                3,
+                15,
+                false,
+                38_102,
+            ),
+            (
+                "dom_tact_n16_static",
+                V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32)
+                    .with_smolgen(false),
+                3,
+                16,
+                false,
+                38_103,
+            ),
+            (
+                "dom_gen48_n31_smolgen_allmask",
+                V4Config::for_domain(12, 10, 6, 48, 64, 2, 2, 128, 32).with_smolgen(true),
+                2,
+                31,
+                true,
+                38_104,
+            ),
+            (
+                "dom_tact_n32_smolgen",
+                V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32)
+                    .with_smolgen(true),
+                2,
+                32,
+                false,
+                38_105,
+            ),
+            (
+                "dom_tact_n63_static_allmask",
+                V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32)
+                    .with_smolgen(false),
+                2,
+                63,
+                true,
+                38_106,
+            ),
+            (
+                "dom_gen48_n64_static",
+                V4Config::for_domain(12, 10, 6, 48, 64, 2, 2, 128, 32).with_smolgen(false),
+                2,
+                64,
+                false,
+                38_107,
+            ),
+        ];
+
+        for &(label, cfg, b, n, all_mask_b0, seed) in sweep_cases {
+            let a = 6usize;
+            let init_flat = make_v4_net_with_active_film(cfg, seed).weights().to_vec();
+            let mut rng = SplitMix64::new(seed ^ 0xA5A5);
+            let ent_v: Vec<f32> = (0..b * n * cfg.entity_dim)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                .collect();
+            let mut mask_v = vec![1.0f32; b * n];
+            for bi in 0..b {
+                if all_mask_b0 && bi == 0 {
+                    for j in 0..n {
+                        mask_v[bi * n + j] = 0.0;
+                    }
+                } else if n >= 2 {
+                    mask_v[bi * n + (n - 1)] = 0.0;
+                }
+            }
+            let code_mod = if cfg.pair_buckets == PAIR_BUCKETS_TACTICAL {
+                PAIR_JOINT_COUNT_TACTICAL as u64
+            } else {
+                cfg.pair_buckets as u64
+            };
+            let pair_v: Vec<i32> = (0..b * n * n)
+                .map(|_| (rng.next_u64() % code_mod) as i32)
+                .collect();
+            let goal_v: Vec<f32> = (0..b * cfg.goal_dim)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                .collect();
+            let act_v: Vec<f32> = (0..b * a * cfg.action_dim)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                .collect();
+            let ai_v: Vec<i32> = (0..b * a).map(|k| (k % n) as i32).collect();
+            let ti_v: Vec<i32> = (0..b * a).map(|k| ((k + 1) % n) as i32).collect();
+            let surv_w: Vec<f32> = (0..cfg.d_model * 3)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.1)
+                .collect();
+            let surv_b: Vec<f32> = (0..3)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.05)
+                .collect();
+
+            #[allow(clippy::type_complexity)]
+            let run_wgpu = |flash_on: bool| -> (Vec<f32>, Vec<f32>, Vec<(String, Vec<f32>)>) {
+                cortex_nn::v4_burn::set_wgpu_flash_attn_switch(flash_on);
+                let mut m = V4Model::<WgpuB>::new(cfg, wdev)
+                    .load_weights_from_flat(&init_flat, wdev)
+                    .unwrap();
+                set_deterministic_survival_head(&mut m, &surv_w, &surv_b, wdev);
+                let ent = Tensor::<WgpuB, 3>::from_data(TensorData::new(ent_v.clone(), [b, n, cfg.entity_dim]), wdev);
+                let mask = Tensor::<WgpuB, 2>::from_data(TensorData::new(mask_v.clone(), [b, n]), wdev);
+                let pair = Tensor::<WgpuB, 3, Int>::from_data(TensorData::new(pair_v.clone(), [b, n, n]), wdev);
+                let goal = Tensor::<WgpuB, 2>::from_data(TensorData::new(goal_v.clone(), [b, cfg.goal_dim]), wdev);
+                let act = Tensor::<WgpuB, 3>::from_data(TensorData::new(act_v.clone(), [b, a, cfg.action_dim]), wdev);
+                let ai = Tensor::<WgpuB, 2, Int>::from_data(TensorData::new(ai_v.clone(), [b, a]), wdev);
+                let ti = Tensor::<WgpuB, 2, Int>::from_data(TensorData::new(ti_v.clone(), [b, a]), wdev);
+
+                let o = m.forward(ent.clone(), mask.clone(), pair.clone(), Some(goal.clone()), act, ai, ti);
+                let fwd = o.tokens.clone().inner().into_data().to_vec::<f32>().unwrap();
+                let valid = m
+                    .valid()
+                    .forward_trunk(ent.inner(), mask.inner(), pair.inner(), Some(goal.inner()))
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap();
+                let loss = o.policy_q.policy_logits.powf_scalar(2.0).mean()
+                    + o.value.hl_logits.powf_scalar(2.0).mean()
+                    + o.policy_q.sibling_q.powf_scalar(2.0).mean()
+                    + m.forward_survival(o.tokens).powf_scalar(2.0).mean();
+                let g = loss.backward();
+                let grads = collect_all_grads_with_smolgen(&m, &g);
+                (fwd, valid, grads)
+            };
+
+            let (fwd_f, val_f, grads_f) = run_wgpu(true);
+            let (fwd_u, val_u, grads_u) = run_wgpu(false);
+
+            let mut mc = V4Model::<CpuB>::new(cfg, &cdev)
+                .load_weights_from_flat(&init_flat, &cdev)
+                .unwrap();
+            set_deterministic_survival_head(&mut mc, &surv_w, &surv_b, &cdev);
+            let oc = mc.forward(
+                Tensor::<CpuB, 3>::from_data(TensorData::new(ent_v, [b, n, cfg.entity_dim]), &cdev),
+                Tensor::<CpuB, 2>::from_data(TensorData::new(mask_v, [b, n]), &cdev),
+                Tensor::<CpuB, 3, Int>::from_data(TensorData::new(pair_v, [b, n, n]), &cdev),
+                Some(Tensor::<CpuB, 2>::from_data(TensorData::new(goal_v, [b, cfg.goal_dim]), &cdev)),
+                Tensor::<CpuB, 3>::from_data(TensorData::new(act_v, [b, a, cfg.action_dim]), &cdev),
+                Tensor::<CpuB, 2, Int>::from_data(TensorData::new(ai_v, [b, a]), &cdev),
+                Tensor::<CpuB, 2, Int>::from_data(TensorData::new(ti_v, [b, a]), &cdev),
+            );
+            let fwd_c = oc.tokens.clone().inner().into_data().to_vec::<f32>().unwrap();
+            let lc = oc.policy_q.policy_logits.powf_scalar(2.0).mean()
+                + oc.value.hl_logits.powf_scalar(2.0).mean()
+                + oc.policy_q.sibling_q.powf_scalar(2.0).mean()
+                + mc.forward_survival(oc.tokens).powf_scalar(2.0).mean();
+            let gc = lc.backward();
+            let grads_c = collect_all_grads_with_smolgen(&mc, &gc);
+
+            let fwd_fu = max_abs_diff(&fwd_f, &fwd_u);
+            let val_fu = max_abs_diff(&val_f, &val_u);
+            let fwd_fc = max_abs_diff(&fwd_f, &fwd_c);
+            let (grad_fu, worst_fu, _) = compare_grads(&grads_f, &grads_u);
+            let (grad_fc, worst_fc, _) = compare_grads(&grads_f, &grads_c);
+
+            eprintln!(
+                "[Wave38A Sweep {label:30}] vs WGPU-unfused: fwd={fwd_fu:.2e} val={val_fu:.2e} grad={grad_fu:.2e} ({worst_fu}) | vs CPU: fwd={fwd_fc:.2e} grad={grad_fc:.2e} ({worst_fc})"
+            );
+            assert!(fwd_fu < 2e-4, "[{label}] fwd_fu={fwd_fu:.2e}");
+            assert!(val_fu < 2e-4, "[{label}] val_fu={val_fu:.2e}");
+            assert!(grad_fu < 2e-4, "[{label}] grad_fu={grad_fu:.2e} ({worst_fu})");
+            assert!(fwd_fc < 5e-4, "[{label}] fwd_fc={fwd_fc:.2e}");
+            assert!(grad_fc < 5e-4, "[{label}] grad_fc={grad_fc:.2e} ({worst_fc})");
+        }
+
+        // 2. Full 10-step AdamW + EMA parity on tactical_192x3 (static & Smolgen, N=32 & N=64).
+        let cases_10: &[(&str, V4Config, usize, usize, usize, u64)] = &[
+            ("tact192_static_n32", V4Config::tactical_192x3().with_smolgen(false), 4, 32, 8, 38_201),
+            ("tact192_smolgen_n32", V4Config::tactical_192x3().with_smolgen(true), 4, 32, 8, 38_202),
+            ("tact192_static_n64", V4Config::tactical_192x3().with_smolgen(false), 2, 64, 8, 38_203),
+            ("tact192_smolgen_n64", V4Config::tactical_192x3().with_smolgen(true), 2, 64, 8, 38_204),
+        ];
+
+        let mae = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32
+        };
+
+        for &(label, cfg, b, n, a, seed) in cases_10 {
+            let init_flat = make_v4_net_with_active_film(cfg, seed).weights().to_vec();
+            let mut rng = SplitMix64::new(seed ^ 0x5A5A);
+            let ent_v: Vec<f32> = (0..b * n * cfg.entity_dim)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                .collect();
+            let mut mask_v = vec![1.0f32; b * n];
+            for bi in 0..b {
+                mask_v[bi * n + (n - 1)] = 0.0;
+            }
+            let pair_v: Vec<i32> = (0..b * n * n)
+                .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                .collect();
+            let goal_v: Vec<f32> = (0..b * cfg.goal_dim)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                .collect();
+            let act_v: Vec<f32> = (0..b * a * cfg.action_dim)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5)
+                .collect();
+            let ai_v: Vec<i32> = (0..b * a).map(|k| (k % (n - 1)) as i32).collect();
+            let ti_v: Vec<i32> = (0..b * a).map(|k| ((k + 2) % (n - 1)) as i32).collect();
+            let t_pol_v: Vec<f32> = (0..b * a)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let a_mask_v = vec![1.0f32; b * a];
+            let surv_w: Vec<f32> = (0..cfg.d_model * 3)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.1)
+                .collect();
+            let surv_b: Vec<f32> = (0..3)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.05)
+                .collect();
+
+            #[allow(clippy::type_complexity)]
+            let run_10 = |flash_on: bool| -> (Vec<f32>, Vec<(String, Vec<f32>)>, Vec<f32>, Vec<f32>, f32) {
+                cortex_nn::v4_burn::set_wgpu_flash_attn_switch(flash_on);
+                let mut m = V4Model::<WgpuB>::new(cfg, wdev)
+                    .load_weights_from_flat(&init_flat, wdev)
+                    .unwrap();
+                set_deterministic_survival_head(&mut m, &surv_w, &surv_b, wdev);
+                let mut opt = opt_cfg.init::<WgpuB>();
+
+                let ent = Tensor::<WgpuB, 3>::from_data(TensorData::new(ent_v.clone(), [b, n, cfg.entity_dim]), wdev);
+                let mask = Tensor::<WgpuB, 2>::from_data(TensorData::new(mask_v.clone(), [b, n]), wdev);
+                let pair = Tensor::<WgpuB, 3, Int>::from_data(TensorData::new(pair_v.clone(), [b, n, n]), wdev);
+                let goal = Tensor::<WgpuB, 2>::from_data(TensorData::new(goal_v.clone(), [b, cfg.goal_dim]), wdev);
+                let act = Tensor::<WgpuB, 3>::from_data(TensorData::new(act_v.clone(), [b, a, cfg.action_dim]), wdev);
+                let ai = Tensor::<WgpuB, 2, Int>::from_data(TensorData::new(ai_v.clone(), [b, a]), wdev);
+                let ti = Tensor::<WgpuB, 2, Int>::from_data(TensorData::new(ti_v.clone(), [b, a]), wdev);
+                let t_pol = Tensor::<WgpuB, 2>::from_data(TensorData::new(t_pol_v.clone(), [b, a]), wdev);
+                let a_mask = Tensor::<WgpuB, 2>::from_data(TensorData::new(a_mask_v.clone(), [b, a]), wdev);
+
+                let o0 = m.forward(ent.clone(), mask.clone(), pair.clone(), Some(goal.clone()), act.clone(), ai.clone(), ti.clone());
+                let fwd0 = o0.tokens.clone().inner().into_data().to_vec::<f32>().unwrap();
+                let l0 = masked_t2_kl_loss(o0.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                    + o0.value.hl_logits.powf_scalar(2.0).mean()
+                    + o0.policy_q.sibling_q.powf_scalar(2.0).mean()
+                    + m.forward_survival(o0.tokens).powf_scalar(2.0).mean();
+                let g0 = l0.backward();
+                let grads0 = collect_all_grads_with_smolgen(&m, &g0);
+                m = opt.step(5e-4, m, g0);
+
+                let mut loss9 = 0.0f32;
+                for step in 1..10 {
+                    let o = m.forward(ent.clone(), mask.clone(), pair.clone(), Some(goal.clone()), act.clone(), ai.clone(), ti.clone());
+                    let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                        + o.value.hl_logits.powf_scalar(2.0).mean()
+                        + o.policy_q.sibling_q.powf_scalar(2.0).mean()
+                        + m.forward_survival(o.tokens).powf_scalar(2.0).mean();
+                    if step == 9 {
+                        loss9 = l.clone().into_data().to_vec::<f32>().unwrap()[0];
+                    }
+                    let g = l.backward();
+                    m = opt.step(5e-4, m, g);
+                }
+                (fwd0, grads0, m.flatten_weights(), opt.ema_weights_flat(&m), loss9)
+            };
+
+            let (fwd_f, grads_f, w10_f, ema10_f, loss9_f) = run_10(true);
+            let (fwd_u, grads_u, w10_u, ema10_u, loss9_u) = run_10(false);
+
+            let mut mc = V4Model::<CpuB>::new(cfg, &cdev)
+                .load_weights_from_flat(&init_flat, &cdev)
+                .unwrap();
+            set_deterministic_survival_head(&mut mc, &surv_w, &surv_b, &cdev);
+            let mut opt_c = opt_cfg.init::<CpuB>();
+            let ent_c = Tensor::<CpuB, 3>::from_data(TensorData::new(ent_v, [b, n, cfg.entity_dim]), &cdev);
+            let mask_c = Tensor::<CpuB, 2>::from_data(TensorData::new(mask_v, [b, n]), &cdev);
+            let pair_c = Tensor::<CpuB, 3, Int>::from_data(TensorData::new(pair_v, [b, n, n]), &cdev);
+            let goal_c = Tensor::<CpuB, 2>::from_data(TensorData::new(goal_v, [b, cfg.goal_dim]), &cdev);
+            let act_c = Tensor::<CpuB, 3>::from_data(TensorData::new(act_v, [b, a, cfg.action_dim]), &cdev);
+            let ai_c = Tensor::<CpuB, 2, Int>::from_data(TensorData::new(ai_v, [b, a]), &cdev);
+            let ti_c = Tensor::<CpuB, 2, Int>::from_data(TensorData::new(ti_v, [b, a]), &cdev);
+            let t_pol_c = Tensor::<CpuB, 2>::from_data(TensorData::new(t_pol_v, [b, a]), &cdev);
+            let a_mask_c = Tensor::<CpuB, 2>::from_data(TensorData::new(a_mask_v, [b, a]), &cdev);
+            let o0c = mc.forward(ent_c.clone(), mask_c.clone(), pair_c.clone(), Some(goal_c.clone()), act_c.clone(), ai_c.clone(), ti_c.clone());
+            let fwd_c = o0c.tokens.clone().inner().into_data().to_vec::<f32>().unwrap();
+            let l0c = masked_t2_kl_loss(o0c.policy_q.policy_logits, t_pol_c.clone(), a_mask_c.clone(), 2.0)
+                + o0c.value.hl_logits.powf_scalar(2.0).mean()
+                + o0c.policy_q.sibling_q.powf_scalar(2.0).mean()
+                + mc.forward_survival(o0c.tokens).powf_scalar(2.0).mean();
+            let g0c = l0c.backward();
+            let grads_c = collect_all_grads_with_smolgen(&mc, &g0c);
+            mc = opt_c.step(5e-4, mc, g0c);
+            let mut loss9_c = 0.0f32;
+            for step in 1..10 {
+                let o = mc.forward(ent_c.clone(), mask_c.clone(), pair_c.clone(), Some(goal_c.clone()), act_c.clone(), ai_c.clone(), ti_c.clone());
+                let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol_c.clone(), a_mask_c.clone(), 2.0)
+                    + o.value.hl_logits.powf_scalar(2.0).mean()
+                    + o.policy_q.sibling_q.powf_scalar(2.0).mean()
+                    + mc.forward_survival(o.tokens).powf_scalar(2.0).mean();
+                if step == 9 {
+                    loss9_c = l.clone().into_data().to_vec::<f32>().unwrap()[0];
+                }
+                let g = l.backward();
+                mc = opt_c.step(5e-4, mc, g);
+            }
+
+            let fwd_fu = max_abs_diff(&fwd_f, &fwd_u);
+            let (grad_fu, worst_fu, _) = compare_grads(&grads_f, &grads_u);
+            let w10_fu_mae = mae(&w10_f, &w10_u);
+            let ema10_fu_mae = mae(&ema10_f, &ema10_u);
+            let loss9_fu = (loss9_f - loss9_u).abs();
+
+            let fwd_fc = max_abs_diff(&fwd_f, &fwd_c);
+            let (grad_fc, worst_fc, _) = compare_grads(&grads_f, &grads_c);
+            let w10_fc_mae = mae(&w10_f, &mc.flatten_weights());
+            let ema10_fc_mae = mae(&ema10_f, &opt_c.ema_weights_flat(&mc));
+            let loss9_fc = (loss9_f - loss9_c).abs();
+
+            eprintln!(
+                "[Wave38A 10-step {label}] device=({}) | vs WGPU-unfused: fwd={fwd_fu:.2e} grad={grad_fu:.2e} ({worst_fu}) loss9={loss9_fu:.2e} w10_mae={w10_fu_mae:.2e} ema10_mae={ema10_fu_mae:.2e} | vs CPU: fwd={fwd_fc:.2e} grad={grad_fc:.2e} ({worst_fc}) loss9={loss9_fc:.2e} w10_mae={w10_fc_mae:.2e} ema10_mae={ema10_fc_mae:.2e}",
+                hw.adapter_desc
+            );
+            assert!(fwd_fu < 2e-4, "[{label}] fwd_fu={fwd_fu:.2e}");
+            assert!(grad_fu < 2e-4, "[{label}] grad_fu={grad_fu:.2e} ({worst_fu})");
+            assert!(loss9_fu < 2e-4, "[{label}] loss9_fu={loss9_fu:.2e}");
+            assert!(w10_fu_mae < 2e-5, "[{label}] w10_fu_mae={w10_fu_mae:.2e}");
+            assert!(ema10_fu_mae < 2e-5, "[{label}] ema10_fu_mae={ema10_fu_mae:.2e}");
+            assert!(fwd_fc < 5e-4, "[{label}] fwd_fc={fwd_fc:.2e}");
+            assert!(grad_fc < 5e-4, "[{label}] grad_fc={grad_fc:.2e} ({worst_fc})");
+            assert!(loss9_fc < 5e-4, "[{label}] loss9_fc={loss9_fc:.2e}");
+            assert!(w10_fc_mae < 5e-5, "[{label}] w10_fc_mae={w10_fc_mae:.2e}");
+            assert!(ema10_fc_mae < 5e-5, "[{label}] ema10_fc_mae={ema10_fc_mae:.2e}");
+        }
+    }
+
+    #[test]
+    #[ignore = "Wave 38A: 2-run synced interleaved WGPU Vulkan SPIR-V A/B benchmark (post-P0 WGPU baseline vs Wave 38A FlashAttention across V4Model 192x3 B=128,512 x N=16,32,64, static & smolgen, train + infer); run with --ignored --nocapture --test-threads=1"]
+    fn cross_vendor_wgpu_wave38a_ab_bench() {
+        use std::time::Instant;
+
+        use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+        use burn_core::module::AutodiffModule;
+        use burn_core::tensor::backend::Backend;
+        use cortex_nn::masked_t2_kl_loss;
+
+        type WgpuB = Autodiff<Wgpu<f32, i32>, NoCheckpointing>;
+        type WgpuInf = Wgpu<f32, i32>;
+
+        let _guard = WgpuElemwiseGuard;
+        cortex_nn::v4_burn::set_wgpu_elemwise_switches(true, true);
+        let hw = init_and_verify_real_wgpu_gpu();
+        let dev = &hw.device;
+        let opt_cfg = V4FusedAdamWConfig::new()
+            .with_weight_decay(1e-4)
+            .with_max_grad_norm(Some(1.0))
+            .with_ema_decay(Some(0.995));
+
+        eprintln!(
+            "[Wave38A WGPU A/B Bench] device=({}) | spirv_compiler={} | note=WGPU/Vulkan adapter only (never implies ROCm/CUDA)",
+            hw.adapter_desc,
+            core::any::type_name::<burn_wgpu::VkSpirvCompiler>(),
+        );
+
+        let configs: &[(&str, V4Config)] = &[
+            ("static", V4Config::tactical_192x3().with_smolgen(false)),
+            ("smolgen", V4Config::tactical_192x3().with_smolgen(true)),
+        ];
+        let ba = 16usize;
+
+        for &(mode_label, cfg) in configs {
+            for &bs in &[128usize, 512] {
+                for &bn in &[16usize, 32, 64] {
+                    let mut rng = SplitMix64::new(38_500 + (bs as u64) * 41 + bn as u64);
+                    let codes: Vec<i32> = (0..bs * bn * bn)
+                        .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                        .collect();
+                    let pair_t = Tensor::<WgpuB, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), dev);
+                    let ent_t = Tensor::<WgpuB, 3>::from_data(
+                        TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]),
+                        dev,
+                    );
+                    let mask_t = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), dev);
+                    let goal_t = Tensor::<WgpuB, 2>::from_data(
+                        TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]),
+                        dev,
+                    );
+                    let act_t = Tensor::<WgpuB, 3>::from_data(
+                        TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]),
+                        dev,
+                    );
+                    let ai_t = Tensor::<WgpuB, 2, Int>::from_data(
+                        TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                        dev,
+                    );
+                    let ti_t = Tensor::<WgpuB, 2, Int>::from_data(
+                        TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                        dev,
+                    );
+                    let t_pol = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), dev);
+                    let a_mask = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), dev);
+
+                    // --- Training A/B (base = post-P0 W34A+W35A unfused attn; w38a = Wave 38A FlashAttn) ---
+                    let mut m_base = Some(V4Model::<WgpuB>::new(cfg, dev));
+                    let mut m_w38a = Some(V4Model::<WgpuB>::new(cfg, dev));
+                    let mut opt_base = opt_cfg.init::<WgpuB>();
+                    let mut opt_w38a = opt_cfg.init::<WgpuB>();
+
+                    for _ in 0..2 {
+                        cortex_nn::v4_burn::set_wgpu_flash_attn_switch(false);
+                        let mb = m_base.take().unwrap();
+                        let ob = mb.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                        let lb = masked_t2_kl_loss(ob.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + ob.value.hl_logits.mean()
+                            + ob.policy_q.sibling_q.mean();
+                        let gb = lb.backward();
+                        m_base = Some(opt_base.step(4e-4, mb, gb));
+
+                        cortex_nn::v4_burn::set_wgpu_flash_attn_switch(true);
+                        let mf = m_w38a.take().unwrap();
+                        let of = mf.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                        let lf = masked_t2_kl_loss(of.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + of.value.hl_logits.mean()
+                            + of.policy_q.sibling_q.mean();
+                        let gf = lf.backward();
+                        m_w38a = Some(opt_w38a.step(4e-4, mf, gf));
+                    }
+                    WgpuB::sync(dev).expect("sync train warmup");
+
+                    for run in 1..=2usize {
+                        let rounds = 5usize;
+                        let mut b_ms = Vec::with_capacity(rounds);
+                        let mut f_ms = Vec::with_capacity(rounds);
+                        for r in 0..rounds {
+                            let base_first = (r + run).is_multiple_of(2);
+                            if base_first {
+                                cortex_nn::v4_burn::set_wgpu_flash_attn_switch(false);
+                                WgpuB::sync(dev).unwrap();
+                                let t0 = Instant::now();
+                                let mb = m_base.take().unwrap();
+                                let ob = mb.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                                let lb = masked_t2_kl_loss(ob.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                                    + ob.value.hl_logits.mean()
+                                    + ob.policy_q.sibling_q.mean();
+                                let gb = lb.backward();
+                                m_base = Some(opt_base.step(4e-4, mb, gb));
+                                WgpuB::sync(dev).unwrap();
+                                b_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+
+                                cortex_nn::v4_burn::set_wgpu_flash_attn_switch(true);
+                                WgpuB::sync(dev).unwrap();
+                                let t1 = Instant::now();
+                                let mf = m_w38a.take().unwrap();
+                                let of = mf.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                                let lf = masked_t2_kl_loss(of.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                                    + of.value.hl_logits.mean()
+                                    + of.policy_q.sibling_q.mean();
+                                let gf = lf.backward();
+                                m_w38a = Some(opt_w38a.step(4e-4, mf, gf));
+                                WgpuB::sync(dev).unwrap();
+                                f_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+                            } else {
+                                cortex_nn::v4_burn::set_wgpu_flash_attn_switch(true);
+                                WgpuB::sync(dev).unwrap();
+                                let t1 = Instant::now();
+                                let mf = m_w38a.take().unwrap();
+                                let of = mf.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                                let lf = masked_t2_kl_loss(of.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                                    + of.value.hl_logits.mean()
+                                    + of.policy_q.sibling_q.mean();
+                                let gf = lf.backward();
+                                m_w38a = Some(opt_w38a.step(4e-4, mf, gf));
+                                WgpuB::sync(dev).unwrap();
+                                f_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+
+                                cortex_nn::v4_burn::set_wgpu_flash_attn_switch(false);
+                                WgpuB::sync(dev).unwrap();
+                                let t0 = Instant::now();
+                                let mb = m_base.take().unwrap();
+                                let ob = mb.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                                let lb = masked_t2_kl_loss(ob.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                                    + ob.value.hl_logits.mean()
+                                    + ob.policy_q.sibling_q.mean();
+                                let gb = lb.backward();
+                                m_base = Some(opt_base.step(4e-4, mb, gb));
+                                WgpuB::sync(dev).unwrap();
+                                b_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                            }
+                        }
+                        b_ms.sort_by(|a, b| a.total_cmp(b));
+                        f_ms.sort_by(|a, b| a.total_cmp(b));
+                        let b_med = b_ms[rounds / 2];
+                        let f_med = f_ms[rounds / 2];
+                        eprintln!(
+                            "[Wave38A Train R{run} {mode_label:7} B={bs:3} N={bn:2}] base={:.2}/{:.2}ms -> w38a={:.2}/{:.2}ms (min {:.2}x, med {:.2}x, {:.0} s/s)",
+                            b_ms[0],
+                            b_med,
+                            f_ms[0],
+                            f_med,
+                            b_ms[0] / f_ms[0],
+                            b_med / f_med,
+                            (bs as f64) * 1000.0 / f_med,
+                        );
+                    }
+
+                    // --- Pure Inference A/B (plain Wgpu<f32, i32>) ---
+                    let m_inf = m_w38a.as_ref().unwrap().valid();
+                    let ent_i = ent_t.inner();
+                    let mask_i = mask_t.inner();
+                    let pair_i = pair_t.inner();
+                    let goal_i = goal_t.inner();
+                    let act_i = act_t.inner();
+                    let ai_i = ai_t.inner();
+                    let ti_i = ti_t.inner();
+
+                    for &fl in &[false, true] {
+                        cortex_nn::v4_burn::set_wgpu_flash_attn_switch(fl);
+                        for _ in 0..2 {
+                            let o = m_inf.forward(ent_i.clone(), mask_i.clone(), pair_i.clone(), Some(goal_i.clone()), act_i.clone(), ai_i.clone(), ti_i.clone());
+                            std::hint::black_box(&o.policy_q.policy_logits);
+                        }
+                    }
+                    WgpuInf::sync(dev).expect("sync infer warmup");
+
+                    for run in 1..=2usize {
+                        let rounds = 6usize;
+                        let mut b_ms = Vec::with_capacity(rounds);
+                        let mut f_ms = Vec::with_capacity(rounds);
+                        for r in 0..rounds {
+                            let base_first = (r + run).is_multiple_of(2);
+                            if base_first {
+                                cortex_nn::v4_burn::set_wgpu_flash_attn_switch(false);
+                                WgpuInf::sync(dev).unwrap();
+                                let t0 = Instant::now();
+                                let o = m_inf.forward(ent_i.clone(), mask_i.clone(), pair_i.clone(), Some(goal_i.clone()), act_i.clone(), ai_i.clone(), ti_i.clone());
+                                std::hint::black_box(&o.policy_q.policy_logits);
+                                WgpuInf::sync(dev).unwrap();
+                                b_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+
+                                cortex_nn::v4_burn::set_wgpu_flash_attn_switch(true);
+                                WgpuInf::sync(dev).unwrap();
+                                let t1 = Instant::now();
+                                let o = m_inf.forward(ent_i.clone(), mask_i.clone(), pair_i.clone(), Some(goal_i.clone()), act_i.clone(), ai_i.clone(), ti_i.clone());
+                                std::hint::black_box(&o.policy_q.policy_logits);
+                                WgpuInf::sync(dev).unwrap();
+                                f_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+                            } else {
+                                cortex_nn::v4_burn::set_wgpu_flash_attn_switch(true);
+                                WgpuInf::sync(dev).unwrap();
+                                let t1 = Instant::now();
+                                let o = m_inf.forward(ent_i.clone(), mask_i.clone(), pair_i.clone(), Some(goal_i.clone()), act_i.clone(), ai_i.clone(), ti_i.clone());
+                                std::hint::black_box(&o.policy_q.policy_logits);
+                                WgpuInf::sync(dev).unwrap();
+                                f_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+
+                                cortex_nn::v4_burn::set_wgpu_flash_attn_switch(false);
+                                WgpuInf::sync(dev).unwrap();
+                                let t0 = Instant::now();
+                                let o = m_inf.forward(ent_i.clone(), mask_i.clone(), pair_i.clone(), Some(goal_i.clone()), act_i.clone(), ai_i.clone(), ti_i.clone());
+                                std::hint::black_box(&o.policy_q.policy_logits);
+                                WgpuInf::sync(dev).unwrap();
+                                b_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                            }
+                        }
+                        b_ms.sort_by(|a, b| a.total_cmp(b));
+                        f_ms.sort_by(|a, b| a.total_cmp(b));
+                        let b_med = b_ms[rounds / 2];
+                        let f_med = f_ms[rounds / 2];
+                        eprintln!(
+                            "[Wave38A Infer R{run} {mode_label:7} B={bs:3} N={bn:2}] base={:.2}/{:.2}ms -> w38a={:.2}/{:.2}ms (min {:.2}x, med {:.2}x, {:.0} s/s)",
+                            b_ms[0],
+                            b_med,
+                            f_ms[0],
+                            f_med,
+                            b_ms[0] / f_ms[0],
+                            b_med / f_med,
+                            (bs as f64) * 1000.0 / f_med,
+                        );
+                    }
+                    assert!(m_w38a.as_ref().unwrap().flatten_weights().iter().all(|x| x.is_finite()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Wave 38A: Separate-process VRAM probe for B=512 N=64 V4Model 192x3 (set W38A_FLASH=0|1); run with --ignored --nocapture --test-threads=1"]
+    fn cross_vendor_wgpu_wave38a_vram_probe() {
+        use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+        use burn_core::tensor::backend::Backend;
+        use cortex_nn::masked_t2_kl_loss;
+
+        type WgpuB = Autodiff<Wgpu<f32, i32>, NoCheckpointing>;
+
+        let _guard = WgpuElemwiseGuard;
+        let flash_on = std::env::var("W38A_FLASH").map(|v| v != "0").unwrap_or(true);
+        let smolgen = std::env::var("W38A_SMOLGEN").map(|v| v == "1").unwrap_or(false);
+        cortex_nn::v4_burn::set_wgpu_elemwise_switches(true, true);
+        cortex_nn::v4_burn::set_wgpu_flash_attn_switch(flash_on);
+
+        let hw = init_and_verify_real_wgpu_gpu();
+        let dev = &hw.device;
+        let cfg = V4Config::tactical_192x3().with_smolgen(smolgen);
+        let opt_cfg = V4FusedAdamWConfig::new()
+            .with_weight_decay(1e-4)
+            .with_max_grad_norm(Some(1.0))
+            .with_ema_decay(Some(0.995));
+        let (bs, bn, ba) = (512usize, 64usize, 16usize);
+        let mut rng = SplitMix64::new(38_999);
+        let codes: Vec<i32> = (0..bs * bn * bn)
+            .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+            .collect();
+        let pair_t = Tensor::<WgpuB, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), dev);
+        let ent_t = Tensor::<WgpuB, 3>::from_data(
+            TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]),
+            dev,
+        );
+        let mask_t = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), dev);
+        let goal_t = Tensor::<WgpuB, 2>::from_data(
+            TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]),
+            dev,
+        );
+        let act_t = Tensor::<WgpuB, 3>::from_data(
+            TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]),
+            dev,
+        );
+        let ai_t = Tensor::<WgpuB, 2, Int>::from_data(
+            TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+            dev,
+        );
+        let ti_t = Tensor::<WgpuB, 2, Int>::from_data(
+            TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+            dev,
+        );
+        let t_pol = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), dev);
+        let a_mask = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), dev);
+
+        let mut model = V4Model::<WgpuB>::new(cfg, dev);
+        let mut opt = opt_cfg.init::<WgpuB>();
+        for _ in 0..3 {
+            let o = model.forward(
+                ent_t.clone(),
+                mask_t.clone(),
+                pair_t.clone(),
+                Some(goal_t.clone()),
+                act_t.clone(),
+                ai_t.clone(),
+                ti_t.clone(),
+            );
+            let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                + o.value.hl_logits.mean()
+                + o.policy_q.sibling_q.mean();
+            let g = l.backward();
+            model = opt.step(4e-4, model, g);
+            WgpuB::sync(dev).unwrap();
+        }
+        let client = <burn_wgpu::WgpuRuntime as cubecl::prelude::Runtime>::client(dev);
+        let mem = client.memory_usage().expect("wgpu memory_usage");
+        let reserved_mib = mem.bytes_reserved as f64 / (1024.0 * 1024.0);
+        let in_use_mib = mem.bytes_in_use as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "[Wave38A VRAM Probe] flash_on={flash_on} smolgen={smolgen} B={bs} N={bn} cubecl_reserved={reserved_mib:.1} MiB cubecl_in_use={in_use_mib:.1} MiB allocs={} | finite={}",
+            mem.number_allocs,
+            model.flatten_weights().iter().all(|x| x.is_finite())
+        );
+    }
+
     #[test]
     #[ignore = "Wave 37A: WGPU/Vulkan F32 DenseMlp (768->1344->32), SimBaFilmNet (96->64->48), & EntitySetSoftMoE parity across hazardous B={1,48,64,96,512,544} with poisoned VRAM; run with --ignored --nocapture --test-threads=1"]
     fn cross_vendor_wgpu_dense_factory_parity() {
@@ -2325,7 +3016,7 @@ mod dense_factory_parity {
         let mut param_grads = Vec::new();
         let mut losses = [0.0f32; FACTORY_OPT_STEPS];
 
-        for step in 0..FACTORY_OPT_STEPS {
+        for (step, loss_slot) in losses.iter_mut().enumerate() {
             let mut x_t = Tensor::<B, 2>::from_data(
                 TensorData::new(x_vec.clone(), [b_sz, cfg.input_dim]),
                 device,
@@ -2349,7 +3040,7 @@ mod dense_factory_parity {
             }
             let loss = (out.clone() * w_t).mean();
             let lv = tensor_to_f32_finite(loss.clone(), &format!("{tag} loss[{step}]"))[0];
-            losses[step] = lv;
+            *loss_slot = lv;
 
             let grads = loss.backward();
             if step == 0 {
@@ -2420,7 +3111,7 @@ mod dense_factory_parity {
         let mut param_grads = Vec::new();
         let mut losses = [0.0f32; FACTORY_OPT_STEPS];
 
-        for step in 0..FACTORY_OPT_STEPS {
+        for (step, loss_slot) in losses.iter_mut().enumerate() {
             let mut x_t = Tensor::<B, 2>::from_data(
                 TensorData::new(x_vec.clone(), [b_sz, cfg.input_dim]),
                 device,
@@ -2451,7 +3142,7 @@ mod dense_factory_parity {
             }
             let loss = (out.clone() * w_t).mean();
             let lv = tensor_to_f32_finite(loss.clone(), &format!("{tag} loss[{step}]"))[0];
-            losses[step] = lv;
+            *loss_slot = lv;
 
             let grads = loss.backward();
             if step == 0 {
@@ -2539,7 +3230,7 @@ mod dense_factory_parity {
         let mut param_grads = Vec::new();
         let mut losses = [0.0f32; FACTORY_OPT_STEPS];
 
-        for step in 0..FACTORY_OPT_STEPS {
+        for (step, loss_slot) in losses.iter_mut().enumerate() {
             let mut ent_t = Tensor::<B, 3>::from_data(
                 TensorData::new(ent_vec.clone(), [b_sz, n, cfg.entity_dim]),
                 device,
@@ -2591,7 +3282,7 @@ mod dense_factory_parity {
                 + (aux.clone() * w_aux).mean()
                 + (out.prior_logits.clone() * w_pri).mean();
             let lv = tensor_to_f32_finite(loss.clone(), &format!("{tag} loss[{step}]"))[0];
-            losses[step] = lv;
+            *loss_slot = lv;
 
             let grads = loss.backward();
             if step == 0 {

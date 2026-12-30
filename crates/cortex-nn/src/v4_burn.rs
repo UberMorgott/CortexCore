@@ -102,6 +102,7 @@ pub(crate) fn is_cubek_gpu_backend<B: Backend>() -> bool {
 /// Returns `true` if `B` is a CUDA CubeCL backend (`plane_dim = 32`, Tensor Cores always present
 /// for `BF16`/`F16`). Compiles to a constant `bool` per monomorphized `B`.
 #[inline]
+#[allow(clippy::extra_unused_type_parameters)]
 pub(crate) fn is_cubek_cuda_backend<B: Backend>() -> bool {
     #[cfg(not(feature = "gpu-cuda"))]
     {
@@ -518,7 +519,7 @@ pub(crate) fn linear_forward_3d_impl<B: Backend>(
 /// Slices a packed `[d_in, K * part_dim]` weight matrix (and optional bias) into `K` `[d_in, part_dim]`
 /// projections instead of slicing `[B, seq, K * part_dim]` activations, avoiding Burn's `zeros +
 /// slice_assign` activation-slice backward buffers while keeping `lin.weight` as a single `Param`.
-#[cfg(test)]
+#[cfg(all(test, feature = "burn-ndarray"))]
 #[inline]
 pub(crate) fn linear_split_3d<B: Backend, const K: usize>(
     lin: &Linear<B>,
@@ -581,7 +582,7 @@ pub(crate) fn linear_split_3d_impl<B: Backend, const K: usize>(
                 Some(bv) => {
                     o + bv
                         .clone()
-                        .slice([start..(start + part_dim)])
+                        .slice(start..(start + part_dim))
                         .reshape([1, 1, part_dim])
                 }
                 None => o,
@@ -611,7 +612,7 @@ pub(crate) fn linear_split_3d_impl<B: Backend, const K: usize>(
                 o
             };
             let o = match &bias_val {
-                Some(bv) => o + bv.clone().slice([start..(start + part_dim)]).unsqueeze::<2>(),
+                Some(bv) => o + bv.clone().slice(start..(start + part_dim)).unsqueeze::<2>(),
                 None => o,
             };
             o.reshape([b, seq, part_dim])
@@ -621,7 +622,7 @@ pub(crate) fn linear_split_3d_impl<B: Backend, const K: usize>(
 
 /// Projects one shared `[B, seq, d_in]` tensor through `K` linear layers, reusing a single
 /// grouped/2D reshape and (when `qat == true` or `use_bf16 == true`) a single input transform.
-#[cfg(test)]
+#[cfg(all(test, feature = "burn-ndarray"))]
 #[inline]
 pub(crate) fn linear_multi_3d<B: Backend, const K: usize>(
     lins: [&Linear<B>; K],
@@ -719,7 +720,7 @@ pub(crate) fn linear_multi_3d_impl<B: Backend, const K: usize>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "burn-ndarray"))]
 #[inline]
 pub(crate) fn linear_forward_3d_legacy<B: Backend>(
     lin: &Linear<B>,
@@ -854,6 +855,21 @@ pub fn set_wgpu_elemwise_switches(swiglu: bool, rmsnorm: bool) {
 #[inline]
 pub fn wgpu_elemwise_switches() -> (bool, bool) {
     crate::v4_wgpu_kernels::switches()
+}
+
+/// Runtime toggle for Wave 38A portable WGPU fused PairBias FlashAttention (parity & A/B benching).
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn set_wgpu_flash_attn_switch(enabled: bool) {
+    crate::v4_wgpu_kernels::set_flash_attn_switch(enabled);
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn wgpu_flash_attn_switch() -> bool {
+    crate::v4_wgpu_kernels::flash_attn_switch()
 }
 
 /// Fused (on CUDA/WGPU) or generic residual-less `RMSNorm + [FiLM] + [Cast->BF16]`.
@@ -997,6 +1013,7 @@ fn apply_swiglu<B: Backend>(gate: Tensor<B, 3>, up: Tensor<B, 3>) -> Tensor<B, 3
 }
 
 #[inline]
+#[allow(clippy::extra_unused_type_parameters)]
 pub(crate) fn can_fuse_res_out_bf16<B: Backend>(b: usize, n: usize, d: usize, use_bf16: bool) -> bool {
     if !use_bf16 {
         return false;
@@ -1150,7 +1167,7 @@ impl<B: Backend> V4TransformerBlock<B> {
 
     /// Computes factorized Smolgen `[B, H, N, N]` pair bias from pre-layer `h0: [B, D]`,
     /// untracked `indicator: [B, N*N, pb]`, and per-layer basis weights `w1_l, w2_l: [1, H, pb]`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "burn-ndarray"))]
     pub(crate) fn smolgen_pair_bias_factorized(
         &self,
         h0: Tensor<B, 2>,
@@ -1622,8 +1639,54 @@ impl<B: Backend> V4TransformerBlock<B> {
         (x_mid, ffn)
     }
 
+    /// Wave 38A portable WGPU zero-materialization block forward: fuses static or Smolgen
+    /// `w_eff: [1 or B, H, pb]` + `pair_codes: [B, N, N]` directly inside packed-QKV FP32
+    /// FlashAttention (`N <= 64, hd == 32, pb <= 64`), skipping `build_pair_indicator` and
+    /// P0-padded `128^3` QK/PV GEMMs while reusing Wave 35A fused RMSNorm+FiLM and SwiGLU.
+    #[cfg(feature = "gpu-wgpu")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_after_norm1_wgpu_fused_pair_bias(
+        &self,
+        x: Tensor<B, 3>,
+        h: Tensor<B, 3>,
+        n_heads: usize,
+        d_ff: usize,
+        pair_codes: &Tensor<B, 3, Int>,
+        w_eff: Tensor<B, 3>,
+        is_tactical: bool,
+        pad_penalty_2d: &Tensor<B, 2>,
+        film_ffn: Option<Tensor<B, 2>>,
+        qat: bool,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        let [_, _, d] = x.dims();
+        let head_dim = d / n_heads;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let qkv = linear_forward_3d_impl(&self.qkv, h, qat, false, false);
+        let ctx = crate::v4_wgpu_kernels::try_wgpu_fused_flash_pair_bias_attn_packed_qkv(
+            qkv,
+            pair_codes.clone(),
+            w_eff,
+            pad_penalty_2d.clone(),
+            scale,
+            n_heads,
+            is_tactical,
+        )
+        .expect(
+            "forward_after_norm1_wgpu_fused_pair_bias prevalidated by can_wgpu_fused_flash_pair_bias",
+        );
+        let o_out = linear_forward_3d_impl(&self.o_proj, ctx, qat, false, false);
+
+        let (x_mid, h2) = apply_res_rmsnorm_film(&self.norm2, x, o_out, film_ffn, false);
+        let [gate, up] =
+            linear_split_3d_impl::<B, 2>(&self.gate_up, h2, qat, false, false, d_ff);
+        let swiglu = apply_swiglu(gate, up);
+        let ffn = linear_forward_3d_impl(&self.down, swiglu, qat, false, false);
+        (x_mid, ffn)
+    }
+
     /// Pre-Wave-17 3D packed-activation reference used by parity tests and before/after benchmarks.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "burn-ndarray"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_with_eff_pair_bias_legacy_3d(
         &self,
@@ -2045,6 +2108,31 @@ impl<B: Backend> V4Model<B> {
             }
         }
 
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            let [b, n, _] = entities.dims();
+            let head_dim = self.config.d_model / self.config.n_heads;
+            if entities.dtype() == DType::F32
+                && pad_penalty_2d.dtype() == DType::F32
+                && pair_codes.dtype() == DType::I32
+                && crate::v4_wgpu_kernels::can_wgpu_fused_flash_pair_bias::<B>(
+                    &entities.device(),
+                    b,
+                    n,
+                    self.config.n_heads,
+                    head_dim,
+                    self.config.pair_buckets,
+                )
+            {
+                return self.forward_trunk_wgpu_fused_pair_bias(
+                    entities,
+                    pad_penalty_2d,
+                    pair_codes,
+                    goal,
+                );
+            }
+        }
+
         if let Some(ref pt_dyn) = self.pair_table_dyn {
             return self.forward_trunk_smolgen_factorized(
                 entities,
@@ -2157,6 +2245,97 @@ impl<B: Backend> V4Model<B> {
                 self.qat,
                 use_bf16,
                 true,
+            );
+            x = x_mid;
+            pending_ffn = Some(ffn_out);
+        }
+
+        match pending_ffn {
+            Some(ffn_last) => apply_res_rmsnorm_only(&self.final_norm, x, ffn_last),
+            None => self.final_norm.forward(x),
+        }
+    }
+
+    /// Wave 38A portable WGPU fused in-kernel PairBias trunk (`N <= 64, head_dim == 32, pb <= 64`):
+    /// skips `build_pair_indicator`, `gather_pair_biases`, and `indicator @ w_eff`, keeping only
+    /// `[B, N, N]` `i32` `pair_codes` + per-layer `[1 or B, H, pb]` `w_eff` in SMEM/registers.
+    #[cfg(feature = "gpu-wgpu")]
+    fn forward_trunk_wgpu_fused_pair_bias(
+        &self,
+        entities: Tensor<B, 3>,
+        pad_penalty_2d: Tensor<B, 2>,
+        pair_codes: Tensor<B, 3, Int>,
+        goal: Option<Tensor<B, 2>>,
+    ) -> Tensor<B, 3> {
+        let [b, _, _] = entities.dims();
+        let d = self.config.d_model;
+        let n_heads = self.config.n_heads;
+        let d_ff = self.config.d_ff;
+        let pb = self.config.pair_buckets;
+        let is_tactical = pb == PAIR_BUCKETS_TACTICAL;
+
+        let pt1 = self.pair_table.val();
+        let pt2 = self.pair_table_dyn.as_ref().map(|p| p.val());
+
+        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat, false);
+
+        let all_film = match (&self.film_proj, goal) {
+            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
+            _ => None,
+        };
+
+        let mut pending_ffn: Option<Tensor<B, 3>> = None;
+
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let (film_attn, film_ffn) = match &all_film {
+                Some(f) => {
+                    let start = l_idx * 4 * d;
+                    (
+                        Some(f.clone().slice([0..b, start..(start + 2 * d)])),
+                        Some(f.clone().slice([0..b, (start + 2 * d)..(start + 4 * d)])),
+                    )
+                }
+                None => (None, None),
+            };
+            let h1 = if let Some(prev_ffn) = pending_ffn.take() {
+                let (x_next, h) =
+                    apply_res_rmsnorm_film(&layer.norm1, x, prev_ffn, film_attn, false);
+                x = x_next;
+                h
+            } else {
+                apply_rmsnorm_film(&layer.norm1, x.clone(), film_attn, false)
+            };
+
+            let w1_l = pt1.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
+            let w_eff = match (&layer.smolgen_proj, &pt2) {
+                (Some(sg), Some(pt2_t)) => {
+                    let w2_l = pt2_t.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
+                    let h0 = Self::extract_row0(&x);
+                    let ab = linear_forward_2d(sg, h0, false, false);
+                    let alpha = ab
+                        .clone()
+                        .slice([0..b, 0..n_heads])
+                        .reshape([b, n_heads, 1]);
+                    let beta = ab
+                        .slice([0..b, n_heads..2 * n_heads])
+                        .reshape([b, n_heads, 1]);
+                    let g1 = alpha.tanh() * 0.5 + 1.0;
+                    let g2 = beta.tanh() * 0.5;
+                    w1_l * g1 + w2_l * g2
+                }
+                _ => w1_l,
+            };
+            let (x_mid, ffn_out) = layer.forward_after_norm1_wgpu_fused_pair_bias(
+                x,
+                h1,
+                n_heads,
+                d_ff,
+                &pair_codes,
+                w_eff,
+                is_tactical,
+                &pad_penalty_2d,
+                film_ffn,
+                self.qat,
             );
             x = x_mid;
             pending_ffn = Some(ffn_out);
@@ -2711,7 +2890,7 @@ impl<B: Backend> V4Model<B> {
 
     /// Pre-Wave-17 3D packed-activation reference forward (keeps Wave 15B factorized Smolgen
     /// so Wave 17 parity & benchmarks isolate the exact Wave 17 changes).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "burn-ndarray"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_legacy_3d_ref(
         &self,
