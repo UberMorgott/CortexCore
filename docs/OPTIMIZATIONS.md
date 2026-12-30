@@ -1067,3 +1067,36 @@ Clean solo GPU 2-run synced A/B benchmarks (`NVIDIA GeForce RTX 5070 Ti`, `V4Mod
 | **CUDA Regression Check Full `B=512 N=16/32/64 static`** | `30.02 / 44.09 / 49.66 ms` med | **`13.51 / 21.16 / 37.97 ms` med** | **`2.22× / 2.08× / 1.31×`** | Zero regression |
 
 
+
+---
+
+## 38. Wave 35B — Single-GEMM Packed `qkv` FlashAttention & Packed `gate_up` SwiGLU (`V4Model` CUDA)
+
+- **Goal**: Eliminate the 3-way `qkv` and 2-way `gate_up` `linear_split_3d_impl` weight-sliced GEMM splits in Dense `V4Model` CUDA layers (`crates/cortex-nn/src/v4_burn.rs`), cutting +9 fwd GEMMs, +18 bwd GEMMs, +15 weight slices/bwd `slice_assign`s, +9 `[B,N,D]` `dX` adds, +9 Split-K reductions, and 3×/2× redundant global reads of `h1`/`h2` across 3 layers.
+- **Changes**:
+  - **Part A (`try_fused_swiglu_packed`, `crates/cortex-nn/src/v4_cuda_kernels.rs`)**: Added dual-dtype `{F32, BF16}` 128-bit coalesced `Vector<bf16,8>` / `Vector<f32,4>` (with `4/2/1` fallback) packed SwiGLU (`[B, N, 2*d_ff] -> [B, N, d_ff]`) using a 2D CTA grid `(rows_blocks, col_blocks)` (zero integer `/` or `%`) and fused `Backward<Cuda, 1>` writing directly into contiguous `d_gu: [B, N, 2*d_ff]`. Wired into `V4TransformerBlock::forward_after_norm1_{eff,fused}_pair_bias` via a single `linear_forward_3d_impl(&self.gate_up, ...)`.
+  - **Part B (`try_fused_flash_pair_bias_attn_packed_qkv`, `crates/cortex-nn/src/v4_cuda_kernels.rs`)**: Parameterized all 4 existing FlashPairBias kernels (Wave 34C Blackwell BF16 MMA `flash_fused_pair_attn_mma_{fwd,bwd}_kernel` and Wave 28 FP32 `flash_fused_pair_attn_{fwd,bwd}_kernel`) with `#[comptime] packed_qkv: bool` (zero code duplication, zero `__restrict__` aliasing UB, cached 1-element dummy scalars for dead args, upfront `pair_codes`/`pad_penalty`/`k`/`v` shape validation). Reads `Q/K/V` directly from `[B, N, 3*D]` (`row_stride = 3*D`, offsets `h*32`, `D+h*32`, `2*D+h*32`) and writes `dQ/dK/dV` directly into contiguous `d_qkv: [B, N, 3*D]` (`Backward<Cuda, 2>`). Existing unpacked `try_fused_flash_pair_bias_attn_bnhd` kept intact for `v4_moe_burn.rs` and Wave 28/34C tests.
+  - **Runtime/Test A/B switch**: `set_wave35b_packed_mode(0=off, 1=gate_up, 2=qkv, 3=both)` proving both sub-parts individually win on RTX 5070 Ti.
+- **Verification**:
+  - Isolated parity (`wave35b_packed_swiglu_and_qkv_isolated_parity_and_fd`): SwiGLU-packed F32 vs FP64 `2.38e-7 / 2.38e-7`, BF16 `1.22e-2 / 9.26e-3`, central FD `3.14e-6`; QKV-packed F32 vs FP64 `1.19e-7 / 8.94e-8 / 4.21e-7`, **AMP-BF16 vs unpacked Wave 34C `0.00e0 / 0.00e0 / 0.00e0`**, **pure-BF16 `0.00e0`**, central FD `1.71e-5` across `N ∈ {1,7,16,32,64}`, tactical (`pb=32`) & generic (`pb=64`), static & Smolgen, masked & all-masked rows.
+  - Full `V4Model` parity (`wave35b_full_v4_model_parity_and_5step_adamw`): FP32 `2.35e-4 / 2.84e-5`, AMP-BF16 `0.00e0 / 4.88e-4`, pure-BF16 `0.00e0`, 5-step `V4FusedAdamW` convergence loss diff `6.16e-5` (`static` & `smolgen`). All `wave28_*`, `wave31b_*`, `wave34c_*` regressions PASS.
+
+Clean solo RTX 5070 Ti 2-run synced A/B benchmarks (`V4Model tactical_192x3`, `1,572,287` params, `A=16`, AMP-BF16 + `V4FusedAdamW` & pure `Cuda<bf16>`, `13%` idle pre-bench):
+
+| Workload (min / med ms, R1 \| R2) | `off` (Wave 34C) | `gu` (Part A) | `qkv` (Part B) | **`both` (Wave 35B)** | **Med Speedup (`both`)** |
+|---|---|---|---|---|---|
+| **Train `B=512 static N=16`** | `9.78/10.94` \| `10.42/11.00` | `9.54/10.33` \| `10.36/12.77` | `8.95/10.07` \| `9.45/10.51` | **`8.74/9.80`** \| **`9.06/10.70`** | **`1.12×` \| `1.03×`** |
+| **Train `B=512 static N=32`** | `13.06/13.95` \| `13.07/14.23` | `12.01/12.99` \| `12.71/13.41` | `12.26/13.06` \| `12.12/12.75` | **`11.55/12.37`** \| **`12.07/12.66`** | **`1.13×` \| `1.12×`** (`-1.57 ms`) |
+| **Train `B=512 static N=64`** | `22.97/24.21` \| `22.54/24.24` | `22.68/23.49` \| `22.68/24.44` | `21.93/22.99` \| `22.81/23.78` | **`21.59/23.00`** \| **`22.20/22.79`** | **`1.05×` \| `1.06×`** (`-1.21..-1.45 ms`) |
+| **Train `B=512 smolgen N=16`** | `10.91/11.81` \| `11.01/12.08` | `10.38/11.57` \| `10.54/11.28` | `10.01/10.72` \| `10.01/10.74` | **`9.58/10.70`** \| **`10.16/10.55`** | **`1.10×` \| `1.14×`** (`-1.11..-1.53 ms`) |
+| **Train `B=512 smolgen N=32`** | `13.90/14.49` \| `14.34/14.92` | `13.49/14.36` \| `13.95/14.58` | `13.01/13.63` \| `13.45/13.86` | **`12.37/13.55`** \| **`12.63/13.70`** | **`1.07×` \| `1.09×`** (`-0.94..-1.22 ms`) |
+| **Train `B=512 smolgen N=64`** | `23.87/25.06` \| `24.76/25.39` | `23.39/24.61` \| `23.94/24.90` | `23.04/24.09` \| `23.23/23.73` | **`22.77/24.24`** \| **`23.16/23.99`** | **`1.03×` \| `1.06×`** (`-0.82..-1.40 ms`) |
+| **Train `B=1024 static N=16 / 64`** | `13.84 / 45.60` \| `13.83 / 44.34` | `13.11 / 44.05` \| `13.26 / 42.17` | `12.83 / 43.46` \| `12.73 / 42.28` | **`12.55 / 42.67`** \| **`12.22 / 41.18`** | **`1.10-1.13×` \| `1.07-1.08×`** (`-3.16 ms`) |
+| **Train `B=1024 smolgen N=16 / 64`** | `15.58 / 45.50` \| `15.27 / 45.85` | `14.46 / 44.95` \| `14.66 / 44.52` | `14.17 / 45.07` \| `13.96 / 44.07` | **`13.55 / 43.06`** \| **`13.69 / 43.18`** | **`1.12-1.15×` \| `1.06×`** (`-2.67 ms`) |
+| **Pure `BF16` `B=512 static N=16 / 32`** | `4.58 / 5.04` \| `4.10 / 5.14` | `4.33 / 5.61` \| `4.14 / 5.26` | `4.20 / 4.67` \| `3.75 / 4.66` | **`3.75 / 4.57`** \| **`4.07 / 4.65`** | **`1.22× / 1.10×`** \| **`1.01× / 1.11×`** |
+| **Pure `BF16` `B=512 smolgen N=16 / 64`** | `5.01 / 7.92` \| `5.00 / 8.24` | `4.59 / 8.14` \| `4.65 / 7.75` | `4.54 / 7.73` \| `4.18 / 7.75` | **`4.44 / 7.70`** \| **`4.11 / 7.80`** | **`1.13-1.22×` \| `1.03-1.06×`** |
+
+- **Separate-process `nvidia-smi` VRAM Delta (`B=512, N=64`, AMP-BF16 train)**:
+  - `static`: `off = 1347 MiB`, `qkv = 1326 MiB` (**`-21 MiB`**), `gu = 2115 MiB` (`+768 MiB`), `both = 2046 MiB` (`+699 MiB`).
+  - `smolgen`: `off = 1349 MiB`, `qkv = 1340 MiB` (**`-9 MiB`**), `gu = 2115 MiB` (`+766 MiB`), `both = 2115 MiB` (`+766 MiB`).
+  - **Root cause of `+768 MiB` in `gu` at `B=512, N=64`**: `gu: [512, 64, 1024]` BF16 is exact `64 MiB`, crossing CubeCL's `32 MiB` pool bucket (shared by `gate`/`up`/`swiglu`/`d_swiglu` in `off`), triggering new `256 MiB` allocator slabs (`3 × 256 = 768 MiB`). At `N <= 32`, `gu <= 32 MiB` stays in the `32 MiB` bucket.

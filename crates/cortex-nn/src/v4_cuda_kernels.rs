@@ -7,7 +7,7 @@
 use core::any::{Any, TypeId};
 use std::collections::HashMap;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use burn_autodiff::Autodiff;
@@ -59,6 +59,8 @@ static ENABLE_BF16_FLASH_PAIR_BIAS: AtomicBool = AtomicBool::new(true);
 static ENABLE_CMMA_FLASH_PAIR_BIAS_FWD: AtomicBool = AtomicBool::new(true);
 #[cfg(test)]
 static ENABLE_CMMA_FLASH_PAIR_BIAS_BWD: AtomicBool = AtomicBool::new(true);
+#[cfg(test)]
+static WAVE35B_PACKED_MODE: AtomicU8 = AtomicU8::new(3);
 
 #[cfg(test)]
 pub(crate) fn set_kernel_switches(softmax: bool, rmsnorm: bool, swiglu: bool) {
@@ -73,6 +75,7 @@ pub(crate) fn set_kernel_switches(softmax: bool, rmsnorm: bool, swiglu: bool) {
     ENABLE_BF16_FLASH_PAIR_BIAS.store(false, Ordering::Relaxed);
     ENABLE_CMMA_FLASH_PAIR_BIAS_FWD.store(false, Ordering::Relaxed);
     ENABLE_CMMA_FLASH_PAIR_BIAS_BWD.store(false, Ordering::Relaxed);
+    WAVE35B_PACKED_MODE.store(u8::from(swiglu), Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -93,6 +96,39 @@ pub(crate) fn set_all_kernel_switches(
     ENABLE_BF16_FLASH_PAIR_BIAS.store(flash_attn, Ordering::Relaxed);
     ENABLE_CMMA_FLASH_PAIR_BIAS_FWD.store(flash_attn, Ordering::Relaxed);
     ENABLE_CMMA_FLASH_PAIR_BIAS_BWD.store(flash_attn, Ordering::Relaxed);
+    WAVE35B_PACKED_MODE.store(
+        u8::from(swiglu) | (u8::from(flash_attn) << 1),
+        Ordering::Relaxed,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn set_wave35b_packed_mode(mode: u8) {
+    WAVE35B_PACKED_MODE.store(mode & 3, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn wave35b_packed_gate_up_enabled() -> bool {
+    #[cfg(test)]
+    {
+        swiglu_enabled() && (WAVE35B_PACKED_MODE.load(Ordering::Relaxed) & 1) != 0
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[inline]
+pub(crate) fn wave35b_packed_qkv_enabled() -> bool {
+    #[cfg(test)]
+    {
+        flash_pair_bias_enabled() && (WAVE35B_PACKED_MODE.load(Ordering::Relaxed) & 2) != 0
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1994,6 +2030,332 @@ pub(crate) fn try_fused_swiglu<B: Backend>(
 }
 
 // ============================================================================
+// Wave 35B Part A: Packed-Input Fused SwiGLU (`gu: [B, N, 2*d_ff] -> [B, N, d_ff]`)
+//   - Single packed `gate_up` GEMM in fwd + single `d_gu: [B, N, 2*d_ff]` in bwd
+//   - 100% coalesced 128-bit `Vector<bf16,8>`/`Vector<f32,4>` with `4/2/1` fallback
+//   - Zero integer division/modulo via 2D CTA grid `(rows_blocks, col_blocks)`
+// ============================================================================
+
+#[inline]
+fn pick_packed_swiglu_vec_size(d_ff: usize, dtype: DType) -> VectorSize {
+    if dtype == DType::BF16 && d_ff.is_multiple_of(8) {
+        8
+    } else if d_ff.is_multiple_of(4) {
+        4
+    } else if d_ff.is_multiple_of(2) {
+        2
+    } else {
+        1
+    }
+}
+
+#[inline]
+fn packed_swiglu_cube_dim(d_ff_vec: usize) -> (u32, u32) {
+    if d_ff_vec <= 32 {
+        (32, 8)
+    } else if d_ff_vec <= 64 {
+        (64, 4)
+    } else if d_ff_vec <= 128 {
+        (128, 2)
+    } else {
+        (256, 1)
+    }
+}
+
+#[cube(launch_unchecked)]
+fn swiglu_packed_fwd_kernel<F: Float, N: Size>(
+    gu: &Array<Vector<F, N>>,
+    out: &mut Array<Vector<F, N>>,
+    rows: usize,
+    d_ff_vec: usize,
+    #[define(F)] _dt: StorageType,
+) {
+    let row = (CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y) as usize;
+    let col = (CUBE_POS_Y * CUBE_DIM_X + UNIT_POS_X) as usize;
+    if row >= rows || col >= d_ff_vec {
+        terminate!();
+    }
+    let gu_row = row * d_ff_vec * 2usize;
+    let gv = gu[gu_row + col];
+    let uv = gu[gu_row + d_ff_vec + col];
+    let vs = comptime!(gv.size());
+    let mut ov = gv;
+    #[unroll]
+    for k in 0..vs {
+        let g = f32::cast_from(gv[k]);
+        let u = f32::cast_from(uv[k]);
+        let s = 1.0f32 / (1.0f32 + (0.0f32 - g).exp());
+        ov[k] = F::cast_from(g * s * u);
+    }
+    out[row * d_ff_vec + col] = ov;
+}
+
+#[cube(launch_unchecked)]
+fn swiglu_packed_bwd_kernel<F: Float, N: Size>(
+    gu: &Array<Vector<F, N>>,
+    dy: &Array<Vector<F, N>>,
+    d_gu: &mut Array<Vector<F, N>>,
+    rows: usize,
+    d_ff_vec: usize,
+    #[define(F)] _dt: StorageType,
+) {
+    let row = (CUBE_POS_X * CUBE_DIM_Y + UNIT_POS_Y) as usize;
+    let col = (CUBE_POS_Y * CUBE_DIM_X + UNIT_POS_X) as usize;
+    if row >= rows || col >= d_ff_vec {
+        terminate!();
+    }
+    let gu_row = row * d_ff_vec * 2usize;
+    let gv = gu[gu_row + col];
+    let uv = gu[gu_row + d_ff_vec + col];
+    let dv = dy[row * d_ff_vec + col];
+    let vs = comptime!(gv.size());
+    let mut dgv = gv;
+    let mut duv = uv;
+    #[unroll]
+    for k in 0..vs {
+        let g = f32::cast_from(gv[k]);
+        let u = f32::cast_from(uv[k]);
+        let d = f32::cast_from(dv[k]);
+        let s = 1.0f32 / (1.0f32 + (0.0f32 - g).exp());
+        dgv[k] = F::cast_from(d * u * s * (1.0f32 + g * (1.0f32 - s)));
+        duv[k] = F::cast_from(d * g * s);
+    }
+    d_gu[gu_row + col] = dgv;
+    d_gu[gu_row + d_ff_vec + col] = duv;
+}
+
+#[derive(Debug)]
+struct SwiGluPackedFwdOp {
+    gu: TensorIr,
+    out: TensorIr,
+    d_ff: usize,
+}
+
+impl Operation<CudaRt> for SwiGluPackedFwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let gu = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.gu));
+        let dt = gu.dtype;
+        let shape = self.out.shape.clone();
+        let rows = shape[0] * shape[1];
+        let out = empty_device_contiguous_dtype(gu.client.clone(), gu.device.clone(), shape, dt);
+        if rows > 0 && self.d_ff > 0 {
+            let vec_size = pick_packed_swiglu_vec_size(self.d_ff, dt);
+            let d_ff_vec = self.d_ff / vec_size as usize;
+            let (tx, ty) = packed_swiglu_cube_dim(d_ff_vec);
+            let cube_dim = CubeDim::new_2d(tx, ty);
+            let cube_count = CubeCount::Static(
+                rows.div_ceil(ty as usize) as u32,
+                d_ff_vec.div_ceil(tx as usize) as u32,
+                1,
+            );
+            unsafe {
+                swiglu_packed_fwd_kernel::launch_unchecked(
+                    &out.client,
+                    cube_count,
+                    cube_dim,
+                    vec_size,
+                    gu.into_array_arg(),
+                    out.clone().into_array_arg(),
+                    rows,
+                    d_ff_vec,
+                    dt.into(),
+                );
+            }
+        }
+        handles.register_float_tensor::<InnerCuda>(&self.out.id, out);
+    }
+}
+
+#[derive(Debug)]
+struct SwiGluPackedBwdOp {
+    gu: TensorIr,
+    dy: TensorIr,
+    d_gu: TensorIr,
+    d_ff: usize,
+}
+
+impl Operation<CudaRt> for SwiGluPackedBwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let gu = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.gu));
+        let dy = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.dy));
+        let dt = gu.dtype;
+        debug_assert_eq!(dy.dtype, dt);
+        let shape = self.gu.shape.clone();
+        let rows = shape[0] * shape[1];
+        let d_gu = empty_device_contiguous_dtype(gu.client.clone(), gu.device.clone(), shape, dt);
+        if rows > 0 && self.d_ff > 0 {
+            let vec_size = pick_packed_swiglu_vec_size(self.d_ff, dt);
+            let d_ff_vec = self.d_ff / vec_size as usize;
+            let (tx, ty) = packed_swiglu_cube_dim(d_ff_vec);
+            let cube_dim = CubeDim::new_2d(tx, ty);
+            let cube_count = CubeCount::Static(
+                rows.div_ceil(ty as usize) as u32,
+                d_ff_vec.div_ceil(tx as usize) as u32,
+                1,
+            );
+            unsafe {
+                swiglu_packed_bwd_kernel::launch_unchecked(
+                    &d_gu.client,
+                    cube_count,
+                    cube_dim,
+                    vec_size,
+                    gu.into_array_arg(),
+                    dy.into_array_arg(),
+                    d_gu.clone().into_array_arg(),
+                    rows,
+                    d_ff_vec,
+                    dt.into(),
+                );
+            }
+        }
+        handles.register_float_tensor::<InnerCuda>(&self.d_gu.id, d_gu);
+    }
+}
+
+fn cuda_swiglu_packed_fwd(gu: FusionTensor<CudaRt>, d_ff: usize) -> FusionTensor<CudaRt> {
+    let client = gu.client.clone();
+    let out_shape = Shape::from([gu.shape[0], gu.shape[1], d_ff]);
+    let dt = gu.dtype;
+    let mut streams = OperationStreams::default();
+    streams.tensor(&gu);
+    let gu_ir = gu.into_ir();
+    let out_ir = TensorIr::uninit(client.create_empty_handle(), out_shape, dt);
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_swiglu_packed_fwd",
+        core::slice::from_ref(&gu_ir),
+        core::slice::from_ref(&out_ir),
+    ));
+    let op = SwiGluPackedFwdOp {
+        gu: gu_ir,
+        out: out_ir,
+        d_ff,
+    };
+    client.register(streams, ir, op).pop().unwrap()
+}
+
+fn cuda_swiglu_packed_bwd(
+    gu: FusionTensor<CudaRt>,
+    dy: FusionTensor<CudaRt>,
+    d_ff: usize,
+) -> FusionTensor<CudaRt> {
+    let client = gu.client.clone();
+    let shape = gu.shape.clone();
+    let dt = gu.dtype;
+    let mut streams = OperationStreams::default();
+    streams.tensor(&gu);
+    streams.tensor(&dy);
+    let gu_ir = gu.into_ir();
+    let dy_ir = dy.into_ir();
+    let dgu_ir = TensorIr::uninit(client.create_empty_handle(), shape, dt);
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_swiglu_packed_bwd",
+        &[gu_ir.clone(), dy_ir.clone()],
+        core::slice::from_ref(&dgu_ir),
+    ));
+    let op = SwiGluPackedBwdOp {
+        gu: gu_ir,
+        dy: dy_ir,
+        d_gu: dgu_ir,
+        d_ff,
+    };
+    client.register(streams, ir, op).pop().unwrap()
+}
+
+#[derive(Debug)]
+struct FusedSwiGluPackedBwd;
+
+impl Backward<Cuda, 1> for FusedSwiGluPackedBwd {
+    type State = (FusionTensor<CudaRt>, usize);
+
+    fn backward(
+        self,
+        ops: Ops<Self::State, 1>,
+        grads: &mut Gradients,
+        _checkpointer: &mut Checkpointer,
+    ) {
+        let (gu, d_ff) = ops.state;
+        let dy = grads.consume::<Cuda>(&ops.node);
+        let [parent_gu] = ops.parents;
+        if let Some(n_gu) = parent_gu {
+            let d_gu = cuda_swiglu_packed_bwd(gu, dy, d_ff);
+            grads.register::<Cuda>(n_gu.id, d_gu);
+        }
+    }
+}
+
+/// Returns `true` when Wave 35B single-GEMM packed `gate_up` -> `try_fused_swiglu_packed` can run.
+#[inline]
+pub(crate) fn can_fused_swiglu_packed<B: Backend>(use_bf16: bool) -> bool {
+    if !wave35b_packed_gate_up_enabled() {
+        return false;
+    }
+    let is_bf16_backend = TypeId::of::<B>() == TypeId::of::<CudaBf16>();
+    let is_cuda_backend = TypeId::of::<B>() == TypeId::of::<AdCuda>()
+        || TypeId::of::<B>() == TypeId::of::<Cuda>()
+        || is_bf16_backend;
+    if !is_cuda_backend {
+        return false;
+    }
+    if (use_bf16 || is_bf16_backend) && !swiglu_bf16_enabled() {
+        return false;
+    }
+    true
+}
+
+/// Wave 35B fused CUDA packed SwiGLU: `silu(gu[..., 0..d_ff]) * gu[..., d_ff..2*d_ff]`
+/// for `{F32, BF16}` on `AdCuda`, `Cuda`, or `Cuda<bf16, i32>`, writing backward directly
+/// into a single contiguous `d_gu: [B, N, 2*d_ff]`.
+#[inline]
+pub(crate) fn try_fused_swiglu_packed<B: Backend>(
+    gu: Tensor<B, 3>,
+    d_ff: usize,
+) -> Result<Tensor<B, 3>, Tensor<B, 3>> {
+    if !wave35b_packed_gate_up_enabled() {
+        return Err(gu);
+    }
+    let dt = gu.dtype();
+    if !matches!(dt, DType::F32 | DType::BF16) || gu.dims()[2] != d_ff * 2 {
+        return Err(gu);
+    }
+    if dt == DType::BF16 && !swiglu_bf16_enabled() {
+        return Err(gu);
+    }
+    if TypeId::of::<B>() == TypeId::of::<AdCuda>() {
+        let gu_c: Tensor<AdCuda, 3> = try_cast(gu).ok().unwrap();
+        let gu_ad = gu_c.into_primitive().tensor();
+        let out_ad = match FusedSwiGluPackedBwd
+            .prepare::<NoCheckpointing>([gu_ad.node.clone()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => {
+                let gu_p = gu_ad.primitive;
+                let out = cuda_swiglu_packed_fwd(gu_p.clone(), d_ff);
+                prep.finish((gu_p, d_ff), out)
+            }
+            OpsKind::UnTracked(prep) => {
+                let out = cuda_swiglu_packed_fwd(gu_ad.primitive, d_ff);
+                prep.finish(out)
+            }
+        };
+        let out_t = Tensor::<AdCuda, 3>::from_primitive(TensorPrimitive::Float(out_ad));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<Cuda>() {
+        let gu_c: Tensor<Cuda, 3> = try_cast(gu).ok().unwrap();
+        let out = cuda_swiglu_packed_fwd(gu_c.into_primitive().tensor(), d_ff);
+        let out_t = Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(out));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<CudaBf16>() {
+        let gu_c: Tensor<CudaBf16, 3> = try_cast(gu).ok().unwrap();
+        let out = cuda_swiglu_packed_fwd(gu_c.into_primitive().tensor(), d_ff);
+        let out_t = Tensor::<CudaBf16, 3>::from_primitive(TensorPrimitive::Float(out));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else {
+        Err(gu)
+    }
+}
+
+// ============================================================================
 // Kernel #4 (Wave 24): Single-Block XOR-Swizzled Bank-Conflict-Free
 // FlashAttention-with-PairBias (N <= 64, head_dim == 32, fwd + bwd)
 //   - Native 32-bit u32 block-local indexing, 8 warps/CTA (zero register spills)
@@ -3590,6 +3952,29 @@ fn get_or_init_packed_tactical_lut(
     tensor
 }
 
+fn get_or_init_dummy_scalar(
+    client: &ComputeClient<CudaRuntime>,
+    device: &CudaDevice,
+    dtype: DType,
+) -> CubeTensor<CudaRuntime> {
+    type DummyCache = OnceLock<Mutex<HashMap<(usize, DType), CubeTensor<CudaRuntime>>>>;
+    static CACHE: DummyCache = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (device.index, dtype);
+    if let Some(t) = guard.get(&key) {
+        return t.clone();
+    }
+    let tensor = empty_device_contiguous_dtype(
+        client.clone(),
+        device.clone(),
+        Shape::from([1]),
+        dtype,
+    );
+    guard.insert(key, tensor.clone());
+    tensor
+}
+
 #[cube]
 fn clamp_pair_code(code_i32: i32, max_code_i32: i32) -> u32 {
     let mut c = code_i32;
@@ -3727,6 +4112,7 @@ fn flash_fused_pair_attn_fwd_kernel<F: Float, W: Float>(
     #[comptime] save_lse: bool,
     #[comptime] n_tile: u32,
     #[comptime] bnhd_layout: bool,
+    #[comptime] packed_qkv: bool,
     #[define(F)] _qkv_dtype: StorageType,
     #[define(W)] _aux_dtype: StorageType,
 ) {
@@ -3767,15 +4153,36 @@ fn flash_fused_pair_attn_fwd_kernel<F: Float, W: Float>(
     let n = n_u32 as usize;
     let n_heads = n_heads_u32 as usize;
     let pb = pb_u32 as usize;
-    let qkv_row_stride = if comptime!(bnhd_layout) {
-        n_heads * 32usize
+    let d_model = n_heads * 32usize;
+    let out_row_stride = if comptime!(bnhd_layout) {
+        d_model
     } else {
         usize::new(32i64)
     };
-    let qkv_base = if comptime!(bnhd_layout) {
-        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    let out_base = if comptime!(bnhd_layout) {
+        (batch_idx as usize) * n * out_row_stride + (head_idx as usize) * 32usize
     } else {
         (bh_idx as usize) * n * 32usize
+    };
+    let qkv_row_stride = if comptime!(packed_qkv) {
+        d_model * 3usize
+    } else {
+        out_row_stride
+    };
+    let q_base = if comptime!(packed_qkv) {
+        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    } else {
+        out_base
+    };
+    let k_base = if comptime!(packed_qkv) {
+        q_base + d_model
+    } else {
+        q_base
+    };
+    let v_base = if comptime!(packed_qkv) {
+        q_base + d_model * 2usize
+    } else {
+        q_base
     };
     let code_base = (batch_idx as usize) * n * n;
     let weff_base = if comptime!(weff_per_batch) {
@@ -3801,9 +4208,17 @@ fn flash_fused_pair_attn_fwd_kernel<F: Float, W: Float>(
             let r = warp_id + step * 8u32;
             let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
             if r < n_u32 {
-                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-                s_k[sm_idx] = f32::cast_from(k[g_idx]);
-                s_v[sm_idx] = f32::cast_from(v[g_idx]);
+                let r_off = (r as usize) * qkv_row_stride + (lane as usize);
+                s_k[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[k_base + r_off]
+                } else {
+                    k[k_base + r_off]
+                });
+                s_v[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[v_base + r_off]
+                } else {
+                    v[v_base + r_off]
+                });
             } else {
                 s_k[sm_idx] = zero;
                 s_v[sm_idx] = zero;
@@ -3815,9 +4230,17 @@ fn flash_fused_pair_attn_fwd_kernel<F: Float, W: Float>(
             let r = warp_id + step * 8u32;
             let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
             if r < n_u32 {
-                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-                s_k[sm_idx] = f32::cast_from(k[g_idx]);
-                s_v[sm_idx] = f32::cast_from(v[g_idx]);
+                let r_off = (r as usize) * qkv_row_stride + (lane as usize);
+                s_k[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[k_base + r_off]
+                } else {
+                    k[k_base + r_off]
+                });
+                s_v[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[v_base + r_off]
+                } else {
+                    v[v_base + r_off]
+                });
             } else {
                 s_k[sm_idx] = zero;
                 s_v[sm_idx] = zero;
@@ -3829,9 +4252,17 @@ fn flash_fused_pair_attn_fwd_kernel<F: Float, W: Float>(
             let r = warp_id + step * 8u32;
             let sm_idx = ((r << 5u32) | (lane ^ (r & 31u32))) as usize;
             if r < n_u32 {
-                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-                s_k[sm_idx] = f32::cast_from(k[g_idx]);
-                s_v[sm_idx] = f32::cast_from(v[g_idx]);
+                let r_off = (r as usize) * qkv_row_stride + (lane as usize);
+                s_k[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[k_base + r_off]
+                } else {
+                    k[k_base + r_off]
+                });
+                s_v[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[v_base + r_off]
+                } else {
+                    v[v_base + r_off]
+                });
             } else {
                 s_k[sm_idx] = zero;
                 s_v[sm_idx] = zero;
@@ -3887,12 +4318,12 @@ fn flash_fused_pair_attn_fwd_kernel<F: Float, W: Float>(
         let i1 = i0 + 8u32;
         let has_i1 = i1 < n_u32;
 
-        let row_g0 = qkv_base + (i0 as usize) * qkv_row_stride + (lane as usize);
-        let q0_d = f32::cast_from(q[row_g0]) * scale;
-        let row_g1 = qkv_base + (i1 as usize) * qkv_row_stride + (lane as usize);
+        let row_q0 = q_base + (i0 as usize) * qkv_row_stride + (lane as usize);
+        let q0_d = f32::cast_from(q[row_q0]) * scale;
+        let row_q1 = q_base + (i1 as usize) * qkv_row_stride + (lane as usize);
         let mut q1_d = zero;
         if has_i1 {
-            q1_d = f32::cast_from(q[row_g1]) * scale;
+            q1_d = f32::cast_from(q[row_q1]) * scale;
         }
 
         // Step 2: 2-row Q @ K^T (2x s_k reuse).
@@ -4099,9 +4530,11 @@ fn flash_fused_pair_attn_fwd_kernel<F: Float, W: Float>(
             j += 1u32;
         }
 
-        out[row_g0] = F::cast_from(o0_d);
+        let row_o0 = out_base + (i0 as usize) * out_row_stride + (lane as usize);
+        out[row_o0] = F::cast_from(o0_d);
         if has_i1 {
-            out[row_g1] = F::cast_from(o1_d);
+            let row_o1 = out_base + (i1 as usize) * out_row_stride + (lane as usize);
+            out[row_o1] = F::cast_from(o1_d);
         }
 
         i0 += 16u32;
@@ -4136,6 +4569,7 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
     #[comptime] write_dweff: bool,
     #[comptime] n_tile: u32,
     #[comptime] bnhd_layout: bool,
+    #[comptime] packed_qkv: bool,
     #[define(F)] _qkv_dtype: StorageType,
     #[define(W)] _aux_dtype: StorageType,
 ) {
@@ -4176,15 +4610,36 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
     let n = n_u32 as usize;
     let n_heads = n_heads_u32 as usize;
     let pb = pb_u32 as usize;
-    let qkv_row_stride = if comptime!(bnhd_layout) {
-        n_heads * 32usize
+    let d_model = n_heads * 32usize;
+    let out_row_stride = if comptime!(bnhd_layout) {
+        d_model
     } else {
         usize::new(32i64)
     };
-    let qkv_base = if comptime!(bnhd_layout) {
-        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    let out_base = if comptime!(bnhd_layout) {
+        (batch_idx as usize) * n * out_row_stride + (head_idx as usize) * 32usize
     } else {
         (bh_idx as usize) * n * 32usize
+    };
+    let qkv_row_stride = if comptime!(packed_qkv) {
+        d_model * 3usize
+    } else {
+        out_row_stride
+    };
+    let q_base = if comptime!(packed_qkv) {
+        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    } else {
+        out_base
+    };
+    let k_base = if comptime!(packed_qkv) {
+        q_base + d_model
+    } else {
+        q_base
+    };
+    let v_base = if comptime!(packed_qkv) {
+        q_base + d_model * 2usize
+    } else {
+        q_base
     };
     let code_base = (batch_idx as usize) * n * n;
     let weff_base = if comptime!(weff_per_batch) {
@@ -4223,9 +4678,17 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
             let r = warp_id + step * 8u32;
             let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
             if r < n_u32 {
-                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-                s_a[sm_idx] = f32::cast_from(k[g_idx]);
-                s_b[sm_idx] = f32::cast_from(v[g_idx]);
+                let r_off = (r as usize) * qkv_row_stride + (lane as usize);
+                s_a[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[k_base + r_off]
+                } else {
+                    k[k_base + r_off]
+                });
+                s_b[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[v_base + r_off]
+                } else {
+                    v[v_base + r_off]
+                });
             } else {
                 s_a[sm_idx] = zero;
                 s_b[sm_idx] = zero;
@@ -4237,9 +4700,17 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
             let r = warp_id + step * 8u32;
             let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
             if r < n_u32 {
-                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-                s_a[sm_idx] = f32::cast_from(k[g_idx]);
-                s_b[sm_idx] = f32::cast_from(v[g_idx]);
+                let r_off = (r as usize) * qkv_row_stride + (lane as usize);
+                s_a[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[k_base + r_off]
+                } else {
+                    k[k_base + r_off]
+                });
+                s_b[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[v_base + r_off]
+                } else {
+                    v[v_base + r_off]
+                });
             } else {
                 s_a[sm_idx] = zero;
                 s_b[sm_idx] = zero;
@@ -4251,9 +4722,17 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
             let r = warp_id + step * 8u32;
             let sm_idx = ((r << 5u32) | (lane ^ (r & 31u32))) as usize;
             if r < n_u32 {
-                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-                s_a[sm_idx] = f32::cast_from(k[g_idx]);
-                s_b[sm_idx] = f32::cast_from(v[g_idx]);
+                let r_off = (r as usize) * qkv_row_stride + (lane as usize);
+                s_a[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[k_base + r_off]
+                } else {
+                    k[k_base + r_off]
+                });
+                s_b[sm_idx] = f32::cast_from(if comptime!(packed_qkv) {
+                    q[v_base + r_off]
+                } else {
+                    v[v_base + r_off]
+                });
             } else {
                 s_a[sm_idx] = zero;
                 s_b[sm_idx] = zero;
@@ -4301,10 +4780,11 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
     // Phase 1: recompute P & dS in SMEM (0 global dBias) + write dQ.
     let mut i = warp_id;
     while i < n_u32 {
-        let row_g = qkv_base + (i as usize) * qkv_row_stride + (lane as usize);
-        let q_d = f32::cast_from(q[row_g]) * scale;
-        let o_d = f32::cast_from(out[row_g]);
-        let do_d = f32::cast_from(d_out[row_g]);
+        let row_q = q_base + (i as usize) * qkv_row_stride + (lane as usize);
+        let row_o = out_base + (i as usize) * out_row_stride + (lane as usize);
+        let q_d = f32::cast_from(q[row_q]) * scale;
+        let o_d = f32::cast_from(out[row_o]);
+        let do_d = f32::cast_from(d_out[row_o]);
         let d_i = plane_sum(o_d * do_d);
         let lse_idx = lse_base + (i as usize) * 2usize;
         let m_i = lse[lse_idx];
@@ -4406,7 +4886,7 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
                 dq_d += ds_ij * k_jd;
                 j += 1u32;
             }
-            d_q[row_g] = F::cast_from(dq_d * scale);
+            d_q[row_q] = F::cast_from(dq_d * scale);
         }
 
         i += 8u32;
@@ -4424,9 +4904,10 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
                 let r = warp_id + step * 8u32;
                 if r < n_u32 {
                     let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
-                    let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-                    s_a[sm_idx] = f32::cast_from(q[g_idx]);
-                    s_b[sm_idx] = f32::cast_from(d_out[g_idx]);
+                    let g_q = q_base + (r as usize) * qkv_row_stride + (lane as usize);
+                    let g_o = out_base + (r as usize) * out_row_stride + (lane as usize);
+                    s_a[sm_idx] = f32::cast_from(q[g_q]);
+                    s_b[sm_idx] = f32::cast_from(d_out[g_o]);
                 }
             }
         } else if comptime!(n_tile == 1) {
@@ -4435,9 +4916,10 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
                 let r = warp_id + step * 8u32;
                 if r < n_u32 {
                     let sm_idx = ((r << 5u32) | (lane ^ r)) as usize;
-                    let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-                    s_a[sm_idx] = f32::cast_from(q[g_idx]);
-                    s_b[sm_idx] = f32::cast_from(d_out[g_idx]);
+                    let g_q = q_base + (r as usize) * qkv_row_stride + (lane as usize);
+                    let g_o = out_base + (r as usize) * out_row_stride + (lane as usize);
+                    s_a[sm_idx] = f32::cast_from(q[g_q]);
+                    s_b[sm_idx] = f32::cast_from(d_out[g_o]);
                 }
             }
         } else {
@@ -4446,9 +4928,10 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
                 let r = warp_id + step * 8u32;
                 if r < n_u32 {
                     let sm_idx = ((r << 5u32) | (lane ^ (r & 31u32))) as usize;
-                    let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-                    s_a[sm_idx] = f32::cast_from(q[g_idx]);
-                    s_b[sm_idx] = f32::cast_from(d_out[g_idx]);
+                    let g_q = q_base + (r as usize) * qkv_row_stride + (lane as usize);
+                    let g_o = out_base + (r as usize) * out_row_stride + (lane as usize);
+                    s_a[sm_idx] = f32::cast_from(q[g_q]);
+                    s_b[sm_idx] = f32::cast_from(d_out[g_o]);
                 }
             }
         }
@@ -4502,20 +4985,36 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
                 mat_base += tile_stride;
             }
 
-            let col_g0 = qkv_base + (j0 as usize) * qkv_row_stride + (lane as usize);
+            let col_off0 = (j0 as usize) * qkv_row_stride + (lane as usize);
             if write_dk {
-                d_k[col_g0] = F::cast_from(dk0_d * scale);
+                if comptime!(packed_qkv) {
+                    d_q[k_base + col_off0] = F::cast_from(dk0_d * scale);
+                } else {
+                    d_k[k_base + col_off0] = F::cast_from(dk0_d * scale);
+                }
             }
             if write_dv {
-                d_v[col_g0] = F::cast_from(dv0_d);
+                if comptime!(packed_qkv) {
+                    d_q[v_base + col_off0] = F::cast_from(dv0_d);
+                } else {
+                    d_v[v_base + col_off0] = F::cast_from(dv0_d);
+                }
             }
             if has_j1 {
-                let col_g1 = qkv_base + (j1 as usize) * qkv_row_stride + (lane as usize);
+                let col_off1 = (j1 as usize) * qkv_row_stride + (lane as usize);
                 if write_dk {
-                    d_k[col_g1] = F::cast_from(dk1_d * scale);
+                    if comptime!(packed_qkv) {
+                        d_q[k_base + col_off1] = F::cast_from(dk1_d * scale);
+                    } else {
+                        d_k[k_base + col_off1] = F::cast_from(dk1_d * scale);
+                    }
                 }
                 if write_dv {
-                    d_v[col_g1] = F::cast_from(dv1_d);
+                    if comptime!(packed_qkv) {
+                        d_q[v_base + col_off1] = F::cast_from(dv1_d);
+                    } else {
+                        d_v[v_base + col_off1] = F::cast_from(dv1_d);
+                    }
                 }
             }
 
@@ -4775,6 +5274,7 @@ fn flash_fused_pair_attn_mma_fwd_kernel<W: Float>(
     #[comptime] save_lse: bool,
     #[comptime] num_tiles: u32,
     #[comptime] bnhd_layout: bool,
+    #[comptime] packed_qkv: bool,
     #[define(W)] _aux_dtype: StorageType,
 ) {
     let lane = UNIT_POS_X;
@@ -4798,15 +5298,36 @@ fn flash_fused_pair_attn_mma_fwd_kernel<W: Float>(
     let n = n_u32 as usize;
     let n_heads = n_heads_u32 as usize;
     let pb = pb_u32 as usize;
-    let qkv_row_stride = if comptime!(bnhd_layout) {
-        n_heads * 32usize
+    let d_model = n_heads * 32usize;
+    let out_row_stride = if comptime!(bnhd_layout) {
+        d_model
     } else {
         usize::new(32i64)
     };
-    let qkv_base = if comptime!(bnhd_layout) {
-        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    let out_base = if comptime!(bnhd_layout) {
+        (batch_idx as usize) * n * out_row_stride + (head_idx as usize) * 32usize
     } else {
         (bh_idx as usize) * n * 32usize
+    };
+    let qkv_row_stride = if comptime!(packed_qkv) {
+        d_model * 3usize
+    } else {
+        out_row_stride
+    };
+    let q_base = if comptime!(packed_qkv) {
+        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    } else {
+        out_base
+    };
+    let k_base = if comptime!(packed_qkv) {
+        q_base + d_model
+    } else {
+        q_base
+    };
+    let v_base = if comptime!(packed_qkv) {
+        q_base + d_model * 2usize
+    } else {
+        q_base
     };
     let code_base = (batch_idx as usize) * n * n;
     let weff_base = if comptime!(weff_per_batch) {
@@ -4833,9 +5354,17 @@ fn flash_fused_pair_attn_mma_fwd_kernel<W: Float>(
         let r = warp_row_base + ri;
         let sm_idx = (r * 40u32 + lane) as usize;
         if r < n_u32 {
-            let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-            s_k[sm_idx] = k[g_idx];
-            s_v[sm_idx] = v[g_idx];
+            let r_off = (r as usize) * qkv_row_stride + (lane as usize);
+            s_k[sm_idx] = if comptime!(packed_qkv) {
+                q[k_base + r_off]
+            } else {
+                k[k_base + r_off]
+            };
+            s_v[sm_idx] = if comptime!(packed_qkv) {
+                q[v_base + r_off]
+            } else {
+                v[v_base + r_off]
+            };
         } else {
             s_k[sm_idx] = zero_bf16;
             s_v[sm_idx] = zero_bf16;
@@ -4859,8 +5388,8 @@ fn flash_fused_pair_attn_mma_fwd_kernel<W: Float>(
     let c0 = t * 2u32;
     let r0 = warp_row_base + g;
     let r1 = r0 + 8u32;
-    let qa0 = load_bf16_frag_a(q, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 0u32);
-    let qa1 = load_bf16_frag_a(q, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 16u32);
+    let qa0 = load_bf16_frag_a(q, q_base, qkv_row_stride, r0, r1, n_u32, c0, 0u32);
+    let qa1 = load_bf16_frag_a(q, q_base, qkv_row_stride, r0, r1, n_u32, c0, 16u32);
 
     sync_cube();
 
@@ -5191,8 +5720,8 @@ fn flash_fused_pair_attn_mma_fwd_kernel<W: Float>(
 
     // Step 5: Direct register-to-global store of O (zero SMEM staging).
     let one = f32::new(1.0_f32);
-    store_bf16_row_4tiles(out, qkv_base, qkv_row_stride, r0, n_u32, c0, 0usize, one, &o0, &o1, &o2, &o3);
-    store_bf16_row_4tiles(out, qkv_base, qkv_row_stride, r1, n_u32, c0, 1usize, one, &o0, &o1, &o2, &o3);
+    store_bf16_row_4tiles(out, out_base, out_row_stride, r0, n_u32, c0, 0usize, one, &o0, &o1, &o2, &o3);
+    store_bf16_row_4tiles(out, out_base, out_row_stride, r1, n_u32, c0, 1usize, one, &o0, &o1, &o2, &o3);
 }
 
 #[cube(launch_unchecked)]
@@ -5223,6 +5752,7 @@ fn flash_fused_pair_attn_mma_bwd_kernel<W: Float>(
     #[comptime] write_dweff: bool,
     #[comptime] num_tiles: u32,
     #[comptime] bnhd_layout: bool,
+    #[comptime] packed_qkv: bool,
     #[define(W)] _aux_dtype: StorageType,
 ) {
     let lane = UNIT_POS_X;
@@ -5262,15 +5792,36 @@ fn flash_fused_pair_attn_mma_bwd_kernel<W: Float>(
     let n = n_u32 as usize;
     let n_heads = n_heads_u32 as usize;
     let pb = pb_u32 as usize;
-    let qkv_row_stride = if comptime!(bnhd_layout) {
-        n_heads * 32usize
+    let d_model = n_heads * 32usize;
+    let out_row_stride = if comptime!(bnhd_layout) {
+        d_model
     } else {
         usize::new(32i64)
     };
-    let qkv_base = if comptime!(bnhd_layout) {
-        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    let out_base = if comptime!(bnhd_layout) {
+        (batch_idx as usize) * n * out_row_stride + (head_idx as usize) * 32usize
     } else {
         (bh_idx as usize) * n * 32usize
+    };
+    let qkv_row_stride = if comptime!(packed_qkv) {
+        d_model * 3usize
+    } else {
+        out_row_stride
+    };
+    let q_base = if comptime!(packed_qkv) {
+        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    } else {
+        out_base
+    };
+    let k_base = if comptime!(packed_qkv) {
+        q_base + d_model
+    } else {
+        q_base
+    };
+    let v_base = if comptime!(packed_qkv) {
+        q_base + d_model * 2usize
+    } else {
+        q_base
     };
     let code_base = (batch_idx as usize) * n * n;
     let weff_base = if comptime!(weff_per_batch) {
@@ -5297,9 +5848,17 @@ fn flash_fused_pair_attn_mma_bwd_kernel<W: Float>(
         let r = warp_row_base + ri;
         let sm_idx = (r * 40u32 + lane) as usize;
         if r < n_u32 {
-            let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-            s_a[sm_idx] = k[g_idx];
-            s_b[sm_idx] = v[g_idx];
+            let r_off = (r as usize) * qkv_row_stride + (lane as usize);
+            s_a[sm_idx] = if comptime!(packed_qkv) {
+                q[k_base + r_off]
+            } else {
+                k[k_base + r_off]
+            };
+            s_b[sm_idx] = if comptime!(packed_qkv) {
+                q[v_base + r_off]
+            } else {
+                v[v_base + r_off]
+            };
         } else {
             s_a[sm_idx] = zero_bf16;
             s_b[sm_idx] = zero_bf16;
@@ -5326,14 +5885,14 @@ fn flash_fused_pair_attn_mma_bwd_kernel<W: Float>(
     let has_r1 = r1 < n_u32;
 
     // Load Q, dO A-fragments & compute D_i = sum_d(O[i, d] * dO[i, d]) across 4 lanes (2 XOR shuffles).
-    let qa0 = load_bf16_frag_a(q, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 0u32);
-    let qa1 = load_bf16_frag_a(q, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 16u32);
-    let doa0 = load_bf16_frag_a(d_out, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 0u32);
-    let doa1 = load_bf16_frag_a(d_out, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 16u32);
+    let qa0 = load_bf16_frag_a(q, q_base, qkv_row_stride, r0, r1, n_u32, c0, 0u32);
+    let qa1 = load_bf16_frag_a(q, q_base, qkv_row_stride, r0, r1, n_u32, c0, 16u32);
+    let doa0 = load_bf16_frag_a(d_out, out_base, out_row_stride, r0, r1, n_u32, c0, 0u32);
+    let doa1 = load_bf16_frag_a(d_out, out_base, out_row_stride, r0, r1, n_u32, c0, 16u32);
 
     let mut d_r0 = zero;
     if has_r0 {
-        let row0 = qkv_base + (r0 as usize) * qkv_row_stride;
+        let row0 = out_base + (r0 as usize) * out_row_stride;
         let cu = c0 as usize;
         d_r0 = f32::cast_from(out[row0 + cu]) * f32::cast_from(doa0[0][0])
             + f32::cast_from(out[row0 + cu + 1usize]) * f32::cast_from(doa0[0][1])
@@ -5349,7 +5908,7 @@ fn flash_fused_pair_attn_mma_bwd_kernel<W: Float>(
 
     let mut d_r1 = zero;
     if has_r1 {
-        let row1 = qkv_base + (r1 as usize) * qkv_row_stride;
+        let row1 = out_base + (r1 as usize) * out_row_stride;
         let cu = c0 as usize;
         d_r1 = f32::cast_from(out[row1 + cu]) * f32::cast_from(doa0[1][0])
             + f32::cast_from(out[row1 + cu + 1usize]) * f32::cast_from(doa0[1][1])
@@ -5696,8 +6255,8 @@ fn flash_fused_pair_attn_mma_bwd_kernel<W: Float>(
     }
 
     if write_dq {
-        store_bf16_row_4tiles(d_q, qkv_base, qkv_row_stride, r0, n_u32, c0, 0usize, scale, &dq0, &dq1, &dq2, &dq3);
-        store_bf16_row_4tiles(d_q, qkv_base, qkv_row_stride, r1, n_u32, c0, 1usize, scale, &dq0, &dq1, &dq2, &dq3);
+        store_bf16_row_4tiles(d_q, q_base, qkv_row_stride, r0, n_u32, c0, 0usize, scale, &dq0, &dq1, &dq2, &dq3);
+        store_bf16_row_4tiles(d_q, q_base, qkv_row_stride, r1, n_u32, c0, 1usize, scale, &dq0, &dq1, &dq2, &dq3);
     }
 
     // Phase 2: Overwrite s_a, s_b with Q, dO -> Tensor-Core dK = (dS^T @ Q)*scale & dV = P^T @ dO.
@@ -5711,9 +6270,10 @@ fn flash_fused_pair_attn_mma_bwd_kernel<W: Float>(
             let r = warp_row_base + ri;
             let sm_idx = (r * 40u32 + lane) as usize;
             if r < n_u32 {
-                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
-                s_a[sm_idx] = q[g_idx];
-                s_b[sm_idx] = d_out[g_idx];
+                let g_q = q_base + (r as usize) * qkv_row_stride + (lane as usize);
+                let g_o = out_base + (r as usize) * out_row_stride + (lane as usize);
+                s_a[sm_idx] = q[g_q];
+                s_b[sm_idx] = d_out[g_o];
             } else {
                 s_a[sm_idx] = zero_bf16;
                 s_b[sm_idx] = zero_bf16;
@@ -5826,12 +6386,22 @@ fn flash_fused_pair_attn_mma_bwd_kernel<W: Float>(
 
         let one = f32::new(1.0_f32);
         if write_dk {
-            store_bf16_row_4tiles(d_k, qkv_base, qkv_row_stride, r0, n_u32, c0, 0usize, scale, &dk0, &dk1, &dk2, &dk3);
-            store_bf16_row_4tiles(d_k, qkv_base, qkv_row_stride, r1, n_u32, c0, 1usize, scale, &dk0, &dk1, &dk2, &dk3);
+            if comptime!(packed_qkv) {
+                store_bf16_row_4tiles(d_q, k_base, qkv_row_stride, r0, n_u32, c0, 0usize, scale, &dk0, &dk1, &dk2, &dk3);
+                store_bf16_row_4tiles(d_q, k_base, qkv_row_stride, r1, n_u32, c0, 1usize, scale, &dk0, &dk1, &dk2, &dk3);
+            } else {
+                store_bf16_row_4tiles(d_k, k_base, qkv_row_stride, r0, n_u32, c0, 0usize, scale, &dk0, &dk1, &dk2, &dk3);
+                store_bf16_row_4tiles(d_k, k_base, qkv_row_stride, r1, n_u32, c0, 1usize, scale, &dk0, &dk1, &dk2, &dk3);
+            }
         }
         if write_dv {
-            store_bf16_row_4tiles(d_v, qkv_base, qkv_row_stride, r0, n_u32, c0, 0usize, one, &dv0, &dv1, &dv2, &dv3);
-            store_bf16_row_4tiles(d_v, qkv_base, qkv_row_stride, r1, n_u32, c0, 1usize, one, &dv0, &dv1, &dv2, &dv3);
+            if comptime!(packed_qkv) {
+                store_bf16_row_4tiles(d_q, v_base, qkv_row_stride, r0, n_u32, c0, 0usize, one, &dv0, &dv1, &dv2, &dv3);
+                store_bf16_row_4tiles(d_q, v_base, qkv_row_stride, r1, n_u32, c0, 1usize, one, &dv0, &dv1, &dv2, &dv3);
+            } else {
+                store_bf16_row_4tiles(d_v, v_base, qkv_row_stride, r0, n_u32, c0, 0usize, one, &dv0, &dv1, &dv2, &dv3);
+                store_bf16_row_4tiles(d_v, v_base, qkv_row_stride, r1, n_u32, c0, 1usize, one, &dv0, &dv1, &dv2, &dv3);
+            }
         }
     }
 
@@ -6001,6 +6571,7 @@ impl Operation<CudaRt> for FlashFusedPairFwdOp {
                         save_lse,
                         num_tiles,
                         self.bnhd_layout,
+                        false,
                         w_dtype.into(),
                     );
                 }
@@ -6029,6 +6600,7 @@ impl Operation<CudaRt> for FlashFusedPairFwdOp {
                         save_lse,
                         n_tile,
                         self.bnhd_layout,
+                        false,
                         q_dtype.into(),
                         w_dtype.into(),
                     );
@@ -6180,6 +6752,7 @@ impl Operation<CudaRt> for FlashFusedPairBwdOp {
                         write_dweff,
                         num_tiles,
                         self.bnhd_layout,
+                        false,
                         w_dtype.into(),
                     );
                 }
@@ -6215,6 +6788,7 @@ impl Operation<CudaRt> for FlashFusedPairBwdOp {
                         write_dweff,
                         n_tile,
                         self.bnhd_layout,
+                        false,
                         q_dtype.into(),
                         w_dtype.into(),
                     );
@@ -6602,6 +7176,10 @@ pub(crate) fn try_fused_flash_pair_bias_attn_bnhd<B: Backend>(
         && pad_penalty.dtype() == w_dt;
     let valid_shape = can_fused_flash_pair_bias::<B>(batch, n, n_heads, head_dim, pb, use_bf16)
         && dim2 == n_heads * 32
+        && k.dims() == [batch, n, dim2]
+        && v.dims() == [batch, n, dim2]
+        && pair_codes.dims() == [batch, n, n]
+        && pad_penalty.dims() == [batch, n]
         && h_w == n_heads
         && (b_eff == 1 || b_eff == batch)
         && (!is_tactical || pb == PairBiasSpec::BUCKET_COUNT)
@@ -6743,6 +7321,698 @@ pub(crate) fn try_fused_flash_pair_bias_attn_bnhd<B: Backend>(
         Ok(try_cast(out_t).ok().unwrap())
     } else {
         Err((q, k, v, pair_codes, w_eff, pad_penalty))
+    }
+}
+
+// ============================================================================
+// Wave 35B Part B: Direct Packed-QKV (`[B, N, 3*D]`) Fused-PairBias FlashAttention
+//   - Single packed `qkv` GEMM fwd + 2 GEMMs bwd (`dX`, `dW`) instead of 3 + 6
+//   - Zero Burn `.slice()` / `slice_assign` / `dX` adds; reuses both Wave 34C
+//     Tensor-Core BF16 MMA kernels and Wave 28 FP32 kernels via `packed_qkv = true`
+// ============================================================================
+
+#[derive(Debug)]
+struct FlashFusedPairPackedFwdOp {
+    qkv: TensorIr,
+    pair_codes: TensorIr,
+    w_eff: TensorIr,
+    pad_penalty: TensorIr,
+    out: TensorIr,
+    lse: Option<TensorIr>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+}
+
+impl Operation<CudaRt> for FlashFusedPairPackedFwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let qkv = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.qkv));
+        let pair_codes = into_contiguous(handles.get_int_tensor::<InnerCuda>(&self.pair_codes));
+        let w_eff = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.w_eff));
+        let pad = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.pad_penalty));
+
+        let q_dtype = qkv.dtype;
+        let w_dtype = w_eff.dtype;
+        debug_assert_eq!(pad.dtype, w_dtype);
+
+        let out_shape = self.out.shape.clone();
+        let batch = out_shape[0];
+        let n = out_shape[1];
+        let pb = self.w_eff.shape[2];
+
+        let out = empty_device_contiguous_dtype(
+            qkv.client.clone(),
+            qkv.device.clone(),
+            out_shape,
+            q_dtype,
+        );
+        let lse_tensor = self.lse.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                qkv.client.clone(),
+                qkv.device.clone(),
+                ir.shape.clone(),
+                DType::F32,
+            )
+        });
+
+        if batch > 0 && self.n_heads > 0 && n > 0 && pb > 0 {
+            let save_lse = lse_tensor.is_some();
+            let n_tile: u32 = if n <= 16 {
+                0
+            } else if n <= 32 {
+                1
+            } else {
+                2
+            };
+            let packed_lut = get_or_init_packed_tactical_lut(&qkv.client, &qkv.device);
+            let dummy_q = get_or_init_dummy_scalar(&qkv.client, &qkv.device, q_dtype);
+            let lse_arg = match lse_tensor {
+                Some(ref l) => l.clone().into_array_arg(),
+                None => get_or_init_dummy_scalar(&qkv.client, &qkv.device, DType::F32)
+                    .into_array_arg(),
+            };
+            let cube_count = CubeCount::Static(self.n_heads as u32, batch as u32, 1);
+            if q_dtype == DType::BF16
+                && cmma_flash_pair_bias_fwd_enabled()
+                && client_supports_bf16_mma(&out.client)
+            {
+                let num_tiles = n.div_ceil(16) as u32;
+                let cube_dim = CubeDim::new_2d(32, num_tiles);
+                unsafe {
+                    flash_fused_pair_attn_mma_fwd_kernel::launch_unchecked(
+                        &out.client,
+                        cube_count,
+                        cube_dim,
+                        qkv.into_array_arg(),
+                        dummy_q.clone().into_array_arg(),
+                        dummy_q.into_array_arg(),
+                        pair_codes.into_array_arg(),
+                        w_eff.into_array_arg(),
+                        packed_lut.into_array_arg(),
+                        pad.into_array_arg(),
+                        out.clone().into_array_arg(),
+                        lse_arg,
+                        self.scale,
+                        n as u32,
+                        self.n_heads as u32,
+                        pb as u32,
+                        self.is_tactical,
+                        self.weff_per_batch,
+                        save_lse,
+                        num_tiles,
+                        true,
+                        true,
+                        w_dtype.into(),
+                    );
+                }
+            } else {
+                let cube_dim = CubeDim::new_2d(32, 8);
+                unsafe {
+                    flash_fused_pair_attn_fwd_kernel::launch_unchecked(
+                        &out.client,
+                        cube_count,
+                        cube_dim,
+                        qkv.into_array_arg(),
+                        dummy_q.clone().into_array_arg(),
+                        dummy_q.into_array_arg(),
+                        pair_codes.into_array_arg(),
+                        w_eff.into_array_arg(),
+                        packed_lut.into_array_arg(),
+                        pad.into_array_arg(),
+                        out.clone().into_array_arg(),
+                        lse_arg,
+                        self.scale,
+                        n as u32,
+                        self.n_heads as u32,
+                        pb as u32,
+                        self.is_tactical,
+                        self.weff_per_batch,
+                        save_lse,
+                        n_tile,
+                        true,
+                        true,
+                        q_dtype.into(),
+                        w_dtype.into(),
+                    );
+                }
+            }
+        }
+
+        handles.register_float_tensor::<InnerCuda>(&self.out.id, out);
+        if let (Some(lse_ir), Some(lse_t)) = (&self.lse, lse_tensor) {
+            handles.register_float_tensor::<InnerCuda>(&lse_ir.id, lse_t);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FlashFusedPairPackedBwdOp {
+    qkv: TensorIr,
+    pair_codes: TensorIr,
+    w_eff: TensorIr,
+    pad_penalty: TensorIr,
+    out: TensorIr,
+    lse: TensorIr,
+    d_out: TensorIr,
+    d_qkv: Option<TensorIr>,
+    d_weff: Option<TensorIr>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+}
+
+impl Operation<CudaRt> for FlashFusedPairPackedBwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let qkv = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.qkv));
+        let pair_codes = into_contiguous(handles.get_int_tensor::<InnerCuda>(&self.pair_codes));
+        let w_eff = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.w_eff));
+        let pad = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.pad_penalty));
+        let out = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.out));
+        let lse = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.lse));
+        let d_out = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.d_out));
+
+        let q_dtype = qkv.dtype;
+        let w_dtype = w_eff.dtype;
+        debug_assert_eq!(d_out.dtype, q_dtype);
+        debug_assert_eq!(out.dtype, q_dtype);
+        debug_assert_eq!(pad.dtype, w_dtype);
+
+        let batch = self.qkv.shape[0];
+        let n = self.qkv.shape[1];
+        let pb = self.w_eff.shape[2];
+
+        let dqkv_t = self.d_qkv.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                qkv.client.clone(),
+                qkv.device.clone(),
+                ir.shape.clone(),
+                q_dtype,
+            )
+        });
+        let dweff_t = self.d_weff.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                qkv.client.clone(),
+                qkv.device.clone(),
+                ir.shape.clone(),
+                w_dtype,
+            )
+        });
+
+        if batch > 0 && self.n_heads > 0 && n > 0 && pb > 0 {
+            let write_dweff = dweff_t.is_some();
+            let pb_gt_32 = pb > 32;
+            let n_tile: u32 = if n <= 16 {
+                0
+            } else if n <= 32 {
+                1
+            } else {
+                2
+            };
+            let write_qkv_mask = if dqkv_t.is_some() { 7u32 } else { 0u32 };
+
+            let packed_lut = get_or_init_packed_tactical_lut(&qkv.client, &qkv.device);
+            let dummy_q = get_or_init_dummy_scalar(&qkv.client, &qkv.device, q_dtype);
+            let dq_arg = dqkv_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy_q.clone().into_array_arg());
+            let dweff_arg = dweff_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| {
+                    get_or_init_dummy_scalar(&qkv.client, &qkv.device, w_dtype).into_array_arg()
+                });
+
+            let cube_count = CubeCount::Static(self.n_heads as u32, batch as u32, 1);
+            if q_dtype == DType::BF16
+                && cmma_flash_pair_bias_bwd_enabled()
+                && client_supports_bf16_mma(&qkv.client)
+            {
+                let num_tiles = n.div_ceil(16) as u32;
+                let cube_dim = CubeDim::new_2d(32, num_tiles);
+                unsafe {
+                    flash_fused_pair_attn_mma_bwd_kernel::launch_unchecked(
+                        &qkv.client,
+                        cube_count,
+                        cube_dim,
+                        qkv.clone().into_array_arg(),
+                        dummy_q.clone().into_array_arg(),
+                        dummy_q.clone().into_array_arg(),
+                        pair_codes.into_array_arg(),
+                        w_eff.into_array_arg(),
+                        packed_lut.into_array_arg(),
+                        pad.into_array_arg(),
+                        out.into_array_arg(),
+                        lse.into_array_arg(),
+                        d_out.into_array_arg(),
+                        dq_arg,
+                        dummy_q.clone().into_array_arg(),
+                        dummy_q.into_array_arg(),
+                        dweff_arg,
+                        self.scale,
+                        n as u32,
+                        self.n_heads as u32,
+                        pb as u32,
+                        write_qkv_mask,
+                        self.is_tactical,
+                        pb_gt_32,
+                        self.weff_per_batch,
+                        write_dweff,
+                        num_tiles,
+                        true,
+                        true,
+                        w_dtype.into(),
+                    );
+                }
+            } else {
+                let cube_dim = CubeDim::new_2d(32, 8);
+                unsafe {
+                    flash_fused_pair_attn_bwd_kernel::launch_unchecked(
+                        &qkv.client,
+                        cube_count,
+                        cube_dim,
+                        qkv.clone().into_array_arg(),
+                        dummy_q.clone().into_array_arg(),
+                        dummy_q.clone().into_array_arg(),
+                        pair_codes.into_array_arg(),
+                        w_eff.into_array_arg(),
+                        packed_lut.into_array_arg(),
+                        pad.into_array_arg(),
+                        out.into_array_arg(),
+                        lse.into_array_arg(),
+                        d_out.into_array_arg(),
+                        dq_arg,
+                        dummy_q.clone().into_array_arg(),
+                        dummy_q.into_array_arg(),
+                        dweff_arg,
+                        self.scale,
+                        n as u32,
+                        self.n_heads as u32,
+                        pb as u32,
+                        write_qkv_mask,
+                        self.is_tactical,
+                        pb_gt_32,
+                        self.weff_per_batch,
+                        write_dweff,
+                        n_tile,
+                        true,
+                        true,
+                        q_dtype.into(),
+                        w_dtype.into(),
+                    );
+                }
+            }
+        }
+
+        if let (Some(ir), Some(t)) = (&self.d_qkv, dqkv_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+        if let (Some(ir), Some(t)) = (&self.d_weff, dweff_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cuda_flash_fused_pair_packed_fwd(
+    qkv: FusionTensor<CudaRt>,
+    pair_codes: FusionTensor<CudaRt>,
+    w_eff: FusionTensor<CudaRt>,
+    pad_penalty: FusionTensor<CudaRt>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+    save_lse: bool,
+) -> (FusionTensor<CudaRt>, Option<FusionTensor<CudaRt>>) {
+    let client = qkv.client.clone();
+    let q_dtype = qkv.dtype;
+    let batch = qkv.shape[0];
+    let n = qkv.shape[1];
+    let d_model = n_heads * 32;
+    let out_shape = Shape::from([batch, n, d_model]);
+    let bh = batch * n_heads;
+
+    let mut streams = OperationStreams::default();
+    streams.tensor(&qkv);
+    streams.tensor(&pair_codes);
+    streams.tensor(&w_eff);
+    streams.tensor(&pad_penalty);
+
+    let qkv_ir = qkv.into_ir();
+    let codes_ir = pair_codes.into_ir();
+    let weff_ir = w_eff.into_ir();
+    let pad_ir = pad_penalty.into_ir();
+    let out_ir = TensorIr::uninit(client.create_empty_handle(), out_shape, q_dtype);
+    let lse_ir = save_lse.then(|| {
+        TensorIr::uninit(client.create_empty_handle(), Shape::from([bh, n, 2]), DType::F32)
+    });
+
+    let inputs = [
+        qkv_ir.clone(),
+        codes_ir.clone(),
+        weff_ir.clone(),
+        pad_ir.clone(),
+    ];
+    let mut outputs = Vec::with_capacity(2);
+    outputs.push(out_ir.clone());
+    if let Some(ref l) = lse_ir {
+        outputs.push(l.clone());
+    }
+
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_flash_fused_pair_attn_packed_fwd",
+        &inputs,
+        &outputs,
+    ));
+    let op = FlashFusedPairPackedFwdOp {
+        qkv: qkv_ir,
+        pair_codes: codes_ir,
+        w_eff: weff_ir,
+        pad_penalty: pad_ir,
+        out: out_ir,
+        lse: lse_ir,
+        scale,
+        n_heads,
+        is_tactical,
+        weff_per_batch,
+    };
+    let mut outs = client.register(streams, ir, op).into_iter();
+    let out = outs.next().unwrap();
+    let lse = if save_lse { outs.next() } else { None };
+    (out, lse)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cuda_flash_fused_pair_packed_bwd(
+    qkv: FusionTensor<CudaRt>,
+    pair_codes: FusionTensor<CudaRt>,
+    w_eff: FusionTensor<CudaRt>,
+    pad_penalty: FusionTensor<CudaRt>,
+    out: FusionTensor<CudaRt>,
+    lse: FusionTensor<CudaRt>,
+    d_out: FusionTensor<CudaRt>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+    need_dqkv: bool,
+    need_dweff: bool,
+) -> (Option<FusionTensor<CudaRt>>, Option<FusionTensor<CudaRt>>) {
+    let client = qkv.client.clone();
+    let q_dtype = qkv.dtype;
+    let w_dtype = w_eff.dtype;
+    let qkv_shape = qkv.shape.clone();
+    let batch = qkv_shape[0];
+    let pb = w_eff.shape[2];
+
+    let mut streams = OperationStreams::default();
+    streams.tensor(&qkv);
+    streams.tensor(&pair_codes);
+    streams.tensor(&w_eff);
+    streams.tensor(&pad_penalty);
+    streams.tensor(&out);
+    streams.tensor(&lse);
+    streams.tensor(&d_out);
+
+    let qkv_ir = qkv.into_ir();
+    let codes_ir = pair_codes.into_ir();
+    let weff_ir = w_eff.into_ir();
+    let pad_ir = pad_penalty.into_ir();
+    let out_ir = out.into_ir();
+    let lse_ir = lse.into_ir();
+    let do_ir = d_out.into_ir();
+
+    let dqkv_ir =
+        need_dqkv.then(|| TensorIr::uninit(client.create_empty_handle(), qkv_shape, q_dtype));
+    let dweff_ir = need_dweff.then(|| {
+        TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::from([batch, n_heads, pb]),
+            w_dtype,
+        )
+    });
+
+    let inputs = [
+        qkv_ir.clone(),
+        codes_ir.clone(),
+        weff_ir.clone(),
+        pad_ir.clone(),
+        out_ir.clone(),
+        lse_ir.clone(),
+        do_ir.clone(),
+    ];
+    let mut outputs = Vec::with_capacity(2);
+    if let Some(ref d) = dqkv_ir {
+        outputs.push(d.clone());
+    }
+    if let Some(ref d) = dweff_ir {
+        outputs.push(d.clone());
+    }
+
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_flash_fused_pair_attn_packed_bwd",
+        &inputs,
+        &outputs,
+    ));
+    let op = FlashFusedPairPackedBwdOp {
+        qkv: qkv_ir,
+        pair_codes: codes_ir,
+        w_eff: weff_ir,
+        pad_penalty: pad_ir,
+        out: out_ir,
+        lse: lse_ir,
+        d_out: do_ir,
+        d_qkv: dqkv_ir,
+        d_weff: dweff_ir,
+        scale,
+        n_heads,
+        is_tactical,
+        weff_per_batch,
+    };
+    let mut outs = client.register(streams, ir, op).into_iter();
+    let dqkv = if need_dqkv { outs.next() } else { None };
+    let dweff = if need_dweff { outs.next() } else { None };
+    (dqkv, dweff)
+}
+
+#[derive(Clone, Debug)]
+struct FlashFusedPairPackedState {
+    qkv: FusionTensor<CudaRt>,
+    pair_codes: FusionTensor<CudaRt>,
+    w_eff: FusionTensor<CudaRt>,
+    pad_penalty: FusionTensor<CudaRt>,
+    out: FusionTensor<CudaRt>,
+    lse: FusionTensor<CudaRt>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+    weff_per_batch: bool,
+    weff_reduce_batch: bool,
+}
+
+#[derive(Debug)]
+struct FlashFusedPairPackedBwd;
+
+impl Backward<Cuda, 2> for FlashFusedPairPackedBwd {
+    type State = FlashFusedPairPackedState;
+
+    fn backward(
+        self,
+        ops: Ops<Self::State, 2>,
+        grads: &mut Gradients,
+        _checkpointer: &mut Checkpointer,
+    ) {
+        let st = ops.state;
+        let d_out = grads.consume::<Cuda>(&ops.node);
+        let [parent_qkv, parent_weff] = ops.parents;
+        let need_dqkv = parent_qkv.is_some();
+        let need_dweff = parent_weff.is_some();
+        if !need_dqkv && !need_dweff {
+            return;
+        }
+        let (dqkv, dweff) = cuda_flash_fused_pair_packed_bwd(
+            st.qkv,
+            st.pair_codes,
+            st.w_eff,
+            st.pad_penalty,
+            st.out,
+            st.lse,
+            d_out,
+            st.scale,
+            st.n_heads,
+            st.is_tactical,
+            st.weff_per_batch,
+            need_dqkv,
+            need_dweff,
+        );
+        if let (Some(n), Some(g)) = (parent_qkv, dqkv) {
+            grads.register::<Cuda>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_weff, dweff) {
+            let g_out = if st.weff_reduce_batch {
+                Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(g))
+                    .sum_dim(0)
+                    .into_primitive()
+                    .tensor()
+            } else {
+                g
+            };
+            grads.register::<Cuda>(n.id, g_out);
+        }
+    }
+}
+
+/// Wave 35B direct packed-QKV (`qkv: [B, N, 3*H*32]`) fused in-kernel PairBias +
+/// FP32/BF16 FlashAttention, writing `dQ/dK/dV` directly into contiguous `d_qkv: [B, N, 3*H*32]`.
+#[inline]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn try_fused_flash_pair_bias_attn_packed_qkv<B: Backend>(
+    qkv: Tensor<B, 3>,
+    pair_codes: Tensor<B, 3, BurnInt>,
+    w_eff: Tensor<B, 3>,
+    pad_penalty: Tensor<B, 2>,
+    scale: f32,
+    n_heads: usize,
+    is_tactical: bool,
+) -> Result<
+    Tensor<B, 3>,
+    (
+        Tensor<B, 3>,
+        Tensor<B, 3, BurnInt>,
+        Tensor<B, 3>,
+        Tensor<B, 2>,
+    ),
+> {
+    if !wave35b_packed_qkv_enabled() {
+        return Err((qkv, pair_codes, w_eff, pad_penalty));
+    }
+    let [batch, n, dim3] = qkv.dims();
+    let [b_eff, h_w, pb] = w_eff.dims();
+    let d_model = n_heads * 32;
+    let q_dt = qkv.dtype();
+    let w_dt = w_eff.dtype();
+    let use_bf16 = q_dt == DType::BF16;
+    let valid_dtypes = matches!(q_dt, DType::F32 | DType::BF16)
+        && matches!(w_dt, DType::F32 | DType::BF16)
+        && pad_penalty.dtype() == w_dt;
+    let valid_shape = can_fused_flash_pair_bias::<B>(batch, n, n_heads, 32, pb, use_bf16)
+        && dim3 == d_model * 3
+        && pair_codes.dims() == [batch, n, n]
+        && pad_penalty.dims() == [batch, n]
+        && h_w == n_heads
+        && (b_eff == 1 || b_eff == batch)
+        && (!is_tactical || pb == PairBiasSpec::BUCKET_COUNT)
+        && valid_dtypes;
+    if !valid_shape {
+        return Err((qkv, pair_codes, w_eff, pad_penalty));
+    }
+
+    let weff_per_batch = b_eff > 1;
+    let weff_reduce_batch = b_eff == 1 && batch > 1;
+
+    if TypeId::of::<B>() == TypeId::of::<AdCuda>() {
+        let qkv_c: Tensor<AdCuda, 3> = try_cast(qkv).ok().unwrap();
+        let codes_c: Tensor<AdCuda, 3, BurnInt> = try_cast(pair_codes).ok().unwrap();
+        let weff_c: Tensor<AdCuda, 3> = try_cast(w_eff).ok().unwrap();
+        let pad_c: Tensor<AdCuda, 2> = try_cast(pad_penalty).ok().unwrap();
+
+        let qkv_ad = qkv_c.into_primitive().tensor();
+        let weff_ad = weff_c.into_primitive().tensor();
+        let codes_prim = codes_c.into_primitive();
+        let pad_prim = pad_c.into_primitive().tensor().primitive;
+
+        let out_ad = match FlashFusedPairPackedBwd
+            .prepare::<NoCheckpointing>([qkv_ad.node.clone(), weff_ad.node.clone()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => {
+                let qkv_p = qkv_ad.primitive;
+                let weff_p = weff_ad.primitive;
+                let (out, lse) = cuda_flash_fused_pair_packed_fwd(
+                    qkv_p.clone(),
+                    codes_prim.clone(),
+                    weff_p.clone(),
+                    pad_prim.clone(),
+                    scale,
+                    n_heads,
+                    is_tactical,
+                    weff_per_batch,
+                    true,
+                );
+                let state = FlashFusedPairPackedState {
+                    qkv: qkv_p,
+                    pair_codes: codes_prim,
+                    w_eff: weff_p,
+                    pad_penalty: pad_prim,
+                    out: out.clone(),
+                    lse: lse.unwrap(),
+                    scale,
+                    n_heads,
+                    is_tactical,
+                    weff_per_batch,
+                    weff_reduce_batch,
+                };
+                prep.finish(state, out)
+            }
+            OpsKind::UnTracked(prep) => {
+                let (out, _) = cuda_flash_fused_pair_packed_fwd(
+                    qkv_ad.primitive,
+                    codes_prim,
+                    weff_ad.primitive,
+                    pad_prim,
+                    scale,
+                    n_heads,
+                    is_tactical,
+                    weff_per_batch,
+                    false,
+                );
+                prep.finish(out)
+            }
+        };
+        let out_t = Tensor::<AdCuda, 3>::from_primitive(TensorPrimitive::Float(out_ad));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<Cuda>() {
+        let qkv_c: Tensor<Cuda, 3> = try_cast(qkv).ok().unwrap();
+        let codes_c: Tensor<Cuda, 3, BurnInt> = try_cast(pair_codes).ok().unwrap();
+        let weff_c: Tensor<Cuda, 3> = try_cast(w_eff).ok().unwrap();
+        let pad_c: Tensor<Cuda, 2> = try_cast(pad_penalty).ok().unwrap();
+        let (out, _) = cuda_flash_fused_pair_packed_fwd(
+            qkv_c.into_primitive().tensor(),
+            codes_c.into_primitive(),
+            weff_c.into_primitive().tensor(),
+            pad_c.into_primitive().tensor(),
+            scale,
+            n_heads,
+            is_tactical,
+            weff_per_batch,
+            false,
+        );
+        let out_t = Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(out));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<CudaBf16>() {
+        let qkv_c: Tensor<CudaBf16, 3> = try_cast(qkv).ok().unwrap();
+        let codes_c: Tensor<CudaBf16, 3, BurnInt> = try_cast(pair_codes).ok().unwrap();
+        let weff_c: Tensor<CudaBf16, 3> = try_cast(w_eff).ok().unwrap();
+        let pad_c: Tensor<CudaBf16, 2> = try_cast(pad_penalty).ok().unwrap();
+        let (out, _) = cuda_flash_fused_pair_packed_fwd(
+            qkv_c.into_primitive().tensor(),
+            codes_c.into_primitive(),
+            weff_c.into_primitive().tensor(),
+            pad_c.into_primitive().tensor(),
+            scale,
+            n_heads,
+            is_tactical,
+            weff_per_batch,
+            false,
+        );
+        let out_t = Tensor::<CudaBf16, 3>::from_primitive(TensorPrimitive::Float(out));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else {
+        Err((qkv, pair_codes, w_eff, pad_penalty))
     }
 }
 
@@ -13254,5 +14524,1032 @@ mod tests {
                 eprintln!("{line}");
             }
         }
+    }
+
+    #[test]
+    fn wave35b_packed_swiglu_and_qkv_isolated_parity_and_fd() {
+        use burn_core::tensor::FloatDType;
+
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+        set_all_kernel_switches(true, true, true, true);
+        set_wave35b_packed_mode(3);
+
+        // 0. Upfront shape validation guards (reject malformed pair_codes/pad_penalty/k/v cleanly).
+        {
+            let qkv_ok = Tensor::<Cuda, 3>::zeros([2, 16, 3 * 64], &device);
+            let bad_codes = Tensor::<Cuda, 3, Int>::zeros([2, 15, 16], &device);
+            let ok_codes = Tensor::<Cuda, 3, Int>::zeros([2, 16, 16], &device);
+            let weff_ok = Tensor::<Cuda, 3>::zeros([1, 2, 32], &device);
+            let bad_pad = Tensor::<Cuda, 2>::zeros([2, 15], &device);
+            let ok_pad = Tensor::<Cuda, 2>::zeros([2, 16], &device);
+            assert!(try_fused_flash_pair_bias_attn_packed_qkv(
+                qkv_ok.clone(), bad_codes.clone(), weff_ok.clone(), ok_pad.clone(), 0.176, 2, true
+            ).is_err());
+            assert!(try_fused_flash_pair_bias_attn_packed_qkv(
+                qkv_ok, ok_codes.clone(), weff_ok.clone(), bad_pad.clone(), 0.176, 2, true
+            ).is_err());
+            let q_ok = Tensor::<Cuda, 3>::zeros([2, 16, 64], &device);
+            let bad_k = Tensor::<Cuda, 3>::zeros([2, 15, 64], &device);
+            assert!(try_fused_flash_pair_bias_attn_bnhd(
+                q_ok.clone(), bad_k, q_ok.clone(), ok_codes.clone(), weff_ok.clone(), ok_pad.clone(), 0.176, 2, true
+            ).is_err());
+            assert!(try_fused_flash_pair_bias_attn_bnhd(
+                q_ok.clone(), q_ok.clone(), q_ok.clone(), bad_codes, weff_ok.clone(), ok_pad, 0.176, 2, true
+            ).is_err());
+            assert!(try_fused_flash_pair_bias_attn_bnhd(
+                q_ok.clone(), q_ok.clone(), q_ok, ok_codes, weff_ok, bad_pad, 0.176, 2, true
+            ).is_err());
+        }
+
+        // 1. Isolated try_fused_swiglu_packed vs FP64 reference & central FD across vector sizes.
+        let mut worst_swi_f32_fwd = 0.0f32;
+        let mut worst_swi_f32_bwd = 0.0f32;
+        let mut worst_swi_bf16_fwd = 0.0f32;
+        let mut worst_swi_bf16_bwd = 0.0f32;
+        let mut worst_swi_fd = 0.0f32;
+
+        for &(b, n, d_ff) in &[(2usize, 3usize, 1usize), (2, 5, 7), (2, 7, 16), (3, 11, 64), (4, 16, 512)] {
+            let rows = b * n;
+            let gu_d = rand_vec(rows * 2 * d_ff, 35_000 + d_ff as u64, 1.5);
+            let dy_d = rand_vec(rows * d_ff, 35_100 + d_ff as u64, 1.0);
+
+            let mut out_ref = vec![0.0f32; rows * d_ff];
+            let mut dgu_ref = vec![0.0f32; rows * 2 * d_ff];
+            for r in 0..rows {
+                for c in 0..d_ff {
+                    let g = gu_d[r * 2 * d_ff + c] as f64;
+                    let u = gu_d[r * 2 * d_ff + d_ff + c] as f64;
+                    let d = dy_d[r * d_ff + c] as f64;
+                    let s = 1.0 / (1.0 + (-g).exp());
+                    out_ref[r * d_ff + c] = (g * s * u) as f32;
+                    dgu_ref[r * 2 * d_ff + c] = (d * u * s * (1.0 + g * (1.0 - s))) as f32;
+                    dgu_ref[r * 2 * d_ff + d_ff + c] = (d * g * s) as f32;
+                }
+            }
+
+            // FP32 AdCuda tracked + untracked + valid Cuda
+            let gu_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(gu_d.clone(), [b, n, 2 * d_ff]), &device)
+                .require_grad();
+            let dy_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(dy_d.clone(), [b, n, d_ff]), &device);
+            let out_t = try_fused_swiglu_packed(gu_t.clone(), d_ff).expect("packed swiglu f32");
+            let g_t = (out_t.clone() * dy_t).sum().backward();
+            let out_v = out_t.into_data().to_vec::<f32>().unwrap();
+            let dgu_v = gu_t.grad(&g_t).unwrap().into_data().to_vec::<f32>().unwrap();
+            let ef = max_abs_diff(&out_ref, &out_v);
+            let eb = max_abs_diff(&dgu_ref, &dgu_v);
+            worst_swi_f32_fwd = worst_swi_f32_fwd.max(ef);
+            worst_swi_f32_bwd = worst_swi_f32_bwd.max(eb);
+            assert!(ef < 1e-5 && eb < 1e-5, "W35B swiglu F32 d_ff={d_ff}: ef={ef:.2e} eb={eb:.2e}");
+
+            let gu_val = Tensor::<Cuda, 3>::from_data(TensorData::new(gu_d.clone(), [b, n, 2 * d_ff]), &device);
+            let out_val = try_fused_swiglu_packed(gu_val, d_ff)
+                .expect("packed swiglu valid")
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            assert!(max_abs_diff(&out_ref, &out_val) < 1e-5);
+
+            // BF16 AdCuda + pure Cuda<bf16>
+            let gu_bf = Tensor::<AdCuda, 3>::from_data(TensorData::new(gu_d.clone(), [b, n, 2 * d_ff]), &device)
+                .cast(FloatDType::BF16)
+                .detach()
+                .require_grad();
+            let dy_bf = Tensor::<AdCuda, 3>::from_data(TensorData::new(dy_d.clone(), [b, n, d_ff]), &device)
+                .cast(FloatDType::BF16);
+            let out_bf = try_fused_swiglu_packed(gu_bf.clone(), d_ff).expect("packed swiglu bf16");
+            assert_eq!(out_bf.dtype(), DType::BF16);
+            let g_bf = (out_bf.clone() * dy_bf).sum().backward();
+            let out_bf_v = out_bf.cast(FloatDType::F32).into_data().to_vec::<f32>().unwrap();
+            let dgu_bf_v = gu_bf
+                .grad(&g_bf)
+                .unwrap()
+                .cast(FloatDType::F32)
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            let ebf = max_abs_diff(&out_ref, &out_bf_v);
+            let ebb = max_abs_diff(&dgu_ref, &dgu_bf_v);
+            worst_swi_bf16_fwd = worst_swi_bf16_fwd.max(ebf);
+            worst_swi_bf16_bwd = worst_swi_bf16_bwd.max(ebb);
+            assert!(ebf < 3e-2 && ebb < 4e-2, "W35B swiglu BF16 d_ff={d_ff}: ef={ebf:.2e} eb={ebb:.2e}");
+
+            let gu_p = Tensor::<CudaBf16, 3>::from_data(
+                TensorData::new(gu_d.clone(), [b, n, 2 * d_ff]),
+                (&device, DType::BF16),
+            );
+            let out_p = try_fused_swiglu_packed(gu_p, d_ff)
+                .expect("packed swiglu pure bf16")
+                .into_data()
+                .convert::<f32>()
+                .to_vec::<f32>()
+                .unwrap();
+            assert_eq!(max_abs_diff(&out_bf_v, &out_p), 0.0);
+
+            // Central FD on d_ff=7 (scalar fallback) and d_ff=16 (vec4/vec8)
+            if d_ff == 7 || d_ff == 16 {
+                let eps = 1e-3f32;
+                let eval_loss = |v: &[f32]| -> f64 {
+                    let t = Tensor::<Cuda, 3>::from_data(TensorData::new(v.to_vec(), [b, n, 2 * d_ff]), &device);
+                    let o = try_fused_swiglu_packed(t, d_ff).unwrap().into_data().to_vec::<f32>().unwrap();
+                    o.iter().zip(dy_d.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
+                };
+                for &idx in &[0usize, d_ff - 1, d_ff, 2 * d_ff - 1, rows * 2 * d_ff - 1] {
+                    let mut gp = gu_d.clone();
+                    let mut gm = gu_d.clone();
+                    gp[idx] += eps;
+                    gm[idx] -= eps;
+                    let fd = ((eval_loss(&gp) - eval_loss(&gm)) / (2.0 * eps as f64)) as f32;
+                    let err = (fd - dgu_v[idx]).abs();
+                    worst_swi_fd = worst_swi_fd.max(err);
+                    assert!(err < 3e-3, "W35B swiglu FD d_ff={d_ff} idx={idx}: an={} fd={fd}", dgu_v[idx]);
+                }
+            }
+        }
+
+        // 2. Isolated try_fused_flash_pair_bias_attn_packed_qkv:
+        //    FP32 vs exact FP64 + central FD, AMP-BF16 & pure-BF16 vs unpacked Wave 34C.
+        let hd = 32usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let mut worst_qkv_f32_fwd = 0.0f32;
+        let mut worst_qkv_f32_dqkv = 0.0f32;
+        let mut worst_qkv_f32_dw = 0.0f32;
+        let mut worst_qkv_bf16_fwd = 0.0f32;
+        let mut worst_qkv_bf16_dqkv = 0.0f32;
+        let mut worst_qkv_bf16_dw = 0.0f32;
+        let mut worst_qkv_pure = 0.0f32;
+        let mut worst_qkv_fd = 0.0f32;
+
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        let cpu_fp64_packed_ref = |b: usize,
+                                   h: usize,
+                                   n: usize,
+                                   pb: usize,
+                                   is_tactical: bool,
+                                   b_eff: usize,
+                                   qkv_d: &[f32],
+                                   codes: &[i32],
+                                   w_eff: &[f32],
+                                   pad: &[f32],
+                                   dy_d: &[f32]|
+         -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let d_model = h * hd;
+            let mut o_out = vec![0.0f32; b * n * d_model];
+            let mut dqkv_out = vec![0.0f32; b * n * 3 * d_model];
+            let mut dw_out = vec![0.0f64; b_eff * h * pb];
+            let sc64 = scale as f64;
+            let max_code = if is_tactical {
+                (PAIR_JOINT_COUNT_TACTICAL - 1) as i32
+            } else {
+                (pb - 1) as i32
+            };
+            for bi in 0..b {
+                for hi in 0..h {
+                    let wb = if b_eff > 1 { bi } else { 0 };
+                    let woff = (wb * h + hi) * pb;
+                    let mut p_mat = vec![0.0f64; n * n];
+                    let mut ds_mat = vec![0.0f64; n * n];
+                    for i in 0..n {
+                        let mut s_row = vec![0.0f64; n];
+                        let mut m = f64::NEG_INFINITY;
+                        for j in 0..n {
+                            let mut dot = 0.0f64;
+                            for k in 0..hd {
+                                let qi = (bi * n + i) * 3 * d_model + hi * hd + k;
+                                let kj = (bi * n + j) * 3 * d_model + d_model + hi * hd + k;
+                                dot += (qkv_d[qi] as f64) * (qkv_d[kj] as f64);
+                            }
+                            let c = codes[(bi * n + i) * n + j].clamp(0, max_code) as u32;
+                            let pb_v = if is_tactical {
+                                let ([b0, b1, b2, b3, b4], b5) = PairBiasSpec::bucket_indices(c);
+                                let mut s = w_eff[woff + b0] as f64
+                                    + w_eff[woff + b1] as f64
+                                    + w_eff[woff + b2] as f64
+                                    + w_eff[woff + b3] as f64
+                                    + w_eff[woff + b4] as f64;
+                                if let Some(sp) = b5 {
+                                    s += w_eff[woff + sp] as f64;
+                                }
+                                s
+                            } else {
+                                w_eff[woff + c as usize] as f64
+                            };
+                            let sc = ((dot * sc64) as f32 + pad[bi * n + j] + pb_v as f32) as f64;
+                            s_row[j] = sc;
+                            if sc > m {
+                                m = sc;
+                            }
+                        }
+                        let mut denom = 0.0f64;
+                        for j in 0..n {
+                            let e = (s_row[j] - m).exp();
+                            p_mat[i * n + j] = e;
+                            denom += e;
+                        }
+                        let inv_l = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                        for j in 0..n {
+                            p_mat[i * n + j] *= inv_l;
+                        }
+                        let mut d_i = 0.0f64;
+                        for k in 0..hd {
+                            let mut o_ik = 0.0f64;
+                            for j in 0..n {
+                                let vj = (bi * n + j) * 3 * d_model + 2 * d_model + hi * hd + k;
+                                o_ik += p_mat[i * n + j] * (qkv_d[vj] as f64);
+                            }
+                            let oidx = (bi * n + i) * d_model + hi * hd + k;
+                            o_out[oidx] = o_ik as f32;
+                            d_i += o_ik * (dy_d[oidx] as f64);
+                        }
+                        for j in 0..n {
+                            let mut dp = 0.0f64;
+                            for k in 0..hd {
+                                let oidx = (bi * n + i) * d_model + hi * hd + k;
+                                let vj = (bi * n + j) * 3 * d_model + 2 * d_model + hi * hd + k;
+                                dp += (dy_d[oidx] as f64) * (qkv_d[vj] as f64);
+                            }
+                            let ds = p_mat[i * n + j] * (dp - d_i);
+                            ds_mat[i * n + j] = ds;
+                            let c = codes[(bi * n + i) * n + j].clamp(0, max_code) as u32;
+                            if is_tactical {
+                                let ([b0, b1, b2, b3, b4], b5) = PairBiasSpec::bucket_indices(c);
+                                dw_out[woff + b0] += ds;
+                                dw_out[woff + b1] += ds;
+                                dw_out[woff + b2] += ds;
+                                dw_out[woff + b3] += ds;
+                                dw_out[woff + b4] += ds;
+                                if let Some(sp) = b5 {
+                                    dw_out[woff + sp] += ds;
+                                }
+                            } else {
+                                dw_out[woff + c as usize] += ds;
+                            }
+                        }
+                        for k in 0..hd {
+                            let mut dq_ik = 0.0f64;
+                            for j in 0..n {
+                                let kj = (bi * n + j) * 3 * d_model + d_model + hi * hd + k;
+                                dq_ik += ds_mat[i * n + j] * (qkv_d[kj] as f64);
+                            }
+                            let qi = (bi * n + i) * 3 * d_model + hi * hd + k;
+                            dqkv_out[qi] = (dq_ik * sc64) as f32;
+                        }
+                    }
+                    for j in 0..n {
+                        for k in 0..hd {
+                            let mut dk_jk = 0.0f64;
+                            let mut dv_jk = 0.0f64;
+                            for i in 0..n {
+                                let qi = (bi * n + i) * 3 * d_model + hi * hd + k;
+                                let oi = (bi * n + i) * d_model + hi * hd + k;
+                                dk_jk += ds_mat[i * n + j] * (qkv_d[qi] as f64);
+                                dv_jk += p_mat[i * n + j] * (dy_d[oi] as f64);
+                            }
+                            let kj = (bi * n + j) * 3 * d_model + d_model + hi * hd + k;
+                            let vj = (bi * n + j) * 3 * d_model + 2 * d_model + hi * hd + k;
+                            dqkv_out[kj] = (dk_jk * sc64) as f32;
+                            dqkv_out[vj] = dv_jk as f32;
+                        }
+                    }
+                }
+            }
+            (o_out, dqkv_out, dw_out.into_iter().map(|v| v as f32).collect())
+        };
+
+        for &n in &[1usize, 7, 16, 32, 64] {
+            for &(is_tactical, pb) in &[(true, 32usize), (false, 64usize)] {
+                for &is_smolgen in &[false, true] {
+                    let b = 2usize;
+                    let h = 4usize;
+                    let d_model = h * hd;
+                    let b_eff = if is_smolgen { b } else { 1 };
+                    let seed = 35_200 + n as u64 * 17 + pb as u64 + u64::from(is_smolgen) * 101;
+                    let mut rng = SplitMix64::new(seed);
+                    let q_d = rand_vec(b * n * d_model, seed + 1, 0.7);
+                    let k_d = rand_vec(b * n * d_model, seed + 2, 0.7);
+                    let v_d = rand_vec(b * n * d_model, seed + 3, 0.7);
+                    let mut qkv_d = vec![0.0f32; b * n * 3 * d_model];
+                    for r in 0..(b * n) {
+                        qkv_d[r * 3 * d_model..r * 3 * d_model + d_model]
+                            .copy_from_slice(&q_d[r * d_model..(r + 1) * d_model]);
+                        qkv_d[r * 3 * d_model + d_model..r * 3 * d_model + 2 * d_model]
+                            .copy_from_slice(&k_d[r * d_model..(r + 1) * d_model]);
+                        qkv_d[r * 3 * d_model + 2 * d_model..(r + 1) * 3 * d_model]
+                            .copy_from_slice(&v_d[r * d_model..(r + 1) * d_model]);
+                    }
+                    let dy_d = rand_vec(b * n * d_model, seed + 4, 0.7);
+                    let weff_d = rand_vec(b_eff * h * pb, seed + 5, 0.4);
+                    let max_c = if is_tactical {
+                        PAIR_JOINT_COUNT_TACTICAL as u64
+                    } else {
+                        pb as u64
+                    };
+                    let codes_d: Vec<i32> = (0..b * n * n).map(|_| (rng.next_u64() % max_c) as i32).collect();
+                    // Batch 0: partial mask (last col masked when n>1); Batch 1: all-masked at n=7/16
+                    let mut pad_d = vec![0.0f32; b * n];
+                    if n > 1 {
+                        pad_d[n - 1] = -1e9;
+                    }
+                    if n == 7 || n == 16 {
+                        for j in 0..n {
+                            pad_d[n + j] = -1e9;
+                        }
+                    }
+
+                    // A. FP32 packed vs exact FP64 reference
+                    let (o_ref, dqkv_ref, dw_ref) = cpu_fp64_packed_ref(
+                        b, h, n, pb, is_tactical, b_eff, &qkv_d, &codes_d, &weff_d, &pad_d, &dy_d,
+                    );
+                    let qkv_f = Tensor::<AdCuda, 3>::from_data(TensorData::new(qkv_d.clone(), [b, n, 3 * d_model]), &device)
+                        .require_grad();
+                    let codes_f = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device);
+                    let weff_f = Tensor::<AdCuda, 3>::from_data(TensorData::new(weff_d.clone(), [b_eff, h, pb]), &device)
+                        .require_grad();
+                    let pad_f = Tensor::<AdCuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+                    let dy_f = Tensor::<AdCuda, 3>::from_data(TensorData::new(dy_d.clone(), [b, n, d_model]), &device);
+                    let o_f = try_fused_flash_pair_bias_attn_packed_qkv(
+                        qkv_f.clone(), codes_f.clone(), weff_f.clone(), pad_f.clone(), scale, h, is_tactical,
+                    )
+                    .expect("packed qkv f32");
+                    let g_f = (o_f.clone() * dy_f.clone()).sum().backward();
+                    let o_fv = o_f.into_data().to_vec::<f32>().unwrap();
+                    let dqkv_fv = qkv_f.grad(&g_f).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let dw_fv = weff_f.grad(&g_f).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let ef = max_abs_diff(&o_ref, &o_fv);
+                    let eq = max_abs_diff(&dqkv_ref, &dqkv_fv);
+                    let ew = max_abs_diff(&dw_ref, &dw_fv);
+                    worst_qkv_f32_fwd = worst_qkv_f32_fwd.max(ef);
+                    worst_qkv_f32_dqkv = worst_qkv_f32_dqkv.max(eq);
+                    worst_qkv_f32_dw = worst_qkv_f32_dw.max(ew);
+                    assert!(
+                        ef < 2e-4 && eq < 3e-4 && ew < 5e-4,
+                        "W35B QKV F32 N={n} pb={pb} sg={is_smolgen}: fwd={ef:.2e} dqkv={eq:.2e} dw={ew:.2e}"
+                    );
+
+                    // Valid non-autodiff Cuda + partial grad tracking (only w_eff tracked; only qkv tracked)
+                    if n == 16 && is_tactical && !is_smolgen {
+                        let qkv_v = Tensor::<Cuda, 3>::from_data(TensorData::new(qkv_d.clone(), [b, n, 3 * d_model]), &device);
+                        let c_v = Tensor::<Cuda, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device);
+                        let w_v = Tensor::<Cuda, 3>::from_data(TensorData::new(weff_d.clone(), [b_eff, h, pb]), &device);
+                        let p_v = Tensor::<Cuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+                        let o_v = try_fused_flash_pair_bias_attn_packed_qkv(qkv_v, c_v, w_v, p_v, scale, h, is_tactical)
+                            .expect("packed valid")
+                            .into_data()
+                            .to_vec::<f32>()
+                            .unwrap();
+                        assert!(max_abs_diff(&o_ref, &o_v) < 2e-4);
+
+                        // Only w_eff tracked (write_qkv_mask == 0)
+                        let qkv_un = Tensor::<AdCuda, 3>::from_data(TensorData::new(qkv_d.clone(), [b, n, 3 * d_model]), &device);
+                        let we_tr = Tensor::<AdCuda, 3>::from_data(TensorData::new(weff_d.clone(), [b_eff, h, pb]), &device)
+                            .require_grad();
+                        let o_u = try_fused_flash_pair_bias_attn_packed_qkv(
+                            qkv_un, codes_f.clone(), we_tr.clone(), pad_f.clone(), scale, h, is_tactical,
+                        )
+                        .unwrap();
+                        let g_u = (o_u * dy_f.clone()).sum().backward();
+                        let dw_u = we_tr.grad(&g_u).unwrap().into_data().to_vec::<f32>().unwrap();
+                        assert!(max_abs_diff(&dw_ref, &dw_u) < 5e-4);
+
+                        // Only qkv tracked (write_dweff == false)
+                        let qkv_tr = Tensor::<AdCuda, 3>::from_data(TensorData::new(qkv_d.clone(), [b, n, 3 * d_model]), &device)
+                            .require_grad();
+                        let we_un = Tensor::<AdCuda, 3>::from_data(TensorData::new(weff_d.clone(), [b_eff, h, pb]), &device);
+                        let o_u2 = try_fused_flash_pair_bias_attn_packed_qkv(
+                            qkv_tr.clone(), codes_f.clone(), we_un, pad_f.clone(), scale, h, is_tactical,
+                        )
+                        .unwrap();
+                        let g_u2 = (o_u2 * dy_f).sum().backward();
+                        let dqkv_u2 = qkv_tr.grad(&g_u2).unwrap().into_data().to_vec::<f32>().unwrap();
+                        assert!(max_abs_diff(&dqkv_ref, &dqkv_u2) < 3e-4);
+                    }
+
+                    // B. AMP-BF16 packed vs unpacked Wave 34C MMA (identical math -> bit-exact!)
+                    let q_u = Tensor::<AdCuda, 3>::from_data(TensorData::new(q_d.clone(), [b, n, d_model]), &device)
+                        .cast(FloatDType::BF16).detach().require_grad();
+                    let k_u = Tensor::<AdCuda, 3>::from_data(TensorData::new(k_d.clone(), [b, n, d_model]), &device)
+                        .cast(FloatDType::BF16).detach().require_grad();
+                    let v_u = Tensor::<AdCuda, 3>::from_data(TensorData::new(v_d.clone(), [b, n, d_model]), &device)
+                        .cast(FloatDType::BF16).detach().require_grad();
+                    let we_u = Tensor::<AdCuda, 3>::from_data(TensorData::new(weff_d.clone(), [b_eff, h, pb]), &device)
+                        .require_grad();
+                    let c_u = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device);
+                    let p_u = Tensor::<AdCuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+                    let dy_u = Tensor::<AdCuda, 3>::from_data(TensorData::new(dy_d.clone(), [b, n, d_model]), &device)
+                        .cast(FloatDType::BF16);
+                    let o_unp = try_fused_flash_pair_bias_attn_bnhd(
+                        q_u.clone(), k_u.clone(), v_u.clone(), c_u.clone(), we_u.clone(), p_u.clone(), scale, h, is_tactical,
+                    )
+                    .expect("unpacked w34c");
+                    let g_unp = (o_unp.clone() * dy_u.clone()).sum().backward();
+                    let o_unp_v = o_unp.cast(FloatDType::F32).into_data().to_vec::<f32>().unwrap();
+                    let dq_u = q_u.grad(&g_unp).unwrap().cast(FloatDType::F32).into_data().to_vec::<f32>().unwrap();
+                    let dk_u = k_u.grad(&g_unp).unwrap().cast(FloatDType::F32).into_data().to_vec::<f32>().unwrap();
+                    let dv_u = v_u.grad(&g_unp).unwrap().cast(FloatDType::F32).into_data().to_vec::<f32>().unwrap();
+                    let dw_u = we_u.grad(&g_unp).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let mut dqkv_unp = vec![0.0f32; b * n * 3 * d_model];
+                    for r in 0..(b * n) {
+                        dqkv_unp[r * 3 * d_model..r * 3 * d_model + d_model]
+                            .copy_from_slice(&dq_u[r * d_model..(r + 1) * d_model]);
+                        dqkv_unp[r * 3 * d_model + d_model..r * 3 * d_model + 2 * d_model]
+                            .copy_from_slice(&dk_u[r * d_model..(r + 1) * d_model]);
+                        dqkv_unp[r * 3 * d_model + 2 * d_model..(r + 1) * 3 * d_model]
+                            .copy_from_slice(&dv_u[r * d_model..(r + 1) * d_model]);
+                    }
+
+                    let qkv_b = Tensor::<AdCuda, 3>::from_data(TensorData::new(qkv_d.clone(), [b, n, 3 * d_model]), &device)
+                        .cast(FloatDType::BF16).detach().require_grad();
+                    let we_b = Tensor::<AdCuda, 3>::from_data(TensorData::new(weff_d.clone(), [b_eff, h, pb]), &device)
+                        .require_grad();
+                    let o_pk = try_fused_flash_pair_bias_attn_packed_qkv(
+                        qkv_b.clone(), c_u, we_b.clone(), p_u, scale, h, is_tactical,
+                    )
+                    .expect("packed w35b bf16");
+                    let g_pk = (o_pk.clone() * dy_u).sum().backward();
+                    let o_pk_v = o_pk.cast(FloatDType::F32).into_data().to_vec::<f32>().unwrap();
+                    let dqkv_pk_v = qkv_b.grad(&g_pk).unwrap().cast(FloatDType::F32).into_data().to_vec::<f32>().unwrap();
+                    let dw_pk_v = we_b.grad(&g_pk).unwrap().into_data().to_vec::<f32>().unwrap();
+
+                    let ebf = max_abs_diff(&o_unp_v, &o_pk_v);
+                    let ebq = max_abs_diff(&dqkv_unp, &dqkv_pk_v);
+                    let ebw = max_abs_diff(&dw_u, &dw_pk_v);
+                    worst_qkv_bf16_fwd = worst_qkv_bf16_fwd.max(ebf);
+                    worst_qkv_bf16_dqkv = worst_qkv_bf16_dqkv.max(ebq);
+                    worst_qkv_bf16_dw = worst_qkv_bf16_dw.max(ebw);
+                    assert!(
+                        ebf < 1e-6 && ebq < 1e-6 && ebw < 1e-5,
+                        "W35B AMP-BF16 packed vs unpacked N={n} pb={pb} sg={is_smolgen}: fwd={ebf:.2e} dqkv={ebq:.2e} dw={ebw:.2e}"
+                    );
+
+                    // C. Pure Cuda<bf16, i32> packed vs unpacked
+                    let q_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(q_d, [b, n, d_model]), (&device, DType::BF16));
+                    let k_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(k_d, [b, n, d_model]), (&device, DType::BF16));
+                    let v_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(v_d, [b, n, d_model]), (&device, DType::BF16));
+                    let qkv_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(qkv_d.clone(), [b, n, 3 * d_model]), (&device, DType::BF16));
+                    let c_p = Tensor::<CudaBf16, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device);
+                    let we_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(weff_d.clone(), [b_eff, h, pb]), (&device, DType::BF16));
+                    let pad_p = Tensor::<CudaBf16, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), (&device, DType::BF16));
+                    let op_u = try_fused_flash_pair_bias_attn_bnhd(q_p, k_p, v_p, c_p.clone(), we_p.clone(), pad_p.clone(), scale, h, is_tactical)
+                        .expect("pure unpacked")
+                        .into_data().convert::<f32>().to_vec::<f32>().unwrap();
+                    let op_pk = try_fused_flash_pair_bias_attn_packed_qkv(qkv_p, c_p, we_p, pad_p, scale, h, is_tactical)
+                        .expect("pure packed")
+                        .into_data().convert::<f32>().to_vec::<f32>().unwrap();
+                    let ep = max_abs_diff(&op_u, &op_pk);
+                    worst_qkv_pure = worst_qkv_pure.max(ep);
+                    assert!(ep < 1e-6, "W35B pure BF16 packed vs unpacked N={n} pb={pb} sg={is_smolgen}: ep={ep:.2e}");
+
+                    // D. Central FD on FP32 packed QKV (N=7 tactical static, N=32 generic smolgen)
+                    if (n == 7 && is_tactical && !is_smolgen) || (n == 32 && !is_tactical && is_smolgen) {
+                        let eps = 2e-3f32;
+                        let eval_qkv = |qv: &[f32]| -> f64 {
+                            let qt = Tensor::<Cuda, 3>::from_data(TensorData::new(qv.to_vec(), [b, n, 3 * d_model]), &device);
+                            let ct = Tensor::<Cuda, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device);
+                            let wt = Tensor::<Cuda, 3>::from_data(TensorData::new(weff_d.clone(), [b_eff, h, pb]), &device);
+                            let pt = Tensor::<Cuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+                            let o = try_fused_flash_pair_bias_attn_packed_qkv(qt, ct, wt, pt, scale, h, is_tactical)
+                                .unwrap().into_data().to_vec::<f32>().unwrap();
+                            o.iter().zip(dy_d.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
+                        };
+                        for &idx in &[0usize, d_model + 5, 2 * d_model + 11, b * n * 3 * d_model - 1] {
+                            let mut qp = qkv_d.clone();
+                            let mut qm = qkv_d.clone();
+                            qp[idx] += eps;
+                            qm[idx] -= eps;
+                            let fd = ((eval_qkv(&qp) - eval_qkv(&qm)) / (2.0 * eps as f64)) as f32;
+                            let err = (fd - dqkv_fv[idx]).abs();
+                            worst_qkv_fd = worst_qkv_fd.max(err);
+                            assert!(err < 5e-3, "W35B QKV FD N={n} idx={idx}: an={} fd={fd}", dqkv_fv[idx]);
+                        }
+                    }
+                }
+            }
+        }
+
+        eprintln!(
+            "[Wave35B isolated parity] SwiGLU-packed F32=({worst_swi_f32_fwd:.2e}/{worst_swi_f32_bwd:.2e}) BF16=({worst_swi_bf16_fwd:.2e}/{worst_swi_bf16_bwd:.2e}) FD={worst_swi_fd:.2e} | QKV-packed F32-vs-FP64=({worst_qkv_f32_fwd:.2e}/{worst_qkv_f32_dqkv:.2e}/{worst_qkv_f32_dw:.2e}) AMP-BF16-vs-W34C=({worst_qkv_bf16_fwd:.2e}/{worst_qkv_bf16_dqkv:.2e}/{worst_qkv_bf16_dw:.2e}) pure-BF16={worst_qkv_pure:.2e} FD={worst_qkv_fd:.2e}"
+        );
+    }
+
+    #[test]
+    fn wave35b_full_v4_model_parity_and_5step_adamw() {
+        use crate::v4_optim_cuda::{V4FusedAdamW, V4FusedAdamWConfig};
+
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+
+        let mut worst_fp32_pol = 0.0f32;
+        let mut worst_fp32_grad = 0.0f32;
+        let mut worst_amp_pol = 0.0f32;
+        let mut worst_amp_grad = 0.0f32;
+        let mut worst_pure_pol = 0.0f32;
+
+        // 1. Full V4Model parity (FP32, AMP-BF16, pure Cuda<bf16>) across static & smolgen, N={16,32,64}
+        for &has_smolgen in &[false, true] {
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+            let model_f32 = V4Model::<AdCuda>::new(cfg, &device);
+            let model_amp = model_f32.clone().with_amp_bf16(true);
+            let model_bf = V4Model::<CudaBf16>::new(cfg, &device);
+
+            for &n in &[16usize, 32, 64] {
+                let b = 2usize;
+                let a = 8usize;
+                let seed = 35_600 + n as u64 + u64::from(has_smolgen) * 97;
+                let mut rng = SplitMix64::new(seed);
+                let ent_d = rand_vec(b * n * cfg.entity_dim, seed + 1, 0.8);
+                let mut mask_d = vec![1.0f32; b * n];
+                mask_d[n - 1] = 0.0;
+                let codes_d: Vec<i32> = (0..b * n * n)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let goal_d = rand_vec(b * cfg.goal_dim, seed + 2, 0.6);
+                let act_d = rand_vec(b * a * cfg.action_dim, seed + 3, 0.6);
+                let ai_d: Vec<i32> = (0..b * a).map(|k| (k % n) as i32).collect();
+                let ti_d: Vec<i32> = (0..b * a).map(|k| ((k + 1) % n) as i32).collect();
+
+                let mk_ad = || {
+                    (
+                        Tensor::<AdCuda, 3>::from_data(TensorData::new(ent_d.clone(), [b, n, cfg.entity_dim]), &device),
+                        Tensor::<AdCuda, 2>::from_data(TensorData::new(mask_d.clone(), [b, n]), &device),
+                        Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device),
+                        Some(Tensor::<AdCuda, 2>::from_data(TensorData::new(goal_d.clone(), [b, cfg.goal_dim]), &device)),
+                        Tensor::<AdCuda, 3>::from_data(TensorData::new(act_d.clone(), [b, a, cfg.action_dim]), &device),
+                        Tensor::<AdCuda, 2, Int>::from_data(TensorData::new(ai_d.clone(), [b, a]), &device),
+                        Tensor::<AdCuda, 2, Int>::from_data(TensorData::new(ti_d.clone(), [b, a]), &device),
+                    )
+                };
+
+                // FP32 mode=0 vs mode=3
+                set_all_kernel_switches(true, true, true, true);
+                set_wave35b_packed_mode(0);
+                let (e, m, c, g, ac, ai, ti) = mk_ad();
+                let o0 = model_f32.forward(e, m, c, g, ac, ai, ti);
+                let g0 = (o0.policy_q.policy_logits.clone().mean() + o0.value.hl_logits.clone().mean()).backward();
+                let p0 = o0.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap();
+                let qkv_g0 = model_f32.layers[0].qkv.weight.grad(&g0).unwrap().into_data().to_vec::<f32>().unwrap();
+                let gu_g0 = model_f32.layers[0].gate_up.weight.grad(&g0).unwrap().into_data().to_vec::<f32>().unwrap();
+                let enc_g0 = model_f32.enc_linear.weight.grad(&g0).unwrap().into_data().to_vec::<f32>().unwrap();
+
+                for mode in [1u8, 2, 3] {
+                    set_wave35b_packed_mode(mode);
+                    let (e, m, c, g, ac, ai, ti) = mk_ad();
+                    let om = model_f32.forward(e, m, c, g, ac, ai, ti);
+                    let gm = (om.policy_q.policy_logits.clone().mean() + om.value.hl_logits.clone().mean()).backward();
+                    let pm = om.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap();
+                    let qkv_gm = model_f32.layers[0].qkv.weight.grad(&gm).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let gu_gm = model_f32.layers[0].gate_up.weight.grad(&gm).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let enc_gm = model_f32.enc_linear.weight.grad(&gm).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let ep = max_abs_diff(&p0, &pm);
+                    let eg = max_abs_diff(&qkv_g0, &qkv_gm)
+                        .max(max_abs_diff(&gu_g0, &gu_gm))
+                        .max(max_abs_diff(&enc_g0, &enc_gm));
+                    worst_fp32_pol = worst_fp32_pol.max(ep);
+                    worst_fp32_grad = worst_fp32_grad.max(eg);
+                    assert!(ep < 2e-3 && eg < 2e-3, "W35B FP32 sg={has_smolgen} N={n} mode={mode}: ep={ep:.2e} eg={eg:.2e}");
+                }
+
+                // AMP-BF16 mode=0 vs mode=1,2,3
+                set_wave35b_packed_mode(0);
+                let (e, m, c, g, ac, ai, ti) = mk_ad();
+                let oa0 = model_amp.forward(e, m, c, g, ac, ai, ti);
+                let ga0 = (oa0.policy_q.policy_logits.clone().mean() + oa0.value.hl_logits.clone().mean()).backward();
+                let pa0 = oa0.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap();
+                let qkv_ga0 = model_amp.layers[0].qkv.weight.grad(&ga0).unwrap().into_data().to_vec::<f32>().unwrap();
+                let gu_ga0 = model_amp.layers[0].gate_up.weight.grad(&ga0).unwrap().into_data().to_vec::<f32>().unwrap();
+                let enc_ga0 = model_amp.enc_linear.weight.grad(&ga0).unwrap().into_data().to_vec::<f32>().unwrap();
+
+                for mode in [1u8, 2, 3] {
+                    set_wave35b_packed_mode(mode);
+                    let (e, m, c, g, ac, ai, ti) = mk_ad();
+                    let oam = model_amp.forward(e, m, c, g, ac, ai, ti);
+                    let gam = (oam.policy_q.policy_logits.clone().mean() + oam.value.hl_logits.clone().mean()).backward();
+                    let pam = oam.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap();
+                    let qkv_gam = model_amp.layers[0].qkv.weight.grad(&gam).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let gu_gam = model_amp.layers[0].gate_up.weight.grad(&gam).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let enc_gam = model_amp.enc_linear.weight.grad(&gam).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let ep = max_abs_diff(&pa0, &pam);
+                    let eg = max_abs_diff(&qkv_ga0, &qkv_gam)
+                        .max(max_abs_diff(&gu_ga0, &gu_gam))
+                        .max(max_abs_diff(&enc_ga0, &enc_gam));
+                    worst_amp_pol = worst_amp_pol.max(ep);
+                    worst_amp_grad = worst_amp_grad.max(eg);
+                    assert!(ep < 2e-2 && eg < 2e-2, "W35B AMP-BF16 sg={has_smolgen} N={n} mode={mode}: ep={ep:.2e} eg={eg:.2e}");
+                }
+
+                // Pure Cuda<bf16, i32> mode=0 vs mode=3
+                let run_pure = |mode: u8| {
+                    set_all_kernel_switches(true, true, true, true);
+                    set_wave35b_packed_mode(mode);
+                    let eb = Tensor::<CudaBf16, 3>::from_data(TensorData::new(ent_d.clone(), [b, n, cfg.entity_dim]), (&device, DType::BF16));
+                    let mb = Tensor::<CudaBf16, 2>::from_data(TensorData::new(mask_d.clone(), [b, n]), (&device, DType::BF16));
+                    let cb = Tensor::<CudaBf16, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device);
+                    let gb = Some(Tensor::<CudaBf16, 2>::from_data(TensorData::new(goal_d.clone(), [b, cfg.goal_dim]), (&device, DType::BF16)));
+                    let acb = Tensor::<CudaBf16, 3>::from_data(TensorData::new(act_d.clone(), [b, a, cfg.action_dim]), (&device, DType::BF16));
+                    let aib = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new(ai_d.clone(), [b, a]), &device);
+                    let tib = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new(ti_d.clone(), [b, a]), &device);
+                    model_bf.forward(eb, mb, cb, gb, acb, aib, tib)
+                        .policy_q.policy_logits.into_data().convert::<f32>().to_vec::<f32>().unwrap()
+                };
+                let ep_bf = max_abs_diff(&run_pure(0), &run_pure(3));
+                worst_pure_pol = worst_pure_pol.max(ep_bf);
+                assert!(ep_bf < 2e-2, "W35B pure BF16 sg={has_smolgen} N={n}: ep={ep_bf:.2e}");
+            }
+        }
+
+        // 2. 5-step V4FusedAdamW convergence parity (mode=0 vs mode=3, AMP-BF16, static & smolgen)
+        let mut worst_5step_loss = 0.0f32;
+        for &has_smolgen in &[false, true] {
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+            let b = 4usize;
+            let n = 32usize;
+            let a = 8usize;
+            let seed = 35_700 + u64::from(has_smolgen) * 41;
+            let mut rng = SplitMix64::new(seed);
+            let ent = Tensor::<AdCuda, 3>::from_data(TensorData::new(rand_vec(b * n * cfg.entity_dim, seed + 1, 0.5), [b, n, cfg.entity_dim]), &device);
+            let mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; b * n], [b, n]), &device);
+            let codes = Tensor::<AdCuda, 3, Int>::from_data(
+                TensorData::new((0..b * n * n).map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32).collect::<Vec<_>>(), [b, n, n]),
+                &device,
+            );
+            let goal = Tensor::<AdCuda, 2>::from_data(TensorData::new(rand_vec(b * cfg.goal_dim, seed + 2, 0.5), [b, cfg.goal_dim]), &device);
+            let act = Tensor::<AdCuda, 3>::from_data(TensorData::new(rand_vec(b * a * cfg.action_dim, seed + 3, 0.5), [b, a, cfg.action_dim]), &device);
+            let ai = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..b * a).map(|k| (k % n) as i32).collect::<Vec<_>>(), [b, a]), &device);
+            let ti = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..b * a).map(|k| ((k + 2) % n) as i32).collect::<Vec<_>>(), [b, a]), &device);
+            let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0 / a as f32; b * a], [b, a]), &device);
+            let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; b * a], [b, a]), &device);
+
+            let base_model = V4Model::<AdCuda>::new(cfg, &device).with_amp_bf16(true);
+            let mut m0 = base_model.clone();
+            let mut m3 = base_model;
+            let mut opt0 = V4FusedAdamW::new(V4FusedAdamWConfig::new().with_ema_decay(Some(0.99)));
+            let mut opt3 = V4FusedAdamW::new(V4FusedAdamWConfig::new().with_ema_decay(Some(0.99)));
+
+            let mut loss0_first = 0.0f32;
+            let mut loss3_first = 0.0f32;
+            let mut loss0_last = 0.0f32;
+            let mut loss3_last = 0.0f32;
+
+            for step in 0..5 {
+                set_all_kernel_switches(true, true, true, true);
+                set_wave35b_packed_mode(0);
+                let o0 = m0.forward(ent.clone(), mask.clone(), codes.clone(), Some(goal.clone()), act.clone(), ai.clone(), ti.clone());
+                let l0 = masked_t2_kl_loss(o0.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                    + o0.value.hl_logits.powf_scalar(2.0).mean();
+                let l0_v = l0.clone().into_data().to_vec::<f32>().unwrap()[0];
+                let g0 = l0.backward();
+                m0 = opt0.step(1e-3, m0, g0);
+
+                set_wave35b_packed_mode(3);
+                let o3 = m3.forward(ent.clone(), mask.clone(), codes.clone(), Some(goal.clone()), act.clone(), ai.clone(), ti.clone());
+                let l3 = masked_t2_kl_loss(o3.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                    + o3.value.hl_logits.powf_scalar(2.0).mean();
+                let l3_v = l3.clone().into_data().to_vec::<f32>().unwrap()[0];
+                let g3 = l3.backward();
+                m3 = opt3.step(1e-3, m3, g3);
+
+                assert!(l0_v.is_finite() && l3_v.is_finite());
+                if step == 0 {
+                    loss0_first = l0_v;
+                    loss3_first = l3_v;
+                }
+                loss0_last = l0_v;
+                loss3_last = l3_v;
+                worst_5step_loss = worst_5step_loss.max((l0_v - l3_v).abs());
+            }
+            assert!(
+                loss0_last < loss0_first && loss3_last < loss3_first,
+                "W35B 5-step sg={has_smolgen} did not converge: m0 {loss0_first:.4}->{loss0_last:.4} m3 {loss3_first:.4}->{loss3_last:.4}"
+            );
+            assert!(
+                (loss0_last - loss3_last).abs() < 3e-2,
+                "W35B 5-step sg={has_smolgen} loss drift: {loss0_last:.4} vs {loss3_last:.4}"
+            );
+        }
+
+        eprintln!(
+            "[Wave35B full V4Model parity] FP32=({worst_fp32_pol:.2e}/{worst_fp32_grad:.2e}) AMP-BF16=({worst_amp_pol:.2e}/{worst_amp_grad:.2e}) pure-BF16={worst_pure_pol:.2e} 5-step-AdamW-loss-diff={worst_5step_loss:.2e}"
+        );
+    }
+
+    #[ignore = "Wave 35B RTX 5070 Ti 2-run synced A/B benchmark (off vs gate_up vs qkv vs both)"]
+    #[test]
+    fn wave35b_rtx5070ti_ab_benchmark() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        use burn_nn::LinearConfig;
+
+        use crate::v4_burn::{init_linear, linear_forward_3d_impl, linear_split_3d_impl};
+        use crate::v4_optim_cuda::{V4FusedAdamW, V4FusedAdamWConfig};
+
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+        let ba = 16usize;
+
+        // 0. Isolated microbenchmarks: gate_up+SwiGLU and qkv+FlashPairBias at B=512, N=16/32/64
+        for &bn in &[16usize, 32, 64] {
+            let bs = 512usize;
+            let d = 192usize;
+            let d_ff = 512usize;
+            let h = 6usize;
+            let scale = 1.0f32 / 32.0f32.sqrt();
+            let mut rng = SplitMix64::new(35_800 + bn as u64);
+            let codes: Vec<i32> = (0..bs * bn * bn)
+                .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                .collect();
+
+            // Micro A: gate_up + SwiGLU (AMP-BF16 fwd+bwd)
+            let lin_gu = init_linear::<AdCuda>(LinearConfig::new(d, 2 * d_ff).with_bias(false), &device);
+            let x_gu = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * d], [bs, bn, d]), (&device, DType::BF16))
+                .require_grad();
+            let mut gu_ms = [Vec::with_capacity(12), Vec::with_capacity(12)];
+            let run_gu = |packed: bool| {
+                set_all_kernel_switches(true, true, true, true);
+                set_wave35b_packed_mode(if packed { 3 } else { 0 });
+                let o = if packed {
+                    let gu = linear_forward_3d_impl(&lin_gu, x_gu.clone(), false, true, true);
+                    try_fused_swiglu_packed(gu, d_ff).unwrap()
+                } else {
+                    let [g, u] = linear_split_3d_impl::<AdCuda, 2>(&lin_gu, x_gu.clone(), false, true, true, d_ff);
+                    try_fused_swiglu(g, u).unwrap()
+                };
+                let _gr = o.sum().backward();
+            };
+            for &pk in &[false, true] {
+                for _ in 0..3 {
+                    run_gu(pk);
+                }
+            }
+            for _ in 0..12 {
+                for (ci, &pk) in [false, true].iter().enumerate() {
+                    AdCuda::sync(&device).expect("pre");
+                    let t0 = Instant::now();
+                    run_gu(pk);
+                    AdCuda::sync(&device).expect("post");
+                    gu_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            gu_ms[0].sort_by(|a, b| a.total_cmp(b));
+            gu_ms[1].sort_by(|a, b| a.total_cmp(b));
+            let m0 = gu_ms[0][gu_ms[0].len() / 2];
+            let m1 = gu_ms[1][gu_ms[1].len() / 2];
+            eprintln!(
+                "[W35B MICRO-GATEUP B=512 N={bn:2}] split={:5.2}/{m0:5.2}ms packed={:5.2}/{m1:5.2}ms ({:.2}x)",
+                gu_ms[0][0], gu_ms[1][0], m0 / m1
+            );
+
+            // Micro B: qkv + FlashPairBias (AMP-BF16 fwd+bwd)
+            let lin_qkv = init_linear::<AdCuda>(LinearConfig::new(d, 3 * d).with_bias(false), &device);
+            let x_qkv = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * d], [bs, bn, d]), (&device, DType::BF16))
+                .require_grad();
+            let c_t = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+            let we_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.05f32; h * 32], [1, h, 32]), &device)
+                .require_grad();
+            let pad_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.0f32; bs * bn], [bs, bn]), &device);
+            let mut qkv_ms = [Vec::with_capacity(12), Vec::with_capacity(12)];
+            let run_qkv = |packed: bool| {
+                set_all_kernel_switches(true, true, true, true);
+                set_wave35b_packed_mode(if packed { 3 } else { 0 });
+                let o = if packed {
+                    let qkv = linear_forward_3d_impl(&lin_qkv, x_qkv.clone(), false, true, true);
+                    try_fused_flash_pair_bias_attn_packed_qkv(qkv, c_t.clone(), we_t.clone(), pad_t.clone(), scale, h, true).unwrap()
+                } else {
+                    let [q, k, v] = linear_split_3d_impl::<AdCuda, 3>(&lin_qkv, x_qkv.clone(), false, true, true, d);
+                    try_fused_flash_pair_bias_attn_bnhd(q, k, v, c_t.clone(), we_t.clone(), pad_t.clone(), scale, h, true).unwrap()
+                };
+                let _gr = o.sum().backward();
+            };
+            for &pk in &[false, true] {
+                for _ in 0..3 {
+                    run_qkv(pk);
+                }
+            }
+            for _ in 0..12 {
+                for (ci, &pk) in [false, true].iter().enumerate() {
+                    AdCuda::sync(&device).expect("pre");
+                    let t0 = Instant::now();
+                    run_qkv(pk);
+                    AdCuda::sync(&device).expect("post");
+                    qkv_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            qkv_ms[0].sort_by(|a, b| a.total_cmp(b));
+            qkv_ms[1].sort_by(|a, b| a.total_cmp(b));
+            let q0 = qkv_ms[0][qkv_ms[0].len() / 2];
+            let q1 = qkv_ms[1][qkv_ms[1].len() / 2];
+            eprintln!(
+                "[W35B MICRO-QKV+AT B=512 N={bn:2}] split={:5.2}/{q0:5.2}ms packed={:5.2}/{q1:5.2}ms ({:.2}x)",
+                qkv_ms[0][0], qkv_ms[1][0], q0 / q1
+            );
+        }
+
+        // 1. Full Dense V4Model 192x3 AMP-BF16 train+AdamW & pure Cuda<bf16> infer (B=512 & B=1024)
+        let modes: &[(&str, u8)] = &[("off", 0), ("gu", 1), ("qkv", 2), ("both", 3)];
+        for &bs in &[512usize, 1024] {
+            for &has_smolgen in &[false, true] {
+                let tag = if has_smolgen { "smolgen" } else { "static" };
+                let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+
+                for &bn in &[16usize, 32, 64] {
+                    let mut rng = SplitMix64::new(35_900 + bs as u64 + bn as u64 + u64::from(has_smolgen) * 73);
+                    let codes: Vec<i32> = (0..bs * bn * bn)
+                        .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                        .collect();
+
+                    let pair_t = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes.clone(), [bs, bn, bn]), &device);
+                    let ent_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), &device);
+                    let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+                    let goal_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), &device);
+                    let act_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), &device);
+                    let ai_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                    let ti_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                    let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), &device);
+                    let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &device);
+
+                    let mut models: Vec<V4Model<AdCuda>> = modes
+                        .iter()
+                        .map(|_| V4Model::<AdCuda>::new(cfg, &device).with_amp_bf16(true))
+                        .collect();
+                    let mut optims: Vec<V4FusedAdamW<AdCuda>> = modes
+                        .iter()
+                        .map(|_| V4FusedAdamW::new(V4FusedAdamWConfig::new().with_ema_decay(Some(0.995))))
+                        .collect();
+                    let steps = if bs >= 1024 && bn >= 64 { 8usize } else { 10usize };
+                    let mut per_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(steps); modes.len()];
+
+                    let mut run_tr = |ci: usize, mode: u8| {
+                        set_all_kernel_switches(true, true, true, true);
+                        set_wave35b_packed_mode(mode);
+                        let o = models[ci].forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                        let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + o.value.hl_logits.mean()
+                            + o.policy_q.sibling_q.mean();
+                        let grads = l.backward();
+                        let m = models[ci].clone();
+                        models[ci] = optims[ci].step(1e-3, m, grads);
+                    };
+
+                    for (ci, &(_, mode)) in modes.iter().enumerate() {
+                        for _ in 0..2 {
+                            run_tr(ci, mode);
+                        }
+                    }
+                    for _ in 0..steps {
+                        for (ci, &(_, mode)) in modes.iter().enumerate() {
+                            AdCuda::sync(&device).expect("pre");
+                            let t0 = Instant::now();
+                            run_tr(ci, mode);
+                            AdCuda::sync(&device).expect("post");
+                            per_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                    let mut line = format!("[W35B V4 TRAIN+ADAMW B={bs:4} {tag:7} N={bn:2}]");
+                    let mut base_med = 1.0f64;
+                    for (ci, &(name, _)) in modes.iter().enumerate() {
+                        let mut v = per_ms[ci].clone();
+                        v.sort_by(|a, b| a.total_cmp(b));
+                        let med = v[v.len() / 2];
+                        if ci == 0 {
+                            base_med = med;
+                        }
+                        let _ = write!(line, " {name}={:5.2}/{med:5.2}ms({:.2}x)", v[0], base_med / med);
+                    }
+                    eprintln!("{line}");
+
+                    // Pure Cuda<bf16> inference A/B (interleaved)
+                    let bf_model = V4Model::<CudaBf16>::new(cfg, &device);
+                    let pair_b = Tensor::<CudaBf16, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+                    let ent_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), (&device, DType::BF16));
+                    let mask_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), (&device, DType::BF16));
+                    let goal_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), (&device, DType::BF16));
+                    let act_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), (&device, DType::BF16));
+                    let ai_b = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                    let ti_b = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+
+                    let mut inf_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(12); modes.len()];
+                    let run_inf = |mode: u8| {
+                        set_all_kernel_switches(true, true, true, true);
+                        set_wave35b_packed_mode(mode);
+                        let o = bf_model.forward(ent_b.clone(), mask_b.clone(), pair_b.clone(), Some(goal_b.clone()), act_b.clone(), ai_b.clone(), ti_b.clone());
+                        let chk = o.value.hl_logits.sum().into_data().convert::<f32>().to_vec::<f32>().unwrap()[0];
+                        assert!(chk.is_finite());
+                    };
+                    for &(_, mode) in modes {
+                        for _ in 0..3 {
+                            run_inf(mode);
+                        }
+                    }
+                    for _ in 0..12 {
+                        for (ci, &(_, mode)) in modes.iter().enumerate() {
+                            CudaBf16::sync(&device).expect("pre");
+                            let t0 = Instant::now();
+                            run_inf(mode);
+                            CudaBf16::sync(&device).expect("post");
+                            inf_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                    let mut line_i = format!("[W35B V4 PURE-BF16   B={bs:4} {tag:7} N={bn:2}]");
+                    let mut base_imed = 1.0f64;
+                    for (ci, &(name, _)) in modes.iter().enumerate() {
+                        let mut v = inf_ms[ci].clone();
+                        v.sort_by(|a, b| a.total_cmp(b));
+                        let med = v[v.len() / 2];
+                        if ci == 0 {
+                            base_imed = med;
+                        }
+                        let _ = write!(line_i, " {name}={:5.2}/{med:5.2}ms({:.2}x)", v[0], base_imed / med);
+                    }
+                    eprintln!("{line_i}");
+                }
+            }
+        }
+    }
+
+    #[ignore = "Wave 35B separate-process nvidia-smi VRAM probe at B=512 N=64 (set WAVE35B_VRAM_MODE=0..3)"]
+    #[test]
+    fn wave35b_vram_probe() {
+        use std::process::Command;
+
+        use crate::v4_optim_cuda::{V4FusedAdamW, V4FusedAdamWConfig};
+
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+        let mode: u8 = std::env::var("WAVE35B_VRAM_MODE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+        let has_smolgen = std::env::var("WAVE35B_VRAM_SMOLGEN")
+            .ok()
+            .map(|s| s == "1" || s == "true")
+            .unwrap_or(false);
+        let bs = 512usize;
+        let bn = 64usize;
+        let ba = 16usize;
+        let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+
+        let query_gpu_mib = || -> (i64, i64) {
+            let total = Command::new("nvidia-smi")
+                .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.lines().next().and_then(|l| l.trim().parse::<i64>().ok()))
+                .unwrap_or(-1);
+            let pid_str = std::process::id().to_string();
+            let proc_mib = Command::new("nvidia-smi")
+                .args(["--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| {
+                    s.lines().find_map(|l| {
+                        let mut parts = l.split(',');
+                        let p = parts.next()?.trim();
+                        let m = parts.next()?.trim();
+                        (p == pid_str).then(|| m.parse::<i64>().ok()).flatten()
+                    })
+                })
+                .unwrap_or(-1);
+            (total, proc_mib)
+        };
+
+        let (base_total, _) = query_gpu_mib();
+        set_all_kernel_switches(true, true, true, true);
+        set_wave35b_packed_mode(mode);
+
+        let mut rng = SplitMix64::new(35_999);
+        let codes: Vec<i32> = (0..bs * bn * bn)
+            .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+            .collect();
+        let pair_t = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+        let ent_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), &device);
+        let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+        let goal_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), &device);
+        let act_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), &device);
+        let ai_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+        let ti_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+        let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), &device);
+        let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &device);
+
+        let mut model = V4Model::<AdCuda>::new(cfg, &device).with_amp_bf16(true);
+        let mut optim = V4FusedAdamW::new(V4FusedAdamWConfig::new().with_ema_decay(Some(0.995)));
+        let mut peak_proc = -1i64;
+        let mut peak_total = -1i64;
+        for _ in 0..6 {
+            let o = model.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+            let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                + o.value.hl_logits.mean()
+                + o.policy_q.sibling_q.mean();
+            let grads = l.backward();
+            model = optim.step(1e-3, model, grads);
+            AdCuda::sync(&device).expect("sync");
+            let (tot, proc_m) = query_gpu_mib();
+            peak_total = peak_total.max(tot);
+            peak_proc = peak_proc.max(proc_m);
+        }
+        eprintln!(
+            "[W35B VRAM B=512 N=64 smolgen={has_smolgen} mode={mode}] base_total={base_total} MiB peak_total={peak_total} MiB delta_total={} MiB proc_peak={peak_proc} MiB",
+            peak_total - base_total
+        );
     }
 }
