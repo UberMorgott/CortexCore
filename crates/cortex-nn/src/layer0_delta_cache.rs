@@ -3,7 +3,7 @@
 //! In game-tree / procedural-scene search (MCTS / Beam / AST), parent->child transitions
 //! mutate only 1-2 out of `N = 16..64` entities while keeping the goal/FiLM vector unchanged.
 //! Caching Layer-0 `enc_w(e_i)` (`H0[i]`), Layer-0 `qkv_w(norm1(±FiLM)(H0[i]))` (`QKV0[i]`),
-//! and the goal FiLM vector keyed by `(net_ptr, goal_hash, n_entities, entity_sigs[i])` lets
+//! and the goal FiLM vector keyed by `(model_gen, goal_hash, n_entities, entity_sigs[i])` lets
 //! incremental evaluation recompute `enc_w`, Layer-0 `norm1(±FiLM)`, and Layer-0 `qkv_w`
 //! ONLY on dirty entity rows while running Layer-0 attention and Layers `1..L-1` identically.
 
@@ -26,12 +26,13 @@ pub struct Layer0DeltaCacheStats {
 /// [`crate::CpuV4VnniNet`], and [`crate::CpuV4W4Net`].
 ///
 /// `Sig` is a lightweight caller-defined per-entity signature (`Copy + Eq`) that changes
-/// whenever any feature of entity slot `i` changes. Call [`Self::invalidate`] after
-/// mutating network weights in-place (e.g. `update_weights_inplace`) or changing SIMD tier.
+/// whenever any feature of entity slot `i` changes. Models key this cache by their monotonic
+/// generation counter, so weight refreshes, clones, tier changes, and same-address replacements
+/// invalidate automatically; [`Self::invalidate`] remains available for explicit resets.
 #[derive(Debug, Clone)]
 pub struct Layer0DeltaCache<Sig: Copy + Eq> {
     pub(crate) valid: bool,
-    pub(crate) net_ptr: usize,
+    pub(crate) model_gen: usize,
     pub(crate) goal_hash: u64,
     pub(crate) n_entities: usize,
     pub(crate) d_model: usize,
@@ -69,7 +70,7 @@ impl<Sig: Copy + Eq> Layer0DeltaCache<Sig> {
         };
         Self {
             valid: false,
-            net_ptr: 0,
+            model_gen: 0,
             goal_hash: 0,
             n_entities: 0,
             d_model: d,
@@ -114,15 +115,15 @@ impl<Sig: Copy + Eq> Layer0DeltaCache<Sig> {
         &self.dirty_idx
     }
 
-    /// Prepares dirty entity row indices for `(net_ptr, goal_hash, n, entity_sigs)`.
+    /// Prepares dirty entity row indices for `(model_gen, goal_hash, n, entity_sigs)`.
     ///
     /// Returns `true` on an incremental cache hit with `dirty_indices()` populated
     /// (`dirty_idx.len() < n`, possibly empty if 0 entities changed). Returns `false` on
-    /// cold start, `net_ptr`/`goal_hash`/`n_entities` mismatch, or when `dirty_idx.len() >= n`
+    /// cold start, `model_gen`/`goal_hash`/`n_entities` mismatch, or when `dirty_idx.len() >= n`
     /// (signaling the caller to run a full Layer-0 recompute into `film`, `h0_enc`, and `qkv0`).
     pub fn prepare_dirty_rows(
         &mut self,
-        net_ptr: usize,
+        model_gen: usize,
         goal_hash: u64,
         n: usize,
         entity_sigs: &[Sig],
@@ -138,7 +139,7 @@ impl<Sig: Copy + Eq> Layer0DeltaCache<Sig> {
         self.ensure_capacity(n);
 
         let can_reuse = self.valid
-            && self.net_ptr == net_ptr
+            && self.model_gen == model_gen
             && self.goal_hash == goal_hash
             && self.n_entities == n
             && self.sigs.len() == n;
@@ -168,7 +169,7 @@ impl<Sig: Copy + Eq> Layer0DeltaCache<Sig> {
         self.sigs.clear();
         self.sigs.extend_from_slice(entity_sigs);
         self.dirty_idx.clear();
-        self.net_ptr = net_ptr;
+        self.model_gen = model_gen;
         self.goal_hash = goal_hash;
         self.n_entities = n;
         self.valid = true;

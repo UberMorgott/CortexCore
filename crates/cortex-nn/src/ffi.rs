@@ -144,6 +144,8 @@ pub unsafe extern "C" fn cortex_nn_eval_tensors(
     }
 
     let res = catch_unwind(AssertUnwindSafe(|| {
+        const MAX_F32_SLICE_LEN: usize = (isize::MAX as usize) / core::mem::size_of::<f32>();
+
         let h = unsafe { &*handle };
         let cfg = h.net.config();
         if goal_len != cfg.goal_dim {
@@ -156,8 +158,28 @@ pub unsafe extern "C" fn cortex_nn_eval_tensors(
             return CORTEX_NN_ERR_NULL;
         }
 
-        let ent_slice =
-            unsafe { core::slice::from_raw_parts(entities, num_entities * cfg.entity_dim) };
+        let Some(ent_len) = num_entities.checked_mul(cfg.entity_dim) else {
+            return CORTEX_NN_ERR_ARGS;
+        };
+        if num_entities > MAX_F32_SLICE_LEN
+            || ent_len > MAX_F32_SLICE_LEN
+            || cfg.goal_dim > MAX_F32_SLICE_LEN
+        {
+            return CORTEX_NN_ERR_ARGS;
+        }
+        let act_len = if num_actions > 0 {
+            let Some(len) = num_actions.checked_mul(cfg.action_dim) else {
+                return CORTEX_NN_ERR_ARGS;
+            };
+            if num_actions > MAX_F32_SLICE_LEN || len > MAX_F32_SLICE_LEN {
+                return CORTEX_NN_ERR_ARGS;
+            }
+            len
+        } else {
+            0
+        };
+
+        let ent_slice = unsafe { core::slice::from_raw_parts(entities, ent_len) };
         let goal_slice = if cfg.goal_dim == 0 {
             &[]
         } else {
@@ -190,8 +212,7 @@ pub unsafe extern "C" fn cortex_nn_eval_tensors(
         }
 
         if num_actions > 0 {
-            let act_slice =
-                unsafe { core::slice::from_raw_parts(actions, num_actions * cfg.action_dim) };
+            let act_slice = unsafe { core::slice::from_raw_parts(actions, act_len) };
             let pri_dst = unsafe { core::slice::from_raw_parts_mut(out_priors, num_actions) };
             h.net
                 .forward_priors_into(num_actions, act_slice, goal_slice, scratch, pri_dst);
@@ -309,6 +330,117 @@ mod tests {
             pri_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             ref_priors_part.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+
+        unsafe { cortex_nn_free(handle) };
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cortex_nn_eval_tensors_rejects_overflow_counts_without_writing_outputs() {
+        const MAX_F32_SLICE_LEN: usize = (isize::MAX as usize) / core::mem::size_of::<f32>();
+
+        let cfg = ModelConfig::from_schema(FeatureSchema::new("ffi_overflow_test", 16, 12, 4), 2);
+        let net = CpuNet::deterministic_init(cfg, 202640).expect("init CpuNet");
+        let path = std::env::temp_dir().join("cortex_wave40a_ffi_overflow.cbin");
+        net.save_cbin(&path).expect("save cbin");
+
+        let c_path = CString::new(path.to_str().unwrap()).expect("cstr");
+        let mut handle: *mut CortexNnHandle = core::ptr::null_mut();
+        let rc = unsafe { cortex_nn_init(c_path.as_ptr(), cfg.schema_hash, 1, &mut handle) };
+        assert_eq!(rc, CORTEX_NN_OK);
+
+        let entities = vec![0.25f32; 2 * cfg.entity_dim];
+        let mask = [1.0f32; 2];
+        let goal = vec![0.1f32; cfg.goal_dim];
+        let actions = vec![0.5f32; 2 * cfg.action_dim];
+        let sentinel = -1234.5f32;
+
+        // 1. Overflowing or > isize::MAX/4 entity counts must return CORTEX_NN_ERR_ARGS cleanly.
+        let bad_entity_counts = [
+            usize::MAX,
+            MAX_F32_SLICE_LEN + 1,
+            (MAX_F32_SLICE_LEN / cfg.entity_dim) + 1,
+        ];
+        for bad_n in bad_entity_counts {
+            let mut val_out = sentinel;
+            let mut aux_out = [sentinel; 2];
+            let mut pri_out = [sentinel; 2];
+            let rc = unsafe {
+                cortex_nn_eval_tensors(
+                    handle,
+                    entities.as_ptr(),
+                    mask.as_ptr(),
+                    bad_n,
+                    goal.as_ptr(),
+                    goal.len(),
+                    actions.as_ptr(),
+                    2,
+                    &mut val_out,
+                    aux_out.as_mut_ptr(),
+                    aux_out.len(),
+                    pri_out.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, CORTEX_NN_ERR_ARGS, "num_entities={bad_n} must fail");
+            assert_eq!(val_out.to_bits(), sentinel.to_bits());
+            assert_eq!(aux_out[0].to_bits(), sentinel.to_bits());
+            assert_eq!(pri_out[0].to_bits(), sentinel.to_bits());
+        }
+
+        // 2. Overflowing or > isize::MAX/4 action counts must return CORTEX_NN_ERR_ARGS before writing outputs.
+        let bad_action_counts = [
+            usize::MAX,
+            MAX_F32_SLICE_LEN + 1,
+            (MAX_F32_SLICE_LEN / cfg.action_dim) + 1,
+        ];
+        for bad_a in bad_action_counts {
+            let mut val_out = sentinel;
+            let mut aux_out = [sentinel; 2];
+            let mut pri_out = [sentinel; 2];
+            let rc = unsafe {
+                cortex_nn_eval_tensors(
+                    handle,
+                    entities.as_ptr(),
+                    mask.as_ptr(),
+                    2,
+                    goal.as_ptr(),
+                    goal.len(),
+                    actions.as_ptr(),
+                    bad_a,
+                    &mut val_out,
+                    aux_out.as_mut_ptr(),
+                    aux_out.len(),
+                    pri_out.as_mut_ptr(),
+                )
+            };
+            assert_eq!(rc, CORTEX_NN_ERR_ARGS, "num_actions={bad_a} must fail");
+            assert_eq!(val_out.to_bits(), sentinel.to_bits());
+            assert_eq!(aux_out[0].to_bits(), sentinel.to_bits());
+            assert_eq!(pri_out[0].to_bits(), sentinel.to_bits());
+        }
+
+        // 3. Handle remains usable for valid calls afterwards.
+        let mut val_out = sentinel;
+        let mut aux_out = [sentinel; 2];
+        let mut pri_out = [sentinel; 2];
+        let rc = unsafe {
+            cortex_nn_eval_tensors(
+                handle,
+                entities.as_ptr(),
+                mask.as_ptr(),
+                2,
+                goal.as_ptr(),
+                goal.len(),
+                actions.as_ptr(),
+                2,
+                &mut val_out,
+                aux_out.as_mut_ptr(),
+                aux_out.len(),
+                pri_out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, CORTEX_NN_OK);
+        assert!(val_out.is_finite());
 
         unsafe { cortex_nn_free(handle) };
         let _ = std::fs::remove_file(&path);
