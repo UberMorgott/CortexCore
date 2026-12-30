@@ -334,6 +334,163 @@ fn mctx_sigma_into(
     }
 }
 
+/// Stack-only metadata for the cached ascending visited action indices (`sc.order`) and
+/// shifted unnormalized weights `exp((raw_logits[a] - max_vis_logit) as f64)` (`sc.softmax_weights`).
+#[derive(Clone, Copy)]
+struct VisitedCacheMeta {
+    sum_w: f64,
+    first_unvisited: usize,
+}
+
+#[derive(Clone, Copy)]
+struct SigmaParams {
+    v_mix: f32,
+    min_q: f32,
+    scale: f64,
+}
+
+/// Caches the invariant post-round-0 visited action set in ascending order (`visited_out`) and
+/// its shifted unnormalized weights (`weights_out`), returning `(sum_w, first_unvisited)`.
+#[inline]
+fn build_visited_weights_cache(
+    raw_logits: &[f32],
+    survivors: &[usize],
+    visited_out: &mut Vec<usize>,
+    weights_out: &mut Vec<f64>,
+) -> VisitedCacheMeta {
+    let k = raw_logits.len();
+    visited_out.clear();
+    weights_out.clear();
+    weights_out.reserve(survivors.len());
+
+    if survivors.len() == k {
+        // Every action in 0..k was visited; ascending order is 0..k without sorting.
+        visited_out.extend(0..k);
+        let mut max_vis_logit = f32::NEG_INFINITY;
+        for &l in raw_logits {
+            if l > max_vis_logit {
+                max_vis_logit = l;
+            }
+        }
+        let mut sum_w = 0.0f64;
+        for &l in raw_logits {
+            let w = ((l - max_vis_logit) as f64).exp();
+            weights_out.push(w);
+            sum_w += w;
+        }
+        return VisitedCacheMeta {
+            sum_w,
+            first_unvisited: k,
+        };
+    }
+
+    visited_out.extend_from_slice(survivors);
+    visited_out.sort_unstable();
+
+    let mut max_vis_logit = f32::NEG_INFINITY;
+    for &a in visited_out.iter() {
+        let l = raw_logits[a];
+        if l > max_vis_logit {
+            max_vis_logit = l;
+        }
+    }
+
+    let mut sum_w = 0.0f64;
+    let mut first_unvisited = 0usize;
+    for &a in visited_out.iter() {
+        if a == first_unvisited {
+            first_unvisited += 1;
+        }
+        let w = ((raw_logits[a] - max_vis_logit) as f64).exp();
+        weights_out.push(w);
+        sum_w += w;
+    }
+    VisitedCacheMeta {
+        sum_w,
+        first_unvisited,
+    }
+}
+
+/// Recomputes bit-exact Mctx `v_mix` and sigma scaling parameters from the cached ascending
+/// visited set and weights without recomputing `exp` or scanning unvisited actions.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_cached_vmix_and_sigma_params(
+    v_root: f32,
+    total_simulations: usize,
+    max_n: u32,
+    visited: &[usize],
+    weights: &[f64],
+    meta: VisitedCacheMeta,
+    q_means: &[f32],
+    cfg: &GumbelConfig,
+) -> SigmaParams {
+    let k = q_means.len();
+    assert_eq!(visited.len(), weights.len());
+    let split = meta.first_unvisited.min(visited.len());
+    debug_assert!(visited[..split].iter().enumerate().all(|(i, &a)| a == i));
+    let vis_hi = &visited[split..];
+    let (w_lo, w_hi) = weights.split_at(split);
+
+    let mut weighted_q = 0.0f64;
+    let mut min_q = f32::INFINITY;
+    let mut max_q = f32::NEG_INFINITY;
+    for (&q, &w) in q_means[..split].iter().zip(w_lo.iter()) {
+        weighted_q += w * q as f64;
+        if q < min_q {
+            min_q = q;
+        }
+        if q > max_q {
+            max_q = q;
+        }
+    }
+
+    let mut min_hi = f32::INFINITY;
+    let mut max_hi = f32::NEG_INFINITY;
+    for (&a, &w) in vis_hi.iter().zip(w_hi.iter()) {
+        let q = q_means[a];
+        weighted_q += w * q as f64;
+        if q < min_hi {
+            min_hi = q;
+        }
+        if q > max_hi {
+            max_hi = q;
+        }
+    }
+
+    let avg_vis_q = if meta.sum_w > 0.0 {
+        weighted_q / meta.sum_w
+    } else {
+        v_root as f64
+    };
+    let sum_nf = total_simulations as f64;
+    let v_mix = ((v_root as f64 + sum_nf * avg_vis_q) / (1.0 + sum_nf)) as f32;
+
+    // Fold `v_mix` at `first_unvisited` before `vis_hi` so `-0.0` vs `+0.0` matches a 0..k scan.
+    if meta.first_unvisited < k {
+        if v_mix < min_q {
+            min_q = v_mix;
+        }
+        if v_mix > max_q {
+            max_q = v_mix;
+        }
+    }
+    if min_hi < min_q {
+        min_q = min_hi;
+    }
+    if max_hi > max_q {
+        max_q = max_hi;
+    }
+
+    let range_q = (max_q - min_q).max(cfg.min_q_range.max(1e-6));
+    let scale = (cfg.c_scale as f64) * (cfg.c_visit as f64 + max_n as f64) / (range_q as f64);
+    SigmaParams {
+        v_mix,
+        min_q,
+        scale,
+    }
+}
+
 /// Output of `GumbelSearch::search_chance` over a stochastic `ChanceEnv` root.
 #[derive(Debug, Clone)]
 pub struct GumbelChanceResult<E: ChanceEnv> {
@@ -494,12 +651,15 @@ fn run_gumbel_halving_into<FS, FQ>(
     }
 
     out.visit_counts.resize(k, 0);
-    sc.q_means.clear();
-    sc.q_means.resize(k, 0.0);
+    if sc.q_means.len() < k {
+        sc.q_means.resize(k, 0.0);
+    }
+    if sc.sigma.len() < k {
+        sc.sigma.resize(k, 0.0);
+    }
     let mut total_simulations = 0usize;
     let mut remaining_budget = cfg.num_simulations;
-    let mut stats_dirty = true;
-    let mut v_mix = v_root;
+    let mut cached: Option<(VisitedCacheMeta, SigmaParams)> = None;
 
     if sc.survivors.len() == 1 {
         let a = sc.survivors[0];
@@ -509,9 +669,29 @@ fn run_gumbel_halving_into<FS, FQ>(
             sc.q_means[a] = q_mean;
             total_simulations += 1;
         }
-        stats_dirty = true;
+        if total_simulations > 0 {
+            let max_n = total_simulations as u32;
+            let meta = build_visited_weights_cache(
+                raw_logits,
+                &sc.survivors,
+                &mut sc.order,
+                &mut sc.softmax_weights,
+            );
+            let params = eval_cached_vmix_and_sigma_params(
+                v_root,
+                total_simulations,
+                max_n,
+                &sc.order,
+                &sc.softmax_weights,
+                meta,
+                &sc.q_means[..k],
+                cfg,
+            );
+            cached = Some((meta, params));
+        }
     } else {
         let total_rounds = sc.survivors.len().next_power_of_two().trailing_zeros() as usize;
+        let mut max_n = 0u32;
         for r in 0..total_rounds {
             let rem_rounds = total_rounds - r;
             let cur_k = sc.survivors.len();
@@ -523,8 +703,7 @@ fn run_gumbel_halving_into<FS, FQ>(
                 .min(remaining_budget / cur_k);
 
             for _ in 0..sims_per_survivor {
-                for si in 0..sc.survivors.len() {
-                    let a = sc.survivors[si];
+                for &a in &sc.survivors {
                     let sim_idx = out.visit_counts[a] as usize;
                     let q_mean = step_and_q(a, sim_idx);
                     out.visit_counts[a] += 1;
@@ -533,26 +712,38 @@ fn run_gumbel_halving_into<FS, FQ>(
                     remaining_budget -= 1;
                 }
             }
+            max_n += sims_per_survivor as u32;
+            debug_assert_eq!(max_n, out.visit_counts.iter().copied().max().unwrap_or(0));
 
-            let max_n = out.visit_counts.iter().copied().max().unwrap_or(0);
-            v_mix = mctx_completed_q_into(
+            let meta = match cached {
+                Some((meta, _)) => meta,
+                None => build_visited_weights_cache(
+                    raw_logits,
+                    &sc.survivors,
+                    &mut sc.order,
+                    &mut sc.softmax_weights,
+                ),
+            };
+            let params = eval_cached_vmix_and_sigma_params(
                 v_root,
-                raw_logits,
-                &out.visit_counts,
-                &sc.q_means,
-                &mut out.completed_q,
-            );
-            mctx_sigma_into(
-                &out.completed_q,
+                total_simulations,
                 max_n,
-                cfg.c_visit,
-                cfg.c_scale,
-                cfg.min_q_range,
-                &mut sc.sigma,
+                &sc.order,
+                &sc.softmax_weights,
+                meta,
+                &sc.q_means[..k],
+                cfg,
             );
-            stats_dirty = false;
+            cached = Some((meta, params));
 
             if r + 1 < total_rounds {
+                let q_means = &sc.q_means[..k];
+                let sigma = &mut sc.sigma[..k];
+                let min_qf = params.min_q as f64;
+                let scale = params.scale;
+                for &a in &sc.survivors {
+                    sigma[a] = (scale * (q_means[a] as f64 - min_qf)) as f32;
+                }
                 let gumbel = &sc.gumbel;
                 let log_pi = &sc.log_pi;
                 let sigma = &sc.sigma;
@@ -566,13 +757,59 @@ fn run_gumbel_halving_into<FS, FQ>(
         }
     }
 
-    if stats_dirty {
+    let v_mix = if let Some((meta, params)) = cached {
+        let min_qf = params.min_q as f64;
+        let scale = params.scale;
+        let v_mix = params.v_mix;
+
+        if meta.first_unvisited == k {
+            out.completed_q.clear();
+            out.completed_q.extend_from_slice(&sc.q_means[..k]);
+            sc.improved_logits.clear();
+            sc.improved_logits.reserve(k);
+            let q_means = &sc.q_means[..k];
+            let log_pi = &sc.log_pi[..k];
+            let sigma = &mut sc.sigma[..k];
+            for ((&q, &lp), sig_slot) in q_means
+                .iter()
+                .zip(log_pi.iter())
+                .zip(sigma.iter_mut())
+            {
+                let sig = (scale * (q as f64 - min_qf)) as f32;
+                *sig_slot = sig;
+                sc.improved_logits.push(lp + sig);
+            }
+        } else {
+            let sigma_unvis = (scale * (v_mix as f64 - min_qf)) as f32;
+            out.completed_q.clear();
+            out.completed_q.resize(k, v_mix);
+            sc.improved_logits.clear();
+            sc.improved_logits.reserve(k);
+            for &lp in &sc.log_pi[..k] {
+                sc.improved_logits.push(lp + sigma_unvis);
+            }
+
+            let q_means = &sc.q_means[..k];
+            let log_pi = &sc.log_pi[..k];
+            let sigma = &mut sc.sigma[..k];
+            let completed_q = &mut out.completed_q[..k];
+            let improved_logits = &mut sc.improved_logits[..k];
+            for &a in &sc.order {
+                let q = q_means[a];
+                completed_q[a] = q;
+                let sig = (scale * (q as f64 - min_qf)) as f32;
+                sigma[a] = sig;
+                improved_logits[a] = log_pi[a] + sig;
+            }
+        }
+        v_mix
+    } else {
         let max_n = out.visit_counts.iter().copied().max().unwrap_or(0);
-        v_mix = mctx_completed_q_into(
+        let v_mix = mctx_completed_q_into(
             v_root,
             raw_logits,
             &out.visit_counts,
-            &sc.q_means,
+            &sc.q_means[..k],
             &mut out.completed_q,
         );
         mctx_sigma_into(
@@ -583,7 +820,13 @@ fn run_gumbel_halving_into<FS, FQ>(
             cfg.min_q_range,
             &mut sc.sigma,
         );
-    }
+        sc.improved_logits.clear();
+        sc.improved_logits.reserve(k);
+        for (&lp, &sig) in sc.log_pi[..k].iter().zip(sc.sigma[..k].iter()) {
+            sc.improved_logits.push(lp + sig);
+        }
+        v_mix
+    };
 
     let winner = sc
         .survivors
@@ -596,11 +839,6 @@ fn run_gumbel_halving_into<FS, FQ>(
         })
         .unwrap();
 
-    sc.improved_logits.clear();
-    sc.improved_logits.reserve(k);
-    for a in 0..k {
-        sc.improved_logits.push(sc.log_pi[a] + sc.sigma[a]);
-    }
     softmax_into(
         &sc.improved_logits,
         &mut sc.softmax_weights,
@@ -1255,6 +1493,338 @@ mod tests {
         }
     }
 
+    fn assert_gumbel_bit_exact(actual: &GumbelResult, expected: &GumbelResult, ctx: &str) {
+        assert_eq!(actual.best_action, expected.best_action, "{ctx}: best_action");
+        assert_eq!(
+            actual.total_simulations, expected.total_simulations,
+            "{ctx}: total_simulations"
+        );
+        assert_eq!(actual.visit_counts, expected.visit_counts, "{ctx}: visit_counts");
+        assert_eq!(
+            actual.v_mix.to_bits(),
+            expected.v_mix.to_bits(),
+            "{ctx}: v_mix ({} vs {})",
+            actual.v_mix,
+            expected.v_mix
+        );
+        assert_eq!(actual.completed_q.len(), expected.completed_q.len(), "{ctx}: completed_q len");
+        for (i, (&a, &e)) in actual
+            .completed_q
+            .iter()
+            .zip(expected.completed_q.iter())
+            .enumerate()
+        {
+            assert_eq!(a.to_bits(), e.to_bits(), "{ctx}: completed_q[{i}] ({a} vs {e})");
+        }
+        assert_eq!(
+            actual.improved_policy.len(),
+            expected.improved_policy.len(),
+            "{ctx}: improved_policy len"
+        );
+        for (i, (&a, &e)) in actual
+            .improved_policy
+            .iter()
+            .zip(expected.improved_policy.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                e.to_bits(),
+                "{ctx}: improved_policy[{i}] ({a} vs {e})"
+            );
+        }
+    }
+
+    #[test]
+    fn gumbel_qreuse_edge_cases_bit_exact() {
+        let mut sc = GumbelScratch::new();
+        let mut out = GumbelResult::default();
+
+        // 1. Large-K x m grid with safety injection and insufficient/exact/full budgets.
+        for &k in &[32usize, 128, 512] {
+            let mut logits: Vec<f32> = (0..k).map(|i| (i as f32) * 0.05 - 2.0).collect();
+            // Hostile safety logits at tail to force safety-slot replacement.
+            logits[k - 4..k].fill(-25.0);
+            for &m in &[4usize, 16, 32] {
+                for &sims in &[1usize, m - 1, m, m + 1, m + m / 2 - 1, m * 3] {
+                    let cfg = GumbelConfig {
+                        max_considered_actions: m,
+                        num_simulations: sims,
+                        max_safety_slots: 3,
+                        ..Default::default()
+                    };
+                    let expected = reference_gumbel_search(
+                        &logits,
+                        -0.25,
+                        (k as u64) * 1009 + (m as u64) * 37 + sims as u64,
+                        &cfg,
+                        |i| i >= k - 4,
+                        |a, sim| (((a * 29 + sim * 13) % 23) as f32 - 11.0) * 0.07,
+                    );
+                    GumbelSearch::search_into(
+                        &logits,
+                        -0.25,
+                        (k as u64) * 1009 + (m as u64) * 37 + sims as u64,
+                        &cfg,
+                        |i| i >= k - 4,
+                        |a, sim| (((a * 29 + sim * 13) % 23) as f32 - 11.0) * 0.07,
+                        &mut sc,
+                        &mut out,
+                    );
+                    assert_gumbel_bit_exact(&out, &expected, &format!("K={k} m={m} B={sims}"));
+                }
+            }
+        }
+
+        // 2. Ties in logits & Q values, signed zeros (-0.0 vs +0.0) with index 0 visited & unvisited,
+        //    all-safety, no-safety, m=1 on K>1, and -inf logits.
+        let tie_logits = vec![0.0f32; 16];
+        for &m in &[1usize, 4, 16] {
+            for &sims in &[1usize, 3, 16, 48] {
+                let cfg = GumbelConfig {
+                    max_considered_actions: m,
+                    num_simulations: sims,
+                    max_safety_slots: 4,
+                    ..Default::default()
+                };
+                for &(label, v_root, q_val) in &[
+                    ("exact_ties", 0.0f32, 0.5f32),
+                    ("neg_zero_q_pos_v", 0.0f32, -0.0f32),
+                    ("pos_zero_q_neg_v", -0.0f32, 0.0f32),
+                    ("both_neg_zero", -0.0f32, -0.0f32),
+                ] {
+                    let expected = reference_gumbel_search(
+                        &tie_logits,
+                        v_root,
+                        777 + (m as u64) * 11 + sims as u64,
+                        &cfg,
+                        |i| i % 3 == 0,
+                        |_, _| q_val,
+                    );
+                    GumbelSearch::search_into(
+                        &tie_logits,
+                        v_root,
+                        777 + (m as u64) * 11 + sims as u64,
+                        &cfg,
+                        |i| i % 3 == 0,
+                        |_, _| q_val,
+                        &mut sc,
+                        &mut out,
+                    );
+                    assert_gumbel_bit_exact(
+                        &out,
+                        &expected,
+                        &format!("{label} m={m} B={sims}"),
+                    );
+                }
+            }
+        }
+
+        // 3. Explicit signed-zero order check when index 0 is unvisited vs visited.
+        let biased_logits = [-50.0f32, 10.0, 9.5, -50.0, -50.0];
+        let cfg_sz = GumbelConfig {
+            max_considered_actions: 2,
+            num_simulations: 6,
+            max_safety_slots: 0,
+            ..Default::default()
+        };
+        for &(v_root, q1, q2) in &[
+            (0.0f32, -0.0f32, 1.0f32),
+            (-0.0f32, 0.0f32, 1.0f32),
+            (0.5f32, -0.0f32, 1.0f32),
+        ] {
+            let expected = reference_gumbel_search(
+                &biased_logits,
+                v_root,
+                42,
+                &cfg_sz,
+                |_| false,
+                |a, _| if a == 1 { q1 } else { q2 },
+            );
+            GumbelSearch::search_into(
+                &biased_logits,
+                v_root,
+                42,
+                &cfg_sz,
+                |_| false,
+                |a, _| if a == 1 { q1 } else { q2 },
+                &mut sc,
+                &mut out,
+            );
+            assert_gumbel_bit_exact(&out, &expected, "signed_zero_unvisited_idx0");
+        }
+
+        // 4. Singleton with skip_singleton=false (exercised by search_chance_with_scratch).
+        let cfg_single = GumbelConfig {
+            max_considered_actions: 8,
+            num_simulations: 5,
+            max_safety_slots: 1,
+            ..Default::default()
+        };
+        let mut single_sc = GumbelScratch::new();
+        let mut single_out = GumbelResult::default();
+        run_gumbel_halving_into(
+            &[0.75f32],
+            0.2,
+            99,
+            &cfg_single,
+            false,
+            |_| true,
+            |_a, sim| 0.4 + (sim as f32) * 0.05,
+            &mut single_sc,
+            &mut single_out,
+        );
+        assert_eq!(single_out.best_action, Some(0));
+        assert_eq!(single_out.total_simulations, 5);
+        assert_eq!(single_out.visit_counts, vec![5]);
+        let final_q = 0.4f32 + 4.0 * 0.05;
+        let (exp_vmix, exp_cq) = mctx_completed_q(0.2, &[0.75], &[5], &[final_q]);
+        assert_eq!(single_out.v_mix.to_bits(), exp_vmix.to_bits());
+        assert_eq!(single_out.completed_q[0].to_bits(), exp_cq[0].to_bits());
+        assert_eq!(single_out.improved_policy, vec![1.0]);
+    }
+
+    #[test]
+    fn gumbel_qreuse_chance_search_bit_exact() {
+        use cortex_env::{Env, EvalScore, OutcomeMode, TerminalMetrics};
+
+        #[derive(Clone)]
+        struct MiniChanceEnv {
+            depth: u8,
+            state: u32,
+            k: u8,
+        }
+
+        impl Env for MiniChanceEnv {
+            type Action = u8;
+            type Goal = ();
+
+            fn legal_actions_into(&self, out: &mut Vec<u8>) {
+                out.clear();
+                if self.depth < 3 {
+                    out.extend(0..self.k);
+                }
+            }
+            fn apply(&mut self, action: &u8) -> Result<(), &'static str> {
+                self.depth += 1;
+                self.state = self.state.wrapping_mul(31).wrapping_add(*action as u32 + 1);
+                Ok(())
+            }
+            fn is_terminal(&self) -> bool {
+                self.depth >= 3
+            }
+            fn terminal_metrics(&self) -> TerminalMetrics {
+                TerminalMetrics {
+                    value: ((self.state % 37) as f32) * 0.1 - 1.5,
+                    ..Default::default()
+                }
+            }
+            fn state_hash(&self) -> u64 {
+                ((self.state as u64) << 8) | (self.depth as u64)
+            }
+            fn default_goal(&self) {}
+            fn is_safety_action(&self, action: &u8) -> bool {
+                *action >= self.k.saturating_sub(2)
+            }
+        }
+
+        impl ChanceEnv for MiniChanceEnv {
+            type Outcome = u8;
+            fn action_cost(&self, _action: &u8) -> f32 {
+                1.0
+            }
+            fn outcomes_into(&self, _action: &u8, out: &mut Vec<(u8, f32)>) -> OutcomeMode {
+                out.clear();
+                out.push((0, 0.6));
+                out.push((1, 0.4));
+                OutcomeMode::Exact
+            }
+            fn sample_outcome(&self, _action: &u8, rng: &mut u64) -> u8 {
+                (SplitMix64::step_u64(rng) & 1) as u8
+            }
+            fn apply_outcome(&mut self, action: &u8, outcome: u8) {
+                self.depth += 1;
+                self.state = self
+                    .state
+                    .wrapping_mul(67)
+                    .wrapping_add((*action as u32) * 13 + outcome as u32 + 1);
+            }
+        }
+
+        struct MiniEval;
+        impl Evaluator<MiniChanceEnv> for MiniEval {
+            fn eval_state(&self, s: &MiniChanceEnv, _g: &()) -> EvalScore {
+                EvalScore::scalar(((s.state % 41) as f32) * 0.05 - 1.0)
+            }
+            fn prior_actions(&self, _s: &MiniChanceEnv, a: &[u8], _g: &(), out: &mut Vec<f32>) {
+                out.clear();
+                for &act in a {
+                    out.push((act as f32) * 0.2 - 1.0);
+                }
+            }
+        }
+
+        let mut arena = MctsArena::<MiniChanceEnv>::with_capacity(512, 2048, 512, 2048);
+        let mut sc = GumbelScratch::new();
+        let mut out = GumbelChanceResult::<MiniChanceEnv>::default();
+        for &(k, m, sims) in &[(1u8, 4usize, 8usize), (6, 4, 24), (16, 16, 64), (20, 8, 12)] {
+            let root = MiniChanceEnv {
+                depth: 0,
+                state: 11,
+                k,
+            };
+            let gcfg = GumbelConfig {
+                max_considered_actions: m,
+                num_simulations: sims,
+                max_safety_slots: 2,
+                ..Default::default()
+            };
+            let mcfg = StochasticMctsConfig {
+                simulations: sims as u32,
+                c_puct: 1.5,
+                max_depth: 3,
+                rng_seed: 2026 + k as u64,
+                ..Default::default()
+            };
+            let expected =
+                GumbelSearch::search_chance_into(&root, &(), &MiniEval, &gcfg, &mcfg, &mut arena);
+            GumbelSearch::search_chance_with_scratch(
+                &root,
+                &(),
+                &MiniEval,
+                &gcfg,
+                &mcfg,
+                &mut arena,
+                &mut sc,
+                &mut out,
+            );
+            assert_eq!(out.best_action, expected.best_action);
+            assert_eq!(out.best_value.to_bits(), expected.best_value.to_bits());
+            assert_gumbel_bit_exact(&out.gumbel, &expected.gumbel, &format!("chance k={k} m={m}"));
+            // Verify completed_q & v_mix against standalone exact mctx_completed_q on root q_means.
+            let raw_priors: Vec<f32> = (0..k).map(|act| (act as f32) * 0.2 - 1.0).collect();
+            let q_means: Vec<f32> = (0..k as usize)
+                .map(|a| {
+                    if out.gumbel.visit_counts[a] > 0 {
+                        out.gumbel.completed_q[a]
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let (vmix_ref, cq_ref) = mctx_completed_q(
+                MiniEval.eval_state(&root, &()).value,
+                &raw_priors,
+                &out.gumbel.visit_counts,
+                &q_means,
+            );
+            assert_eq!(out.gumbel.v_mix.to_bits(), vmix_ref.to_bits());
+            for (i, (&a, &e)) in out.gumbel.completed_q.iter().zip(cq_ref.iter()).enumerate() {
+                assert_eq!(a.to_bits(), e.to_bits(), "chance completed_q[{i}]");
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn wave14_gumbel_halving_bench() {
@@ -1322,6 +1892,72 @@ mod tests {
             new_ns,
             old_ns / new_ns.max(1e-6)
         );
+
+        // Multi-(K, m, B) scratch sweep for Zen-5 A/B benchmarking (median of 7 trials).
+        let trials = 7usize;
+        for &(ks, ms, bs, sweep_iters) in &[
+            (32usize, 4usize, 12usize, 15_000usize),
+            (32, 16, 48, 15_000),
+            (32, 32, 96, 10_000),
+            (128, 4, 12, 8_000),
+            (128, 16, 48, 8_000),
+            (128, 32, 96, 6_000),
+            (512, 4, 12, 3_000),
+            (512, 16, 48, 3_000),
+            (512, 32, 96, 2_500),
+        ] {
+            let sweep_logits: Vec<f32> = (0..ks).map(|i| (i as f32) * 0.05 - 1.5).collect();
+            let sweep_cfg = GumbelConfig {
+                max_considered_actions: ms,
+                num_simulations: bs,
+                max_safety_slots: 3,
+                ..Default::default()
+            };
+            let safety_floor = ks.saturating_sub(4);
+            let mut ssc = GumbelScratch::new();
+            let mut sout = GumbelResult::default();
+            for i in 0..32 {
+                GumbelSearch::search_into(
+                    &sweep_logits,
+                    0.0,
+                    i as u64,
+                    &sweep_cfg,
+                    |a| a >= safety_floor,
+                    |a, sim| ((a * 31 + sim * 7) % 17) as f32 * 0.1,
+                    &mut ssc,
+                    &mut sout,
+                );
+            }
+            let mut samples = Vec::with_capacity(trials);
+            let mut acc = 0usize;
+            for t in 0..trials {
+                let ts = std::time::Instant::now();
+                for i in 0..sweep_iters {
+                    GumbelSearch::search_into(
+                        std::hint::black_box(&sweep_logits),
+                        0.0,
+                        10_000 + (t * sweep_iters + i) as u64,
+                        &sweep_cfg,
+                        |a| a >= safety_floor,
+                        |a, sim| ((a * 31 + sim * 7) % 17) as f32 * 0.1,
+                        &mut ssc,
+                        &mut sout,
+                    );
+                    acc = acc.wrapping_add(
+                        sout.best_action.unwrap_or(0) ^ (sout.v_mix.to_bits() as usize),
+                    );
+                }
+                samples.push(ts.elapsed().as_nanos() as f64 / sweep_iters as f64);
+            }
+            std::hint::black_box(acc);
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "[Wave40B Sweep] K={ks:3} m={ms:2} B={bs:2}: med={:.1} ns | min={:.1} ns | fp={:#018x}",
+                samples[trials / 2],
+                samples[0],
+                acc
+            );
+        }
     }
 
     #[test]
