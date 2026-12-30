@@ -1009,3 +1009,37 @@ Zen-5 AMD Ryzen 7 9800X3D (`RUSTFLAGS="-C target-cpu=native"`, 2 interleaved rel
 | **CodeDungeon `1 × 128 → 48`** | `0.258 / 0.264 us` | **`0.093 / 0.093 us`** | **`2.76× / 2.84×`** | **`0.090 / 0.101 us`** | **`2.86× / 2.62×`** | `33.0 KB → 6.7 KB (4.90×) / 3.8 KB (8.58×)` | `0.00095 / 0.99998` \| `0.00962 / 0.99771` |
 | **CodeDungeon `64 × 128 → 48`** | `5.04 / 4.98 us` (`0.079 / 0.078 us/u`) | **`2.44 / 2.24 us`** (`0.038 / 0.035 us/u`) | **`2.07× / 2.23×`** | **`2.68 / 2.38 us`** (`0.042 / 0.037 us/u`) | **`1.88× / 2.09×`** | `33.0 KB → 6.7 KB (4.90×) / 3.8 KB (8.58×)` | `0.00113 / 0.99997` \| `0.00934 / 0.99780` |
 
+---
+
+### Wave 34C — Blackwell `sm_120` Tensor-Core `mma.m16n8k16` BF16 Fused-PairBias FlashAttention (`v4_cuda_kernels.rs`)
+
+- **Goal**: Replace Wave 28's scalar FP32 CUDA-core matmuls inside `flash_fused_pair_attn_{fwd,bwd}` when `F == BF16` (`AMP-BF16` training & pure `Cuda<bf16, i32>` inference on `V4Model` & `V4MoeModel`) with Blackwell native Tensor-Core `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` + `ldmatrix.sync.aligned.m8n8.x4{.trans}` while keeping Wave 28's IEEE-FP32 kernel 100% untouched for `F == F32`.
+- **Architecture (`crates/cortex-nn/src/v4_cuda_kernels.rs` only; zero edits to `v4_burn.rs`, `v4_moe_burn.rs`, `Cargo.toml`)**:
+  - **Runtime Capability Guard**: dispatches to `flash_fused_pair_attn_mma_{fwd,bwd}_kernel` when `q_dtype == DType::BF16` and `client_supports_bf16_mma` (`ldmatrix(BF16)` + `mma(16×8×16, BF16×BF16→F32)`), cleanly falling back to Wave 28 scalar kernel on `< sm_80` or `F == F32`.
+  - **Forward (`flash_fused_pair_attn_mma_fwd_kernel`, `10.25 KB` SMEM at `N=64` vs Wave 28's `20.1 KB`)**:
+    - `num_tiles = N.div_ceil(16) ∈ {1, 2, 3, 4}` warps/CTA (`CubeDim::new_2d(32, num_tiles)` -> zero idle warps for every `N ∈ 1..=64`, zero-padded `K/V` and `-3.4e38` mask for `col >= N`).
+    - Loads `Q` directly into `A`-fragment registers (0 SMEM), `K/V` into 16-byte-aligned padded-stride (`40 bf16 = 80 B = 20` banks, **0-way bank conflicts**) SMEM, computes `S = Q @ K^T` via `mma.m16n8k16` (`ldmatrix.x4`), applies exact FP32 `scale + pad_penalty + PairBias` (30-bit packed Tactical LUT / Generic Direct) and **2-shuffle register-resident FP32 softmax** (only `plane_shuffle_xor` masks `2, 1`, saving exact FP32 `(m, inv_l)`), packs `P -> bf16` directly in registers (FlashAttention-2 zero-SMEM-staging layout!), runs `O = P @ V` via `mma.m16n8k16` (`ldmatrix.x4.trans`), and writes `O` straight from registers (only **1 `sync_cube()`** total!).
+  - **Backward (`flash_fused_pair_attn_mma_bwd_kernel`, `32.1 KB` SMEM at `N=64, pb=32` vs Wave 28's `48.0 KB` → `3 CTAs/SM` vs `2`)**:
+    - Runs all 5 GEMMs (`Q@K^T`, `dO@V^T`, `dS@K`, `dS^T@Q`, `P^T@dO`) on BF16→F32 Tensor Cores (`ldmatrix.x4` / `ldmatrix.x4.trans`, 0-way bank conflicts via strides `40` and `16*num_tiles + 8`), keeps exact FP32 `D_i` (2-shuffle) & softmax backward, and computes Phase-3 `d_weff` via zero-atomic, bank-conflict-free warp-0 FP32 histogram (`s_hist` `4 KB` for `pb<=32` / `8 KB` for `pb<=64`, zero extra `sync_cube()` after Phase 2).
+- **Verification**:
+  - `wave34c_cmma_flash_pair_bias_isolated_and_full_model_parity`: isolated AMP-BF16 vs Wave 28 across `N ∈ {1, 7, 16, 17, 32, 35, 48, 64}`, Tactical (`pb=32`) & Generic (`pb=13, 48, 64`), Static & Smolgen, masked + all-masked rows (`fwd=3.91e-3, dQ=1.95e-3, dK=1.95e-3, dV=7.81e-3, dWeff=1.62e-2`, finite non-zero grads), pure `Cuda<bf16>` (`3.91e-3`), and full `V4Model` + `V4MoeModel` (`< 3e-2`).
+  - `wave28_*` & `wave31b_*` full CUDA regression (FP32 `1.79e-7` untouched, AMP-BF16 `4.20e-3` vs FP64, full `V4Model` AMP-BF16 `1.48e-2` / grad `2.75e-4` / pure-BF16 `1.95e-3`, `V4MoeModel` + `V4FusedAdamW` PASS).
+
+Synced RTX 5070 Ti (`sm_120`, 2 release runs, interleaved `w28` vs `fwd`-only vs `all` = `fwd+bwd`, `tactical_192x3, A=16`; note: Run 2 and `B=1024`/`V4MoeModel` ran under `-Class shared` alongside concurrent GPU processes consuming `~10.8 GiB` VRAM, so uncontended Run 1 `B=512` medians and cross-run min latencies are shown):
+
+| Benchmark (`W28+31B` → `W34C fwd` → **`W34C all`**) | Wave 28+31B (`min / med`) | W34C `fwd`-only (`min / med`) | **W34C `all` (`min / med`)** | Speedup (`all` vs `w28`) |
+|---|---:|---:|---:|---:|
+| **Micro-Attn `B=512 N=16` (R1 / R2)** | `0.80 / 1.08` \| `1.14 / 3.90 ms` | `0.72 / 1.14` \| `1.02 / 5.25 ms` | **`0.59 / 1.09`** \| **`0.64 / 1.09 ms`** | **`1.36× / 1.78×` min** |
+| **Micro-Attn `B=512 N=32` (R1 / R2)** | `0.98 / 1.41` \| `1.36 / 1.55 ms` | `1.22 / 1.60` \| `0.98 / 1.33 ms` | **`0.82 / 1.22`** \| **`0.80 / 1.26 ms`** | **`1.15× / 1.23×` med** |
+| **Micro-Attn `B=512 N=64` (R1 / R2)** | `2.93 / 4.17` \| `2.75 / 3.06 ms` | `2.45 / 3.41` \| `2.52 / 2.90 ms` | **`2.24 / 3.16`** \| **`2.31 / 2.68 ms`** | **`1.32× / 1.14×` med** |
+| **`V4Model` Train `B=512 static N=32` (R1)** | `12.27 / 12.87 ms` | `12.13 / 12.59 ms` (`1.02×`) | **`11.67 / 12.07 ms`** (`42.4k s/s`) | **`1.07×` med** |
+| **`V4Model` Train `B=512 static N=64` (R1)** | `22.44 / 23.10 ms` | `21.95 / 22.33 ms` (`1.03×`) | **`20.80 / 21.59 ms`** (`23.7k s/s`) | **`1.07×` med (`-1.51 ms`)** |
+| **`V4Model` Train `B=512 smolgen N=32` (R1 / R2)** | `13.16 / 13.51` \| `14.12 / 14.84 ms` | `12.96 / 13.87` \| `13.60 / 14.80 ms` | **`12.70 / 13.08`** \| **`13.44 / 14.16 ms`** | **`1.03× / 1.05×` med** |
+| **`V4Model` Train `B=512 smolgen N=64` (R1 / R2 min)** | `23.69 / 24.44` \| `25.91 ms` | `23.06 / 23.57` \| `24.98 ms` | **`22.33 / 22.72`** \| **`23.55 ms`** (`22.5k s/s`) | **`1.08×` med (`-1.72 ms`)** |
+| **`V4Model` Pure `BF16` `B=512 static N=16 / 32 / 64` (R1)** | `4.54 / 5.19 / 8.18 ms` | — | **`4.22 / 4.70 / 7.62 ms`** (min `6.61` @ `N=64`) | **`1.07× / 1.10× / 1.07×`** |
+| **`V4Model` Pure `BF16` `B=512 smolgen N=16 / 64` (R1)** | `5.10 / 7.85 ms` | — | **`4.46 / 7.36 ms`** | **`1.14× / 1.07×`** |
+| **`V4Model` Train `B=1024 static / smolgen N=64` (R1)** | `101.8/108.0` \| `111.8/133.0 ms` | `97.9/103.8` \| `99.7/119.7 ms` | **`91.2/99.0`** \| **`104.4/115.9 ms`** (R2 min `43.56`) | **`1.09× / 1.15×` med** |
+| **`V4Model` Pure `BF16` `B=1024 static / smolgen N=64` (R1)** | `27.70 / 31.70` \| `27.23 / 33.27 ms` | — | **`26.65 / 29.25`** \| **`27.56 / 30.65 ms`** | **`1.08× / 1.09×` med** |
+| **`V4MoeModel` Train `B=512 static / smolgen N=64` (min)** | `50.08` \| `51.87 ms` (R2) | `50.48` \| `49.87 ms` | **`47.70`** \| **`49.20 ms`** (med `1.10×` R1 / `1.13×` R2) | **`1.05× / 1.05×` min (`-2.4..-2.7 ms`)** |
+
+

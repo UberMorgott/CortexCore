@@ -55,6 +55,10 @@ static ENABLE_FLASH_ATTN: AtomicBool = AtomicBool::new(true);
 static ENABLE_FLASH_PAIR_BIAS: AtomicBool = AtomicBool::new(true);
 #[cfg(test)]
 static ENABLE_BF16_FLASH_PAIR_BIAS: AtomicBool = AtomicBool::new(true);
+#[cfg(test)]
+static ENABLE_CMMA_FLASH_PAIR_BIAS_FWD: AtomicBool = AtomicBool::new(true);
+#[cfg(test)]
+static ENABLE_CMMA_FLASH_PAIR_BIAS_BWD: AtomicBool = AtomicBool::new(true);
 
 #[cfg(test)]
 pub(crate) fn set_kernel_switches(softmax: bool, rmsnorm: bool, swiglu: bool) {
@@ -67,6 +71,8 @@ pub(crate) fn set_kernel_switches(softmax: bool, rmsnorm: bool, swiglu: bool) {
     ENABLE_FLASH_ATTN.store(false, Ordering::Relaxed);
     ENABLE_FLASH_PAIR_BIAS.store(false, Ordering::Relaxed);
     ENABLE_BF16_FLASH_PAIR_BIAS.store(false, Ordering::Relaxed);
+    ENABLE_CMMA_FLASH_PAIR_BIAS_FWD.store(false, Ordering::Relaxed);
+    ENABLE_CMMA_FLASH_PAIR_BIAS_BWD.store(false, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -85,12 +91,22 @@ pub(crate) fn set_all_kernel_switches(
     ENABLE_FLASH_ATTN.store(flash_attn, Ordering::Relaxed);
     ENABLE_FLASH_PAIR_BIAS.store(flash_attn, Ordering::Relaxed);
     ENABLE_BF16_FLASH_PAIR_BIAS.store(flash_attn, Ordering::Relaxed);
+    ENABLE_CMMA_FLASH_PAIR_BIAS_FWD.store(flash_attn, Ordering::Relaxed);
+    ENABLE_CMMA_FLASH_PAIR_BIAS_BWD.store(flash_attn, Ordering::Relaxed);
 }
 
 #[cfg(test)]
 pub(crate) fn set_wave28_switches(flash_pair_bias: bool, bf16_flash_pair_bias: bool) {
     ENABLE_FLASH_PAIR_BIAS.store(flash_pair_bias, Ordering::Relaxed);
     ENABLE_BF16_FLASH_PAIR_BIAS.store(bf16_flash_pair_bias, Ordering::Relaxed);
+    ENABLE_CMMA_FLASH_PAIR_BIAS_FWD.store(bf16_flash_pair_bias, Ordering::Relaxed);
+    ENABLE_CMMA_FLASH_PAIR_BIAS_BWD.store(bf16_flash_pair_bias, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn set_wave34c_switches(cmma_fwd: bool, cmma_bwd: bool) {
+    ENABLE_CMMA_FLASH_PAIR_BIAS_FWD.store(cmma_fwd, Ordering::Relaxed);
+    ENABLE_CMMA_FLASH_PAIR_BIAS_BWD.store(cmma_bwd, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -169,6 +185,30 @@ fn bf16_flash_pair_bias_enabled() -> bool {
     #[cfg(test)]
     {
         flash_pair_bias_enabled() && ENABLE_BF16_FLASH_PAIR_BIAS.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[inline]
+fn cmma_flash_pair_bias_fwd_enabled() -> bool {
+    #[cfg(test)]
+    {
+        bf16_flash_pair_bias_enabled() && ENABLE_CMMA_FLASH_PAIR_BIAS_FWD.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[inline]
+fn cmma_flash_pair_bias_bwd_enabled() -> bool {
+    #[cfg(test)]
+    {
+        bf16_flash_pair_bias_enabled() && ENABLE_CMMA_FLASH_PAIR_BIAS_BWD.load(Ordering::Relaxed)
     }
     #[cfg(not(test))]
     {
@@ -4598,6 +4638,1263 @@ fn flash_fused_pair_attn_bwd_kernel<F: Float, W: Float>(
     }
 }
 
+// ============================================================================
+// Wave 34C: Blackwell sm_120 Tensor-Core (`mma.sync.aligned.m16n8k16` BF16->F32
+// + `ldmatrix.x4{.trans}`) Fused-PairBias FlashAttention (`F == BF16`,
+// `N <= 64, head_dim == 32, pb <= 64`):
+//   - Forward: 10.25 KB SMEM at N=64 (vs Wave 28's 20.1 KB); register-resident
+//     S -> 2-shuffle FP32 softmax -> BF16 P -> O = P@V with zero SMEM round-trips
+//     for Q/S/P/O and 0-way bank conflicts via padded stride=40.
+//   - Backward: 32.1 KB SMEM at N=64 (vs Wave 28's 48.0 KB -> 3 CTAs/SM vs 2);
+//     all 5 GEMMs (Q@K^T, dO@V^T, dS@K, dS^T@Q, P^T@dO) on Tensor Cores, exact
+//     FP32 softmax bwd & zero-atomic Phase-3 d_weff histogram.
+// ============================================================================
+
+#[inline]
+fn client_supports_bf16_mma(client: &ComputeClient<CudaRuntime>) -> bool {
+    let bf16_ty: StorageType = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::BF16).into();
+    let f32_ty: StorageType = cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F32).into();
+    let matmul = &client.properties().features.matmul;
+    matmul.ldmatrix.contains(&bf16_ty)
+        && matmul.mma.contains(&cubecl::features::MmaConfig {
+            a_type: bf16_ty,
+            b_type: bf16_ty,
+            cd_type: f32_ty,
+            m: 16,
+            n: 8,
+            k: 16,
+        })
+}
+
+/// Loads a `16 x 16` `bf16` RowMajor tile into `mma.m16n8k16` `A` fragment registers directly
+/// from global memory (zero SMEM staging for `Q` / `dO`; out-of-bounds rows zero-padded).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn load_bf16_frag_a(
+    src: &Array<bf16>,
+    base: usize,
+    row_stride: usize,
+    r0: u32,
+    r1: u32,
+    n_u32: u32,
+    c0: u32,
+    d_off: u32,
+) -> Array<Vector<bf16, Const<2>>> {
+    let z = Vector::<bf16, Const<2>>::new(bf16::cast_from(f32::new(0.0_f32)));
+    let mut v0 = z;
+    let mut v1 = z;
+    let mut v2 = z;
+    let mut v3 = z;
+    let c0_u = c0 as usize;
+    if r0 < n_u32 {
+        let row0 = base + (r0 as usize) * row_stride + (d_off as usize);
+        v0[0] = src[row0 + c0_u];
+        v0[1] = src[row0 + c0_u + 1usize];
+        v2[0] = src[row0 + c0_u + 8usize];
+        v2[1] = src[row0 + c0_u + 9usize];
+    }
+    if r1 < n_u32 {
+        let row1 = base + (r1 as usize) * row_stride + (d_off as usize);
+        v1[0] = src[row1 + c0_u];
+        v1[1] = src[row1 + c0_u + 1usize];
+        v3[0] = src[row1 + c0_u + 8usize];
+        v3[1] = src[row1 + c0_u + 9usize];
+    }
+    let mut frag = Array::<Vector<bf16, Const<2>>>::new(4usize);
+    frag[0] = v0;
+    frag[1] = v1;
+    frag[2] = v2;
+    frag[3] = v3;
+    frag
+}
+
+#[cube]
+fn mma_acc_inplace(
+    def: &cmma::MmaDefinition<bf16, bf16, f32>,
+    a: &Array<Vector<bf16, Const<2>>>,
+    b: &Array<Vector<bf16, Const<2>>>,
+    acc: &mut Array<Vector<f32, Const<2>>>,
+) {
+    let out = def.execute(a, b, acc);
+    acc[0] = out[0];
+    acc[1] = out[1];
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn store_bf16_row_4tiles(
+    dst: &mut Array<bf16>,
+    base: usize,
+    row_stride: usize,
+    r: u32,
+    n_u32: u32,
+    c0: u32,
+    reg_idx: usize,
+    scale: f32,
+    t0: &Array<Vector<f32, Const<2>>>,
+    t1: &Array<Vector<f32, Const<2>>>,
+    t2: &Array<Vector<f32, Const<2>>>,
+    t3: &Array<Vector<f32, Const<2>>>,
+) {
+    if r < n_u32 {
+        let row = base + (r as usize) * row_stride;
+        let c = c0 as usize;
+        let v0 = t0[reg_idx];
+        let v1 = t1[reg_idx];
+        let v2 = t2[reg_idx];
+        let v3 = t3[reg_idx];
+        dst[row + c] = bf16::cast_from(v0[0] * scale);
+        dst[row + c + 1usize] = bf16::cast_from(v0[1] * scale);
+        dst[row + c + 8usize] = bf16::cast_from(v1[0] * scale);
+        dst[row + c + 9usize] = bf16::cast_from(v1[1] * scale);
+        dst[row + c + 16usize] = bf16::cast_from(v2[0] * scale);
+        dst[row + c + 17usize] = bf16::cast_from(v2[1] * scale);
+        dst[row + c + 24usize] = bf16::cast_from(v3[0] * scale);
+        dst[row + c + 25usize] = bf16::cast_from(v3[1] * scale);
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn flash_fused_pair_attn_mma_fwd_kernel<W: Float>(
+    q: &Array<bf16>,
+    k: &Array<bf16>,
+    v: &Array<bf16>,
+    pair_codes: &Array<i32>,
+    w_eff: &Array<W>,
+    packed_lut: &Array<u32>,
+    pad_penalty: &Array<W>,
+    out: &mut Array<bf16>,
+    lse_out: &mut Array<f32>,
+    scale: f32,
+    n_u32: u32,
+    n_heads_u32: u32,
+    pb_u32: u32,
+    #[comptime] is_tactical: bool,
+    #[comptime] weff_per_batch: bool,
+    #[comptime] save_lse: bool,
+    #[comptime] num_tiles: u32,
+    #[comptime] bnhd_layout: bool,
+    #[define(W)] _aux_dtype: StorageType,
+) {
+    let lane = UNIT_POS_X;
+    let warp_id = UNIT_POS_Y;
+    let head_idx = CUBE_POS_X;
+    let batch_idx = CUBE_POS_Y;
+    let bh_idx = batch_idx * n_heads_u32 + head_idx;
+
+    // Stride 40 bf16 (80 B = 20 banks) => 16-byte aligned + 0-way bank conflicts for ldmatrix!
+    // Total SMEM: 2.6 / 5.1 / 7.6 / 10.25 KB for N <= 16 / 32 / 48 / 64.
+    let mut s_k =
+        SharedMemory::<bf16>::new_aligned(comptime!((num_tiles as usize) * 16usize * 40usize), 16usize);
+    let mut s_v =
+        SharedMemory::<bf16>::new_aligned(comptime!((num_tiles as usize) * 16usize * 40usize), 16usize);
+    let mut s_weff = SharedMemory::<f32>::new(comptime!(if is_tactical {
+        32usize
+    } else {
+        64usize
+    }));
+
+    let n = n_u32 as usize;
+    let n_heads = n_heads_u32 as usize;
+    let pb = pb_u32 as usize;
+    let qkv_row_stride = if comptime!(bnhd_layout) {
+        n_heads * 32usize
+    } else {
+        usize::new(32i64)
+    };
+    let qkv_base = if comptime!(bnhd_layout) {
+        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    } else {
+        (bh_idx as usize) * n * 32usize
+    };
+    let code_base = (batch_idx as usize) * n * n;
+    let weff_base = if comptime!(weff_per_batch) {
+        (bh_idx as usize) * pb
+    } else {
+        (head_idx as usize) * pb
+    };
+    let pad_base = (batch_idx as usize) * n;
+    let lse_base = (bh_idx as usize) * n * 2usize;
+    let max_code_i32 = if comptime!(is_tactical) {
+        i32::new(2303i64)
+    } else {
+        (pb_u32 - 1u32) as i32
+    };
+
+    let zero = f32::new(0.0_f32);
+    let zero_bf16 = bf16::cast_from(zero);
+    let neg_inf = f32::new(-3.4028234e38_f32);
+
+    // Step 1: Cooperative load of K & V (16 rows per warp, zero-padded for r >= N) + s_weff.
+    let warp_row_base = warp_id * 16u32;
+    #[unroll]
+    for ri in 0u32..16u32 {
+        let r = warp_row_base + ri;
+        let sm_idx = (r * 40u32 + lane) as usize;
+        if r < n_u32 {
+            let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+            s_k[sm_idx] = k[g_idx];
+            s_v[sm_idx] = v[g_idx];
+        } else {
+            s_k[sm_idx] = zero_bf16;
+            s_v[sm_idx] = zero_bf16;
+        }
+    }
+    if warp_id == 0u32 {
+        if lane < pb_u32 {
+            s_weff[lane as usize] = f32::cast_from(w_eff[weff_base + (lane as usize)]);
+        }
+        if comptime!(!is_tactical) {
+            let l1 = lane + 32u32;
+            if l1 < pb_u32 {
+                s_weff[l1 as usize] = f32::cast_from(w_eff[weff_base + (l1 as usize)]);
+            }
+        }
+    }
+
+    // Load warp's 16 query rows directly into MMA A-fragments (zero SMEM for Q).
+    let g = lane >> 2u32;
+    let t = lane & 3u32;
+    let c0 = t * 2u32;
+    let r0 = warp_row_base + g;
+    let r1 = r0 + 8u32;
+    let qa0 = load_bf16_frag_a(q, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 0u32);
+    let qa1 = load_bf16_frag_a(q, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 16u32);
+
+    sync_cube();
+
+    let def = cmma::MmaDefinition::<bf16, bf16, f32>::new(16usize, 8usize, 16usize);
+    let sub_lane = lane & 7u32;
+    let nth = lane >> 3u32;
+    let ld_k_r_off = (nth >> 1u32) * 8u32 + sub_lane;
+    let ld_k_c_off = (nth & 1u32) * 8u32;
+
+    let mut zero_acc = Array::<Vector<f32, Const<2>>>::new(2usize);
+    let zf2 = Vector::<f32, Const<2>>::new(zero);
+    zero_acc[0] = zf2;
+    zero_acc[1] = zf2;
+
+    let mut b_lo = Array::<Vector<bf16, Const<2>>>::new(2usize);
+    let mut b_hi = Array::<Vector<bf16, Const<2>>>::new(2usize);
+
+    // Register-resident score arrays: 4 cols/tile x num_tiles <= 16 f32 per row (32 regs max).
+    let mut s_r0 = Array::<f32>::new(comptime!((num_tiles * 4u32) as usize));
+    let mut s_r1 = Array::<f32>::new(comptime!((num_tiles * 4u32) as usize));
+
+    let code_row0 = code_base + (r0 as usize) * n;
+    let code_row1 = code_base + (r1 as usize) * n;
+    let has_r0 = r0 < n_u32;
+    let has_r1 = r1 < n_u32;
+
+    // Step 2: Tensor-Core Q @ K^T + fused FP32 scale + PairBias + pad_penalty.
+    #[unroll]
+    for kt in 0u32..num_tiles {
+        let k_base = kt * 16u32;
+        let off0 = ((k_base + ld_k_r_off) * 40u32 + ld_k_c_off) as usize;
+        let kb0 = def.load_matrix::<bf16, Const<2>>(
+            &s_k.slice(off0, off0 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            false,
+        );
+        b_lo[0] = kb0[0];
+        b_lo[1] = kb0[1];
+        b_hi[0] = kb0[2];
+        b_hi[1] = kb0[3];
+        let mut acc_lo = def.execute(&qa0, &b_lo, &zero_acc);
+        let mut acc_hi = def.execute(&qa0, &b_hi, &zero_acc);
+
+        let off1 = off0 + 16usize;
+        let kb1 = def.load_matrix::<bf16, Const<2>>(
+            &s_k.slice(off1, off1 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            false,
+        );
+        b_lo[0] = kb1[0];
+        b_lo[1] = kb1[1];
+        b_hi[0] = kb1[2];
+        b_hi[1] = kb1[3];
+        mma_acc_inplace(&def, &qa1, &b_lo, &mut acc_lo);
+        mma_acc_inplace(&def, &qa1, &b_hi, &mut acc_hi);
+
+        let base_s = (kt * 4u32) as usize;
+        let col0 = k_base + c0;
+        let col1 = col0 + 1u32;
+        let col2 = col0 + 8u32;
+        let col3 = col0 + 9u32;
+
+        // Col 0
+        if col0 < n_u32 {
+            let pad_v = f32::cast_from(pad_penalty[pad_base + (col0 as usize)]);
+            s_r0[base_s] = if has_r0 {
+                let pb_v = eval_pair_bias_smem(
+                    pair_codes[code_row0 + (col0 as usize)],
+                    max_code_i32,
+                    packed_lut,
+                    &s_weff,
+                    is_tactical,
+                );
+                acc_lo[0][0] * scale + pad_v + pb_v
+            } else {
+                neg_inf
+            };
+            s_r1[base_s] = if has_r1 {
+                let pb_v = eval_pair_bias_smem(
+                    pair_codes[code_row1 + (col0 as usize)],
+                    max_code_i32,
+                    packed_lut,
+                    &s_weff,
+                    is_tactical,
+                );
+                acc_lo[1][0] * scale + pad_v + pb_v
+            } else {
+                neg_inf
+            };
+        } else {
+            s_r0[base_s] = neg_inf;
+            s_r1[base_s] = neg_inf;
+        }
+
+        // Col 1
+        if col1 < n_u32 {
+            let pad_v = f32::cast_from(pad_penalty[pad_base + (col1 as usize)]);
+            s_r0[base_s + 1usize] = if has_r0 {
+                let pb_v = eval_pair_bias_smem(
+                    pair_codes[code_row0 + (col1 as usize)],
+                    max_code_i32,
+                    packed_lut,
+                    &s_weff,
+                    is_tactical,
+                );
+                acc_lo[0][1] * scale + pad_v + pb_v
+            } else {
+                neg_inf
+            };
+            s_r1[base_s + 1usize] = if has_r1 {
+                let pb_v = eval_pair_bias_smem(
+                    pair_codes[code_row1 + (col1 as usize)],
+                    max_code_i32,
+                    packed_lut,
+                    &s_weff,
+                    is_tactical,
+                );
+                acc_lo[1][1] * scale + pad_v + pb_v
+            } else {
+                neg_inf
+            };
+        } else {
+            s_r0[base_s + 1usize] = neg_inf;
+            s_r1[base_s + 1usize] = neg_inf;
+        }
+
+        // Col 2
+        if col2 < n_u32 {
+            let pad_v = f32::cast_from(pad_penalty[pad_base + (col2 as usize)]);
+            s_r0[base_s + 2usize] = if has_r0 {
+                let pb_v = eval_pair_bias_smem(
+                    pair_codes[code_row0 + (col2 as usize)],
+                    max_code_i32,
+                    packed_lut,
+                    &s_weff,
+                    is_tactical,
+                );
+                acc_hi[0][0] * scale + pad_v + pb_v
+            } else {
+                neg_inf
+            };
+            s_r1[base_s + 2usize] = if has_r1 {
+                let pb_v = eval_pair_bias_smem(
+                    pair_codes[code_row1 + (col2 as usize)],
+                    max_code_i32,
+                    packed_lut,
+                    &s_weff,
+                    is_tactical,
+                );
+                acc_hi[1][0] * scale + pad_v + pb_v
+            } else {
+                neg_inf
+            };
+        } else {
+            s_r0[base_s + 2usize] = neg_inf;
+            s_r1[base_s + 2usize] = neg_inf;
+        }
+
+        // Col 3
+        if col3 < n_u32 {
+            let pad_v = f32::cast_from(pad_penalty[pad_base + (col3 as usize)]);
+            s_r0[base_s + 3usize] = if has_r0 {
+                let pb_v = eval_pair_bias_smem(
+                    pair_codes[code_row0 + (col3 as usize)],
+                    max_code_i32,
+                    packed_lut,
+                    &s_weff,
+                    is_tactical,
+                );
+                acc_hi[0][1] * scale + pad_v + pb_v
+            } else {
+                neg_inf
+            };
+            s_r1[base_s + 3usize] = if has_r1 {
+                let pb_v = eval_pair_bias_smem(
+                    pair_codes[code_row1 + (col3 as usize)],
+                    max_code_i32,
+                    packed_lut,
+                    &s_weff,
+                    is_tactical,
+                );
+                acc_hi[1][1] * scale + pad_v + pb_v
+            } else {
+                neg_inf
+            };
+        } else {
+            s_r0[base_s + 3usize] = neg_inf;
+            s_r1[base_s + 3usize] = neg_inf;
+        }
+    }
+
+    // Step 3: Exact FP32 register softmax (only 2 XOR shuffles across the 4 lanes per row!).
+    let mut m0 = neg_inf;
+    let mut m1 = neg_inf;
+    #[unroll]
+    for idx in 0usize..comptime!((num_tiles * 4u32) as usize) {
+        m0 = m0.max(s_r0[idx]);
+        m1 = m1.max(s_r1[idx]);
+    }
+    m0 = m0.max(plane_shuffle_xor(m0, 2u32));
+    m0 = m0.max(plane_shuffle_xor(m0, 1u32));
+    m1 = m1.max(plane_shuffle_xor(m1, 2u32));
+    m1 = m1.max(plane_shuffle_xor(m1, 1u32));
+
+    let mut l0 = zero;
+    let mut l1 = zero;
+    #[unroll]
+    for kt in 0u32..num_tiles {
+        let k_base = kt * 16u32;
+        let base_s = (kt * 4u32) as usize;
+        let col0 = k_base + c0;
+        let col1 = col0 + 1u32;
+        let col2 = col0 + 8u32;
+        let col3 = col0 + 9u32;
+
+        let e0_0 = if has_r0 && col0 < n_u32 { (s_r0[base_s] - m0).exp() } else { zero };
+        let e0_1 = if has_r0 && col1 < n_u32 { (s_r0[base_s + 1usize] - m0).exp() } else { zero };
+        let e0_2 = if has_r0 && col2 < n_u32 { (s_r0[base_s + 2usize] - m0).exp() } else { zero };
+        let e0_3 = if has_r0 && col3 < n_u32 { (s_r0[base_s + 3usize] - m0).exp() } else { zero };
+        s_r0[base_s] = e0_0;
+        s_r0[base_s + 1usize] = e0_1;
+        s_r0[base_s + 2usize] = e0_2;
+        s_r0[base_s + 3usize] = e0_3;
+        l0 += e0_0 + e0_1 + e0_2 + e0_3;
+
+        let e1_0 = if has_r1 && col0 < n_u32 { (s_r1[base_s] - m1).exp() } else { zero };
+        let e1_1 = if has_r1 && col1 < n_u32 { (s_r1[base_s + 1usize] - m1).exp() } else { zero };
+        let e1_2 = if has_r1 && col2 < n_u32 { (s_r1[base_s + 2usize] - m1).exp() } else { zero };
+        let e1_3 = if has_r1 && col3 < n_u32 { (s_r1[base_s + 3usize] - m1).exp() } else { zero };
+        s_r1[base_s] = e1_0;
+        s_r1[base_s + 1usize] = e1_1;
+        s_r1[base_s + 2usize] = e1_2;
+        s_r1[base_s + 3usize] = e1_3;
+        l1 += e1_0 + e1_1 + e1_2 + e1_3;
+    }
+    l0 += plane_shuffle_xor(l0, 2u32);
+    l0 += plane_shuffle_xor(l0, 1u32);
+    l1 += plane_shuffle_xor(l1, 2u32);
+    l1 += plane_shuffle_xor(l1, 1u32);
+
+    let inv_l0 = if l0 > zero { f32::new(1.0_f32) / l0 } else { zero };
+    let inv_l1 = if l1 > zero { f32::new(1.0_f32) / l1 } else { zero };
+
+    if comptime!(save_lse) {
+        if t == 0u32 {
+            if has_r0 {
+                let lse_idx = lse_base + (r0 as usize) * 2usize;
+                lse_out[lse_idx] = m0;
+                lse_out[lse_idx + 1usize] = inv_l0;
+            }
+            if has_r1 {
+                let lse_idx = lse_base + (r1 as usize) * 2usize;
+                lse_out[lse_idx] = m1;
+                lse_out[lse_idx + 1usize] = inv_l1;
+            }
+        }
+    }
+
+    // Step 4: Tensor-Core O = P @ V (register-resident P -> A fragment, ldmatrix.x4.trans on s_v).
+    let mut o0 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    let mut o1 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    let mut o2 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    let mut o3 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    o0[0] = zf2;
+    o0[1] = zf2;
+    o1[0] = zf2;
+    o1[1] = zf2;
+    o2[0] = zf2;
+    o2[1] = zf2;
+    o3[0] = zf2;
+    o3[1] = zf2;
+
+    let mut pa = Array::<Vector<bf16, Const<2>>>::new(4usize);
+    let ld_v_r_off = (nth & 1u32) * 8u32 + sub_lane;
+    let ld_v_c_off = (nth >> 1u32) * 8u32;
+
+    #[unroll]
+    for kt in 0u32..num_tiles {
+        let base_s = (kt * 4u32) as usize;
+        let mut p0 = Vector::<bf16, Const<2>>::empty();
+        p0[0] = bf16::cast_from(s_r0[base_s] * inv_l0);
+        p0[1] = bf16::cast_from(s_r0[base_s + 1usize] * inv_l0);
+        let mut p1 = Vector::<bf16, Const<2>>::empty();
+        p1[0] = bf16::cast_from(s_r1[base_s] * inv_l1);
+        p1[1] = bf16::cast_from(s_r1[base_s + 1usize] * inv_l1);
+        let mut p2 = Vector::<bf16, Const<2>>::empty();
+        p2[0] = bf16::cast_from(s_r0[base_s + 2usize] * inv_l0);
+        p2[1] = bf16::cast_from(s_r0[base_s + 3usize] * inv_l0);
+        let mut p3 = Vector::<bf16, Const<2>>::empty();
+        p3[0] = bf16::cast_from(s_r1[base_s + 2usize] * inv_l1);
+        p3[1] = bf16::cast_from(s_r1[base_s + 3usize] * inv_l1);
+        pa[0] = p0;
+        pa[1] = p1;
+        pa[2] = p2;
+        pa[3] = p3;
+
+        let k_base = kt * 16u32;
+        let v_off0 = ((k_base + ld_v_r_off) * 40u32 + ld_v_c_off) as usize;
+        let vb0 = def.load_matrix::<bf16, Const<2>>(
+            &s_v.slice(v_off0, v_off0 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            true,
+        );
+        b_lo[0] = vb0[0];
+        b_lo[1] = vb0[1];
+        b_hi[0] = vb0[2];
+        b_hi[1] = vb0[3];
+        mma_acc_inplace(&def, &pa, &b_lo, &mut o0);
+        mma_acc_inplace(&def, &pa, &b_hi, &mut o1);
+
+        let v_off1 = v_off0 + 16usize;
+        let vb1 = def.load_matrix::<bf16, Const<2>>(
+            &s_v.slice(v_off1, v_off1 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            true,
+        );
+        b_lo[0] = vb1[0];
+        b_lo[1] = vb1[1];
+        b_hi[0] = vb1[2];
+        b_hi[1] = vb1[3];
+        mma_acc_inplace(&def, &pa, &b_lo, &mut o2);
+        mma_acc_inplace(&def, &pa, &b_hi, &mut o3);
+    }
+
+    // Step 5: Direct register-to-global store of O (zero SMEM staging).
+    let one = f32::new(1.0_f32);
+    store_bf16_row_4tiles(out, qkv_base, qkv_row_stride, r0, n_u32, c0, 0usize, one, &o0, &o1, &o2, &o3);
+    store_bf16_row_4tiles(out, qkv_base, qkv_row_stride, r1, n_u32, c0, 1usize, one, &o0, &o1, &o2, &o3);
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn flash_fused_pair_attn_mma_bwd_kernel<W: Float>(
+    q: &Array<bf16>,
+    k: &Array<bf16>,
+    v: &Array<bf16>,
+    pair_codes: &Array<i32>,
+    w_eff: &Array<W>,
+    packed_lut: &Array<u32>,
+    pad_penalty: &Array<W>,
+    out: &Array<bf16>,
+    lse: &Array<f32>,
+    d_out: &Array<bf16>,
+    d_q: &mut Array<bf16>,
+    d_k: &mut Array<bf16>,
+    d_v: &mut Array<bf16>,
+    d_weff: &mut Array<W>,
+    scale: f32,
+    n_u32: u32,
+    n_heads_u32: u32,
+    pb_u32: u32,
+    write_qkv_mask: u32,
+    #[comptime] is_tactical: bool,
+    #[comptime] pb_gt_32: bool,
+    #[comptime] weff_per_batch: bool,
+    #[comptime] write_dweff: bool,
+    #[comptime] num_tiles: u32,
+    #[comptime] bnhd_layout: bool,
+    #[define(W)] _aux_dtype: StorageType,
+) {
+    let lane = UNIT_POS_X;
+    let warp_id = UNIT_POS_Y;
+    let head_idx = CUBE_POS_X;
+    let batch_idx = CUBE_POS_Y;
+    let bh_idx = batch_idx * n_heads_u32 + head_idx;
+
+    // Padded strides (40 for D=32; 24/40/56/72 for N=16/32/48/64) => 16B aligned + 0-way conflicts!
+    // Total SMEM at N=64, pb=32: 5 + 5 + 9 + 9 + 0.125 + 4 = 32.125 KB (3 CTAs/SM on sm_120!).
+    let mat_stride = comptime!((num_tiles * 16u32 + 8u32) as usize);
+    let mut s_a =
+        SharedMemory::<bf16>::new_aligned(comptime!((num_tiles as usize) * 16usize * 40usize), 16usize);
+    let mut s_b =
+        SharedMemory::<bf16>::new_aligned(comptime!((num_tiles as usize) * 16usize * 40usize), 16usize);
+    let mut s_p = SharedMemory::<bf16>::new_aligned(
+        comptime!((num_tiles as usize) * 16usize * mat_stride),
+        16usize,
+    );
+    let mut s_ds = SharedMemory::<bf16>::new_aligned(
+        comptime!((num_tiles as usize) * 16usize * mat_stride),
+        16usize,
+    );
+    let mut s_weff = SharedMemory::<f32>::new(comptime!(if is_tactical {
+        32usize
+    } else {
+        64usize
+    }));
+    let mut s_hist = SharedMemory::<f32>::new(comptime!(if !write_dweff {
+        1usize
+    } else if pb_gt_32 {
+        2048usize
+    } else {
+        1024usize
+    }));
+
+    let n = n_u32 as usize;
+    let n_heads = n_heads_u32 as usize;
+    let pb = pb_u32 as usize;
+    let qkv_row_stride = if comptime!(bnhd_layout) {
+        n_heads * 32usize
+    } else {
+        usize::new(32i64)
+    };
+    let qkv_base = if comptime!(bnhd_layout) {
+        (batch_idx as usize) * n * qkv_row_stride + (head_idx as usize) * 32usize
+    } else {
+        (bh_idx as usize) * n * 32usize
+    };
+    let code_base = (batch_idx as usize) * n * n;
+    let weff_base = if comptime!(weff_per_batch) {
+        (bh_idx as usize) * pb
+    } else {
+        (head_idx as usize) * pb
+    };
+    let dweff_base = (bh_idx as usize) * pb;
+    let pad_base = (batch_idx as usize) * n;
+    let lse_base = (bh_idx as usize) * n * 2usize;
+    let max_code_i32 = if comptime!(is_tactical) {
+        i32::new(2303i64)
+    } else {
+        (pb_u32 - 1u32) as i32
+    };
+
+    let zero = f32::new(0.0_f32);
+    let zero_bf16 = bf16::cast_from(zero);
+
+    // Phase 1 cooperative load: K -> s_a, V -> s_b, w_eff -> s_weff.
+    let warp_row_base = warp_id * 16u32;
+    #[unroll]
+    for ri in 0u32..16u32 {
+        let r = warp_row_base + ri;
+        let sm_idx = (r * 40u32 + lane) as usize;
+        if r < n_u32 {
+            let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+            s_a[sm_idx] = k[g_idx];
+            s_b[sm_idx] = v[g_idx];
+        } else {
+            s_a[sm_idx] = zero_bf16;
+            s_b[sm_idx] = zero_bf16;
+        }
+    }
+    if warp_id == 0u32 {
+        if lane < pb_u32 {
+            s_weff[lane as usize] = f32::cast_from(w_eff[weff_base + (lane as usize)]);
+        }
+        if comptime!(!is_tactical) {
+            let l1 = lane + 32u32;
+            if l1 < pb_u32 {
+                s_weff[l1 as usize] = f32::cast_from(w_eff[weff_base + (l1 as usize)]);
+            }
+        }
+    }
+
+    let g = lane >> 2u32;
+    let t = lane & 3u32;
+    let c0 = t * 2u32;
+    let r0 = warp_row_base + g;
+    let r1 = r0 + 8u32;
+    let has_r0 = r0 < n_u32;
+    let has_r1 = r1 < n_u32;
+
+    // Load Q, dO A-fragments & compute D_i = sum_d(O[i, d] * dO[i, d]) across 4 lanes (2 XOR shuffles).
+    let qa0 = load_bf16_frag_a(q, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 0u32);
+    let qa1 = load_bf16_frag_a(q, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 16u32);
+    let doa0 = load_bf16_frag_a(d_out, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 0u32);
+    let doa1 = load_bf16_frag_a(d_out, qkv_base, qkv_row_stride, r0, r1, n_u32, c0, 16u32);
+
+    let mut d_r0 = zero;
+    if has_r0 {
+        let row0 = qkv_base + (r0 as usize) * qkv_row_stride;
+        let cu = c0 as usize;
+        d_r0 = f32::cast_from(out[row0 + cu]) * f32::cast_from(doa0[0][0])
+            + f32::cast_from(out[row0 + cu + 1usize]) * f32::cast_from(doa0[0][1])
+            + f32::cast_from(out[row0 + cu + 8usize]) * f32::cast_from(doa0[2][0])
+            + f32::cast_from(out[row0 + cu + 9usize]) * f32::cast_from(doa0[2][1])
+            + f32::cast_from(out[row0 + cu + 16usize]) * f32::cast_from(doa1[0][0])
+            + f32::cast_from(out[row0 + cu + 17usize]) * f32::cast_from(doa1[0][1])
+            + f32::cast_from(out[row0 + cu + 24usize]) * f32::cast_from(doa1[2][0])
+            + f32::cast_from(out[row0 + cu + 25usize]) * f32::cast_from(doa1[2][1]);
+    }
+    d_r0 += plane_shuffle_xor(d_r0, 2u32);
+    d_r0 += plane_shuffle_xor(d_r0, 1u32);
+
+    let mut d_r1 = zero;
+    if has_r1 {
+        let row1 = qkv_base + (r1 as usize) * qkv_row_stride;
+        let cu = c0 as usize;
+        d_r1 = f32::cast_from(out[row1 + cu]) * f32::cast_from(doa0[1][0])
+            + f32::cast_from(out[row1 + cu + 1usize]) * f32::cast_from(doa0[1][1])
+            + f32::cast_from(out[row1 + cu + 8usize]) * f32::cast_from(doa0[3][0])
+            + f32::cast_from(out[row1 + cu + 9usize]) * f32::cast_from(doa0[3][1])
+            + f32::cast_from(out[row1 + cu + 16usize]) * f32::cast_from(doa1[1][0])
+            + f32::cast_from(out[row1 + cu + 17usize]) * f32::cast_from(doa1[1][1])
+            + f32::cast_from(out[row1 + cu + 24usize]) * f32::cast_from(doa1[3][0])
+            + f32::cast_from(out[row1 + cu + 25usize]) * f32::cast_from(doa1[3][1]);
+    }
+    d_r1 += plane_shuffle_xor(d_r1, 2u32);
+    d_r1 += plane_shuffle_xor(d_r1, 1u32);
+
+    let mut m_r0 = zero;
+    let mut inv_l_r0 = zero;
+    if has_r0 {
+        let idx = lse_base + (r0 as usize) * 2usize;
+        m_r0 = lse[idx];
+        inv_l_r0 = lse[idx + 1usize];
+    }
+    let mut m_r1 = zero;
+    let mut inv_l_r1 = zero;
+    if has_r1 {
+        let idx = lse_base + (r1 as usize) * 2usize;
+        m_r1 = lse[idx];
+        inv_l_r1 = lse[idx + 1usize];
+    }
+
+    sync_cube();
+
+    let def = cmma::MmaDefinition::<bf16, bf16, f32>::new(16usize, 8usize, 16usize);
+    let sub_lane = lane & 7u32;
+    let nth = lane >> 3u32;
+    let ld_k_r_off = (nth >> 1u32) * 8u32 + sub_lane;
+    let ld_k_c_off = (nth & 1u32) * 8u32;
+    let ld_t_r_off = (nth & 1u32) * 8u32 + sub_lane;
+    let ld_t_c_off = (nth >> 1u32) * 8u32;
+
+    let zf2 = Vector::<f32, Const<2>>::new(zero);
+    let mut zero_acc = Array::<Vector<f32, Const<2>>>::new(2usize);
+    zero_acc[0] = zf2;
+    zero_acc[1] = zf2;
+
+    let mut b_lo = Array::<Vector<bf16, Const<2>>>::new(2usize);
+    let mut b_hi = Array::<Vector<bf16, Const<2>>>::new(2usize);
+    let mut dsa = Array::<Vector<bf16, Const<2>>>::new(4usize);
+
+    let write_dq = (write_qkv_mask & 1u32) != 0u32;
+    let mut dq0 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    let mut dq1 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    let mut dq2 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    let mut dq3 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    dq0[0] = zf2;
+    dq0[1] = zf2;
+    dq1[0] = zf2;
+    dq1[1] = zf2;
+    dq2[0] = zf2;
+    dq2[1] = zf2;
+    dq3[0] = zf2;
+    dq3[1] = zf2;
+
+    let code_row0 = code_base + (r0 as usize) * n;
+    let code_row1 = code_base + (r1 as usize) * n;
+    let sm_row0 = (r0 as usize) * mat_stride;
+    let sm_row1 = (r1 as usize) * mat_stride;
+
+    // Phase 1: Recompute S = Q@K^T & dP = dO@V^T, store P/dS to SMEM, accumulate dQ = dS@K.
+    #[unroll]
+    for kt in 0u32..num_tiles {
+        let k_base = kt * 16u32;
+        let off0 = ((k_base + ld_k_r_off) * 40u32 + ld_k_c_off) as usize;
+        let off1 = off0 + 16usize;
+
+        // S = Q @ K^T
+        let kb0 = def.load_matrix::<bf16, Const<2>>(
+            &s_a.slice(off0, off0 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            false,
+        );
+        b_lo[0] = kb0[0];
+        b_lo[1] = kb0[1];
+        b_hi[0] = kb0[2];
+        b_hi[1] = kb0[3];
+        let mut s_lo = def.execute(&qa0, &b_lo, &zero_acc);
+        let mut s_hi = def.execute(&qa0, &b_hi, &zero_acc);
+
+        let kb1 = def.load_matrix::<bf16, Const<2>>(
+            &s_a.slice(off1, off1 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            false,
+        );
+        b_lo[0] = kb1[0];
+        b_lo[1] = kb1[1];
+        b_hi[0] = kb1[2];
+        b_hi[1] = kb1[3];
+        mma_acc_inplace(&def, &qa1, &b_lo, &mut s_lo);
+        mma_acc_inplace(&def, &qa1, &b_hi, &mut s_hi);
+
+        // dP = dO @ V^T
+        let vb0 = def.load_matrix::<bf16, Const<2>>(
+            &s_b.slice(off0, off0 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            false,
+        );
+        b_lo[0] = vb0[0];
+        b_lo[1] = vb0[1];
+        b_hi[0] = vb0[2];
+        b_hi[1] = vb0[3];
+        let mut dp_lo = def.execute(&doa0, &b_lo, &zero_acc);
+        let mut dp_hi = def.execute(&doa0, &b_hi, &zero_acc);
+
+        let vb1 = def.load_matrix::<bf16, Const<2>>(
+            &s_b.slice(off1, off1 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            false,
+        );
+        b_lo[0] = vb1[0];
+        b_lo[1] = vb1[1];
+        b_hi[0] = vb1[2];
+        b_hi[1] = vb1[3];
+        mma_acc_inplace(&def, &doa1, &b_lo, &mut dp_lo);
+        mma_acc_inplace(&def, &doa1, &b_hi, &mut dp_hi);
+
+        let col0 = k_base + c0;
+        let col1 = col0 + 1u32;
+        let col2 = col0 + 8u32;
+        let col3 = col0 + 9u32;
+
+        let mut ds_v0 = Vector::<bf16, Const<2>>::new(zero_bf16);
+        let mut ds_v1 = Vector::<bf16, Const<2>>::new(zero_bf16);
+        let mut ds_v2 = Vector::<bf16, Const<2>>::new(zero_bf16);
+        let mut ds_v3 = Vector::<bf16, Const<2>>::new(zero_bf16);
+
+        // Col 0
+        {
+            let cu = col0 as usize;
+            let mut p0_b = zero_bf16;
+            let mut ds0_b = zero_bf16;
+            let mut p1_b = zero_bf16;
+            let mut ds1_b = zero_bf16;
+            if col0 < n_u32 {
+                let pad_v = f32::cast_from(pad_penalty[pad_base + cu]);
+                if has_r0 {
+                    let pb_v = eval_pair_bias_smem(
+                        pair_codes[code_row0 + cu],
+                        max_code_i32,
+                        packed_lut,
+                        &s_weff,
+                        is_tactical,
+                    );
+                    let sc = s_lo[0][0] * scale + pad_v + pb_v;
+                    let p = (sc - m_r0).exp() * inv_l_r0;
+                    p0_b = bf16::cast_from(p);
+                    ds0_b = bf16::cast_from(p * (dp_lo[0][0] - d_r0));
+                }
+                if has_r1 {
+                    let pb_v = eval_pair_bias_smem(
+                        pair_codes[code_row1 + cu],
+                        max_code_i32,
+                        packed_lut,
+                        &s_weff,
+                        is_tactical,
+                    );
+                    let sc = s_lo[1][0] * scale + pad_v + pb_v;
+                    let p = (sc - m_r1).exp() * inv_l_r1;
+                    p1_b = bf16::cast_from(p);
+                    ds1_b = bf16::cast_from(p * (dp_lo[1][0] - d_r1));
+                }
+            }
+            s_p[sm_row0 + cu] = p0_b;
+            s_ds[sm_row0 + cu] = ds0_b;
+            s_p[sm_row1 + cu] = p1_b;
+            s_ds[sm_row1 + cu] = ds1_b;
+            ds_v0[0] = ds0_b;
+            ds_v1[0] = ds1_b;
+        }
+        // Col 1
+        {
+            let cu = col1 as usize;
+            let mut p0_b = zero_bf16;
+            let mut ds0_b = zero_bf16;
+            let mut p1_b = zero_bf16;
+            let mut ds1_b = zero_bf16;
+            if col1 < n_u32 {
+                let pad_v = f32::cast_from(pad_penalty[pad_base + cu]);
+                if has_r0 {
+                    let pb_v = eval_pair_bias_smem(
+                        pair_codes[code_row0 + cu],
+                        max_code_i32,
+                        packed_lut,
+                        &s_weff,
+                        is_tactical,
+                    );
+                    let sc = s_lo[0][1] * scale + pad_v + pb_v;
+                    let p = (sc - m_r0).exp() * inv_l_r0;
+                    p0_b = bf16::cast_from(p);
+                    ds0_b = bf16::cast_from(p * (dp_lo[0][1] - d_r0));
+                }
+                if has_r1 {
+                    let pb_v = eval_pair_bias_smem(
+                        pair_codes[code_row1 + cu],
+                        max_code_i32,
+                        packed_lut,
+                        &s_weff,
+                        is_tactical,
+                    );
+                    let sc = s_lo[1][1] * scale + pad_v + pb_v;
+                    let p = (sc - m_r1).exp() * inv_l_r1;
+                    p1_b = bf16::cast_from(p);
+                    ds1_b = bf16::cast_from(p * (dp_lo[1][1] - d_r1));
+                }
+            }
+            s_p[sm_row0 + cu] = p0_b;
+            s_ds[sm_row0 + cu] = ds0_b;
+            s_p[sm_row1 + cu] = p1_b;
+            s_ds[sm_row1 + cu] = ds1_b;
+            ds_v0[1] = ds0_b;
+            ds_v1[1] = ds1_b;
+        }
+        // Col 2
+        {
+            let cu = col2 as usize;
+            let mut p0_b = zero_bf16;
+            let mut ds0_b = zero_bf16;
+            let mut p1_b = zero_bf16;
+            let mut ds1_b = zero_bf16;
+            if col2 < n_u32 {
+                let pad_v = f32::cast_from(pad_penalty[pad_base + cu]);
+                if has_r0 {
+                    let pb_v = eval_pair_bias_smem(
+                        pair_codes[code_row0 + cu],
+                        max_code_i32,
+                        packed_lut,
+                        &s_weff,
+                        is_tactical,
+                    );
+                    let sc = s_hi[0][0] * scale + pad_v + pb_v;
+                    let p = (sc - m_r0).exp() * inv_l_r0;
+                    p0_b = bf16::cast_from(p);
+                    ds0_b = bf16::cast_from(p * (dp_hi[0][0] - d_r0));
+                }
+                if has_r1 {
+                    let pb_v = eval_pair_bias_smem(
+                        pair_codes[code_row1 + cu],
+                        max_code_i32,
+                        packed_lut,
+                        &s_weff,
+                        is_tactical,
+                    );
+                    let sc = s_hi[1][0] * scale + pad_v + pb_v;
+                    let p = (sc - m_r1).exp() * inv_l_r1;
+                    p1_b = bf16::cast_from(p);
+                    ds1_b = bf16::cast_from(p * (dp_hi[1][0] - d_r1));
+                }
+            }
+            s_p[sm_row0 + cu] = p0_b;
+            s_ds[sm_row0 + cu] = ds0_b;
+            s_p[sm_row1 + cu] = p1_b;
+            s_ds[sm_row1 + cu] = ds1_b;
+            ds_v2[0] = ds0_b;
+            ds_v3[0] = ds1_b;
+        }
+        // Col 3
+        {
+            let cu = col3 as usize;
+            let mut p0_b = zero_bf16;
+            let mut ds0_b = zero_bf16;
+            let mut p1_b = zero_bf16;
+            let mut ds1_b = zero_bf16;
+            if col3 < n_u32 {
+                let pad_v = f32::cast_from(pad_penalty[pad_base + cu]);
+                if has_r0 {
+                    let pb_v = eval_pair_bias_smem(
+                        pair_codes[code_row0 + cu],
+                        max_code_i32,
+                        packed_lut,
+                        &s_weff,
+                        is_tactical,
+                    );
+                    let sc = s_hi[0][1] * scale + pad_v + pb_v;
+                    let p = (sc - m_r0).exp() * inv_l_r0;
+                    p0_b = bf16::cast_from(p);
+                    ds0_b = bf16::cast_from(p * (dp_hi[0][1] - d_r0));
+                }
+                if has_r1 {
+                    let pb_v = eval_pair_bias_smem(
+                        pair_codes[code_row1 + cu],
+                        max_code_i32,
+                        packed_lut,
+                        &s_weff,
+                        is_tactical,
+                    );
+                    let sc = s_hi[1][1] * scale + pad_v + pb_v;
+                    let p = (sc - m_r1).exp() * inv_l_r1;
+                    p1_b = bf16::cast_from(p);
+                    ds1_b = bf16::cast_from(p * (dp_hi[1][1] - d_r1));
+                }
+            }
+            s_p[sm_row0 + cu] = p0_b;
+            s_ds[sm_row0 + cu] = ds0_b;
+            s_p[sm_row1 + cu] = p1_b;
+            s_ds[sm_row1 + cu] = ds1_b;
+            ds_v2[1] = ds0_b;
+            ds_v3[1] = ds1_b;
+        }
+
+        if write_dq {
+            dsa[0] = ds_v0;
+            dsa[1] = ds_v1;
+            dsa[2] = ds_v2;
+            dsa[3] = ds_v3;
+            let kt_off0 = ((k_base + ld_t_r_off) * 40u32 + ld_t_c_off) as usize;
+            let kt0 = def.load_matrix::<bf16, Const<2>>(
+                &s_a.slice(kt_off0, kt_off0 + 8usize),
+                cmma::MatrixIdent::B,
+                4usize,
+                true,
+            );
+            b_lo[0] = kt0[0];
+            b_lo[1] = kt0[1];
+            b_hi[0] = kt0[2];
+            b_hi[1] = kt0[3];
+            mma_acc_inplace(&def, &dsa, &b_lo, &mut dq0);
+            mma_acc_inplace(&def, &dsa, &b_hi, &mut dq1);
+
+            let kt_off1 = kt_off0 + 16usize;
+            let kt1 = def.load_matrix::<bf16, Const<2>>(
+                &s_a.slice(kt_off1, kt_off1 + 8usize),
+                cmma::MatrixIdent::B,
+                4usize,
+                true,
+            );
+            b_lo[0] = kt1[0];
+            b_lo[1] = kt1[1];
+            b_hi[0] = kt1[2];
+            b_hi[1] = kt1[3];
+            mma_acc_inplace(&def, &dsa, &b_lo, &mut dq2);
+            mma_acc_inplace(&def, &dsa, &b_hi, &mut dq3);
+        }
+    }
+
+    if write_dq {
+        store_bf16_row_4tiles(d_q, qkv_base, qkv_row_stride, r0, n_u32, c0, 0usize, scale, &dq0, &dq1, &dq2, &dq3);
+        store_bf16_row_4tiles(d_q, qkv_base, qkv_row_stride, r1, n_u32, c0, 1usize, scale, &dq0, &dq1, &dq2, &dq3);
+    }
+
+    // Phase 2: Overwrite s_a, s_b with Q, dO -> Tensor-Core dK = (dS^T @ Q)*scale & dV = P^T @ dO.
+    let write_dk = (write_qkv_mask & 2u32) != 0u32;
+    let write_dv = (write_qkv_mask & 4u32) != 0u32;
+    if write_dk || write_dv {
+        sync_cube();
+
+        #[unroll]
+        for ri in 0u32..16u32 {
+            let r = warp_row_base + ri;
+            let sm_idx = (r * 40u32 + lane) as usize;
+            if r < n_u32 {
+                let g_idx = qkv_base + (r as usize) * qkv_row_stride + (lane as usize);
+                s_a[sm_idx] = q[g_idx];
+                s_b[sm_idx] = d_out[g_idx];
+            } else {
+                s_a[sm_idx] = zero_bf16;
+                s_b[sm_idx] = zero_bf16;
+            }
+        }
+
+        sync_cube();
+
+        let j_base = warp_row_base;
+        let mut dk0 = Array::<Vector<f32, Const<2>>>::new(2usize);
+        let mut dk1 = Array::<Vector<f32, Const<2>>>::new(2usize);
+        let mut dk2 = Array::<Vector<f32, Const<2>>>::new(2usize);
+        let mut dk3 = Array::<Vector<f32, Const<2>>>::new(2usize);
+        let mut dv0 = Array::<Vector<f32, Const<2>>>::new(2usize);
+        let mut dv1 = Array::<Vector<f32, Const<2>>>::new(2usize);
+        let mut dv2 = Array::<Vector<f32, Const<2>>>::new(2usize);
+        let mut dv3 = Array::<Vector<f32, Const<2>>>::new(2usize);
+        dk0[0] = zf2;
+        dk0[1] = zf2;
+        dk1[0] = zf2;
+        dk1[1] = zf2;
+        dk2[0] = zf2;
+        dk2[1] = zf2;
+        dk3[0] = zf2;
+        dk3[1] = zf2;
+        dv0[0] = zf2;
+        dv0[1] = zf2;
+        dv1[0] = zf2;
+        dv1[1] = zf2;
+        dv2[0] = zf2;
+        dv2[1] = zf2;
+        dv3[0] = zf2;
+        dv3[1] = zf2;
+
+        #[unroll]
+        for it in 0u32..num_tiles {
+            let i_base = it * 16u32;
+            let mat_off = ((i_base + ld_k_r_off) as usize) * mat_stride + ((j_base + ld_k_c_off) as usize);
+            let qdo_off0 = ((i_base + ld_t_r_off) * 40u32 + ld_t_c_off) as usize;
+            let qdo_off1 = qdo_off0 + 16usize;
+
+            if write_dk {
+                let ds_t = def.load_matrix::<bf16, Const<2>>(
+                    &s_ds.slice(mat_off, mat_off + 8usize),
+                    cmma::MatrixIdent::A,
+                    4usize,
+                    true,
+                );
+                let qt0 = def.load_matrix::<bf16, Const<2>>(
+                    &s_a.slice(qdo_off0, qdo_off0 + 8usize),
+                    cmma::MatrixIdent::B,
+                    4usize,
+                    true,
+                );
+                b_lo[0] = qt0[0];
+                b_lo[1] = qt0[1];
+                b_hi[0] = qt0[2];
+                b_hi[1] = qt0[3];
+                mma_acc_inplace(&def, &ds_t, &b_lo, &mut dk0);
+                mma_acc_inplace(&def, &ds_t, &b_hi, &mut dk1);
+
+                let qt1 = def.load_matrix::<bf16, Const<2>>(
+                    &s_a.slice(qdo_off1, qdo_off1 + 8usize),
+                    cmma::MatrixIdent::B,
+                    4usize,
+                    true,
+                );
+                b_lo[0] = qt1[0];
+                b_lo[1] = qt1[1];
+                b_hi[0] = qt1[2];
+                b_hi[1] = qt1[3];
+                mma_acc_inplace(&def, &ds_t, &b_lo, &mut dk2);
+                mma_acc_inplace(&def, &ds_t, &b_hi, &mut dk3);
+            }
+
+            if write_dv {
+                let p_t = def.load_matrix::<bf16, Const<2>>(
+                    &s_p.slice(mat_off, mat_off + 8usize),
+                    cmma::MatrixIdent::A,
+                    4usize,
+                    true,
+                );
+                let dot0 = def.load_matrix::<bf16, Const<2>>(
+                    &s_b.slice(qdo_off0, qdo_off0 + 8usize),
+                    cmma::MatrixIdent::B,
+                    4usize,
+                    true,
+                );
+                b_lo[0] = dot0[0];
+                b_lo[1] = dot0[1];
+                b_hi[0] = dot0[2];
+                b_hi[1] = dot0[3];
+                mma_acc_inplace(&def, &p_t, &b_lo, &mut dv0);
+                mma_acc_inplace(&def, &p_t, &b_hi, &mut dv1);
+
+                let dot1 = def.load_matrix::<bf16, Const<2>>(
+                    &s_b.slice(qdo_off1, qdo_off1 + 8usize),
+                    cmma::MatrixIdent::B,
+                    4usize,
+                    true,
+                );
+                b_lo[0] = dot1[0];
+                b_lo[1] = dot1[1];
+                b_hi[0] = dot1[2];
+                b_hi[1] = dot1[3];
+                mma_acc_inplace(&def, &p_t, &b_lo, &mut dv2);
+                mma_acc_inplace(&def, &p_t, &b_hi, &mut dv3);
+            }
+        }
+
+        let one = f32::new(1.0_f32);
+        if write_dk {
+            store_bf16_row_4tiles(d_k, qkv_base, qkv_row_stride, r0, n_u32, c0, 0usize, scale, &dk0, &dk1, &dk2, &dk3);
+            store_bf16_row_4tiles(d_k, qkv_base, qkv_row_stride, r1, n_u32, c0, 1usize, scale, &dk0, &dk1, &dk2, &dk3);
+        }
+        if write_dv {
+            store_bf16_row_4tiles(d_v, qkv_base, qkv_row_stride, r0, n_u32, c0, 0usize, one, &dv0, &dv1, &dv2, &dv3);
+            store_bf16_row_4tiles(d_v, qkv_base, qkv_row_stride, r1, n_u32, c0, 1usize, one, &dv0, &dv1, &dv2, &dv3);
+        }
+    }
+
+    // Phase 3: Zero-atomic bank-conflict-free warp-0 FP32 histogram for d_weff (s_ds is read-only).
+    if comptime!(write_dweff) {
+        if !(write_dk || write_dv) {
+            sync_cube();
+        }
+        if warp_id == 0u32 {
+            let pb_slots = comptime!(if pb_gt_32 { 64u32 } else { 32u32 });
+            let mut bs = 0u32;
+            while bs < pb_slots {
+                s_hist[(bs * 32u32 + lane) as usize] = zero;
+                bs += 1u32;
+            }
+            let b0 = lane < n_u32;
+            let c1 = lane + 32u32;
+            let b1 = comptime!(num_tiles > 2u32) && (c1 < n_u32);
+            let mut row = 0u32;
+            while row < n_u32 {
+                let sm_r = (row as usize) * mat_stride;
+                let code_r = code_base + (row as usize) * n;
+                if b0 {
+                    accum_pair_bucket(
+                        &mut s_hist,
+                        32u32,
+                        lane,
+                        pair_codes[code_r + (lane as usize)],
+                        max_code_i32,
+                        f32::cast_from(s_ds[sm_r + (lane as usize)]),
+                        packed_lut,
+                        is_tactical,
+                    );
+                }
+                if comptime!(num_tiles > 2u32) {
+                    if b1 {
+                        accum_pair_bucket(
+                            &mut s_hist,
+                            32u32,
+                            lane,
+                            pair_codes[code_r + (c1 as usize)],
+                            max_code_i32,
+                            f32::cast_from(s_ds[sm_r + (c1 as usize)]),
+                            packed_lut,
+                            is_tactical,
+                        );
+                    }
+                }
+                row += 1u32;
+            }
+            sync_plane();
+            let mut b_idx = 0u32;
+            while b_idx < pb_u32 {
+                let total = plane_sum(s_hist[(b_idx * 32u32 + lane) as usize]);
+                if lane == 0u32 {
+                    d_weff[dweff_base + (b_idx as usize)] = W::cast_from(total);
+                }
+                b_idx += 1u32;
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct FlashFusedPairFwdOp {
     q: TensorIr,
@@ -4674,34 +5971,68 @@ impl Operation<CudaRt> for FlashFusedPairFwdOp {
                 )
                 .into_array_arg(),
             };
-            let cube_dim = CubeDim::new_2d(32, 8);
             let cube_count = CubeCount::Static(self.n_heads as u32, batch as u32, 1);
-            unsafe {
-                flash_fused_pair_attn_fwd_kernel::launch_unchecked(
-                    &out.client,
-                    cube_count,
-                    cube_dim,
-                    q.into_array_arg(),
-                    k.into_array_arg(),
-                    v.into_array_arg(),
-                    pair_codes.into_array_arg(),
-                    w_eff.into_array_arg(),
-                    packed_lut.into_array_arg(),
-                    pad.into_array_arg(),
-                    out.clone().into_array_arg(),
-                    lse_arg,
-                    self.scale,
-                    n as u32,
-                    self.n_heads as u32,
-                    pb as u32,
-                    self.is_tactical,
-                    self.weff_per_batch,
-                    save_lse,
-                    n_tile,
-                    self.bnhd_layout,
-                    q_dtype.into(),
-                    w_dtype.into(),
-                );
+            if q_dtype == DType::BF16
+                && cmma_flash_pair_bias_fwd_enabled()
+                && client_supports_bf16_mma(&out.client)
+            {
+                let num_tiles = n.div_ceil(16) as u32;
+                let cube_dim = CubeDim::new_2d(32, num_tiles);
+                unsafe {
+                    flash_fused_pair_attn_mma_fwd_kernel::launch_unchecked(
+                        &out.client,
+                        cube_count,
+                        cube_dim,
+                        q.into_array_arg(),
+                        k.into_array_arg(),
+                        v.into_array_arg(),
+                        pair_codes.into_array_arg(),
+                        w_eff.into_array_arg(),
+                        packed_lut.into_array_arg(),
+                        pad.into_array_arg(),
+                        out.clone().into_array_arg(),
+                        lse_arg,
+                        self.scale,
+                        n as u32,
+                        self.n_heads as u32,
+                        pb as u32,
+                        self.is_tactical,
+                        self.weff_per_batch,
+                        save_lse,
+                        num_tiles,
+                        self.bnhd_layout,
+                        w_dtype.into(),
+                    );
+                }
+            } else {
+                let cube_dim = CubeDim::new_2d(32, 8);
+                unsafe {
+                    flash_fused_pair_attn_fwd_kernel::launch_unchecked(
+                        &out.client,
+                        cube_count,
+                        cube_dim,
+                        q.into_array_arg(),
+                        k.into_array_arg(),
+                        v.into_array_arg(),
+                        pair_codes.into_array_arg(),
+                        w_eff.into_array_arg(),
+                        packed_lut.into_array_arg(),
+                        pad.into_array_arg(),
+                        out.clone().into_array_arg(),
+                        lse_arg,
+                        self.scale,
+                        n as u32,
+                        self.n_heads as u32,
+                        pb as u32,
+                        self.is_tactical,
+                        self.weff_per_batch,
+                        save_lse,
+                        n_tile,
+                        self.bnhd_layout,
+                        q_dtype.into(),
+                        w_dtype.into(),
+                    );
+                }
             }
         }
 
@@ -4812,41 +6143,82 @@ impl Operation<CudaRt> for FlashFusedPairBwdOp {
                 .map(|t| t.clone().into_array_arg())
                 .unwrap_or_else(|| dummy(w_dtype).into_array_arg());
 
-            let cube_dim = CubeDim::new_2d(32, 8);
             let cube_count = CubeCount::Static(self.n_heads as u32, batch as u32, 1);
-            unsafe {
-                flash_fused_pair_attn_bwd_kernel::launch_unchecked(
-                    &q.client,
-                    cube_count,
-                    cube_dim,
-                    q.clone().into_array_arg(),
-                    k.into_array_arg(),
-                    v.into_array_arg(),
-                    pair_codes.into_array_arg(),
-                    w_eff.into_array_arg(),
-                    packed_lut.into_array_arg(),
-                    pad.into_array_arg(),
-                    out.into_array_arg(),
-                    lse.into_array_arg(),
-                    d_out.into_array_arg(),
-                    dq_arg,
-                    dk_arg,
-                    dv_arg,
-                    dweff_arg,
-                    self.scale,
-                    n as u32,
-                    self.n_heads as u32,
-                    pb as u32,
-                    write_qkv_mask,
-                    self.is_tactical,
-                    pb_gt_32,
-                    self.weff_per_batch,
-                    write_dweff,
-                    n_tile,
-                    self.bnhd_layout,
-                    q_dtype.into(),
-                    w_dtype.into(),
-                );
+            if q_dtype == DType::BF16
+                && cmma_flash_pair_bias_bwd_enabled()
+                && client_supports_bf16_mma(&q.client)
+            {
+                let num_tiles = n.div_ceil(16) as u32;
+                let cube_dim = CubeDim::new_2d(32, num_tiles);
+                unsafe {
+                    flash_fused_pair_attn_mma_bwd_kernel::launch_unchecked(
+                        &q.client,
+                        cube_count,
+                        cube_dim,
+                        q.clone().into_array_arg(),
+                        k.into_array_arg(),
+                        v.into_array_arg(),
+                        pair_codes.into_array_arg(),
+                        w_eff.into_array_arg(),
+                        packed_lut.into_array_arg(),
+                        pad.into_array_arg(),
+                        out.into_array_arg(),
+                        lse.into_array_arg(),
+                        d_out.into_array_arg(),
+                        dq_arg,
+                        dk_arg,
+                        dv_arg,
+                        dweff_arg,
+                        self.scale,
+                        n as u32,
+                        self.n_heads as u32,
+                        pb as u32,
+                        write_qkv_mask,
+                        self.is_tactical,
+                        pb_gt_32,
+                        self.weff_per_batch,
+                        write_dweff,
+                        num_tiles,
+                        self.bnhd_layout,
+                        w_dtype.into(),
+                    );
+                }
+            } else {
+                let cube_dim = CubeDim::new_2d(32, 8);
+                unsafe {
+                    flash_fused_pair_attn_bwd_kernel::launch_unchecked(
+                        &q.client,
+                        cube_count,
+                        cube_dim,
+                        q.clone().into_array_arg(),
+                        k.into_array_arg(),
+                        v.into_array_arg(),
+                        pair_codes.into_array_arg(),
+                        w_eff.into_array_arg(),
+                        packed_lut.into_array_arg(),
+                        pad.into_array_arg(),
+                        out.into_array_arg(),
+                        lse.into_array_arg(),
+                        d_out.into_array_arg(),
+                        dq_arg,
+                        dk_arg,
+                        dv_arg,
+                        dweff_arg,
+                        self.scale,
+                        n as u32,
+                        self.n_heads as u32,
+                        pb as u32,
+                        write_qkv_mask,
+                        self.is_tactical,
+                        pb_gt_32,
+                        self.weff_per_batch,
+                        write_dweff,
+                        n_tile,
+                        self.bnhd_layout,
+                        q_dtype.into(),
+                        w_dtype.into(),
+                    );
+                }
             }
         }
 
@@ -11403,6 +12775,483 @@ mod tests {
                     let _ = write!(line_i, " {name}={:5.2}/{med:5.2}ms({:.2}x)", v[0], base_imed / med);
                 }
                 eprintln!("{line_i}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave34c_cmma_flash_pair_bias_isolated_and_full_model_parity() {
+        use burn_core::tensor::FloatDType;
+        use crate::v4_moe_burn::V4MoeModel;
+
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+
+        // 1. Isolated BF16 Tensor-Core MMA parity vs Wave 28 scalar BF16 across
+        //    N in {1, 7, 16, 17, 32, 35, 48, 64}, Tactical (pb=32) & Generic (pb=13, 48, 64),
+        //    Static & Smolgen, masked & all-masked rows, AMP-BF16 & pure Cuda<bf16>.
+        let hd = 32usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let mut worst_amp_fwd = 0.0f32;
+        let mut worst_amp_dq = 0.0f32;
+        let mut worst_amp_dk = 0.0f32;
+        let mut worst_amp_dv = 0.0f32;
+        let mut worst_amp_dw = 0.0f32;
+        let mut worst_pure_fwd = 0.0f32;
+
+        for &n in &[1usize, 7, 16, 17, 32, 35, 48, 64] {
+            let b = 3usize;
+            let h = 6usize;
+            let d_model = h * hd;
+            let seed = 34_000 + (n as u64) * 100;
+            let q_d = rand_vec(b * n * d_model, seed + 1, 1.0);
+            let k_d = rand_vec(b * n * d_model, seed + 2, 1.0);
+            let v_d = rand_vec(b * n * d_model, seed + 3, 1.0);
+            let dy_d = rand_vec(b * n * d_model, seed + 4, 0.8);
+            let mut pad_d = vec![0.0f32; b * n];
+            if n >= 2 {
+                pad_d[n - 1] = -1e9;
+                for j in (n / 2)..n {
+                    pad_d[n + j] = -1e9;
+                }
+            }
+            for j in 0..n {
+                pad_d[2 * n + j] = -1e9; // all-masked row
+            }
+
+            let specs: &[(usize, bool)] = match n {
+                16 | 32 | 64 => &[(32, true), (13, false), (48, false), (64, false)],
+                _ => &[(32, true), (48, false)],
+            };
+            for &(pb, is_tactical) in specs {
+                let mut rng = SplitMix64::new(seed + pb as u64);
+                let upper = if is_tactical {
+                    PAIR_JOINT_COUNT_TACTICAL as i32
+                } else {
+                    pb as i32
+                };
+                let codes_d: Vec<i32> = (0..b * n * n)
+                    .map(|idx| match idx % 17 {
+                        0 => -3,
+                        1 => upper + 5,
+                        _ => (rng.next_u64() % upper as u64) as i32,
+                    })
+                    .collect();
+
+                for &is_smolgen in &[false, true] {
+                    let b_eff = if is_smolgen { b } else { 1 };
+                    let weff_d = rand_vec(b_eff * h * pb, seed + pb as u64 + u64::from(is_smolgen) * 7, 0.3);
+
+                    let run_amp = |cmma_on: bool| {
+                        set_all_kernel_switches(true, true, true, true);
+                        set_wave34c_switches(cmma_on, cmma_on);
+                        let q_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(q_d.clone(), [b, n, d_model]), &device).require_grad();
+                        let k_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(k_d.clone(), [b, n, d_model]), &device).require_grad();
+                        let v_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(v_d.clone(), [b, n, d_model]), &device).require_grad();
+                        let c_t = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device);
+                        let we_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(weff_d.clone(), [b_eff, h, pb]), &device).require_grad();
+                        let p_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+                        let dy_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(dy_d.clone(), [b, n, d_model]), &device);
+                        let o_t = try_fused_flash_pair_bias_attn_bnhd(
+                            q_t.clone().cast(FloatDType::BF16),
+                            k_t.clone().cast(FloatDType::BF16),
+                            v_t.clone().cast(FloatDType::BF16),
+                            c_t,
+                            we_t.clone(),
+                            p_t,
+                            scale,
+                            h,
+                            is_tactical,
+                        )
+                        .expect("wave34c amp");
+                        assert_eq!(o_t.dtype(), DType::BF16);
+                        let g = (o_t.clone().cast(FloatDType::F32) * dy_t).sum().backward();
+                        (
+                            o_t.cast(FloatDType::F32).into_data().to_vec::<f32>().unwrap(),
+                            q_t.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                            k_t.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                            v_t.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                            we_t.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        )
+                    };
+
+                    let (o_ref, dq_ref, dk_ref, dv_ref, dw_ref) = run_amp(false);
+                    let (o_m, dq_m, dk_m, dv_m, dw_m) = run_amp(true);
+
+                    let eo = max_abs_diff(&o_ref, &o_m);
+                    let edq = max_abs_diff(&dq_ref, &dq_m);
+                    let edk = max_abs_diff(&dk_ref, &dk_m);
+                    let edv = max_abs_diff(&dv_ref, &dv_m);
+                    let edw = max_abs_diff(&dw_ref, &dw_m);
+                    worst_amp_fwd = worst_amp_fwd.max(eo);
+                    worst_amp_dq = worst_amp_dq.max(edq);
+                    worst_amp_dk = worst_amp_dk.max(edk);
+                    worst_amp_dv = worst_amp_dv.max(edv);
+                    worst_amp_dw = worst_amp_dw.max(edw);
+
+                    let dw_mag = dw_ref.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    assert!(eo < 1e-2, "W34C AMP fwd N={n} pb={pb} tact={is_tactical} sg={is_smolgen} eo={eo:.3e}");
+                    assert!(edq < 3e-2 && edk < 3e-2 && edv < 3e-2, "W34C AMP qkv N={n} pb={pb} sg={is_smolgen} dq={edq:.2e} dk={edk:.2e} dv={edv:.2e}");
+                    assert!(edw < 3e-2 * (1.0 + dw_mag), "W34C AMP dweff N={n} pb={pb} sg={is_smolgen} edw={edw:.3e} mag={dw_mag:.2e}");
+                    // Finite non-zero grads check (for n >= 2 where softmax Jacobian is non-zero)
+                    if n >= 2 {
+                        assert!(dq_m.iter().any(|&v| v.abs() > 1e-5), "zero dQ at N={n}");
+                        assert!(dk_m.iter().any(|&v| v.abs() > 1e-5), "zero dK at N={n}");
+                        assert!(dv_m.iter().any(|&v| v.abs() > 1e-5), "zero dV at N={n}");
+                        assert!(dw_m.iter().any(|&v| v.abs() > 1e-5), "zero dWeff at N={n}");
+                    }
+
+                    // Pure Cuda<bf16, i32> forward parity
+                    let run_pure = |cmma_on: bool| {
+                        set_all_kernel_switches(true, true, true, true);
+                        set_wave34c_switches(cmma_on, cmma_on);
+                        let q_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(q_d.clone(), [b, n, d_model]), (&device, DType::BF16));
+                        let k_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(k_d.clone(), [b, n, d_model]), (&device, DType::BF16));
+                        let v_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(v_d.clone(), [b, n, d_model]), (&device, DType::BF16));
+                        let c_p = Tensor::<CudaBf16, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device);
+                        let we_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(weff_d.clone(), [b_eff, h, pb]), (&device, DType::BF16));
+                        let p_p = Tensor::<CudaBf16, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), (&device, DType::BF16));
+                        try_fused_flash_pair_bias_attn_bnhd(q_p, k_p, v_p, c_p, we_p, p_p, scale, h, is_tactical)
+                            .expect("wave34c pure bf16")
+                            .into_data()
+                            .convert::<f32>()
+                            .to_vec::<f32>()
+                            .unwrap()
+                    };
+                    let ep = max_abs_diff(&run_pure(false), &run_pure(true));
+                    worst_pure_fwd = worst_pure_fwd.max(ep);
+                    assert!(ep < 1e-2, "W34C pure BF16 N={n} pb={pb} sg={is_smolgen} ep={ep:.3e}");
+                }
+            }
+        }
+
+        // 2. Full V4Model & V4MoeModel AMP-BF16 parity (Wave 34C vs Wave 28) at N=16, 32, 64
+        for &has_smolgen in &[false, true] {
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+            let dense = V4Model::<AdCuda>::new(cfg, &device).with_amp_bf16(true);
+            let moe = V4MoeModel::<AdCuda>::new(cfg.with_moe(8, 2, 128, 128), &device)
+                .unwrap()
+                .with_amp_bf16(true);
+            for &n in &[16usize, 32, 64] {
+                let b = 2usize;
+                let a = 8usize;
+                let mut rng = SplitMix64::new(34_500 + n as u64 + u64::from(has_smolgen) * 97);
+                let ent_d = rand_vec(b * n * cfg.entity_dim, 34_510 + n as u64, 1.0);
+                let mut mask_d = vec![1.0f32; b * n];
+                mask_d[n - 1] = 0.0;
+                let codes_d: Vec<i32> = (0..b * n * n)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let goal_d = rand_vec(b * cfg.goal_dim, 34_520 + n as u64, 0.8);
+                let act_d = rand_vec(b * a * cfg.action_dim, 34_530 + n as u64, 0.8);
+                let ai_d: Vec<i32> = (0..b * a).map(|k| (k % n) as i32).collect();
+                let ti_d: Vec<i32> = (0..b * a).map(|k| ((k + 1) % n) as i32).collect();
+
+                let mk = || {
+                    (
+                        Tensor::<AdCuda, 3>::from_data(TensorData::new(ent_d.clone(), [b, n, cfg.entity_dim]), &device),
+                        Tensor::<AdCuda, 2>::from_data(TensorData::new(mask_d.clone(), [b, n]), &device),
+                        Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device),
+                        Some(Tensor::<AdCuda, 2>::from_data(TensorData::new(goal_d.clone(), [b, cfg.goal_dim]), &device)),
+                        Tensor::<AdCuda, 3>::from_data(TensorData::new(act_d.clone(), [b, a, cfg.action_dim]), &device),
+                        Tensor::<AdCuda, 2, Int>::from_data(TensorData::new(ai_d.clone(), [b, a]), &device),
+                        Tensor::<AdCuda, 2, Int>::from_data(TensorData::new(ti_d.clone(), [b, a]), &device),
+                    )
+                };
+
+                set_all_kernel_switches(true, true, true, true);
+                set_wave34c_switches(false, false);
+                let (e, m, c, g, ac, ai, ti) = mk();
+                let od_ref = dense.forward(e, m, c, g, ac, ai, ti);
+                let gd_ref = (od_ref.policy_q.policy_logits.clone().mean() + od_ref.value.hl_logits.clone().mean()).backward();
+
+                set_wave34c_switches(true, true);
+                let (e, m, c, g, ac, ai, ti) = mk();
+                let od_new = dense.forward(e, m, c, g, ac, ai, ti);
+                let gd_new = (od_new.policy_q.policy_logits.clone().mean() + od_new.value.hl_logits.clone().mean()).backward();
+
+                let e_pol = max_abs_diff(
+                    &od_ref.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap(),
+                    &od_new.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap(),
+                );
+                let e_enc = max_abs_diff(
+                    &dense.enc_linear.weight.grad(&gd_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    &dense.enc_linear.weight.grad(&gd_new).unwrap().into_data().to_vec::<f32>().unwrap(),
+                );
+                assert!(e_pol < 3e-2 && e_enc < 3e-2, "W34C V4Model sg={has_smolgen} N={n}: pol={e_pol:.2e} enc={e_enc:.2e}");
+
+                // V4MoeModel AMP-BF16 forward+backward
+                set_wave34c_switches(false, false);
+                let (e, m, c, g, ac, ai, ti) = mk();
+                let (om_ref, _) = moe.forward_with_counts(e, m, c, g, ac, ai, ti);
+                let gm_ref = (om_ref.policy_q.policy_logits.clone().mean() + om_ref.value.hl_logits.clone().mean()).backward();
+
+                set_wave34c_switches(true, true);
+                let (e, m, c, g, ac, ai, ti) = mk();
+                let (om_new, _) = moe.forward_with_counts(e, m, c, g, ac, ai, ti);
+                let gm_new = (om_new.policy_q.policy_logits.clone().mean() + om_new.value.hl_logits.clone().mean()).backward();
+
+                let e_mpol = max_abs_diff(
+                    &om_ref.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap(),
+                    &om_new.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap(),
+                );
+                let e_menc = max_abs_diff(
+                    &moe.enc_linear.weight.grad(&gm_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    &moe.enc_linear.weight.grad(&gm_new).unwrap().into_data().to_vec::<f32>().unwrap(),
+                );
+                assert!(e_mpol < 3e-2 && e_menc < 3e-2, "W34C V4MoeModel sg={has_smolgen} N={n}: pol={e_mpol:.2e} enc={e_menc:.2e}");
+            }
+        }
+
+        eprintln!(
+            "[Wave34C MMA parity] isolated AMP-BF16 vs W28: fwd={worst_amp_fwd:.2e} dQ={worst_amp_dq:.2e} dK={worst_amp_dk:.2e} dV={worst_amp_dv:.2e} dWeff={worst_amp_dw:.2e} | pure-BF16={worst_pure_fwd:.2e} | full V4Model+V4MoeModel PASS"
+        );
+    }
+
+    #[ignore = "Wave 34C RTX 5070 Ti 2-run synced A/B benchmark (W28+31B vs W34C fwd-only vs W34C fwd+bwd)"]
+    #[test]
+    fn wave34c_rtx5070ti_ab_benchmark() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        use crate::v4_moe_burn::V4MoeModel;
+        use crate::v4_optim_cuda::{V4FusedAdamW, V4FusedAdamWConfig};
+
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+        let ba = 16usize;
+
+        // 0. Microbenchmark: isolated BF16 FlashPairBias Attn (B=512, H=6, D=32, N=16/32/64)
+        for &bn in &[16usize, 32, 64] {
+            let bs = 512usize;
+            let h = 6usize;
+            let d = h * 32;
+            let scale = 1.0f32 / 32.0f32.sqrt();
+            let mut rng = SplitMix64::new(34_800 + bn as u64);
+            let codes: Vec<i32> = (0..bs * bn * bn)
+                .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                .collect();
+            let q = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * d], [bs, bn, d]), (&device, DType::BF16)).require_grad();
+            let k = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * d], [bs, bn, d]), (&device, DType::BF16)).require_grad();
+            let v = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * d], [bs, bn, d]), (&device, DType::BF16)).require_grad();
+            let c = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+            let we = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.05f32; h * 32], [1, h, 32]), &device).require_grad();
+            let pad = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.0f32; bs * bn], [bs, bn]), &device);
+
+            let modes: &[(&str, bool, bool)] = &[("w28", false, false), ("fwd", true, false), ("all", true, true)];
+            let mut line = format!("[W34C MICRO-ATTN B=512 N={bn:2}]");
+            let mut base_med = 1.0f64;
+            for (mi, &(name, cf, cb)) in modes.iter().enumerate() {
+                set_all_kernel_switches(true, true, true, true);
+                set_wave34c_switches(cf, cb);
+                for _ in 0..4 {
+                    let o = try_fused_flash_pair_bias_attn_bnhd(q.clone(), k.clone(), v.clone(), c.clone(), we.clone(), pad.clone(), scale, h, true).unwrap();
+                    let _g = o.sum().backward();
+                }
+                let mut vms = Vec::with_capacity(12);
+                for _ in 0..12 {
+                    AdCuda::sync(&device).expect("pre");
+                    let t0 = Instant::now();
+                    let o = try_fused_flash_pair_bias_attn_bnhd(q.clone(), k.clone(), v.clone(), c.clone(), we.clone(), pad.clone(), scale, h, true).unwrap();
+                    let _g = o.sum().backward();
+                    AdCuda::sync(&device).expect("post");
+                    vms.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                vms.sort_by(|a, b| a.total_cmp(b));
+                let med = vms[vms.len() / 2];
+                if mi == 0 {
+                    base_med = med;
+                }
+                let _ = write!(line, " {name}={:5.2}/{med:5.2}ms({:.2}x)", vms[0], base_med / med);
+            }
+            eprintln!("{line}");
+        }
+
+        // 1. Dense V4Model AMP-BF16+W28+W31B+V4FusedAdamW & Pure Cuda<bf16> Inference (B=512 & B=1024)
+        let train_cfgs: &[(&str, bool, bool)] = &[
+            ("w28", false, false),
+            ("fwd", true, false),
+            ("all", true, true),
+        ];
+        let infer_cfgs: &[(&str, bool)] = &[("w28", false), ("mma", true)];
+
+        for &bs in &[512usize, 1024] {
+            for &has_smolgen in &[false, true] {
+                let tag = if has_smolgen { "smolgen" } else { "static" };
+                let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+
+                for &bn in &[16usize, 32, 64] {
+                    let mut rng = SplitMix64::new(34_900 + bs as u64 + bn as u64 + u64::from(has_smolgen) * 73);
+                    let codes: Vec<i32> = (0..bs * bn * bn)
+                        .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                        .collect();
+
+                    // Train A/B (interleaved)
+                    let pair_t = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes.clone(), [bs, bn, bn]), &device);
+                    let ent_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), &device);
+                    let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+                    let goal_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), &device);
+                    let act_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), &device);
+                    let ai_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                    let ti_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                    let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), &device);
+                    let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &device);
+
+                    let mut models: Vec<V4Model<AdCuda>> = train_cfgs.iter().map(|_| V4Model::<AdCuda>::new(cfg, &device).with_amp_bf16(true)).collect();
+                    let mut optims: Vec<V4FusedAdamW<AdCuda>> = train_cfgs.iter().map(|_| V4FusedAdamW::new(V4FusedAdamWConfig::new().with_ema_decay(Some(0.995)))).collect();
+                    let steps = if bs >= 1024 && bn >= 64 { 8usize } else { 10usize };
+                    let mut per_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(steps); train_cfgs.len()];
+
+                    let mut run_tr = |ci: usize, cf: bool, cb: bool| {
+                        set_all_kernel_switches(true, true, true, true);
+                        set_wave34c_switches(cf, cb);
+                        let o = models[ci].forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                        let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + o.value.hl_logits.mean()
+                            + o.policy_q.sibling_q.mean();
+                        let grads = l.backward();
+                        let m = models[ci].clone();
+                        models[ci] = optims[ci].step(1e-3, m, grads);
+                    };
+
+                    for (ci, &(_, cf, cb)) in train_cfgs.iter().enumerate() {
+                        for _ in 0..2 {
+                            run_tr(ci, cf, cb);
+                        }
+                    }
+                    for _ in 0..steps {
+                        for (ci, &(_, cf, cb)) in train_cfgs.iter().enumerate() {
+                            AdCuda::sync(&device).expect("pre");
+                            let t0 = Instant::now();
+                            run_tr(ci, cf, cb);
+                            AdCuda::sync(&device).expect("post");
+                            per_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                    let mut line = format!("[W34C V4 TRAIN+ADAMW B={bs:4} {tag:7} N={bn:2}]");
+                    let mut base_med = 1.0f64;
+                    for (ci, &(name, _, _)) in train_cfgs.iter().enumerate() {
+                        let mut v = per_ms[ci].clone();
+                        v.sort_by(|a, b| a.total_cmp(b));
+                        let med = v[v.len() / 2];
+                        if ci == 0 {
+                            base_med = med;
+                        }
+                        let _ = write!(line, " {name}={:5.2}/{med:5.2}ms({:.2}x)", v[0], base_med / med);
+                    }
+                    eprintln!("{line}");
+
+                    // Pure Cuda<bf16> inference A/B (interleaved)
+                    let bf_model = V4Model::<CudaBf16>::new(cfg, &device);
+                    let pair_b = Tensor::<CudaBf16, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+                    let ent_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), (&device, DType::BF16));
+                    let mask_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), (&device, DType::BF16));
+                    let goal_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), (&device, DType::BF16));
+                    let act_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), (&device, DType::BF16));
+                    let ai_b = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                    let ti_b = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+
+                    let mut inf_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(12); infer_cfgs.len()];
+                    let run_inf = |cf: bool| {
+                        set_all_kernel_switches(true, true, true, true);
+                        set_wave34c_switches(cf, cf);
+                        let o = bf_model.forward(ent_b.clone(), mask_b.clone(), pair_b.clone(), Some(goal_b.clone()), act_b.clone(), ai_b.clone(), ti_b.clone());
+                        let chk = o.value.hl_logits.sum().into_data().convert::<f32>().to_vec::<f32>().unwrap()[0];
+                        assert!(chk.is_finite());
+                    };
+                    for &(_, cf) in infer_cfgs {
+                        for _ in 0..3 {
+                            run_inf(cf);
+                        }
+                    }
+                    for _ in 0..12 {
+                        for (ci, &(_, cf)) in infer_cfgs.iter().enumerate() {
+                            CudaBf16::sync(&device).expect("pre");
+                            let t0 = Instant::now();
+                            run_inf(cf);
+                            CudaBf16::sync(&device).expect("post");
+                            inf_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                    let mut line_i = format!("[W34C V4 PURE-BF16   B={bs:4} {tag:7} N={bn:2}]");
+                    let mut base_imed = 1.0f64;
+                    for (ci, &(name, _)) in infer_cfgs.iter().enumerate() {
+                        let mut v = inf_ms[ci].clone();
+                        v.sort_by(|a, b| a.total_cmp(b));
+                        let med = v[v.len() / 2];
+                        if ci == 0 {
+                            base_imed = med;
+                        }
+                        let _ = write!(line_i, " {name}={:5.2}/{med:5.2}ms({:.2}x)", v[0], base_imed / med);
+                    }
+                    eprintln!("{line_i}");
+                }
+            }
+        }
+
+        // 2. V4MoeModel AMP-BF16+W28+W31B+V4FusedAdamW (B=512, N=16/32/64, static & smolgen)
+        let bs = 512usize;
+        for &has_smolgen in &[false, true] {
+            let tag = if has_smolgen { "smolgen" } else { "static" };
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen).with_moe(8, 2, 128, 128);
+            for &bn in &[16usize, 32, 64] {
+                let mut rng = SplitMix64::new(34_950 + bn as u64 + u64::from(has_smolgen) * 79);
+                let codes: Vec<i32> = (0..bs * bn * bn)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let pair_t = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+                let ent_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.base.entity_dim], [bs, bn, cfg.base.entity_dim]), &device);
+                let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+                let goal_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.base.goal_dim], [bs, cfg.base.goal_dim]), &device);
+                let act_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.base.action_dim], [bs, ba, cfg.base.action_dim]), &device);
+                let ai_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let ti_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+
+                let mut models: Vec<V4MoeModel<AdCuda>> = train_cfgs.iter().map(|_| V4MoeModel::<AdCuda>::new(cfg, &device).unwrap().with_amp_bf16(true)).collect();
+                let mut optims: Vec<V4FusedAdamW<AdCuda>> = train_cfgs.iter().map(|_| V4FusedAdamW::new(V4FusedAdamWConfig::default())).collect();
+                let steps = 8usize;
+                let mut per_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(steps); train_cfgs.len()];
+
+                let mut run_moe = |ci: usize, cf: bool, cb: bool| {
+                    set_all_kernel_switches(true, true, true, true);
+                    set_wave34c_switches(cf, cb);
+                    let (o, lc) = models[ci].forward_with_counts(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                    let l = o.value.hl_logits.powf_scalar(2.0).mean()
+                        + o.policy_q.policy_logits.powf_scalar(2.0).mean()
+                        + o.policy_q.sibling_q.powf_scalar(2.0).mean();
+                    let grads = l.backward();
+                    let m = models[ci].clone();
+                    let mut next = optims[ci].step(1e-4, m, grads);
+                    next.apply_routing_bias_updates_device(&lc);
+                    models[ci] = next;
+                };
+
+                for (ci, &(_, cf, cb)) in train_cfgs.iter().enumerate() {
+                    for _ in 0..2 {
+                        run_moe(ci, cf, cb);
+                    }
+                }
+                for _ in 0..steps {
+                    for (ci, &(_, cf, cb)) in train_cfgs.iter().enumerate() {
+                        AdCuda::sync(&device).expect("pre");
+                        let t0 = Instant::now();
+                        run_moe(ci, cf, cb);
+                        AdCuda::sync(&device).expect("post");
+                        per_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                let mut line = format!("[W34C MOE TRAIN+ADAMW B={bs:4} {tag:7} N={bn:2}]");
+                let mut base_med = 1.0f64;
+                for (ci, &(name, _, _)) in train_cfgs.iter().enumerate() {
+                    let mut v = per_ms[ci].clone();
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let med = v[v.len() / 2];
+                    if ci == 0 {
+                        base_med = med;
+                    }
+                    let _ = write!(line, " {name}={:5.2}/{med:5.2}ms({:.2}x)", v[0], base_med / med);
+                }
+                eprintln!("{line}");
             }
         }
     }
