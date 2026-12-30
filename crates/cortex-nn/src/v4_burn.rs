@@ -511,6 +511,11 @@ impl<B: Backend> V4RmsNorm<B> {
             };
         #[cfg(not(feature = "gpu-cuda"))]
         let gamma = self.gamma.val();
+        #[cfg(feature = "gpu-wgpu")]
+        let (x, gamma) = match crate::v4_wgpu_kernels::try_wgpu_fused_rmsnorm(x, gamma, self.eps) {
+            Ok(out) => return out,
+            Err(inputs) => inputs,
+        };
 
         if orig_dt == DType::F32 {
             let [_, _, d] = x.dims();
@@ -528,7 +533,22 @@ impl<B: Backend> V4RmsNorm<B> {
     }
 }
 
-/// Fused (on CUDA) or generic residual-less `RMSNorm + [FiLM] + [Cast->BF16]`.
+/// Runtime toggle for Wave 35A WGPU fused elementwise/norm kernels (parity & A/B benching).
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn set_wgpu_elemwise_switches(swiglu: bool, rmsnorm: bool) {
+    crate::v4_wgpu_kernels::set_switches(swiglu, rmsnorm);
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn wgpu_elemwise_switches() -> (bool, bool) {
+    crate::v4_wgpu_kernels::switches()
+}
+
+/// Fused (on CUDA/WGPU) or generic residual-less `RMSNorm + [FiLM] + [Cast->BF16]`.
 /// `film_2d` (if `Some`) has shape `[B, 2*D]` (`[fg, fb]`).
 #[inline]
 pub(crate) fn apply_rmsnorm_film<B: Backend>(
@@ -548,6 +568,16 @@ pub(crate) fn apply_rmsnorm_film<B: Backend>(
         Ok(out) => return out,
         Err((x, _, film_2d)) => (x, film_2d),
     };
+    #[cfg(feature = "gpu-wgpu")]
+    let (x, film_2d) = match crate::v4_wgpu_kernels::try_wgpu_fused_rmsnorm_film(
+        x,
+        norm.gamma.val(),
+        norm.eps,
+        film_2d,
+    ) {
+        Ok(out) => return out,
+        Err((x, _, film_2d)) => (x, film_2d),
+    };
     #[cfg(not(feature = "gpu-cuda"))]
     let _ = out_bf16;
 
@@ -561,7 +591,7 @@ pub(crate) fn apply_rmsnorm_film<B: Backend>(
     h
 }
 
-/// Fused (on CUDA) or generic `x_sum = x + res; y = [Cast]([FiLM](RMSNorm(x_sum)))`.
+/// Fused (on CUDA/WGPU) or generic `x_sum = x + res; y = [Cast]([FiLM](RMSNorm(x_sum)))`.
 /// Returns `(x_sum, y)` so Smolgen can read pre-`norm1` `h0 = x_sum[:, 0:1, :]`.
 #[inline]
 pub(crate) fn apply_res_rmsnorm_film<B: Backend>(
@@ -583,6 +613,17 @@ pub(crate) fn apply_res_rmsnorm_film<B: Backend>(
         Ok(pair) => return pair,
         Err((x, res, _, film_2d)) => (x, res, film_2d),
     };
+    #[cfg(feature = "gpu-wgpu")]
+    let (x, res, film_2d) = match crate::v4_wgpu_kernels::try_wgpu_fused_res_rmsnorm_film(
+        x,
+        res,
+        norm.gamma.val(),
+        norm.eps,
+        film_2d,
+    ) {
+        Ok(pair) => return pair,
+        Err((x, res, _, film_2d)) => (x, res, film_2d),
+    };
     #[cfg(not(feature = "gpu-cuda"))]
     let _ = out_bf16;
 
@@ -596,7 +637,7 @@ pub(crate) fn apply_res_rmsnorm_film<B: Backend>(
     (x_sum, h)
 }
 
-/// Fused (on CUDA) or generic `final_norm(x + res)` (skips writing `x_sum` in inference).
+/// Fused (on CUDA/WGPU) or generic `final_norm(x + res)` (skips writing `x_sum` in inference).
 #[inline]
 pub(crate) fn apply_res_rmsnorm_only<B: Backend>(
     norm: &V4RmsNorm<B>,
@@ -613,6 +654,16 @@ pub(crate) fn apply_res_rmsnorm_only<B: Backend>(
         Ok(out) => return out,
         Err((x, res, _)) => (x, res),
     };
+    #[cfg(feature = "gpu-wgpu")]
+    let (x, res) = match crate::v4_wgpu_kernels::try_wgpu_fused_res_rmsnorm_only(
+        x,
+        res,
+        norm.gamma.val(),
+        norm.eps,
+    ) {
+        Ok(out) => return out,
+        Err((x, res, _)) => (x, res),
+    };
 
     let res_aligned = if res.dtype() == x.dtype() {
         res
@@ -620,6 +671,21 @@ pub(crate) fn apply_res_rmsnorm_only<B: Backend>(
         res.cast(dtype_to_float_dtype(x.dtype()))
     };
     norm.forward(x + res_aligned)
+}
+
+#[inline]
+fn apply_swiglu<B: Backend>(gate: Tensor<B, 3>, up: Tensor<B, 3>) -> Tensor<B, 3> {
+    #[cfg(feature = "gpu-cuda")]
+    let (gate, up) = match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
+        Ok(out) => return out,
+        Err(pair) => pair,
+    };
+    #[cfg(feature = "gpu-wgpu")]
+    let (gate, up) = match crate::v4_wgpu_kernels::try_wgpu_fused_swiglu(gate, up) {
+        Ok(out) => return out,
+        Err(pair) => pair,
+    };
+    silu(gate) * up
 }
 
 #[inline]
@@ -1143,13 +1209,7 @@ impl<B: Backend> V4TransformerBlock<B> {
         let (x_mid, h2) = apply_res_rmsnorm_film(&self.norm2, x, o_out, film_ffn, use_bf16);
         let [gate, up] =
             linear_split_3d_impl::<B, 2>(&self.gate_up, h2, qat, use_bf16, use_bf16, d_ff);
-        #[cfg(feature = "gpu-cuda")]
-        let swiglu = match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
-            Ok(out) => out,
-            Err((g, u)) => silu(g) * u,
-        };
-        #[cfg(not(feature = "gpu-cuda"))]
-        let swiglu = silu(gate) * up;
+        let swiglu = apply_swiglu(gate, up);
         let ffn = linear_forward_3d_impl(
             &self.down,
             swiglu,
