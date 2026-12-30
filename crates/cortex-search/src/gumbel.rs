@@ -1323,4 +1323,193 @@ mod tests {
             old_ns / new_ns.max(1e-6)
         );
     }
+
+    #[test]
+    #[ignore]
+    fn wave37c_gumbel_chance_bench() {
+        use crate::mcts::MctsArena;
+        use cortex_env::{ChanceEnv, Env, EvalScore, Evaluator, OutcomeMode, TerminalMetrics};
+
+        #[derive(Clone)]
+        struct GumbelChanceEnv {
+            depth: u8,
+            max_depth: u8,
+            state_id: u32,
+            exact: bool,
+        }
+
+        impl Env for GumbelChanceEnv {
+            type Action = u8;
+            type Goal = ();
+
+            fn legal_actions_into(&self, out: &mut Vec<u8>) {
+                out.clear();
+                if self.depth < self.max_depth && self.state_id != u32::MAX {
+                    for a in 0..16u8 {
+                        out.push(a);
+                    }
+                }
+            }
+            fn apply(&mut self, action: &u8) -> Result<(), &'static str> {
+                self.depth += 1;
+                self.state_id = self.state_id.wrapping_mul(31).wrapping_add(*action as u32 + 1);
+                Ok(())
+            }
+            fn is_terminal(&self) -> bool {
+                self.depth >= self.max_depth || self.state_id == u32::MAX
+            }
+            fn terminal_metrics(&self) -> TerminalMetrics {
+                TerminalMetrics {
+                    value: if self.state_id == u32::MAX {
+                        -50.0
+                    } else {
+                        ((self.state_id % 97) as f32) * 0.1 - 4.0
+                    },
+                    ..Default::default()
+                }
+            }
+            fn state_hash(&self) -> u64 {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for b in self.state_id.to_le_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h ^ (self.depth as u64)
+            }
+            fn default_goal(&self) {}
+        }
+
+        impl ChanceEnv for GumbelChanceEnv {
+            type Outcome = u8;
+            fn action_cost(&self, action: &u8) -> f32 {
+                0.5 + (*action as f32) * 0.1
+            }
+            fn outcomes_into(&self, _action: &u8, out: &mut Vec<(u8, f32)>) -> OutcomeMode {
+                out.clear();
+                if self.exact {
+                    for o in 0..8u8 {
+                        out.push((o, (o as f32 + 1.0) * 0.1));
+                    }
+                    OutcomeMode::Exact
+                } else {
+                    OutcomeMode::Sampled
+                }
+            }
+            fn sample_outcome(&self, _action: &u8, rng: &mut u64) -> u8 {
+                (SplitMix64::step_u64(rng) % 24) as u8
+            }
+            fn apply_outcome(&mut self, action: &u8, outcome: u8) {
+                if outcome == 23 {
+                    self.state_id = u32::MAX;
+                    self.depth = self.max_depth;
+                    return;
+                }
+                self.depth += 1;
+                self.state_id = self
+                    .state_id
+                    .wrapping_mul(131)
+                    .wrapping_add((*action as u32) * 17 + (outcome as u32) + 3);
+            }
+        }
+
+        struct GumbelChanceEval;
+        impl Evaluator<GumbelChanceEnv> for GumbelChanceEval {
+            fn eval_state(&self, s: &GumbelChanceEnv, _g: &()) -> EvalScore {
+                if s.state_id == u32::MAX {
+                    EvalScore::scalar(-50.0)
+                } else {
+                    EvalScore::scalar((((s.state_id ^ 0x5A5A) % 101) as f32) * 0.1 - 5.0)
+                }
+            }
+            fn prior_actions(&self, _s: &GumbelChanceEnv, a: &[u8], _g: &(), out: &mut Vec<f32>) {
+                out.clear();
+                for &act in a {
+                    out.push(((act as f32) - 7.5) * 0.15);
+                }
+            }
+        }
+
+        let gcfg = GumbelConfig {
+            max_considered_actions: 16,
+            num_simulations: 512,
+            max_safety_slots: 2,
+            ..Default::default()
+        };
+        let mut arena = MctsArena::<GumbelChanceEnv>::with_capacity(4096, 16384, 4096, 32768);
+        let mut sc = GumbelScratch::new();
+        let mut out = GumbelChanceResult::<GumbelChanceEnv>::default();
+        let trials = 11usize;
+        let iters = 40usize;
+
+        for &(label, exact, budget) in &[
+            ("Gumbel Exact 16A x 8O B=512", true, None),
+            ("Gumbel Sampled 16A x 24O cap=12 B=512 (budget=50)", false, Some(50.0)),
+        ] {
+            let root = GumbelChanceEnv {
+                depth: 0,
+                max_depth: 5,
+                state_id: 7,
+                exact,
+            };
+            let mcfg = StochasticMctsConfig {
+                simulations: 512,
+                c_puct: 1.5,
+                max_depth: 5,
+                max_sampled_outcomes: 12,
+                budget,
+                rng_seed: 2026,
+                ..Default::default()
+            };
+            for _ in 0..5 {
+                GumbelSearch::search_chance_with_scratch(
+                    &root,
+                    &(),
+                    &GumbelChanceEval,
+                    &gcfg,
+                    &mcfg,
+                    &mut arena,
+                    &mut sc,
+                    &mut out,
+                );
+            }
+            let fp_bits = (
+                out.best_action,
+                out.best_value.to_bits(),
+                out.gumbel.v_mix.to_bits(),
+                out.tail_hits,
+                out.gumbel.visit_counts.clone(),
+            );
+            let mut samples = Vec::with_capacity(trials);
+            let mut acc = 0.0f64;
+            for _ in 0..trials {
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    GumbelSearch::search_chance_with_scratch(
+                        &root,
+                        &(),
+                        &GumbelChanceEval,
+                        &gcfg,
+                        &mcfg,
+                        &mut arena,
+                        &mut sc,
+                        &mut out,
+                    );
+                    acc += out.best_value as f64;
+                }
+                samples.push(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+            }
+            std::hint::black_box(acc);
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "[Wave37C {label}] med={:.2} min={:.2} us/search | best={:?} val={:#010x} vmix={:#010x} tail={} visits={:?}",
+                samples[trials / 2],
+                samples[0],
+                fp_bits.0,
+                fp_bits.1,
+                fp_bits.2,
+                fp_bits.3,
+                &fp_bits.4[..4]
+            );
+        }
+    }
 }
