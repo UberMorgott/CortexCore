@@ -13,15 +13,16 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use burn_autodiff::Autodiff;
-use burn_core::module::Param;
-use burn_core::tensor::backend::AutodiffBackend;
-use burn_core::tensor::{Int, Tensor, TensorData};
+use burn_core::module::{Module, ModuleMapper, ModuleVisitor, Param};
+use burn_core::tensor::backend::{AutodiffBackend, Backend};
+use burn_core::tensor::{DType, FloatDType, Int, Tensor, TensorData};
 use burn_ndarray::NdArray;
 use burn_nn::Linear;
 use cortex_env::SplitMix64;
 use cortex_nn::{
-    CpuV4Net, PAIR_BUCKETS_TACTICAL, PAIR_JOINT_COUNT_TACTICAL, V4Config, V4FusedAdamW,
-    V4FusedAdamWConfig, V4Model,
+    CpuNet, CpuScratch, CpuV4Net, DenseArch, DenseConfig, DenseMlp, DenseQuantMode,
+    EntitySetSoftMoE, ModelConfig, PAIR_BUCKETS_TACTICAL, PAIR_JOINT_COUNT_TACTICAL, SimBaFilmNet,
+    V4Config, V4FusedAdamW, V4FusedAdamWConfig, V4Model,
 };
 
 const ADAMW_LR: f64 = 1e-3;
@@ -1942,6 +1943,23 @@ mod wgpu_parity {
             }
         }
     }
+    #[test]
+    #[ignore = "Wave 37A: WGPU/Vulkan F32 DenseMlp (768->1344->32), SimBaFilmNet (96->64->48), & EntitySetSoftMoE parity across hazardous B={1,48,64,96,512,544} with poisoned VRAM; run with --ignored --nocapture --test-threads=1"]
+    fn cross_vendor_wgpu_dense_factory_parity() {
+        type WgpuB = Autodiff<Wgpu<f32, i32>>;
+
+        let hw = init_and_verify_real_wgpu_gpu();
+        let dev = &hw.device;
+        let poison = || dense_factory_parity::poison_backend_vram::<WgpuB>(dev);
+
+        dense_factory_parity::verify_f32_backend_vs_cpu::<WgpuB>(
+            "WGPU",
+            &hw.adapter_desc,
+            dev,
+            false,
+            &poison,
+        );
+    }
 }
 
 #[cfg(feature = "gpu-cuda")]
@@ -1980,5 +1998,1142 @@ mod cuda_parity {
     #[ignore = "Requires NVIDIA CUDA GPU; run with --ignored --nocapture --test-threads=1"]
     fn cross_vendor_cuda_tact192_g1_static_fp32_parity() {
         run_cuda_case(case_tact192_g1());
+    }
+
+    #[test]
+    #[ignore = "Wave 37A: CUDA F32 + BF16-cast DenseMlp (768->1344->32), SimBaFilmNet (96->64->48), & EntitySetSoftMoE P0 safety & parity across hazardous B={1,48,64,96,512,544} with NaN-poisoned VRAM; run with --ignored --nocapture --test-threads=1"]
+    fn cross_vendor_cuda_dense_factory_and_legacy_p0_parity() {
+        type CudaB = Autodiff<Cuda<f32, i32>>;
+
+        let dev = CudaDevice::default();
+        let poison = || dense_factory_parity::poison_backend_vram::<CudaB>(&dev);
+
+        // 1. Full F32 parity (fwd, input/cond grads, every param grad, 3x V4FusedAdamW) with poisoned VRAM.
+        dense_factory_parity::verify_f32_backend_vs_cpu::<CudaB>(
+            "CUDA-F32",
+            "CudaDevice(0)",
+            &dev,
+            true,
+            &poison,
+        );
+
+        // 2. Full BF16-cast inputs & weights parity (fwd, input/cond grads, every param grad, 3x SGD) with poisoned VRAM.
+        dense_factory_parity::verify_bf16_cuda_vs_cpu::<CudaB>(
+            "CUDA-BF16",
+            "CudaDevice(0)",
+            &dev,
+            &poison,
+        );
+    }
+}
+
+// ===========================================================================
+// Wave 37A: Universal Factory (DenseMlp, SimBaFilmNet) & Legacy (EntitySetSoftMoE)
+// cubek-matmul 0.2.0 GPU Safety & Cross-Vendor Runtime Parity
+// ===========================================================================
+mod dense_factory_parity {
+    use super::*;
+
+    pub(super) const HAZARDOUS_BATCHES: &[usize] = &[1, 48, 64, 96, 512, 544];
+    const CPU_DEBUG_BATCHES: &[usize] = &[1, 48, 64];
+    const MOE_N_ENT: usize = 8;
+    const MOE_N_ACT: usize = 8;
+    const BF16_SGD_LR: f32 = 1e-2;
+    const FACTORY_OPT_STEPS: usize = 3;
+
+    pub(super) fn itemforge_mlp_cfg() -> DenseConfig {
+        DenseConfig {
+            arch: DenseArch::MlpGelu,
+            input_dim: 768,
+            hidden_dim: 1344,
+            output_dim: 32,
+            cond_dim: 0,
+            blocks: 1,
+            schema_hash: DenseConfig::compute_schema_hash("wave37a_itemforge_mlp", 1),
+        }
+    }
+
+    pub(super) fn codedungeon_simba_cfg() -> DenseConfig {
+        DenseConfig {
+            arch: DenseArch::SimBaFilm,
+            input_dim: 96,
+            hidden_dim: 64,
+            output_dim: 48,
+            cond_dim: 16,
+            blocks: 2,
+            schema_hash: DenseConfig::compute_schema_hash("wave37a_codedungeon_simba", 1),
+        }
+    }
+
+    pub(super) fn legacy_moe_cfg() -> ModelConfig {
+        ModelConfig {
+            entity_dim: 48,
+            action_dim: 32,
+            goal_dim: 16,
+            d_model: 48,
+            num_heads: 3,
+            num_experts: 2,
+            value_bins: 16,
+            num_aux_heads: 4,
+            schema_hash: DenseConfig::compute_schema_hash("wave37a_legacy_moe", 1),
+        }
+    }
+
+    fn gen_uniform(rng: &mut SplitMix64, len: usize, scale: f32) -> Vec<f32> {
+        (0..len)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * scale)
+            .collect()
+    }
+
+    fn push_det_linear(rng: &mut SplitMix64, d_in: usize, d_out: usize, out: &mut Vec<f32>) {
+        let scale = (1.0 / (d_in as f32)).sqrt().min(0.15);
+        out.extend(gen_uniform(rng, d_in * d_out, scale));
+        out.extend(gen_uniform(rng, d_out, 0.02));
+    }
+
+    fn push_det_ln(d: usize, out: &mut Vec<f32>) {
+        out.extend(std::iter::repeat_n(1.0f32, d));
+        out.extend(std::iter::repeat_n(0.0f32, d));
+    }
+
+    pub(super) fn gen_dense_mlp_weights(cfg: &DenseConfig, seed: u64) -> Vec<f32> {
+        let mut rng = SplitMix64::new(seed);
+        let mut w = Vec::with_capacity(cfg.param_count());
+        for b_idx in 0..cfg.blocks {
+            let d_in = if b_idx == 0 {
+                cfg.input_dim
+            } else {
+                cfg.hidden_dim
+            };
+            push_det_linear(&mut rng, d_in, cfg.hidden_dim, &mut w);
+        }
+        push_det_linear(&mut rng, cfg.hidden_dim, cfg.output_dim, &mut w);
+        assert_eq!(w.len(), cfg.param_count());
+        w
+    }
+
+    pub(super) fn gen_simba_film_weights(cfg: &DenseConfig, seed: u64) -> Vec<f32> {
+        let mut rng = SplitMix64::new(seed);
+        let h = cfg.hidden_dim;
+        let wide = 2 * h;
+        let mut w = Vec::with_capacity(cfg.param_count());
+        push_det_linear(&mut rng, cfg.input_dim, h, &mut w);
+        if cfg.cond_dim > 0 {
+            push_det_linear(&mut rng, cfg.cond_dim, wide, &mut w);
+        }
+        for _ in 0..cfg.blocks {
+            push_det_ln(h, &mut w);
+            push_det_linear(&mut rng, h, wide, &mut w);
+            push_det_linear(&mut rng, wide, h, &mut w);
+        }
+        push_det_ln(h, &mut w);
+        push_det_linear(&mut rng, h, cfg.output_dim, &mut w);
+        assert_eq!(w.len(), cfg.param_count());
+        w
+    }
+
+    pub(super) fn gen_legacy_moe_weights(cfg: ModelConfig, seed: u64) -> Vec<f32> {
+        CpuNet::deterministic_init(cfg, seed)
+            .expect("CpuNet::deterministic_init")
+            .weights()
+            .to_vec()
+    }
+
+    /// Contaminates a CubeCL GPU backend's VRAM allocator pool with NaN & huge floats so any
+    /// unguarded `cubek-matmul` ghost K-stage OOB read immediately surfaces as NaN/Inf.
+    #[allow(dead_code)]
+    pub(super) fn poison_backend_vram<B: AutodiffBackend>(device: &B::Device) {
+        let mut bufs = Vec::new();
+        for &elems in &[65_536usize, 262_144, 1_048_576, 4_194_304] {
+            let nan_t =
+                Tensor::<B, 1>::from_data(TensorData::new(vec![f32::NAN; elems], [elems]), device);
+            let big_t = Tensor::<B, 1>::from_data(
+                TensorData::new(vec![1e30f32; elems], [elems]),
+                device,
+            );
+            bufs.push(nan_t);
+            bufs.push(big_t);
+        }
+        B::sync(device).expect("sync poison alloc");
+        drop(bufs);
+        B::sync(device).expect("sync poison free");
+    }
+
+    fn assert_all_finite(vals: &[f32], label: &str) {
+        let non_finite = vals.iter().filter(|v| !v.is_finite()).count();
+        if non_finite > 0 {
+            let (idx, v) = vals
+                .iter()
+                .enumerate()
+                .find(|(_, v)| !v.is_finite())
+                .unwrap();
+            panic!(
+                "{label}: {non_finite}/{} non-finite values (first={v} at idx {idx})",
+                vals.len()
+            );
+        }
+    }
+
+    fn max_abs_diff_finite(a: &[f32], b: &[f32], label: &str) -> (f32, f32) {
+        assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+        assert_all_finite(a, &format!("{label} (ref)"));
+        assert_all_finite(b, &format!("{label} (got)"));
+        let max_mag = a.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let err = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        (err, max_mag)
+    }
+
+    fn mae_finite(a: &[f32], b: &[f32], label: &str) -> f32 {
+        assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+        assert_all_finite(a, &format!("{label} (ref)"));
+        assert_all_finite(b, &format!("{label} (got)"));
+        let sum: f64 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs() as f64)
+            .sum();
+        (sum / a.len().max(1) as f64) as f32
+    }
+
+    fn tensor_to_f32_finite<B: Backend, const D: usize>(t: Tensor<B, D>, label: &str) -> Vec<f32> {
+        let v = t
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("f32 tensor");
+        assert_all_finite(&v, label);
+        v
+    }
+
+    struct CollectAllParamGrads<'a, B: AutodiffBackend> {
+        grads: &'a B::Gradients,
+        tag: &'a str,
+        out: Vec<Vec<f32>>,
+    }
+
+    impl<B: AutodiffBackend> ModuleVisitor<B> for CollectAllParamGrads<'_, B> {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+            let idx = self.out.len();
+            let g = param
+                .grad(self.grads)
+                .unwrap_or_else(|| panic!("[{}] missing grad for param #{idx} ({:?})", self.tag, param.id));
+            let v = tensor_to_f32_finite(g, &format!("{} param_grad[{idx}]", self.tag));
+            self.out.push(v);
+        }
+    }
+
+    fn collect_module_grads<B: AutodiffBackend, M: Module<B>>(
+        model: &M,
+        grads: &B::Gradients,
+        expected_params: usize,
+        tag: &str,
+    ) -> Vec<Vec<f32>> {
+        let mut vis = CollectAllParamGrads {
+            grads,
+            tag,
+            out: Vec::with_capacity(expected_params),
+        };
+        model.visit(&mut vis);
+        assert_eq!(
+            vis.out.len(),
+            expected_params,
+            "[{tag}] unexpected parameter count visited"
+        );
+        vis.out
+    }
+
+    #[allow(dead_code)]
+    struct CastModuleBf16;
+
+    impl<B: AutodiffBackend> ModuleMapper<B> for CastModuleBf16 {
+        fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+            let inner = param.val().inner().cast(FloatDType::BF16);
+            assert_eq!(inner.dtype(), DType::BF16, "expected BF16 cast on param");
+            Param::initialized(param.id, Tensor::<B, D>::from_inner(inner).require_grad())
+        }
+    }
+
+    #[allow(dead_code)]
+    struct SgdStepMapper<'a, B: AutodiffBackend> {
+        grads: &'a B::Gradients,
+        lr: f32,
+        cast_bf16: bool,
+    }
+
+    impl<B: AutodiffBackend> ModuleMapper<B> for SgdStepMapper<'_, B> {
+        fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+            let g = param
+                .grad(self.grads)
+                .unwrap_or_else(|| panic!("missing grad for SGD param {:?}", param.id));
+            let next = if self.cast_bf16 {
+                let p32 = param.val().inner().cast(FloatDType::F32);
+                let g32 = g.cast(FloatDType::F32);
+                let updated = (p32 - g32 * self.lr).cast(FloatDType::BF16);
+                assert_eq!(updated.dtype(), DType::BF16, "expected BF16 post-SGD param");
+                updated
+            } else {
+                param.val().inner() - g * self.lr
+            };
+            Param::initialized(param.id, Tensor::<B, D>::from_inner(next).require_grad())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum UpdateMode {
+        AdamW,
+        SgdF32,
+        #[allow(dead_code)]
+        SgdBf16,
+    }
+
+    struct FactorySnapshot {
+        outputs: Vec<Vec<f32>>,
+        input_grads: Vec<Vec<f32>>,
+        param_grads: Vec<Vec<f32>>,
+        weights_after_steps: Vec<f32>,
+        losses: [f32; FACTORY_OPT_STEPS],
+    }
+
+    fn run_dense_mlp<B: AutodiffBackend>(
+        cfg: &DenseConfig,
+        init_w: &[f32],
+        b_sz: usize,
+        device: &B::Device,
+        mode: UpdateMode,
+        tag: &str,
+    ) -> FactorySnapshot {
+        let mut rng = SplitMix64::new(37_100 + b_sz as u64);
+        let x_vec = gen_uniform(&mut rng, b_sz * cfg.input_dim, 0.8);
+        let w_out_vec = gen_uniform(&mut rng, b_sz * cfg.output_dim, 1.0 / (b_sz as f32).sqrt());
+
+        let mut model = DenseMlp::<B>::new(cfg, device)
+            .load_from_fp32_weights(init_w, device)
+            .expect("load DenseMlp weights");
+        let use_bf16 = matches!(mode, UpdateMode::SgdBf16);
+        if use_bf16 {
+            model = model.map(&mut CastModuleBf16);
+        }
+        let mut optim = V4FusedAdamW::<B>::new(adamw_config());
+        let expected_params = 2 * (cfg.blocks + 1);
+
+        let mut outputs = Vec::new();
+        let mut input_grads = Vec::new();
+        let mut param_grads = Vec::new();
+        let mut losses = [0.0f32; FACTORY_OPT_STEPS];
+
+        for step in 0..FACTORY_OPT_STEPS {
+            let mut x_t = Tensor::<B, 2>::from_data(
+                TensorData::new(x_vec.clone(), [b_sz, cfg.input_dim]),
+                device,
+            );
+            let mut w_t = Tensor::<B, 2>::from_data(
+                TensorData::new(w_out_vec.clone(), [b_sz, cfg.output_dim]),
+                device,
+            );
+            if use_bf16 {
+                x_t = x_t.cast(FloatDType::BF16);
+                w_t = w_t.cast(FloatDType::BF16);
+                assert_eq!(x_t.dtype(), DType::BF16);
+            }
+            if step == 0 {
+                x_t = x_t.require_grad();
+            }
+
+            let out = model.forward(x_t.clone());
+            if use_bf16 {
+                assert_eq!(out.dtype(), DType::BF16);
+            }
+            let loss = (out.clone() * w_t).mean();
+            let lv = tensor_to_f32_finite(loss.clone(), &format!("{tag} loss[{step}]"))[0];
+            losses[step] = lv;
+
+            let grads = loss.backward();
+            if step == 0 {
+                outputs.push(tensor_to_f32_finite(out, &format!("{tag} fwd")));
+                let dx = x_t
+                    .grad(&grads)
+                    .unwrap_or_else(|| panic!("[{tag}] missing dx"));
+                input_grads.push(tensor_to_f32_finite(dx, &format!("{tag} dx")));
+                param_grads = collect_module_grads(&model, &grads, expected_params, tag);
+            }
+
+            model = match mode {
+                UpdateMode::AdamW => optim.step(ADAMW_LR, model, grads),
+                UpdateMode::SgdF32 => model.map(&mut SgdStepMapper {
+                    grads: &grads,
+                    lr: BF16_SGD_LR,
+                    cast_bf16: false,
+                }),
+                UpdateMode::SgdBf16 => model.map(&mut SgdStepMapper {
+                    grads: &grads,
+                    lr: BF16_SGD_LR,
+                    cast_bf16: true,
+                }),
+            };
+        }
+
+        let weights_after_steps = model.flatten_weights();
+        assert_all_finite(&weights_after_steps, &format!("{tag} weights_after_3steps"));
+        assert_ne!(
+            weights_after_steps, init_w,
+            "[{tag}] DenseMlp weights unchanged after {FACTORY_OPT_STEPS} steps"
+        );
+
+        FactorySnapshot {
+            outputs,
+            input_grads,
+            param_grads,
+            weights_after_steps,
+            losses,
+        }
+    }
+
+    fn run_simba_film<B: AutodiffBackend>(
+        cfg: &DenseConfig,
+        init_w: &[f32],
+        b_sz: usize,
+        device: &B::Device,
+        mode: UpdateMode,
+        tag: &str,
+    ) -> FactorySnapshot {
+        let mut rng = SplitMix64::new(37_200 + b_sz as u64);
+        let x_vec = gen_uniform(&mut rng, b_sz * cfg.input_dim, 0.8);
+        let c_vec = gen_uniform(&mut rng, b_sz * cfg.cond_dim, 0.8);
+        let w_out_vec = gen_uniform(&mut rng, b_sz * cfg.output_dim, 1.0 / (b_sz as f32).sqrt());
+
+        let mut model = SimBaFilmNet::<B>::new(cfg, device)
+            .load_from_fp32_weights(init_w, device)
+            .expect("load SimBaFilmNet weights");
+        let use_bf16 = matches!(mode, UpdateMode::SgdBf16);
+        if use_bf16 {
+            model = model.map(&mut CastModuleBf16);
+        }
+        let mut optim = V4FusedAdamW::<B>::new(adamw_config());
+        let expected_params = 2 + if cfg.cond_dim > 0 { 2 } else { 0 } + 6 * cfg.blocks + 2 + 2;
+
+        let mut outputs = Vec::new();
+        let mut input_grads = Vec::new();
+        let mut param_grads = Vec::new();
+        let mut losses = [0.0f32; FACTORY_OPT_STEPS];
+
+        for step in 0..FACTORY_OPT_STEPS {
+            let mut x_t = Tensor::<B, 2>::from_data(
+                TensorData::new(x_vec.clone(), [b_sz, cfg.input_dim]),
+                device,
+            );
+            let mut c_t = Tensor::<B, 2>::from_data(
+                TensorData::new(c_vec.clone(), [b_sz, cfg.cond_dim]),
+                device,
+            );
+            let mut w_t = Tensor::<B, 2>::from_data(
+                TensorData::new(w_out_vec.clone(), [b_sz, cfg.output_dim]),
+                device,
+            );
+            if use_bf16 {
+                x_t = x_t.cast(FloatDType::BF16);
+                c_t = c_t.cast(FloatDType::BF16);
+                w_t = w_t.cast(FloatDType::BF16);
+                assert_eq!(x_t.dtype(), DType::BF16);
+                assert_eq!(c_t.dtype(), DType::BF16);
+            }
+            if step == 0 {
+                x_t = x_t.require_grad();
+                c_t = c_t.require_grad();
+            }
+
+            let out = model.forward(x_t.clone(), Some(c_t.clone()));
+            if use_bf16 {
+                assert_eq!(out.dtype(), DType::BF16);
+            }
+            let loss = (out.clone() * w_t).mean();
+            let lv = tensor_to_f32_finite(loss.clone(), &format!("{tag} loss[{step}]"))[0];
+            losses[step] = lv;
+
+            let grads = loss.backward();
+            if step == 0 {
+                outputs.push(tensor_to_f32_finite(out, &format!("{tag} fwd")));
+                let dx = x_t
+                    .grad(&grads)
+                    .unwrap_or_else(|| panic!("[{tag}] missing dx"));
+                let dc = c_t
+                    .grad(&grads)
+                    .unwrap_or_else(|| panic!("[{tag}] missing dcond"));
+                input_grads.push(tensor_to_f32_finite(dx, &format!("{tag} dx")));
+                input_grads.push(tensor_to_f32_finite(dc, &format!("{tag} dcond")));
+                param_grads = collect_module_grads(&model, &grads, expected_params, tag);
+            }
+
+            model = match mode {
+                UpdateMode::AdamW => optim.step(ADAMW_LR, model, grads),
+                UpdateMode::SgdF32 => model.map(&mut SgdStepMapper {
+                    grads: &grads,
+                    lr: BF16_SGD_LR,
+                    cast_bf16: false,
+                }),
+                UpdateMode::SgdBf16 => model.map(&mut SgdStepMapper {
+                    grads: &grads,
+                    lr: BF16_SGD_LR,
+                    cast_bf16: true,
+                }),
+            };
+        }
+
+        let weights_after_steps = model.flatten_weights();
+        assert_all_finite(&weights_after_steps, &format!("{tag} weights_after_3steps"));
+        assert_ne!(
+            weights_after_steps, init_w,
+            "[{tag}] SimBaFilmNet weights unchanged after {FACTORY_OPT_STEPS} steps"
+        );
+
+        FactorySnapshot {
+            outputs,
+            input_grads,
+            param_grads,
+            weights_after_steps,
+            losses,
+        }
+    }
+
+    fn run_legacy_moe<B: AutodiffBackend>(
+        cfg: ModelConfig,
+        init_w: &[f32],
+        b_sz: usize,
+        device: &B::Device,
+        mode: UpdateMode,
+        tag: &str,
+    ) -> FactorySnapshot {
+        let n = MOE_N_ENT;
+        let a = MOE_N_ACT;
+        let mut rng = SplitMix64::new(37_300 + b_sz as u64);
+        let ent_vec = gen_uniform(&mut rng, b_sz * n * cfg.entity_dim, 0.7);
+        let mut mask_vec = vec![1.0f32; b_sz * n];
+        for bi in 0..b_sz {
+            mask_vec[bi * n + (n - 1)] = 0.0;
+        }
+        let goal_vec = gen_uniform(&mut rng, b_sz * cfg.goal_dim, 0.7);
+        let act_vec = gen_uniform(&mut rng, b_sz * a * cfg.action_dim, 0.7);
+        let scale = 1.0 / (b_sz as f32).sqrt();
+        let w_val_vec = gen_uniform(&mut rng, b_sz * cfg.value_bins, scale);
+        let w_aux_vec = gen_uniform(&mut rng, b_sz * cfg.num_aux_heads, scale);
+        let w_pri_vec = gen_uniform(&mut rng, b_sz * a, scale);
+
+        let mut model = EntitySetSoftMoE::<B>::new(cfg, device)
+            .load_weights_from_flat(init_w, device)
+            .expect("load EntitySetSoftMoE weights");
+        let use_bf16 = matches!(mode, UpdateMode::SgdBf16);
+        if use_bf16 {
+            model = model.map(&mut CastModuleBf16);
+        }
+        let mut optim = V4FusedAdamW::<B>::new(adamw_config());
+        // 10 trunk linear/LN pairs (enc_lin, enc_norm, k, v, q1, o1, attn1_norm, q2, o2, attn2_norm)
+        // + film_linear(2) + router(2) + experts(6*E) + final_norm(2) + val_fc1/2(4) + prior_fc1/2(4)
+        let expected_params =
+            20 + if cfg.goal_dim > 0 { 2 } else { 0 } + 2 + 6 * cfg.num_experts + 2 + 4 + 4;
+
+        let mut outputs = Vec::new();
+        let mut input_grads = Vec::new();
+        let mut param_grads = Vec::new();
+        let mut losses = [0.0f32; FACTORY_OPT_STEPS];
+
+        for step in 0..FACTORY_OPT_STEPS {
+            let mut ent_t = Tensor::<B, 3>::from_data(
+                TensorData::new(ent_vec.clone(), [b_sz, n, cfg.entity_dim]),
+                device,
+            );
+            let mut mask_t =
+                Tensor::<B, 2>::from_data(TensorData::new(mask_vec.clone(), [b_sz, n]), device);
+            let mut goal_t = Tensor::<B, 2>::from_data(
+                TensorData::new(goal_vec.clone(), [b_sz, cfg.goal_dim]),
+                device,
+            );
+            let mut act_t = Tensor::<B, 3>::from_data(
+                TensorData::new(act_vec.clone(), [b_sz, a, cfg.action_dim]),
+                device,
+            );
+            let mut w_val = Tensor::<B, 2>::from_data(
+                TensorData::new(w_val_vec.clone(), [b_sz, cfg.value_bins]),
+                device,
+            );
+            let mut w_aux = Tensor::<B, 2>::from_data(
+                TensorData::new(w_aux_vec.clone(), [b_sz, cfg.num_aux_heads]),
+                device,
+            );
+            let mut w_pri =
+                Tensor::<B, 2>::from_data(TensorData::new(w_pri_vec.clone(), [b_sz, a]), device);
+            if use_bf16 {
+                ent_t = ent_t.cast(FloatDType::BF16);
+                mask_t = mask_t.cast(FloatDType::BF16);
+                goal_t = goal_t.cast(FloatDType::BF16);
+                act_t = act_t.cast(FloatDType::BF16);
+                w_val = w_val.cast(FloatDType::BF16);
+                w_aux = w_aux.cast(FloatDType::BF16);
+                w_pri = w_pri.cast(FloatDType::BF16);
+                assert_eq!(ent_t.dtype(), DType::BF16);
+            }
+            if step == 0 {
+                ent_t = ent_t.require_grad();
+                goal_t = goal_t.require_grad();
+                act_t = act_t.require_grad();
+            }
+
+            let out = model.forward(
+                ent_t.clone(),
+                mask_t,
+                Some(goal_t.clone()),
+                act_t.clone(),
+            );
+            let aux = out.value.aux_logits.clone().expect("aux_logits");
+            let loss = (out.value.value_logits.clone() * w_val).mean()
+                + (aux.clone() * w_aux).mean()
+                + (out.prior_logits.clone() * w_pri).mean();
+            let lv = tensor_to_f32_finite(loss.clone(), &format!("{tag} loss[{step}]"))[0];
+            losses[step] = lv;
+
+            let grads = loss.backward();
+            if step == 0 {
+                outputs.push(tensor_to_f32_finite(
+                    out.state_embed,
+                    &format!("{tag} state_embed"),
+                ));
+                outputs.push(tensor_to_f32_finite(
+                    out.router_gates,
+                    &format!("{tag} router_gates"),
+                ));
+                outputs.push(tensor_to_f32_finite(
+                    out.value.value_logits,
+                    &format!("{tag} value_logits"),
+                ));
+                outputs.push(tensor_to_f32_finite(aux, &format!("{tag} aux_logits")));
+                outputs.push(tensor_to_f32_finite(
+                    out.prior_logits,
+                    &format!("{tag} prior_logits"),
+                ));
+
+                let de = ent_t
+                    .grad(&grads)
+                    .unwrap_or_else(|| panic!("[{tag}] missing dent"));
+                let dg = goal_t
+                    .grad(&grads)
+                    .unwrap_or_else(|| panic!("[{tag}] missing dgoal"));
+                let da = act_t
+                    .grad(&grads)
+                    .unwrap_or_else(|| panic!("[{tag}] missing dact"));
+                input_grads.push(tensor_to_f32_finite(de, &format!("{tag} dent")));
+                input_grads.push(tensor_to_f32_finite(dg, &format!("{tag} dgoal")));
+                input_grads.push(tensor_to_f32_finite(da, &format!("{tag} dact")));
+                param_grads = collect_module_grads(&model, &grads, expected_params, tag);
+            }
+
+            model = match mode {
+                UpdateMode::AdamW => optim.step(ADAMW_LR, model, grads),
+                UpdateMode::SgdF32 => model.map(&mut SgdStepMapper {
+                    grads: &grads,
+                    lr: BF16_SGD_LR,
+                    cast_bf16: false,
+                }),
+                UpdateMode::SgdBf16 => model.map(&mut SgdStepMapper {
+                    grads: &grads,
+                    lr: BF16_SGD_LR,
+                    cast_bf16: true,
+                }),
+            };
+        }
+
+        let weights_after_steps = model.flatten_weights();
+        assert_all_finite(&weights_after_steps, &format!("{tag} weights_after_3steps"));
+        assert_ne!(
+            weights_after_steps, init_w,
+            "[{tag}] EntitySetSoftMoE weights unchanged after {FACTORY_OPT_STEPS} steps"
+        );
+
+        FactorySnapshot {
+            outputs,
+            input_grads,
+            param_grads,
+            weights_after_steps,
+            losses,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_snapshots(
+        backend_tag: &str,
+        model_label: &str,
+        b_sz: usize,
+        cpu: &FactorySnapshot,
+        got: &FactorySnapshot,
+        fwd_tol: f32,
+        grad_tol: f32,
+        w_mae_tol: f32,
+        w_max_tol: f32,
+    ) {
+        let mut fwd_max = 0.0f32;
+        for (i, (r, g)) in cpu.outputs.iter().zip(got.outputs.iter()).enumerate() {
+            let (err, mag) = max_abs_diff_finite(
+                r,
+                g,
+                &format!("[{backend_tag} {model_label} B={b_sz}] out[{i}]"),
+            );
+            let eff = fwd_tol * (1.0 + mag);
+            assert!(
+                err < eff,
+                "[{backend_tag} {model_label} B={b_sz}] out[{i}] err={err:.3e} >= {eff:.2e} (mag={mag:.3e})"
+            );
+            fwd_max = fwd_max.max(err);
+        }
+
+        let mut in_grad_max = 0.0f32;
+        for (i, (r, g)) in cpu
+            .input_grads
+            .iter()
+            .zip(got.input_grads.iter())
+            .enumerate()
+        {
+            let (err, mag) = max_abs_diff_finite(
+                r,
+                g,
+                &format!("[{backend_tag} {model_label} B={b_sz}] in_grad[{i}]"),
+            );
+            let eff = grad_tol * (1.0 + mag);
+            assert!(
+                err < eff,
+                "[{backend_tag} {model_label} B={b_sz}] in_grad[{i}] err={err:.3e} >= {eff:.2e} (mag={mag:.3e})"
+            );
+            in_grad_max = in_grad_max.max(err);
+        }
+
+        assert_eq!(cpu.param_grads.len(), got.param_grads.len());
+        let mut p_grad_max = 0.0f32;
+        for (i, (r, g)) in cpu
+            .param_grads
+            .iter()
+            .zip(got.param_grads.iter())
+            .enumerate()
+        {
+            let (err, mag) = max_abs_diff_finite(
+                r,
+                g,
+                &format!("[{backend_tag} {model_label} B={b_sz}] param_grad[{i}]"),
+            );
+            let eff = grad_tol * (1.0 + mag);
+            assert!(
+                err < eff,
+                "[{backend_tag} {model_label} B={b_sz}] param_grad[{i}] err={err:.3e} >= {eff:.2e} (mag={mag:.3e})"
+            );
+            p_grad_max = p_grad_max.max(err);
+        }
+
+        let (w_max, _) = max_abs_diff_finite(
+            &cpu.weights_after_steps,
+            &got.weights_after_steps,
+            &format!("[{backend_tag} {model_label} B={b_sz}] w3"),
+        );
+        let w_mae = mae_finite(
+            &cpu.weights_after_steps,
+            &got.weights_after_steps,
+            &format!("[{backend_tag} {model_label} B={b_sz}] w3_mae"),
+        );
+        assert!(
+            w_mae < w_mae_tol,
+            "[{backend_tag} {model_label} B={b_sz}] 3-step w_mae={w_mae:.3e} >= {w_mae_tol:.2e}"
+        );
+        assert!(
+            w_max <= w_max_tol,
+            "[{backend_tag} {model_label} B={b_sz}] 3-step w_max={w_max:.3e} > {w_max_tol:.2e}"
+        );
+
+        eprintln!(
+            "[Wave37A {backend_tag}] {model_label:24} B={b_sz:3} | non_finite=0 | fwd={fwd_max:.2e} | in_g={in_grad_max:.2e} | p_g={p_grad_max:.2e} | w3_mae={w_mae:.2e} | w3_max={w_max:.2e} | loss0={:.4}->{:.4}",
+            got.losses[0],
+            got.losses[FACTORY_OPT_STEPS - 1]
+        );
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn verify_f32_backend_vs_cpu<B: AutodiffBackend>(
+        backend_tag: &str,
+        device_desc: &str,
+        device: &B::Device,
+        tf32_tol: bool,
+        poison_vram: &dyn Fn(),
+    ) {
+        type CpuB = Autodiff<NdArray<f32>>;
+        let cpu_dev = burn_ndarray::NdArrayDevice::default();
+
+        let mlp_cfg = itemforge_mlp_cfg();
+        let mlp_w = gen_dense_mlp_weights(&mlp_cfg, 37_001);
+        let simba_cfg = codedungeon_simba_cfg();
+        let simba_w = gen_simba_film_weights(&simba_cfg, 37_002);
+        let moe_cfg = legacy_moe_cfg();
+        let moe_w = gen_legacy_moe_weights(moe_cfg, 37_003);
+
+        let (fwd_tol, grad_tol, w_mae_tol, w_max_tol) = if tf32_tol {
+            (5e-3f32, 5e-3f32, 5e-4f32, 6.5e-3f32)
+        } else {
+            (2e-3f32, 5e-3f32, 1e-4f32, 6.5e-3f32)
+        };
+
+        eprintln!(
+            "[Wave37A {backend_tag}] start device=({device_desc}) batches={HAZARDOUS_BATCHES:?}"
+        );
+        for &b_sz in HAZARDOUS_BATCHES {
+            poison_vram();
+            let c_mlp = run_dense_mlp::<CpuB>(
+                &mlp_cfg,
+                &mlp_w,
+                b_sz,
+                &cpu_dev,
+                UpdateMode::AdamW,
+                "cpu_mlp",
+            );
+            let g_mlp = run_dense_mlp::<B>(
+                &mlp_cfg,
+                &mlp_w,
+                b_sz,
+                device,
+                UpdateMode::AdamW,
+                backend_tag,
+            );
+            compare_snapshots(
+                backend_tag,
+                "DenseMlp 768->1344->32",
+                b_sz,
+                &c_mlp,
+                &g_mlp,
+                fwd_tol,
+                grad_tol,
+                w_mae_tol,
+                w_max_tol,
+            );
+
+            poison_vram();
+            let c_simba = run_simba_film::<CpuB>(
+                &simba_cfg,
+                &simba_w,
+                b_sz,
+                &cpu_dev,
+                UpdateMode::AdamW,
+                "cpu_simba",
+            );
+            let g_simba = run_simba_film::<B>(
+                &simba_cfg,
+                &simba_w,
+                b_sz,
+                device,
+                UpdateMode::AdamW,
+                backend_tag,
+            );
+            compare_snapshots(
+                backend_tag,
+                "SimBaFilm 96->64->48",
+                b_sz,
+                &c_simba,
+                &g_simba,
+                fwd_tol,
+                grad_tol,
+                w_mae_tol,
+                w_max_tol,
+            );
+
+            poison_vram();
+            let c_moe = run_legacy_moe::<CpuB>(
+                moe_cfg,
+                &moe_w,
+                b_sz,
+                &cpu_dev,
+                UpdateMode::AdamW,
+                "cpu_moe",
+            );
+            let g_moe = run_legacy_moe::<B>(
+                moe_cfg,
+                &moe_w,
+                b_sz,
+                device,
+                UpdateMode::AdamW,
+                backend_tag,
+            );
+            compare_snapshots(
+                backend_tag,
+                "EntitySetSoftMoE d=48",
+                b_sz,
+                &c_moe,
+                &g_moe,
+                fwd_tol,
+                grad_tol,
+                w_mae_tol,
+                w_max_tol,
+            );
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn verify_bf16_cuda_vs_cpu<B: AutodiffBackend>(
+        backend_tag: &str,
+        device_desc: &str,
+        device: &B::Device,
+        poison_vram: &dyn Fn(),
+    ) {
+        type CpuB = Autodiff<NdArray<f32>>;
+        let cpu_dev = burn_ndarray::NdArrayDevice::default();
+
+        let mlp_cfg = itemforge_mlp_cfg();
+        let mlp_w = gen_dense_mlp_weights(&mlp_cfg, 37_001);
+        let simba_cfg = codedungeon_simba_cfg();
+        let simba_w = gen_simba_film_weights(&simba_cfg, 37_002);
+        let moe_cfg = legacy_moe_cfg();
+        let moe_w = gen_legacy_moe_weights(moe_cfg, 37_003);
+
+        // BF16 has 7-bit mantissa (~8e-3 relative precision per GEMM).
+        let fwd_tol = 6e-2f32;
+        let grad_tol = 6e-2f32;
+        let w_mae_tol = 2e-2f32;
+        let w_max_tol = 8e-2f32;
+
+        eprintln!(
+            "[Wave37A {backend_tag}] start device=({device_desc}) batches={HAZARDOUS_BATCHES:?}"
+        );
+        for &b_sz in HAZARDOUS_BATCHES {
+            poison_vram();
+            let c_mlp = run_dense_mlp::<CpuB>(
+                &mlp_cfg,
+                &mlp_w,
+                b_sz,
+                &cpu_dev,
+                UpdateMode::SgdF32,
+                "cpu_mlp_sgd",
+            );
+            let g_mlp = run_dense_mlp::<B>(
+                &mlp_cfg,
+                &mlp_w,
+                b_sz,
+                device,
+                UpdateMode::SgdBf16,
+                backend_tag,
+            );
+            compare_snapshots(
+                backend_tag,
+                "DenseMlp 768->1344->32",
+                b_sz,
+                &c_mlp,
+                &g_mlp,
+                fwd_tol,
+                grad_tol,
+                w_mae_tol,
+                w_max_tol,
+            );
+
+            poison_vram();
+            let c_simba = run_simba_film::<CpuB>(
+                &simba_cfg,
+                &simba_w,
+                b_sz,
+                &cpu_dev,
+                UpdateMode::SgdF32,
+                "cpu_simba_sgd",
+            );
+            let g_simba = run_simba_film::<B>(
+                &simba_cfg,
+                &simba_w,
+                b_sz,
+                device,
+                UpdateMode::SgdBf16,
+                backend_tag,
+            );
+            compare_snapshots(
+                backend_tag,
+                "SimBaFilm 96->64->48",
+                b_sz,
+                &c_simba,
+                &g_simba,
+                fwd_tol,
+                grad_tol,
+                w_mae_tol,
+                w_max_tol,
+            );
+
+            poison_vram();
+            let c_moe = run_legacy_moe::<CpuB>(
+                moe_cfg,
+                &moe_w,
+                b_sz,
+                &cpu_dev,
+                UpdateMode::SgdF32,
+                "cpu_moe_sgd",
+            );
+            let g_moe = run_legacy_moe::<B>(
+                moe_cfg,
+                &moe_w,
+                b_sz,
+                device,
+                UpdateMode::SgdBf16,
+                backend_tag,
+            );
+            compare_snapshots(
+                backend_tag,
+                "EntitySetSoftMoE d=48",
+                b_sz,
+                &c_moe,
+                &g_moe,
+                fwd_tol,
+                grad_tol,
+                w_mae_tol,
+                w_max_tol,
+            );
+        }
+    }
+
+    #[test]
+    fn cross_vendor_dense_factory_cpu_parity() {
+        type CpuB = Autodiff<NdArray<f32>>;
+        let dev = burn_ndarray::NdArrayDevice::default();
+
+        let mlp_cfg = itemforge_mlp_cfg();
+        let mlp_w = gen_dense_mlp_weights(&mlp_cfg, 37_001);
+        let simba_cfg = codedungeon_simba_cfg();
+        let simba_w = gen_simba_film_weights(&simba_cfg, 37_002);
+        let moe_cfg = legacy_moe_cfg();
+        let moe_w = gen_legacy_moe_weights(moe_cfg, 37_003);
+
+        // 1. Repeatability + CpuDenseNet/CpuNet forward parity + input/cond/param grads + 3 AdamW steps.
+        for &b_sz in CPU_DEBUG_BATCHES {
+            let r1 = run_dense_mlp::<CpuB>(&mlp_cfg, &mlp_w, b_sz, &dev, UpdateMode::AdamW, "cpu_mlp_r1");
+            let r2 = run_dense_mlp::<CpuB>(&mlp_cfg, &mlp_w, b_sz, &dev, UpdateMode::AdamW, "cpu_mlp_r2");
+            compare_snapshots("CPU-NdArray", "DenseMlp 768->1344->32", b_sz, &r1, &r2, 1e-5, 1e-5, 1e-5, 1e-5);
+
+            let s1 = run_simba_film::<CpuB>(&simba_cfg, &simba_w, b_sz, &dev, UpdateMode::AdamW, "cpu_simba_r1");
+            let s2 = run_simba_film::<CpuB>(&simba_cfg, &simba_w, b_sz, &dev, UpdateMode::AdamW, "cpu_simba_r2");
+            compare_snapshots("CPU-NdArray", "SimBaFilm 96->64->48", b_sz, &s1, &s2, 1e-5, 1e-5, 1e-5, 1e-5);
+
+            let m1 = run_legacy_moe::<CpuB>(moe_cfg, &moe_w, b_sz, &dev, UpdateMode::AdamW, "cpu_moe_r1");
+            let m2 = run_legacy_moe::<CpuB>(moe_cfg, &moe_w, b_sz, &dev, UpdateMode::AdamW, "cpu_moe_r2");
+            compare_snapshots("CPU-NdArray", "EntitySetSoftMoE d=48", b_sz, &m1, &m2, 1e-5, 1e-5, 1e-5, 1e-5);
+        }
+
+        // Verify CpuDenseNet(Fp32) and CpuNet forward parity after Wave 37A guarded matmul routing.
+        {
+            let simba = SimBaFilmNet::<CpuB>::new(&simba_cfg, &dev)
+                .load_from_fp32_weights(&simba_w, &dev)
+                .unwrap();
+            let cpu_dense = simba.export_cpu_dense(DenseQuantMode::Fp32).unwrap();
+            let mut sc = cpu_dense.scratch(48);
+            let mut rng = SplitMix64::new(37_777);
+            let x = gen_uniform(&mut rng, 48 * simba_cfg.input_dim, 0.8);
+            let c = gen_uniform(&mut rng, 48 * simba_cfg.cond_dim, 0.8);
+            let burn_out = tensor_to_f32_finite(
+                simba.forward(
+                    Tensor::from_data(TensorData::new(x.clone(), [48, simba_cfg.input_dim]), &dev),
+                    Some(Tensor::from_data(TensorData::new(c.clone(), [48, simba_cfg.cond_dim]), &dev)),
+                ),
+                "simba_vs_cpudense",
+            );
+            let mut cpu_out = vec![0.0f32; 48 * simba_cfg.output_dim];
+            cpu_dense
+                .forward_into(&x, Some(&c), 48, &mut sc, &mut cpu_out)
+                .unwrap();
+            let (err, _) = max_abs_diff_finite(&cpu_out, &burn_out, "SimBaFilm Burn vs CpuDenseNet");
+            assert!(err < 1e-5, "SimBaFilm Burn vs CpuDenseNet drift {err:.3e}");
+
+            let moe = EntitySetSoftMoE::<CpuB>::new(moe_cfg, &dev)
+                .load_weights_from_flat(&moe_w, &dev)
+                .unwrap();
+            let cpu_moe = moe.to_cpu_net();
+            let mut msc = CpuScratch::for_config(&moe_cfg, MOE_N_ENT);
+            let ent = gen_uniform(&mut rng, MOE_N_ENT * moe_cfg.entity_dim, 0.7);
+            let mask = vec![1.0f32; MOE_N_ENT];
+            let goal = gen_uniform(&mut rng, moe_cfg.goal_dim, 0.7);
+            let act = gen_uniform(&mut rng, MOE_N_ACT * moe_cfg.action_dim, 0.7);
+            let _ = cpu_moe.eval_state_raw(&ent, &mask, &goal, &mut msc);
+            let mut cpu_pri = Vec::new();
+            cpu_moe.forward_priors_scratch(MOE_N_ACT, &act, &goal, &mut msc, &mut cpu_pri);
+            let moe_out = moe.forward(
+                Tensor::from_data(TensorData::new(ent, [1, MOE_N_ENT, moe_cfg.entity_dim]), &dev),
+                Tensor::from_data(TensorData::new(mask, [1, MOE_N_ENT]), &dev),
+                Some(Tensor::from_data(TensorData::new(goal, [1, moe_cfg.goal_dim]), &dev)),
+                Tensor::from_data(TensorData::new(act, [1, MOE_N_ACT, moe_cfg.action_dim]), &dev),
+            );
+            let burn_pri = tensor_to_f32_finite(moe_out.prior_logits, "moe_burn_pri");
+            let (perr, _) = max_abs_diff_finite(&cpu_pri, &burn_pri, "EntitySetSoftMoE Burn vs CpuNet");
+            assert!(perr < 1e-4, "EntitySetSoftMoE Burn vs CpuNet prior drift {perr:.3e}");
+        }
+
+        // 2. SimBaFilmNet & EntitySetSoftMoE cond/goal shape mismatch panic tests (never silent slice!).
+        let simba = SimBaFilmNet::<CpuB>::new(&simba_cfg, &dev)
+            .load_from_fp32_weights(&simba_w, &dev)
+            .unwrap();
+        // Excess cond rows: x=[4, 96], cond=[6, 16] must panic before FiLM projection.
+        let excess_rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let x = Tensor::<CpuB, 2>::zeros([4, simba_cfg.input_dim], &dev);
+            let c = Tensor::<CpuB, 2>::zeros([6, simba_cfg.cond_dim], &dev);
+            let _ = simba.forward(x, Some(c));
+        }));
+        assert!(
+            excess_rows.is_err(),
+            "SimBaFilmNet::forward must panic on excess cond rows (6 != 4)"
+        );
+
+        // Fewer cond rows: x=[4, 96], cond=[2, 16] must panic.
+        let fewer_rows = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let x = Tensor::<CpuB, 2>::zeros([4, simba_cfg.input_dim], &dev);
+            let c = Tensor::<CpuB, 2>::zeros([2, simba_cfg.cond_dim], &dev);
+            let _ = simba.forward(x, Some(c));
+        }));
+        assert!(
+            fewer_rows.is_err(),
+            "SimBaFilmNet::forward must panic on fewer cond rows (2 != 4)"
+        );
+
+        // Wrong cond_dim: x=[4, 96], cond=[4, 8] must panic.
+        let wrong_dim = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let x = Tensor::<CpuB, 2>::zeros([4, simba_cfg.input_dim], &dev);
+            let c = Tensor::<CpuB, 2>::zeros([4, 8], &dev);
+            let _ = simba.forward(x, Some(c));
+        }));
+        assert!(
+            wrong_dim.is_err(),
+            "SimBaFilmNet::forward must panic on wrong cond_dim (8 != 16)"
+        );
+
+        // Missing cond when cond_dim > 0 must panic.
+        let missing_cond = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let x = Tensor::<CpuB, 2>::zeros([4, simba_cfg.input_dim], &dev);
+            let _ = simba.forward(x, None);
+        }));
+        assert!(
+            missing_cond.is_err(),
+            "SimBaFilmNet::forward must panic when cond is None for cond_dim > 0"
+        );
+
+        // Unexpected cond when cond_dim == 0 must panic.
+        let mut nocond_cfg = simba_cfg;
+        nocond_cfg.cond_dim = 0;
+        let simba_nocond = SimBaFilmNet::<CpuB>::new(&nocond_cfg, &dev);
+        let unexpected_cond = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let x = Tensor::<CpuB, 2>::zeros([4, nocond_cfg.input_dim], &dev);
+            let c = Tensor::<CpuB, 2>::zeros([4, 16], &dev);
+            let _ = simba_nocond.forward(x, Some(c));
+        }));
+        assert!(
+            unexpected_cond.is_err(),
+            "SimBaFilmNet::forward must panic when cond is Some for cond_dim == 0"
+        );
+
+        // EntitySetSoftMoE excess goal rows must also panic before FiLM projection.
+        let moe = EntitySetSoftMoE::<CpuB>::new(moe_cfg, &dev)
+            .load_weights_from_flat(&moe_w, &dev)
+            .unwrap();
+        let moe_excess_goal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let ent = Tensor::<CpuB, 3>::zeros([4, MOE_N_ENT, moe_cfg.entity_dim], &dev);
+            let mask = Tensor::<CpuB, 2>::ones([4, MOE_N_ENT], &dev);
+            let goal = Tensor::<CpuB, 2>::zeros([6, moe_cfg.goal_dim], &dev);
+            let _ = moe.forward_trunk(ent, mask, Some(goal));
+        }));
+        assert!(
+            moe_excess_goal.is_err(),
+            "EntitySetSoftMoE::forward_trunk must panic on excess goal rows (6 != 4)"
+        );
     }
 }

@@ -14,6 +14,9 @@ use burn_nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
 use crate::config::{LAYER_NORM_EPS, ModelConfig, load_cbin, save_cbin};
 use crate::cpu_net::CpuNet;
 use crate::math::hl_gauss_bin_centers;
+use crate::v4_burn::{
+    cubek_safe_matmul_2d, cubek_safe_matmul_3d, linear_forward_2d, linear_forward_3d,
+};
 
 #[derive(Module, Debug)]
 pub struct SimBaResBlock<B: Backend> {
@@ -35,8 +38,8 @@ impl<B: Backend> SimBaResBlock<B> {
 
     pub fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
         let h = self.norm.forward(x.clone());
-        let h = gelu(self.fc1.forward(h));
-        let h = self.fc2.forward(h);
+        let h = gelu(linear_forward_2d(&self.fc1, h, false, false));
+        let h = linear_forward_2d(&self.fc2, h, false, false);
         x + h
     }
 }
@@ -162,9 +165,13 @@ impl<B: Backend> EntitySetSoftMoE<B> {
         let d = self.config.d_model;
         let n_heads = self.config.num_heads;
         let head_dim = self.config.head_dim();
+        let bh = b * n_heads;
 
         // 1. EntityEncoder
-        let e = gelu(self.enc_norm.forward(self.enc_linear.forward(entities)));
+        let e = gelu(
+            self.enc_norm
+                .forward(linear_forward_3d(&self.enc_linear, entities, false, false)),
+        );
 
         // Masked mean pool + entity 0 (GlobalSummary token).
         let mask_3d = entity_mask.clone().reshape([b, n, 1]);
@@ -172,44 +179,63 @@ impl<B: Backend> EntitySetSoftMoE<B> {
         let pool = (e.clone() * mask_3d).sum_dim(1).reshape([b, d]) / mask_sum;
         let e0 = e.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
 
-        // 2. Shared Entity K/V (O(N))
-        let k_t = self
-            .k_proj
-            .forward(e.clone())
+        // 2. Shared Entity K/V (O(N)), flattened to [B*H, ...] for cubek-safe 3D matmuls.
+        let k_t = linear_forward_3d(&self.k_proj, e.clone(), false, false)
             .reshape([b, n, n_heads, head_dim])
             .swap_dims(1, 2)
-            .swap_dims(2, 3);
-        let v = self
-            .v_proj
-            .forward(e)
-            .reshape([b, n, n_heads, head_dim])
+            .reshape([bh, n, head_dim])
             .swap_dims(1, 2);
+        let v = linear_forward_3d(&self.v_proj, e, false, false)
+            .reshape([b, n, n_heads, head_dim])
+            .swap_dims(1, 2)
+            .reshape([bh, n, head_dim]);
 
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         let pad_penalty = ((entity_mask.neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
 
         // 3. CrossAttention Layer 1
-        let q1 = self
-            .q1_proj
-            .forward(Tensor::cat(vec![e0.clone(), pool.clone()], 1))
-            .reshape([b, n_heads, 1, head_dim]);
-        let attn1 = softmax(q1.matmul(k_t.clone()) * scale + pad_penalty.clone(), 3);
-        let ctx1 = attn1.matmul(v.clone()).reshape([b, d]);
-        let h1 = self.attn1_norm.forward(self.o1_proj.forward(ctx1) + e0 + pool);
+        let q1 = linear_forward_2d(
+            &self.q1_proj,
+            Tensor::cat(vec![e0.clone(), pool.clone()], 1),
+            false,
+            false,
+        )
+        .reshape([bh, 1, head_dim]);
+        let attn1 = softmax(
+            cubek_safe_matmul_3d(q1, k_t.clone()).reshape([b, n_heads, 1, n]) * scale
+                + pad_penalty.clone(),
+            3,
+        )
+        .reshape([bh, 1, n]);
+        let ctx1 = cubek_safe_matmul_3d(attn1, v.clone()).reshape([b, d]);
+        let h1 = self
+            .attn1_norm
+            .forward(linear_forward_2d(&self.o1_proj, ctx1, false, false) + e0 + pool);
 
         // 4. CrossAttention Layer 2 (reuses shared K/V)
-        let q2 = self
-            .q2_proj
-            .forward(h1.clone())
-            .reshape([b, n_heads, 1, head_dim]);
-        let attn2 = softmax(q2.matmul(k_t) * scale + pad_penalty, 3);
-        let ctx2 = attn2.matmul(v).reshape([b, d]);
-        let h2 = self.attn2_norm.forward(self.o2_proj.forward(ctx2) + h1);
+        let q2 =
+            linear_forward_2d(&self.q2_proj, h1.clone(), false, false).reshape([bh, 1, head_dim]);
+        let attn2 = softmax(
+            cubek_safe_matmul_3d(q2, k_t).reshape([b, n_heads, 1, n]) * scale + pad_penalty,
+            3,
+        )
+        .reshape([bh, 1, n]);
+        let ctx2 = cubek_safe_matmul_3d(attn2, v).reshape([b, d]);
+        let h2 = self
+            .attn2_norm
+            .forward(linear_forward_2d(&self.o2_proj, ctx2, false, false) + h1);
 
         // 5. Optional FiLM(goal)
         let h = match (&self.film_linear, goal.as_ref()) {
             (Some(film_lin), Some(g)) => {
-                let film = film_lin.forward(g.clone());
+                assert_eq!(
+                    g.dims(),
+                    [b, self.config.goal_dim],
+                    "EntitySetSoftMoE::forward_trunk: goal dims {:?} != expected [{b}, {}]",
+                    g.dims(),
+                    self.config.goal_dim
+                );
+                let film = linear_forward_2d(film_lin, g.clone(), false, false);
                 let gamma = film.clone().slice([0..b, 0..d]);
                 let beta = film.slice([0..b, d..(2 * d)]);
                 (gamma + 1.0) * h2 + beta
@@ -222,7 +248,7 @@ impl<B: Backend> EntitySetSoftMoE<B> {
             Some(g) if self.config.goal_dim > 0 => Tensor::cat(vec![h.clone(), g], 1),
             _ => h.clone(),
         };
-        let router_gates = softmax(self.router.forward(router_in), 1);
+        let router_gates = softmax(linear_forward_2d(&self.router, router_in, false, false), 1);
         let mut h_moe =
             self.experts[0].forward(h.clone()) * router_gates.clone().slice([0..b, 0..1]);
         for e_idx in 1..self.config.num_experts {
@@ -235,8 +261,8 @@ impl<B: Backend> EntitySetSoftMoE<B> {
 
     pub fn forward_value(&self, state_embed: Tensor<B, 2>) -> ValueOutput<B> {
         let [b, _] = state_embed.dims();
-        let h = gelu(self.val_fc1.forward(state_embed));
-        let raw = self.val_fc2.forward(h);
+        let h = gelu(linear_forward_2d(&self.val_fc1, state_embed, false, false));
+        let raw = linear_forward_2d(&self.val_fc2, h, false, false);
         let vb = self.config.value_bins;
         let value_logits = raw.clone().slice([0..b, 0..vb]);
         let aux_logits = if self.config.num_aux_heads > 0 {
@@ -271,14 +297,15 @@ impl<B: Backend> EntitySetSoftMoE<B> {
             Some(g) if self.config.goal_dim > 0 => Tensor::cat(vec![state_embed, g], 1),
             _ => state_embed,
         };
-        let mut base = ctx.matmul(w_ctx);
+        let mut base = cubek_safe_matmul_2d(ctx, w_ctx);
         if let Some(bias) = &self.prior_fc1.bias {
             base = base + bias.val().unsqueeze::<2>();
         }
 
-        let act_proj = actions.reshape([b * a, act_d]).matmul(w_act).reshape([b, a, d]);
+        let act_proj =
+            cubek_safe_matmul_2d(actions.reshape([b * a, act_d]), w_act).reshape([b, a, d]);
         let h = gelu(act_proj + base.reshape([b, 1, d]));
-        self.prior_fc2.forward(h.reshape([b * a, d])).reshape([b, a])
+        linear_forward_2d(&self.prior_fc2, h.reshape([b * a, d]), false, false).reshape([b, a])
     }
 
     pub fn forward(
@@ -626,26 +653,42 @@ pub fn compute_ranking_loss<B: Backend>(
 // --- helpers ---
 
 fn push_linear<B: Backend>(lin: &Linear<B>, out: &mut Vec<f32>) {
-    out.extend_from_slice(&lin.weight.val().into_data().to_vec::<f32>().expect("f32"));
+    out.extend_from_slice(
+        &lin.weight
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("f32"),
+    );
     out.extend_from_slice(
         &lin.bias
             .as_ref()
             .expect("bias")
             .val()
             .into_data()
+            .convert::<f32>()
             .to_vec::<f32>()
             .expect("f32"),
     );
 }
 
 fn push_layer_norm<B: Backend>(ln: &LayerNorm<B>, out: &mut Vec<f32>) {
-    out.extend_from_slice(&ln.gamma.val().into_data().to_vec::<f32>().expect("f32"));
+    out.extend_from_slice(
+        &ln.gamma
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("f32"),
+    );
     out.extend_from_slice(
         &ln.beta
             .as_ref()
             .expect("beta")
             .val()
             .into_data()
+            .convert::<f32>()
             .to_vec::<f32>()
             .expect("f32"),
     );

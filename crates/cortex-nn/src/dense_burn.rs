@@ -18,6 +18,7 @@ use burn_nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
 use crate::burn_model::SimBaResBlock;
 use crate::config::LAYER_NORM_EPS;
 use crate::dense_net::{CpuDenseNet, DenseArch, DenseConfig, DenseQuantMode};
+use crate::v4_burn::linear_forward_2d;
 
 /// Stacked `Linear -> GELU` hidden MLP followed by an FP32 `Linear` head.
 #[derive(Module, Debug)]
@@ -58,9 +59,9 @@ impl<B: Backend> DenseMlp<B> {
     pub fn forward(&self, x: Tensor<B, 2>) -> Tensor<B, 2> {
         let mut h = x;
         for layer in &self.hidden_layers {
-            h = gelu(layer.forward(h));
+            h = gelu(linear_forward_2d(layer, h, false, false));
         }
-        self.head.forward(h)
+        linear_forward_2d(&self.head, h, false, false)
     }
 
     /// Extracts canonical flat FP32 weights matching [`CpuDenseNet::from_fp32_weights`].
@@ -181,10 +182,17 @@ impl<B: Backend> SimBaFilmNet<B> {
     pub fn forward(&self, x: Tensor<B, 2>, cond: Option<Tensor<B, 2>>) -> Tensor<B, 2> {
         let [b, _] = x.dims();
         let h_dim = self.config.hidden_dim;
-        let mut h = self.in_proj.forward(x);
+        let mut h = linear_forward_2d(&self.in_proj, x, false, false);
         match (&self.film_linear, cond) {
             (Some(film_lin), Some(c)) => {
-                let film = film_lin.forward(c);
+                assert_eq!(
+                    c.dims(),
+                    [b, self.config.cond_dim],
+                    "SimBaFilmNet::forward: cond dims {:?} != expected [{b}, {}]",
+                    c.dims(),
+                    self.config.cond_dim
+                );
+                let film = linear_forward_2d(film_lin, c, false, false);
                 let gamma = film.clone().slice([0..b, 0..h_dim]);
                 let beta = film.slice([0..b, h_dim..(2 * h_dim)]);
                 h = (gamma + 1.0) * h + beta;
@@ -204,7 +212,7 @@ impl<B: Backend> SimBaFilmNet<B> {
             h = blk.forward(h);
         }
         let h = self.final_norm.forward(h);
-        self.head.forward(h)
+        linear_forward_2d(&self.head, h, false, false)
     }
 
     /// Extracts canonical flat FP32 weights matching [`CpuDenseNet::from_fp32_weights`].
@@ -300,26 +308,42 @@ impl<B: Backend> SimBaFilmNet<B> {
 }
 
 fn push_linear<B: Backend>(lin: &Linear<B>, out: &mut Vec<f32>) {
-    out.extend_from_slice(&lin.weight.val().into_data().to_vec::<f32>().expect("f32"));
+    out.extend_from_slice(
+        &lin.weight
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("f32"),
+    );
     out.extend_from_slice(
         &lin.bias
             .as_ref()
             .expect("dense linear bias")
             .val()
             .into_data()
+            .convert::<f32>()
             .to_vec::<f32>()
             .expect("f32"),
     );
 }
 
 fn push_layer_norm<B: Backend>(ln: &LayerNorm<B>, out: &mut Vec<f32>) {
-    out.extend_from_slice(&ln.gamma.val().into_data().to_vec::<f32>().expect("f32"));
+    out.extend_from_slice(
+        &ln.gamma
+            .val()
+            .into_data()
+            .convert::<f32>()
+            .to_vec::<f32>()
+            .expect("f32"),
+    );
     out.extend_from_slice(
         &ln.beta
             .as_ref()
             .expect("dense layernorm beta")
             .val()
             .into_data()
+            .convert::<f32>()
             .to_vec::<f32>()
             .expect("f32"),
     );
