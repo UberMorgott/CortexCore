@@ -943,3 +943,45 @@ Synced RTX 5070 Ti (`sm_120`, 2 warm release runs, `AdCuda::sync` / `Cuda::sync`
 | **`smolgen N=16`** | `6.88 / 7.04 ms` | **`6.40 / 6.39 ms`** | **`1.08× / 1.10×`** | **`80,079`** | — |
 | **`smolgen N=32`** | `10.95 / 11.23 ms` | **`8.01 / 8.08 ms`** | **`1.37× / 1.39×`** | **`63,911`** | — |
 | **`smolgen N=64`** | `21.72 / 22.22 ms` | **`12.60 / 12.85 ms`** | **`1.72× / 1.73×`** | **`40,644`** | `1,569 → 1,571 MiB` (pool parity) |
+
+---
+
+## 34. Wave 31B — GPU/Burn Fused Dual-Dtype `{F32, BF16}` SwiGLU, MoE Weighted-SwiGLU & `[ResidualAdd] + RMSNorm + [FiLM] + [Cast->BF16/F32]` CubeCL CUDA Kernels (`v4_cuda_kernels.rs`, `v4_burn.rs`, `v4_moe_burn.rs`)
+
+Eliminated the remaining `burn-fusion` barriers and BF16 fallback gaps across sub-layer transitions and SwiGLU FFNs in **both** `V4Model` (`1.57M`) and `V4MoeModel` (`2.68M`) via three custom CubeCL `#[cube]` CUDA kernels (0 new deps, 0 `.cbin` / config changes, 0 host syncs):
+
+- **Kernel #3 (Generalized) — Dual-Dtype `{F32, BF16}` SwiGLU (`try_fused_swiglu`)**:
+  - Generalized via `<F: Float, N: Size>` + `#[define(F)] _dt: StorageType` using 128-bit `Vector<bf16, 8>` / `Vector<f32, 4>` loads/stores (`4/2/1` fallback) with exact IEEE `f32` internal `silu(g) * u` forward & analytic backward across `AdCuda`, `Cuda`, and pure `Cuda<bf16, i32>` (`0.00e0` error on BF16 rounded inputs; `9.54e-7` fwd / `4.77e-7` grad on FP32).
+  - Alone yields **`1.01–1.06×`** on `V4Model` training and **`1.03–1.31×`** on pure `Cuda<bf16>` inference.
+- **Kernel #6 — Fused MoE Weighted-SwiGLU (`try_fused_moe_weighted_swiglu`)**:
+  - Computes `F(silu(gate[t, e, c]) * up[t, e, c] * w_f32[t, e])` with `prepend_one` folding the shared expert (`e == 0`, implicit `w = 1.0`) directly into routed slots (`e >= 1`, `weights[t, e - 1]`), eliminating `[T, K+1, e_ff]` `swiglu` intermediates, `Tensor::ones`, `Tensor::cat`, and `weights.cast(BF16)`.
+  - Forward short-circuits `w == 0.0` rows without reading `gate`/`up` or evaluating `exp()` (skipping 66% of MoE expert rows for `K=8, top_k=2`); backward accumulates exact FP32 `d_w[t, k]` via single-pass warp `plane_sum` (0 atomics; `4.77e-7` fwd, `1.43e-6` `d_w`, `4.36e-5` central FD).
+  - Alone yields **`1.03–1.07×`** on `V4MoeModel` training and drives the massive **`-1.31..-1.44 GiB` (`-38%..-41%`)** training VRAM reduction at `N=64`.
+- **Kernel #7 — Fused `[ResidualAdd(BF16/F32->F32)] + RMSNorm + [FiLM] + [Cast->BF16/F32]` (`try_fused_res_rmsnorm_film`, `try_fused_rmsnorm_film`, `try_fused_res_rmsnorm_only`, plus dual-dtype `try_fused_rmsnorm`)**:
+  - Eliminates `o_proj`/`down`/`moe` BF16→F32 output casts (`linear_forward_3d_impl(..., out_bf16)`), residual add, `V4RmsNorm`, FiLM `(1 + fg) * h + fb`, and F32→BF16 activation casts across every sub-layer boundary (including pure `Cuda<bf16, i32>` `V4RmsNorm`!).
+  - Register-resident `D <= 256` forward (0 reloads of `x`/`res`; dedicated branchless `D == 192` tier; skips `x_sum` write on `final_norm` inference) + single-pass CTA-per-batch backward fusing `d_x`, complete `d_film[b, 0..2D]`, and `d_gamma_partials[b, 0..D]` using algebraic factorization `A[b, c] = Σ_n dy * inv_r * x_sum` (`d_fg = gamma * A`, `d_gamma_partial = (1 + fg) * A`, 30 FP32 regs/thread, 0 spills, 0 atomics; `4.77e-7` fwd, `3.81e-6` grad, `8.01e-5` central FD).
+  - Preserves exact **Smolgen invariant** by returning `(x_sum, y)` so Smolgen reads pre-`norm1` `h0 = x_sum[:, 0:1, :]`, and keeps `V4MoeFfn` router strictly FP32 (`out_bf16 = false` on `norm2` under AMP-BF16).
+  - Alone yields **`1.04–1.09×`** on training and **`1.06–1.20×`** on pure `Cuda<bf16>` inference.
+- **Verification**:
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`, `burn-ndarray` `v4_moe` (16+4 pass, `v4_moe_forward_device_static_zero_host_sync_audit` pass), `v4_burn_amp_bf16`, and release `gpu-cuda` `--no-run` (`0` warnings).
+  - CUDA parity: `wave31b_isolated_fp64_and_fd_parity`, `wave31b_full_v4_model_parity`, `wave31b_cuda_v4_moe_parity`, `wave20_individual_kernel_fwd_bwd_and_valid_parity`, and `wave28_full_v4_model_parity_across_all_modes_and_seq_lens` all PASS.
+
+Synced RTX 5070 Ti (`sm_120`, 2 warm release interleaved A/B runs + separate-process `nvidia-smi` VRAM deltas, `B=512, A=16`, `AMP-BF16 + W28 + V4FusedAdamW` & pure `Cuda<bf16>`):
+
+| Benchmark (`B=512, A=16`, min / med ms) | Baseline (`W28`/`W31A`) | **Wave 31B (`all`)** | Speedup (med / iso) | Peak `samp/s` | Separate-Process dVRAM (`N=64`) |
+|---|---:|---:|---:|---:|---|
+| **`V4Model` Train `static N=16`** | `12.40 / 13.71 ms` | **`11.66 / 12.16 ms`** | **`1.13×`** | **`43,911`** | — |
+| **`V4Model` Train `static N=32`** | `16.11 / 17.13 ms` | **`15.23 / 15.52 ms`** | **`1.10×`** | **`33,618`** | — |
+| **`V4Model` Train `static N=64` (iso)** | `25.41 ms` | **`23.24 ms`** | **`1.09×`** | **`22,033`** | `1,608 → 1,349 MiB` (**`-259 MiB, -16.1%`**) |
+| **`V4Model` Train `smolgen N=16`** | `13.55 / 14.90 ms` | **`12.85 / 13.53 ms`** | **`1.10×`** | **`39,844`** | — |
+| **`V4Model` Train `smolgen N=32`** | `17.96 / 18.27 ms` | **`15.52 / 17.00 ms`** | **`1.07×`** (`1.16×` min) | **`32,990`** | — |
+| **`V4Model` Train `smolgen N=64`** | `27.27 / 27.41 ms` | **`24.68 / 24.96 ms`** | **`1.10×`** | **`20,746`** | `1,582 → 1,349 MiB` (**`-233 MiB, -14.7%`**) |
+| **`V4Model` Pure `BF16` `static N=16 / 32 / 64(iso)`** | `5.61 / 6.59 / 9.11 ms` | **`4.67 / 6.07 / 7.70 ms`** | **`1.20× / 1.09× / 1.18×`** | **`66,463`** (`N=64`) | `552 → 550 MiB` (pool parity) |
+| **`V4Model` Pure `BF16` `smolgen N=16 / 32 / 64`** | `6.28 / 5.70 / 8.66 ms` | **`5.13 / 5.15 / 8.12 ms`** | **`1.23× / 1.11× / 1.07×`** | **`115,315`** (`N=16`) | — |
+| **`V4MoeModel` Train `static N=16`** | `18.90 / 19.91 ms` | **`17.16 / 18.00 ms`** | **`1.11×`** | **`29,837`** | — |
+| **`V4MoeModel` Train `static N=32`** | `27.94 / 28.68 ms` | **`24.98 / 25.73 ms`** | **`1.11×`** | **`20,496`** | — |
+| **`V4MoeModel` Train `static N=64` (R1 / R2)** | `49.82 / 50.18 ms` | **`44.48 / 45.07 ms`** (min `43.92`) | **`1.12× / 1.11×`** | **`11,658`** | `3,471 → 2,036 MiB` (**`-1,435 MiB, -41.3%`**) |
+| **`V4MoeModel` Train `smolgen N=16`** | `20.41 / 21.54 ms` | **`19.20 / 20.22 ms`** (R2 min `18.21`) | **`1.07×`** | **`28,116`** | — |
+| **`V4MoeModel` Train `smolgen N=32`** | `28.60 / 30.18 ms` | **`25.85 / 27.17 ms`** | **`1.11×`** | **`19,807`** | — |
+| **`V4MoeModel` Train `smolgen N=64` (R1 / R2)** | `51.41 / 51.54 ms` | **`46.91 / 46.30 ms`** (min `44.61`) | **`1.10× / 1.11×`** | **`11,477`** | `3,460 → 2,150 MiB` (**`-1,310 MiB, -37.9%`**) |
+| **`V4MoeModel` Pure `BF16` `static N=64(iso)` / `smolgen N=16`** | `16.59 / 8.59 ms` | **`15.97 / 7.73 ms`** | **`1.04× / 1.11×`** | **`32,055` / `69,945`** | `1,534 → 1,553 MiB` (pool parity) |
