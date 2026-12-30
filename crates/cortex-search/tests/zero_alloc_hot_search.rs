@@ -293,4 +293,41 @@ fn zero_alloc_hot_search_memo_and_simd_eval() {
         allocs, 0,
         "steady-state hot search+memo+SIMD loop allocated {allocs} times ({bytes} bytes)"
     );
+
+    // Deeper multi-layer high-fanout + duplicate-heavy search_into check (exercises compact dedup,
+    // touched_slots reset, winner extraction, and state_pool recycling with Vec-backed HotEnv).
+    let deep_cfg = BeamConfig {
+        width: 8,
+        depth: 4,
+        safety_slots: 2,
+        max_root_expand: 5,
+        child_branch: 5,
+        dirichlet_alpha: 0.3,
+        dirichlet_eps: 0.25,
+        sample_temp: 0.5,
+        ..BeamConfig::default()
+    };
+    for _ in 0..6 {
+        BeamSearch::search_into(&root, &(), &HotHeur, &deep_cfg, &mut sc, &mut res);
+    }
+    let mut deep_acc = 0usize;
+    start_counting();
+    for _ in 0..100 {
+        BeamSearch::search_into(
+            std::hint::black_box(&root),
+            &(),
+            &HotHeur,
+            &deep_cfg,
+            &mut sc,
+            &mut res,
+        );
+        deep_acc += std::hint::black_box(res.nodes_expanded as usize);
+    }
+    let (deep_allocs, deep_bytes) = stop_counting();
+    assert!(deep_acc > 0);
+    assert_eq!(
+        deep_allocs, 0,
+        "deep multi-layer beam search_into allocated {deep_allocs} times ({deep_bytes} bytes)"
+    );
+    assert_eq!(deep_bytes, 0);
 }
