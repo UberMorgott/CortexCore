@@ -1702,3 +1702,35 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 - **Separate-process CubeCL reserved VRAM (`B=512, N=64, A=16`, `V4Model 192x3`)**:
   - `static`: `3,370.3 MiB → 2,120.7 MiB` (**`-1,249.6 MiB / -37.1%`**; cumulative vs pre-38A: `10.87 GiB → 2.12 GiB` = **`5.13×` lower**).
   - `smolgen`: `3,362.4 MiB → 2,112.8 MiB` (**`-1,249.6 MiB / -37.2%`**; cumulative vs pre-38A: `14.87 GiB → 2.11 GiB` = **`7.04×` lower**).
+
+
+---
+
+## 61. Wave 39B — Portable WGPU `V4MoeModel` FlashPairBias & Adapter Storage-Limit Guard (`v4_moe_burn.rs`, `wgpu_moe_parity.rs`)
+
+- **Goal**: Bring portable cross-vendor `gpu-wgpu` / Vulkan SPIR-V FlashPairBias attention (`can_wgpu_fused_flash_pair_bias` + `try_wgpu_fused_flash_pair_bias_attn_packed_qkv`) to `V4MoeModel` and protect 128 MiB storage-buffer adapters with a zero-overhead token-chunking guard.
+- **Changes**:
+  - **Kept — Part B1 (WGPU FlashPairBias + Storage-Limit Guard)**: Wired `V4MoeModel::forward_trunk_wgpu_fused_pair_bias` & `V4MoeTransformerBlock::forward_with_wgpu_fused_pair_bias` (CUDA path 100% untouched), plus `wgpu_moe_max_storage_buffer_bytes` (`max_page_size`) P0-128-aligned token-chunking guard in `V4MoeFfn::eval_experts_fused_core_in` (0 overhead when within limit; protects 128 MiB adapters at `B=512, N=64`).
+  - **Reverted — Part B2 (Standalone WGPU Expert SwiGLU)**: Independent A/B proved standalone `try_wgpu_fused_swiglu` before `* weights_all` gave `0.0 MiB` VRAM delta (`2945.1` vs `2945.1 MiB`) and `0.85–1.03×` because it broke `burn-fusion`'s single-pass `silu(gate) * up * weights` fusion into two global-memory passes. Reverted cleanly per "no gain = revert".
+- **Adapter note**: Validated on `NVIDIA GeForce RTX 5070 Ti` (`Vulkan`, driver `617.14`, `max_storage=3998.8 MiB`) only — never implies AMD ROCm or CUDA compatibility; portable SPIR-V source awaits AMD RX 9070 XT validation.
+- **Parity (`wgpu_moe_parity.rs`)**:
+  - `wgpu_wave39b_moe_ffn_edge_parity`: `V4MoeExpertBurn`, `K=1` validate rejection, `K∈{2,8,32} × top_k∈{1,2,8}`, equal & unequal `s_ff != e_ff`, frozen experts on `Vulkan<u8>`, all-masked & empty experts, deterministic ties, exact device routing counts (`fwd<=7.45e-8`, `grad<=1.21e-6` vs CPU), storage-limit 16 KiB chunking (`fwd=0.00e0`, `dx=3.73e-9`).
+  - `wgpu_wave39b_v4_moe_model_5step_adamw_parity`: `192x3 K=8 top_k=2` static (`128/128`) & Smolgen (`128/128` + unequal `128/64`), `Wgpu<u32>` + `Vulkan<u8>` + `.valid()`, 5-step `V4FusedAdamW` + `apply_routing_bias_updates_device`: exact routing counts & `routing_bias`; vs unfused WGPU `w5_mae<=4.41e-9`; vs CPU `w5_mae<=3.30e-6`.
+- **2-Run Synced Solo RTX 5070 Ti Vulkan Interleaved A/B (`V4MoeModel 192x3 K=8 top_k=2 128/128`, medians `R1 / R2` ms)**:
+
+| Mode | Shape `(B, N)` | Train Base → **W39B** (`R1 / R2`) | **Train Speedup** | Infer Base → **W39B** (`R1 / R2`) | **Infer Speedup** |
+|---|---|---:|---:|---:|---:|
+| `static` | `128, 16` | `48.17→30.16` \| `46.99→29.85` | **`1.60× / 1.57×`** | `7.97→5.64` \| `10.75→7.79` | **`1.41× / 1.38×`** |
+| `static` | `256, 16` | `50.54→28.30` \| `51.47→28.30` | **`1.79× / 1.82×`** | `10.10→7.07` \| `12.49→10.06` | **`1.43× / 1.24×`** |
+| `static` | `256, 64` | `149.46→92.85` \| `127.05→71.54` | **`1.61× / 1.78×`** | `30.07→18.60` \| `32.30→20.83` | **`1.62× / 1.55×`** |
+| `static` | `512, 16` | `134.86→69.17` \| `132.89→67.26` | **`1.95× / 1.98×`** | `23.32→16.10` \| `23.53→15.74` | **`1.45× / 1.49×`** |
+| `static` | `512, 32` | `179.13→107.24` \| `176.12→105.33` | **`1.67× / 1.67×`** | `25.99→17.15` \| `26.17→19.14` | **`1.52× / 1.37×`** |
+| `smolgen` | `128, 64` | `77.08→45.87` \| `92.52→56.91` | **`1.68× / 1.63×`** | `24.59→14.39` \| `24.68→14.25` | **`1.71× / 1.73×`** |
+| `smolgen` | `256, 32` | `113.70→62.15` \| `99.35→54.17` | **`1.83× / 1.83×`** | `19.00→11.93` \| `24.66→14.59` | **`1.59× / 1.69×`** |
+| `smolgen` | `256, 64` | `131.76→76.36` \| `123.14→76.68` | **`1.73× / 1.61×`** | `33.10→18.56` \| `32.34→17.82` | **`1.78× / 1.81×`** |
+| `smolgen` | `512, 16` | `109.37→54.46` \| `96.72→49.23` | **`2.01× / 1.96×`** | `17.49→11.12` \| `19.98→11.65` | **`1.57× / 1.71×`** |
+| `smolgen` | `512, 32` | `153.72→77.35` \| `274.25→149.86` | **`1.99× / 1.83×`** | `51.39→26.72` \| `52.00→26.94` | **`1.92× / 1.93×`** |
+
+- **Separate-process CubeCL reserved VRAM (`192x3 K=8 top_k=2 128/128`, `N=64`)**:
+  - `B=256 static/smolgen`: `8,194.0 MiB → 2,945.1 MiB` (**`-5,248.9 MiB / -5.13 GiB / -64.1%`**).
+  - `B=512 static`: `12,864.4 MiB → 5,428.7 MiB` (**`-7,435.7 MiB / -7.26 GiB / -57.8%`**).

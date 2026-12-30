@@ -28,6 +28,60 @@ use crate::v4_moe::{
     update_routing_bias,
 };
 
+#[cfg(feature = "gpu-wgpu")]
+static ENABLE_WGPU_MOE_FLASH_PAIR_BIAS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+#[cfg(feature = "gpu-wgpu")]
+static WGPU_MOE_MAX_STORAGE_BYTES_OVERRIDE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Runtime A/B toggle for Wave 39B portable WGPU `V4MoeModel` FlashPairBias.
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn set_wgpu_moe_flash_pair_bias_switch(enabled: bool) {
+    ENABLE_WGPU_MOE_FLASH_PAIR_BIAS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn wgpu_moe_flash_pair_bias_switch() -> bool {
+    ENABLE_WGPU_MOE_FLASH_PAIR_BIAS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Test-only override for the WGPU adapter storage buffer binding byte limit (`0` = real adapter).
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn set_wgpu_moe_max_storage_bytes_override(max_bytes: u64) {
+    WGPU_MOE_MAX_STORAGE_BYTES_OVERRIDE.store(max_bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the reported WGPU adapter storage buffer binding limit (`max_page_size`) in bytes,
+/// or `None` for non-WGPU backends. Pure host struct read (zero GPU syncs).
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn wgpu_moe_max_storage_buffer_bytes<B: Backend>(device: &B::Device) -> Option<u64> {
+    use burn_wgpu::{WgpuDevice, WgpuRuntime};
+    use core::any::Any;
+    use cubecl::prelude::Runtime;
+
+    let wdev = (device as &dyn Any).downcast_ref::<WgpuDevice>()?;
+    let ov = WGPU_MOE_MAX_STORAGE_BYTES_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if ov > 0 {
+        return Some(ov);
+    }
+    Some(WgpuRuntime::client(wdev).properties().memory.max_page_size)
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[inline]
+fn wgpu_moe_flash_pair_bias_enabled() -> bool {
+    ENABLE_WGPU_MOE_FLASH_PAIR_BIAS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Chooses a Split-K batch-group factor `g` for MoE matmuls while strictly avoiding
 /// `cubek-matmul 0.2.0` ghost K-stage OOB NaN boundaries (`K_group % 64 == 32` for BF16,
 /// `K_group % 32 == 16` for F32/TF32).
@@ -686,6 +740,57 @@ impl<B: Backend> V4MoeFfn<B> {
         use_bf16_amp: bool,
         out_bf16: bool,
     ) -> Tensor<B, 2> {
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            let [t, d] = x_in.dims();
+            let k = self.num_routed_experts;
+            let e_ff = self.expert_d_ff;
+            let s_ff = self.shared_d_ff;
+            if let Some(limit) = wgpu_moe_max_storage_buffer_bytes::<B>(&x_in.device()) {
+                // Keep `[chunk_t, padded_cols]` FP32 buffers within the adapter's binding limit.
+                let max_cols = if s_ff == e_ff {
+                    (k + 1).saturating_mul(e_ff)
+                } else {
+                    k.saturating_mul(e_ff).max(s_ff)
+                };
+                let padded_cols = max_cols.next_multiple_of(128);
+                let row_bytes = (padded_cols as u64).saturating_mul(4);
+                let total_bytes = (t as u64).saturating_mul(row_bytes);
+                if row_bytes > 0 && total_bytes > limit && limit >= row_bytes {
+                    let max_rows = (limit / row_bytes) as usize;
+                    let chunk_t = if max_rows >= 128 {
+                        max_rows & !127
+                    } else {
+                        max_rows.max(1)
+                    };
+                    let mut chunks = Vec::with_capacity(t.div_ceil(chunk_t));
+                    let mut start = 0usize;
+                    while start < t {
+                        let end = (start + chunk_t).min(t);
+                        let x_c = x_in.clone().slice([start..end, 0..d]);
+                        let w_c = weights.clone().slice([start..end, 0..k]);
+                        chunks.push(self.eval_experts_fused_core_chunk(
+                            x_c,
+                            w_c,
+                            use_bf16_amp,
+                            out_bf16,
+                        ));
+                        start = end;
+                    }
+                    return Tensor::cat(chunks, 0);
+                }
+            }
+        }
+        self.eval_experts_fused_core_chunk(x_in, weights, use_bf16_amp, out_bf16)
+    }
+
+    fn eval_experts_fused_core_chunk(
+        &self,
+        x_in: Tensor<B, 2>,
+        weights: Tensor<B, 2>,
+        use_bf16_amp: bool,
+        out_bf16: bool,
+    ) -> Tensor<B, 2> {
         let [t, d] = x_in.dims();
         let k = self.num_routed_experts;
         let e_ff = self.expert_d_ff;
@@ -818,6 +923,8 @@ impl<B: Backend> V4MoeFfn<B> {
             };
             #[cfg(not(feature = "gpu-cuda"))]
             let h = {
+                // Keep `silu(gate) * up * weights` as Burn ops on WGPU so `burn-fusion` fuses
+                // SwiGLU + routing weighting into a single pass (splitting at custom SwiGLU was ~1.00x / regressed).
                 let swiglu = silu(gate) * up;
                 let ones =
                     Tensor::<B, 2>::ones([t, 1], (&device, DType::F32)).set_require_grad(false);
@@ -1087,7 +1194,7 @@ impl<B: Backend> V4MoeFfn<B> {
         tx
     }
 
-    fn load_from_cpu_ffn(&self, cpu: &CpuV4MoeFfn, device: &B::Device) -> Self {
+    pub fn load_from_cpu_ffn(&self, cpu: &CpuV4MoeFfn, device: &B::Device) -> Self {
         let (router_w, router_bias, routing_bias, (s_gu, s_dn), routed_parts) =
             cpu.export_raw_parts();
         let router = Linear {
@@ -1660,6 +1767,49 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
         );
         (x_mid, ffn_out, counts_dev)
     }
+
+    /// Wave 39B portable WGPU zero-materialization block forward: fuses static or Smolgen
+    /// `w_eff: [1 or B, H, pb]` and `pair_codes: [B, N, N]` directly inside Wave 38A packed-QKV
+    /// FP32 FlashAttention (`N <= 64, hd == 32, pb <= 64`), followed by Wave 35A fused
+    /// Residual+RMSNorm+FiLM and zero-host-sync [`V4MoeFfn`].
+    #[cfg(feature = "gpu-wgpu")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_wgpu_fused_pair_bias(
+        &self,
+        x: Tensor<B, 3>,
+        h: Tensor<B, 3>,
+        entity_mask: &Tensor<B, 2>,
+        n_heads: usize,
+        pair_codes: &Tensor<B, 3, Int>,
+        w_eff: Tensor<B, 3>,
+        is_tactical: bool,
+        pad_penalty_2d: &Tensor<B, 2>,
+        film_ffn: Option<Tensor<B, 2>>,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 1>) {
+        let [_, _, d] = x.dims();
+        let head_dim = d / n_heads;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let qkv = linear_forward_3d_impl(&self.qkv, h, false, false, false);
+        let ctx = crate::v4_wgpu_kernels::try_wgpu_fused_flash_pair_bias_attn_packed_qkv(
+            qkv,
+            pair_codes.clone(),
+            w_eff,
+            pad_penalty_2d.clone(),
+            scale,
+            n_heads,
+            is_tactical,
+        )
+        .expect(
+            "forward_with_wgpu_fused_pair_bias prevalidated by can_wgpu_fused_flash_pair_bias",
+        );
+        let o_out = linear_forward_3d_impl(&self.o_proj, ctx, false, false, false);
+
+        let (x_mid, h2) = apply_res_rmsnorm_film(&self.norm2, x, o_out, film_ffn, false);
+        let (ffn_out, counts_dev) =
+            self.moe.forward_device_opts(h2, Some(entity_mask), false, false);
+        (x_mid, ffn_out, counts_dev)
+    }
 }
 
 /// End-to-end Burn 0.21 GPU/NdArray Sparse MoE Transformer (`V4Model` encoder, FiLM,
@@ -1968,6 +2118,92 @@ impl<B: Backend> V4MoeModel<B> {
         (tokens, layer_counts)
     }
 
+    /// Wave 39B portable WGPU fused in-kernel PairBias trunk (`N <= 64, head_dim == 32, pb <= 64`):
+    /// skips `build_pair_indicator`, `gather_static_pair_biases`, and `indicator @ w_eff`,
+    /// keeping only `[B, N, N]` `i32` `pair_codes` + per-layer `[1 or B, H, pb]` `w_eff` in SMEM.
+    #[cfg(feature = "gpu-wgpu")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_trunk_wgpu_fused_pair_bias(
+        &self,
+        entities: Tensor<B, 3>,
+        entity_mask: Tensor<B, 2>,
+        pad_penalty_2d: Tensor<B, 2>,
+        pair_codes: Tensor<B, 3, Int>,
+        goal: Option<Tensor<B, 2>>,
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>) {
+        let [b, _, _] = entities.dims();
+        let base = &self.config.base;
+        let d = base.d_model;
+        let n_heads = base.n_heads;
+        let pb = base.pair_buckets;
+        let is_tactical = pb == PAIR_BUCKETS_TACTICAL;
+
+        let pt1 = self.pair_table.val();
+        let pt2 = self.pair_table_dyn.as_ref().map(|p| p.val());
+
+        let mut x = linear_forward_3d(&self.enc_linear, entities, false, false);
+
+        let all_film = match (&self.film_proj, goal) {
+            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, false, false)),
+            _ => None,
+        };
+
+        let mut layer_counts = Vec::with_capacity(self.layers.len());
+        let mut pending_ffn: Option<Tensor<B, 3>> = None;
+
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let (film_attn, film_ffn) = match &all_film {
+                Some(f) => {
+                    let start = l_idx * 4 * d;
+                    (
+                        Some(f.clone().slice([0..b, start..(start + 2 * d)])),
+                        Some(f.clone().slice([0..b, (start + 2 * d)..(start + 4 * d)])),
+                    )
+                }
+                None => (None, None),
+            };
+            let h1 = if let Some(prev_ffn) = pending_ffn.take() {
+                let (x_next, h) =
+                    apply_res_rmsnorm_film(&layer.norm1, x, prev_ffn, film_attn, false);
+                x = x_next;
+                h
+            } else {
+                apply_rmsnorm_film(&layer.norm1, x.clone(), film_attn, false)
+            };
+
+            let w1_l = pt1.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
+            let w_eff = match (&layer.smolgen_proj, &pt2) {
+                (Some(sg), Some(pt2_t)) => {
+                    let w2_l = pt2_t.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
+                    let h0 = Self::extract_row0(&x);
+                    let ab = linear_forward_2d(sg, h0, false, false);
+                    blend_smolgen_weights(ab, w1_l, w2_l, false)
+                }
+                _ => w1_l,
+            };
+            let (x_mid, ffn_out, cnt) = layer.forward_with_wgpu_fused_pair_bias(
+                x,
+                h1,
+                &entity_mask,
+                n_heads,
+                &pair_codes,
+                w_eff,
+                is_tactical,
+                &pad_penalty_2d,
+                film_ffn,
+            );
+            x = x_mid;
+            pending_ffn = Some(ffn_out);
+            layer_counts.push(cnt);
+        }
+
+        let tokens = match pending_ffn {
+            Some(ffn_last) => apply_res_rmsnorm_only(&self.final_norm, x, ffn_last),
+            None => self.final_norm.forward(x),
+        };
+        (tokens, layer_counts)
+    }
+
     /// 100% device-resident Sparse MoE Transformer trunk returning
     /// `(tokens: [B, N, d_model], layer_counts: Vec<Tensor<B, 1>>)` with **zero host syncs**.
     ///
@@ -2045,6 +2281,34 @@ impl<B: Backend> V4MoeModel<B> {
                     pair_codes,
                     goal,
                     prepared_layers,
+                );
+            }
+        }
+
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            let [b, n, _] = entities.dims();
+            let base = &self.config.base;
+            let head_dim = base.d_model / base.n_heads;
+            if wgpu_moe_flash_pair_bias_enabled()
+                && entities.dtype() == DType::F32
+                && pad_penalty_2d.dtype() == DType::F32
+                && pair_codes.dtype() == DType::I32
+                && crate::v4_wgpu_kernels::can_wgpu_fused_flash_pair_bias::<B>(
+                    &entities.device(),
+                    b,
+                    n,
+                    base.n_heads,
+                    head_dim,
+                    base.pair_buckets,
+                )
+            {
+                return self.forward_trunk_wgpu_fused_pair_bias(
+                    entities,
+                    entity_mask,
+                    pad_penalty_2d,
+                    pair_codes,
+                    goal,
                 );
             }
         }
@@ -3210,12 +3474,15 @@ mod tests {
             "fn forward_device_opts_prepared",
             "fn eval_experts_fused_impl",
             "fn eval_experts_fused_core_in",
+            "fn eval_experts_fused_core_chunk",
             "fn blend_smolgen_weights",
             "fn extract_row0",
             "fn smolgen_pair_bias_factorized",
             "fn forward_with_eff_pair_bias",
             "fn forward_with_fused_pair_bias",
+            "fn forward_with_wgpu_fused_pair_bias",
             "fn forward_trunk_fused_pair_bias",
+            "fn forward_trunk_wgpu_fused_pair_bias",
             "pub fn forward_trunk_with_counts",
             "fn forward_trunk_with_counts_impl",
             "fn forward_trunk_with_counts_pad_impl",
