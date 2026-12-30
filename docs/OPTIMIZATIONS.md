@@ -1526,3 +1526,28 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | **Train `smolgen B=512 N=32`** | `115.24 / 115.17` | **`44.05 / 44.14`** | **`2.62× / 2.61×`** | — |
 | **Train `smolgen B=512 N=64`** | `173.83 / 216.34` | **`71.00 / 79.04`** | **`2.45× / 2.74×`** | `14,867.2 → 3,362.4 MiB` (**`-11,504.8 MiB` / `4.42×` lower**) |
 | **Infer `smolgen B=512 N=64`** | `53.10 / 52.94` | **`19.44 / 19.48`** | **`2.73× / 2.72×`** | — |
+
+
+---
+
+## 52. Wave 38C — Shared CUDA MMA Forward `bf16x2` I/O + Unified `V4FusedAdamW` Overflow Guard + GPU Clippy Hygiene (`v4_cuda_kernels.rs`, `v4_optim_cuda.rs`, `lib.rs`)
+
+- **Goal**: Unify the `V4FusedAdamW` Burn-fallback vs CubeCL overflow-guard discrepancy (`1e18` vs `2^60`), port Wave 36B's aligned `bf16x2` I/O to Wave 34C MMA forward, A/B-test static tactical `[H, 2304]` FP32 PairBias pre-expansion, and clean all `--features gpu-cuda` / `--features gpu-wgpu` Clippy warnings in owned files.
+- **Kept**:
+  - **Part C1 (`v4_optim_cuda.rs`)**: Unified overflow threshold & comparator across Burn fallback and all 6 CubeCL kernels (`*_w38c_kernel`) to shared `MAX_SAFE_GRAD_FOR_SQ = 1e18f32` (`abs_bits <= MAX_SAFE_GRAD_FOR_SQ_BITS`) and `MAX_SAFE_GRAD_SQ = 1e36f32`. Verified exact agreement across Burn fallback == G1 == G8 == binding-limit(6) on adjacent representable `f32` straddle values (`1e18`, `next_up(1e18)`, `1.1e18`, `2^60`), EMA on/off, clip off/`1e20`/`1.0`.
+  - **Part C2 (`v4_cuda_kernels.rs`)**: Ported aligned `bf16x2` (`Vector<bf16, Const<2>>`) Q/K/V/O loads & stores into `flash_fused_pair_attn_mma_fwd_v2_w38c_kernel` (packed & unpacked, guarded tails, 40-BF16 SMEM stride, ascending MMA order; `0.00e0` bit-exact vs scalar).
+  - **Clippy Hygiene**: **0 warnings** in `v4_cuda_kernels.rs`, `v4_optim_cuda.rs`, and `lib.rs` under both `--features gpu-cuda` and `--features gpu-wgpu`.
+- **Reverted**:
+  - **Part C3 (`v4_cuda_kernels.rs`)**: Static tactical `[H, 2304]` FP32 table pre-expansion achieved `0.00e0` parity but **regressed `-13%..-22%`** on `MICRO-FWD` (`pb32_unp N=64`: `0.45→0.57 / 0.47→0.60 ms`) and `-2%..-19%` on `MICRO-F+B` because the existing 9 KiB `packed_lut` + 128 B `s_weff` already hide behind MMA while a 54 KiB expansion adds launch overhead and L1 pressure. Reverted cleanly.
+- **Verification**: 15/15 CUDA parity/regression tests (`wave38c_mma_fwd_bf16x2_parity` across `N ∈ {15,31,33,47,63,64} × pb ∈ {32,33,64}`, `v4_optim_cuda_threshold_straddle_parity`, `wave36b_*`, `wave35b_*`, `wave34c_*`, `wave31b_*`, `wave28_*`) + 3/3 `burn-ndarray` + full workspace + `v4_zero_alloc` ALL PASS.
+
+2-run synced solo RTX 5070 Ti interleaved A/B (`base` scalar fwd vs **Wave 38C `c2`** `bf16x2` fwd, grads consumed):
+
+| Workload (`B=512, H=6, D=32`) | `base` (ms, R2) | **Wave 38C `c2`** (ms, R2) | Speedup (R2 / R1) |
+|---|---:|---:|---:|
+| **`MICRO-FWD` `pb32_unp N=32 / N=64`** | `0.27 / 0.48` | **`0.24 / 0.46`** | **`1.118× / 1.061×`** |
+| **`MICRO-FWD` `pb32_pck N=32 / N=64`** | `0.23 / 0.47` | **`0.21 / 0.44`** | **`1.082× / 1.066×`** |
+| **`MICRO-FWD` `pb64_unp N=32 / N=64`** | `0.21 / 0.36` | **`0.20 / 0.33`** | **`1.069× / 1.087×`** |
+| **Pure `BF16` `V4Model` Infer `static N=16/32/64`** | `N=64: 5.74` | **`N=64: 5.58`** | **`1.024 / 1.017 / 1.028×`** (11/12 cells win) |
+| **Pure `BF16` `V4Model` Infer `smolgen N=16/32/64`** | — | — | **`1.027 / 1.018 / 1.006×`** |
+| **AMP `BF16` `V4Model` Train `N=32/64`** | — | — | **`1.012–1.019×`** (`static N=32`, `smolgen N=32/64`) |

@@ -1339,9 +1339,15 @@ fn dispatch_ema_only<Inner: Backend, const D: usize>(
     ema_in * eff_decay + p.reshape([len]) * one_minus
 }
 
-/// Max per-element `|g|` whose square (`1e36`) stays safely below `f32::MAX` (`~3.4e38`)
+/// Max per-element `|g|` whose square (`~1e36`) stays safely below `f32::MAX` (`~3.4e38`)
 /// so `g * g` in AdamW's second moment `v` cannot overflow to `+Inf` / `NaN`.
+/// Shared bit-for-bit (`<=`) by both Burn fallback and CubeCL kernels.
 const MAX_SAFE_GRAD_FOR_SQ: f32 = 1e18f32;
+#[cfg(feature = "gpu-cubecl")]
+const MAX_SAFE_GRAD_FOR_SQ_BITS: u32 = MAX_SAFE_GRAD_FOR_SQ.to_bits();
+const MAX_SAFE_GRAD_SQ: f32 = MAX_SAFE_GRAD_FOR_SQ * MAX_SAFE_GRAD_FOR_SQ;
+#[cfg(feature = "gpu-cubecl")]
+const MAX_SAFE_GRAD_SQ_BITS: u32 = MAX_SAFE_GRAD_SQ.to_bits();
 
 /// Generic Burn tensor fallback (exact mathematical reference matching `V4FusedAdamW` CUDA).
 #[allow(clippy::type_complexity)]
@@ -1374,7 +1380,7 @@ fn burn_fallback_step_param<Inner: Backend, const D: usize>(
         let scale = (norm.recip() * max_norm.max(0.0)).clamp_max(1.0);
         // Also ensure post-clip `g_scaled^2` cannot overflow `f32` when `max_norm` is huge.
         let post_clip_sq_ok = (safe_norm_sq * scale.clone().square())
-            .lower_equal_elem(MAX_SAFE_GRAD_FOR_SQ * MAX_SAFE_GRAD_FOR_SQ);
+            .lower_equal_elem(MAX_SAFE_GRAD_SQ);
         let valid_mask = is_finite.bool_and(post_clip_sq_ok).expand([len]);
         // Zero non-finite grads BEFORE multiplying by scale so `0.0 * Inf` never yields `NaN`.
         let g_safe = g_flat.mask_fill(valid_mask.clone().bool_not(), 0.0f32);
@@ -1521,15 +1527,15 @@ mod cubecl_impl {
         exp_bits < 0x7F80_0000u32
     }
 
-    /// Returns `true` iff `x` is finite and `|x| < 2^60` (~1.15e18) so `x * x` stays strictly
-    /// below `2^120` (~1.33e36 < `f32::MAX`), preventing `v` overflow to `+Inf` / `NaN`.
+    /// Returns `true` iff `x` is finite and `|x| <= MAX_SAFE_GRAD_FOR_SQ` (`1e18f32`),
+    /// matching `burn_fallback_step_param` bit-for-bit (`NaN` / `±Inf` have `abs_bits >= 0x7F80_0000`).
     #[cube]
     fn is_safe_grad_f32(x: f32) -> bool {
-        let exp_bits = u32::reinterpret(x) & 0x7F80_0000u32;
-        exp_bits < 0x5D80_0000u32
+        let abs_bits = u32::reinterpret(x) & 0x7FFF_FFFFu32;
+        abs_bits <= comptime!(MAX_SAFE_GRAD_FOR_SQ_BITS)
     }
 
-    /// Returns `true` iff every lane in `v` is finite and safe to square (`|x| < 2^60`).
+    /// Returns `true` iff every lane in `v` is finite and safe to square (`|x| <= MAX_SAFE_GRAD_FOR_SQ`).
     #[cube]
     fn vec_all_safe_grad<N: Size>(v: Vector<f32, N>) -> bool {
         let mut ok = true;
@@ -1558,9 +1564,10 @@ mod cubecl_impl {
     }
 
     /// Computes clip scale in `[0.0, 1.0]` from `norm_sq >= 0.0`, or `-1.0` sentinel when
-    /// `norm_sq` is `NaN`/`Inf`/negative or post-clip `g_scaled^2` would exceed `2^120` (`~1.33e36`).
+    /// `norm_sq` is `NaN`/`Inf`/negative or post-clip `g_scaled^2` exceeds `MAX_SAFE_GRAD_SQ` (`1e36`).
     /// Uses pure integer bit inspection + imperative `let mut` (portable across CUDA & WGSL/SPIR-V).
     #[cube]
+    #[allow(clippy::collapsible_if)]
     fn safe_clip_scale(norm_sq: f32, max_norm: f32) -> f32 {
         let mut out = f32::new(-1.0f32);
         let bits = u32::reinterpret(norm_sq);
@@ -1574,8 +1581,8 @@ mod cubecl_impl {
                     s_clamped = s;
                 }
                 let scaled_sq = s_clamped * s_clamped * norm_sq;
-                let scaled_exp = u32::reinterpret(scaled_sq) & 0x7F80_0000u32;
-                if scaled_exp < 0x7B80_0000u32 {
+                let scaled_bits = u32::reinterpret(scaled_sq);
+                if scaled_bits <= comptime!(MAX_SAFE_GRAD_SQ_BITS) {
                     out = s_clamped;
                 }
             }
@@ -1690,10 +1697,11 @@ mod cubecl_impl {
     // Kernel 1A / 1B: Single-Workgroup (`len <= 4096`) Fused NormSq + Clip + AdamW [+ EMA]
     // ------------------------------------------------------------------------
 
-    // Kernel names carry a `_v2` suffix to invalidate CubeCL 0.10's on-disk PTX cache
+    // Kernel names carry a `_w38c` suffix to invalidate CubeCL 0.10's on-disk PTX cache
     // (keyed by kernel struct name + comptime args, without hashing kernel body IR).
     #[cube(launch_unchecked)]
-    fn fused_adamw_small_v2_kernel<N: Size>(
+    #[allow(clippy::assign_op_pattern)]
+    fn fused_adamw_small_w38c_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -1834,7 +1842,8 @@ mod cubecl_impl {
     }
 
     #[cube(launch_unchecked)]
-    fn fused_adamw_small_ema_v2_kernel<N: Size>(
+    #[allow(clippy::assign_op_pattern)]
+    fn fused_adamw_small_ema_w38c_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -1994,6 +2003,7 @@ mod cubecl_impl {
     // ------------------------------------------------------------------------
 
     #[cube(launch_unchecked)]
+    #[allow(clippy::assign_op_pattern, clippy::collapsible_if)]
     fn grad_norm_sq_partials_v2_kernel<N: Size>(
         grad: &Array<Vector<f32, N>>,
         partials: &mut Array<f32>,
@@ -2034,6 +2044,7 @@ mod cubecl_impl {
     /// (`num_partials <= 32`), broadcasting the clip scale to all 256 threads with zero
     /// `plane_sum` assumptions (Wave32 / AMD Wave64 / Intel Xe16 safe).
     #[cube]
+    #[allow(clippy::if_same_then_else)]
     fn load_clip_scale_from_partials(
         partials: &Array<f32>,
         num_partials: usize,
@@ -2082,7 +2093,7 @@ mod cubecl_impl {
     }
 
     #[cube(launch_unchecked)]
-    fn fused_adamw_large_v2_kernel<N: Size>(
+    fn fused_adamw_large_w38c_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -2202,7 +2213,7 @@ mod cubecl_impl {
     }
 
     #[cube(launch_unchecked)]
-    fn fused_adamw_large_ema_v2_kernel<N: Size>(
+    fn fused_adamw_large_ema_w38c_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -2696,7 +2707,7 @@ mod cubecl_impl {
     #[cfg(feature = "gpu-cuda")]
     #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
-    fn fused_adamw_grouped_w36b_kernel<N: Size>(
+    fn fused_adamw_grouped_w38c_kernel<N: Size>(
         p_ins: &Sequence<Array<Vector<f32, N>>>,
         grads: &Sequence<Array<Vector<f32, N>>>,
         m_ins: &Sequence<Array<Vector<f32, N>>>,
@@ -2755,7 +2766,7 @@ mod cubecl_impl {
     #[cfg(feature = "gpu-cuda")]
     #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
-    fn fused_adamw_grouped_ema_w36b_kernel<N: Size>(
+    fn fused_adamw_grouped_ema_w38c_kernel<N: Size>(
         p_ins: &Sequence<Array<Vector<f32, N>>>,
         grads: &Sequence<Array<Vector<f32, N>>>,
         m_ins: &Sequence<Array<Vector<f32, N>>>,
@@ -2930,7 +2941,7 @@ mod cubecl_impl {
                     let cube_count = CubeCount::Static(1, 1, 1);
                     if let (Some(ema_o), Some(eff_decay)) = (ema_out.as_ref(), s.ema_eff_decay) {
                         unsafe {
-                            fused_adamw_small_ema_v2_kernel::launch_unchecked(
+                            fused_adamw_small_ema_w38c_kernel::launch_unchecked(
                                 &p_out.client,
                                 cube_count,
                                 cube_dim,
@@ -2962,7 +2973,7 @@ mod cubecl_impl {
                         }
                     } else {
                         unsafe {
-                            fused_adamw_small_v2_kernel::launch_unchecked(
+                            fused_adamw_small_w38c_kernel::launch_unchecked(
                                 &p_out.client,
                                 cube_count,
                                 cube_dim,
@@ -3019,7 +3030,7 @@ mod cubecl_impl {
                     let grid = CubeCount::Static(len_vec.div_ceil(256) as u32, 1, 1);
                     if let (Some(ema_o), Some(eff_decay)) = (ema_out.as_ref(), s.ema_eff_decay) {
                         unsafe {
-                            fused_adamw_large_ema_v2_kernel::launch_unchecked(
+                            fused_adamw_large_ema_w38c_kernel::launch_unchecked(
                                 &p_out.client,
                                 grid,
                                 cube_dim,
@@ -3053,7 +3064,7 @@ mod cubecl_impl {
                         }
                     } else {
                         unsafe {
-                            fused_adamw_large_v2_kernel::launch_unchecked(
+                            fused_adamw_large_w38c_kernel::launch_unchecked(
                                 &p_out.client,
                                 grid,
                                 cube_dim,
@@ -3339,7 +3350,7 @@ mod cubecl_impl {
     /// Single-parameter CUDA step directly on rank-erased `FusionTensor`s (zero `.reshape()` ops),
     /// returning `Err` if bindings or dtype require the generic Burn fallback.
     #[cfg(feature = "gpu-cuda")]
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::result_large_err)]
     pub(super) fn try_step_single_cuda_fusion<Inner: Backend>(
         p_f: FusionTensor<FusionCubeRuntime<CudaRuntime>>,
         g_f: FusionTensor<FusionCubeRuntime<CudaRuntime>>,
@@ -3604,7 +3615,7 @@ mod cubecl_impl {
 
                 if let Some(eff_decay) = self.ema_eff_decay {
                     unsafe {
-                        fused_adamw_grouped_ema_w36b_kernel::launch_unchecked(
+                        fused_adamw_grouped_ema_w38c_kernel::launch_unchecked(
                             &client,
                             cube_count,
                             cube_dim,
@@ -3637,7 +3648,7 @@ mod cubecl_impl {
                     }
                 } else {
                     unsafe {
-                        fused_adamw_grouped_w36b_kernel::launch_unchecked(
+                        fused_adamw_grouped_w38c_kernel::launch_unchecked(
                             &client,
                             cube_count,
                             cube_dim,
@@ -3826,10 +3837,14 @@ mod tests {
     use burn_autodiff::Autodiff;
     use burn_core as burn;
     use burn_core::module::Param;
-    use burn_core::tensor::{Int, TensorData};
+    #[cfg(any(feature = "burn-ndarray", feature = "gpu-cuda"))]
+    use burn_core::tensor::Int;
+    use burn_core::tensor::TensorData;
     use cortex_env::SplitMix64;
 
+    #[cfg(any(feature = "burn-ndarray", feature = "gpu-cuda"))]
     use crate::v4_burn::{V4GpuEma, V4Model, masked_t2_kl_loss};
+    #[cfg(any(feature = "burn-ndarray", feature = "gpu-cuda"))]
     use crate::v4_config::{PAIR_JOINT_COUNT_TACTICAL, V4Config};
 
     fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -4343,6 +4358,99 @@ mod tests {
         type AdWgpu = Autodiff<Wgpu<f32, i32>, NoCheckpointing>;
         let device = WgpuDevice::default();
         verify_scalar_lengths_and_edge_cases::<AdWgpu>(&device, 1e-6);
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    #[ignore = "Requires real hardware WGPU adapter (Vulkan/DX12/Metal); run with --ignored --nocapture --test-threads=1"]
+    #[test]
+    fn v4_optim_wgpu_non_finite_grad_guards() {
+        use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+        use burn_wgpu::{Wgpu, WgpuDevice};
+        type AdWgpu = Autodiff<Wgpu<f32, i32>, NoCheckpointing>;
+        let device = WgpuDevice::default();
+        verify_non_finite_grad_guards::<AdWgpu>(&device, 1e-6);
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn v4_optim_ndarray_threshold_straddle_guards() {
+        use burn_ndarray::NdArray;
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+
+        #[derive(burn_core::module::Module, Debug)]
+        struct OneParamMod<B: Backend> {
+            w: Param<Tensor<B, 1>>,
+        }
+
+        let g_at = MAX_SAFE_GRAD_FOR_SQ;
+        let g_over = f32::from_bits(MAX_SAFE_GRAD_FOR_SQ.to_bits() + 1);
+        assert!(g_over > g_at && g_over.is_finite());
+
+        // Unclipped: lanes at ±MAX_SAFE_GRAD_FOR_SQ update; lanes at ±(1 ULP above) and ±1.1e18 skip.
+        for &ema_opt in &[None, Some(0.95f32)] {
+            let cfg = V4FusedAdamWConfig::new()
+                .with_weight_decay(1e-2)
+                .with_max_grad_norm(None)
+                .with_ema_decay(ema_opt);
+            let init_w = vec![0.5f32; 8];
+            let mut model = OneParamMod::<B> {
+                w: Param::from_tensor(
+                    Tensor::<B, 1>::from_data(TensorData::new(init_w.clone(), [8]), &device)
+                        .require_grad(),
+                ),
+            };
+            let mut optim = cfg.init::<B>();
+            let grads_v = vec![g_at, -g_at, g_over, -g_over, 1.1e18f32, -1.1e18f32, 0.25f32, 0.0f32];
+            let mut gp = MapGradProvider::<NdArray<f32>> { map: HashMap::new() };
+            gp.map.insert(
+                model.w.id,
+                Tensor::<NdArray<f32>, 1>::from_data(TensorData::new(grads_v, [8]), &device),
+            );
+            model = optim.step_with(1e-2, model, &mut gp);
+            let after: Vec<f32> = model.w.val().into_data().to_vec().unwrap();
+            assert!(after.iter().all(|v| v.is_finite()));
+            // Accepted lanes change; rejected lanes remain bit-exact equal to init_w.
+            assert_ne!(after[0].to_bits(), init_w[0].to_bits());
+            assert_ne!(after[1].to_bits(), init_w[1].to_bits());
+            assert_eq!(after[2].to_bits(), init_w[2].to_bits());
+            assert_eq!(after[3].to_bits(), init_w[3].to_bits());
+            assert_eq!(after[4].to_bits(), init_w[4].to_bits());
+            assert_eq!(after[5].to_bits(), init_w[5].to_bits());
+            assert_ne!(after[6].to_bits(), init_w[6].to_bits());
+        }
+
+        // Clipped with huge max_norm (s_clamped == 1.0): g_at^2 <= MAX_SAFE_GRAD_SQ accepts,
+        // g_over^2 > MAX_SAFE_GRAD_SQ rejects entire tensor.
+        for &(g_val, should_update) in &[(g_at, true), (g_over, false), (1.1e18f32, false)] {
+            let cfg = V4FusedAdamWConfig::new()
+                .with_weight_decay(1e-2)
+                .with_max_grad_norm(Some(1e20))
+                .with_ema_decay(Some(0.95));
+            let init_w = vec![0.5f32; 8];
+            let mut model = OneParamMod::<B> {
+                w: Param::from_tensor(
+                    Tensor::<B, 1>::from_data(TensorData::new(init_w.clone(), [8]), &device)
+                        .require_grad(),
+                ),
+            };
+            let mut optim = cfg.init::<B>();
+            let mut grads_v = vec![0.0f32; 8];
+            grads_v[0] = g_val;
+            let mut gp = MapGradProvider::<NdArray<f32>> { map: HashMap::new() };
+            gp.map.insert(
+                model.w.id,
+                Tensor::<NdArray<f32>, 1>::from_data(TensorData::new(grads_v, [8]), &device),
+            );
+            model = optim.step_with(1e-2, model, &mut gp);
+            let after: Vec<f32> = model.w.val().into_data().to_vec().unwrap();
+            assert!(after.iter().all(|v| v.is_finite()));
+            if should_update {
+                assert_ne!(after[0].to_bits(), init_w[0].to_bits());
+            } else {
+                assert_eq!(after, init_w);
+            }
+        }
     }
 
     #[cfg(feature = "gpu-cuda")]
@@ -5505,6 +5613,215 @@ mod tests {
                 assert!(moe_w_err < 1e-7, "V4MoeModel smolgen={smolgen} G=8 w_err={moe_w_err:.2e}");
             }
             eprintln!("[Wave36B Grouped AdamW parity] G=4 & G=8 vs G=1: V4Model + V4MoeModel + frozen/thawed + NaN/Inf/1e20 + ckpt resume ALL < 1e-7 PASS");
+        }
+
+        #[test]
+        fn v4_optim_cuda_threshold_straddle_parity() {
+            let _guard = Wave36bOptimGuard::new();
+            let device = CudaDevice::default();
+
+            let g_at = MAX_SAFE_GRAD_FOR_SQ;
+            let g_over = f32::from_bits(MAX_SAFE_GRAD_FOR_SQ.to_bits() + 1);
+            let g_mid = 1.1e18f32;
+            assert!(g_at < g_over && g_over < g_mid && (g_over * g_over) > MAX_SAFE_GRAD_SQ);
+
+            #[derive(burn_core::module::Module, Debug)]
+            struct StraddleGroupMod<B: Backend> {
+                p0: Param<Tensor<B, 1>>,
+                p1: Param<Tensor<B, 1>>,
+                p2: Param<Tensor<B, 1>>,
+                p3: Param<Tensor<B, 1>>,
+                p4: Param<Tensor<B, 1>>,
+                p5: Param<Tensor<B, 1>>,
+                p6: Param<Tensor<B, 1>>,
+                p7: Param<Tensor<B, 1>>,
+                p_large: Param<Tensor<B, 1>>,
+            }
+
+            let make_mod = || -> StraddleGroupMod<AdCuda> {
+                let mk = |n: usize, seed: u64| {
+                    Param::from_tensor(
+                        Tensor::<AdCuda, 1>::from_data(TensorData::new(rand_vec(n, seed, 0.5), [n]), &device)
+                            .require_grad(),
+                    )
+                };
+                StraddleGroupMod {
+                    p0: mk(16, 38_100),
+                    p1: mk(16, 38_101),
+                    p2: mk(16, 38_102),
+                    p3: mk(16, 38_103),
+                    p4: mk(16, 38_104),
+                    p5: mk(16, 38_105),
+                    p6: mk(16, 38_106),
+                    p7: mk(16, 38_107),
+                    p_large: mk(4200, 38_108),
+                }
+            };
+
+            let collect = |m: &StraddleGroupMod<AdCuda>| -> (Vec<(ParamId, usize)>, Vec<Vec<f32>>) {
+                struct V(Vec<(ParamId, usize)>, Vec<Vec<f32>>);
+                impl ModuleVisitor<AdCuda> for V {
+                    fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<AdCuda, D>>) {
+                        let data = p.val().inner().into_data().to_vec::<f32>().unwrap();
+                        self.0.push((p.id, data.len()));
+                        self.1.push(data);
+                    }
+                }
+                let mut v = V(Vec::new(), Vec::new());
+                m.visit(&mut v);
+                (v.0, v.1)
+            };
+
+            // 4 execution paths that MUST agree bit-for-bit on accept/reject and within 1e-6 on values:
+            //   (name, use_cubecl_fused, group_size, max_bindings_override)
+            let paths: &[(&str, bool, usize, u32)] = &[
+                ("burn_fallback", false, 1, 0),
+                ("cubecl_g1", true, 1, 0),
+                ("cubecl_g8", true, 8, 0),
+                ("binding_limit_6", true, 8, 6),
+            ];
+
+            // Case A: Unclipped per-lane straddling (g_at, -g_at accept; g_over, -g_over, ±1.1e18 reject)
+            for &ema_opt in &[None, Some(0.95f32)] {
+                let opt_cfg = V4FusedAdamWConfig::new()
+                    .with_weight_decay(1e-2)
+                    .with_max_grad_norm(None)
+                    .with_ema_decay(ema_opt);
+                let mut ref_weights: Option<Vec<Vec<f32>>> = None;
+                let mut ref_emas: Option<Vec<Vec<f32>>> = None;
+
+                for &(pname, use_cubecl, gs, max_bind) in paths {
+                    set_wave36b_adamw_group_size(gs);
+                    set_wave36b_max_bindings_override(max_bind);
+                    let mut m = make_mod();
+                    let (ids, before) = collect(&m);
+                    let mut opt = opt_cfg.init::<AdCuda>().with_cubecl_fused(use_cubecl);
+
+                    let mut gmap = HashMap::new();
+                    for (slot, &(id, len)) in ids.iter().enumerate() {
+                        let mut g = vec![0.125f32; len];
+                        g[0] = g_at;
+                        g[1] = -g_at;
+                        g[2] = g_over;
+                        g[3] = -g_over;
+                        g[4] = g_mid;
+                        g[5] = -g_mid;
+                        g[6] = f32::NAN;
+                        g[7] = f32::INFINITY;
+                        if slot == 8 {
+                            g[len - 2] = g_at;
+                            g[len - 1] = g_over;
+                        }
+                        gmap.insert(id, Tensor::<Cuda, 1>::from_data(TensorData::new(g, [len]), &device));
+                    }
+                    m = opt.step_with(1e-2, m, &mut MapGradProvider::<Cuda> { map: gmap });
+                    let (_, after) = collect(&m);
+
+                    for (slot, (b_v, a_v)) in before.iter().zip(after.iter()).enumerate() {
+                        assert!(a_v.iter().all(|v| v.is_finite()), "{pname} slot={slot} non-finite");
+                        assert_ne!(a_v[0].to_bits(), b_v[0].to_bits(), "{pname} slot={slot} +g_at must update");
+                        assert_ne!(a_v[1].to_bits(), b_v[1].to_bits(), "{pname} slot={slot} -g_at must update");
+                        assert_eq!(a_v[2].to_bits(), b_v[2].to_bits(), "{pname} slot={slot} +g_over must skip");
+                        assert_eq!(a_v[3].to_bits(), b_v[3].to_bits(), "{pname} slot={slot} -g_over must skip");
+                        assert_eq!(a_v[4].to_bits(), b_v[4].to_bits(), "{pname} slot={slot} +1.1e18 must skip");
+                        assert_eq!(a_v[5].to_bits(), b_v[5].to_bits(), "{pname} slot={slot} -1.1e18 must skip");
+                        assert_eq!(a_v[6].to_bits(), b_v[6].to_bits(), "{pname} slot={slot} NaN must skip");
+                        assert_eq!(a_v[7].to_bits(), b_v[7].to_bits(), "{pname} slot={slot} Inf must skip");
+                        if slot == 8 {
+                            let n = b_v.len();
+                            assert_ne!(a_v[n - 2].to_bits(), b_v[n - 2].to_bits(), "{pname} large +g_at must update");
+                            assert_eq!(a_v[n - 1].to_bits(), b_v[n - 1].to_bits(), "{pname} large +g_over must skip");
+                        }
+                    }
+
+                    let emas: Vec<Vec<f32>> = if ema_opt.is_some() {
+                        ids.iter()
+                            .map(|&(id, _)| opt.state_snapshot(id).unwrap().ema.unwrap())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                    if let Some(ref rw) = ref_weights {
+                        for (slot, (r, a)) in rw.iter().zip(after.iter()).enumerate() {
+                            let diff = max_abs_diff(r, a);
+                            assert!(diff < 1e-6, "unclipped {pname} ema={ema_opt:?} slot={slot} vs burn_fallback diff={diff:.2e}");
+                        }
+                        if ema_opt.is_some() {
+                            for (slot, (r, a)) in ref_emas.as_ref().unwrap().iter().zip(emas.iter()).enumerate() {
+                                let diff = max_abs_diff(r, a);
+                                assert!(diff < 1e-6, "unclipped {pname} EMA slot={slot} vs burn_fallback diff={diff:.2e}");
+                            }
+                        }
+                    } else {
+                        ref_weights = Some(after);
+                        ref_emas = Some(emas);
+                    }
+                }
+            }
+
+            // Case B: Clipped straddling with huge max_norm (s_clamped == 1.0) and normal clip (max_norm == 1.0)
+            for &(clip_norm, expect_over_updates) in &[(1e20f32, false), (1.0f32, true)] {
+                for &ema_opt in &[None, Some(0.95f32)] {
+                    let opt_cfg = V4FusedAdamWConfig::new()
+                        .with_weight_decay(1e-2)
+                        .with_max_grad_norm(Some(clip_norm))
+                        .with_ema_decay(ema_opt);
+                    let mut ref_weights: Option<Vec<Vec<f32>>> = None;
+
+                    for &(pname, use_cubecl, gs, max_bind) in paths {
+                        set_wave36b_adamw_group_size(gs);
+                        set_wave36b_max_bindings_override(max_bind);
+                        let mut m = make_mod();
+                        let (ids, before) = collect(&m);
+                        let mut opt = opt_cfg.init::<AdCuda>().with_cubecl_fused(use_cubecl);
+
+                        // Assign each slot a distinct straddling gradient norm:
+                        //   slot 0: g_at (norm_sq == MAX_SAFE_GRAD_SQ -> ALWAYS accepts)
+                        //   slot 1: -g_at (ALWAYS accepts)
+                        //   slot 2: g_over (norm_sq > MAX_SAFE_GRAD_SQ -> rejects when clip_norm=1e20, accepts when 1.0)
+                        //   slot 3: -g_over
+                        //   slot 4: 1.1e18
+                        //   slot 5: 0.25 (normal)
+                        //   slot 6: g_at (accepts)
+                        //   slot 7: g_over
+                        //   slot 8 (large, len=4200): g_over (tests Stage-1/Stage-2 large clip path!)
+                        let slot_vals = [g_at, -g_at, g_over, -g_over, g_mid, 0.25f32, g_at, g_over, g_over];
+                        let mut gmap = HashMap::new();
+                        for (slot, &(id, len)) in ids.iter().enumerate() {
+                            let mut g = vec![0.0f32; len];
+                            g[0] = slot_vals[slot];
+                            gmap.insert(id, Tensor::<Cuda, 1>::from_data(TensorData::new(g, [len]), &device));
+                        }
+                        m = opt.step_with(1e-2, m, &mut MapGradProvider::<Cuda> { map: gmap });
+                        let (_, after) = collect(&m);
+
+                        for (slot, (b_v, a_v)) in before.iter().zip(after.iter()).enumerate() {
+                            assert!(a_v.iter().all(|v| v.is_finite()), "clip={clip_norm} {pname} slot={slot} non-finite");
+                            let is_over = matches!(slot, 2 | 3 | 4 | 7 | 8);
+                            let should_update = !is_over || expect_over_updates;
+                            if should_update {
+                                assert_ne!(a_v[0].to_bits(), b_v[0].to_bits(), "clip={clip_norm} {pname} slot={slot} must update");
+                            } else {
+                                assert_eq!(a_v, b_v, "clip={clip_norm} {pname} slot={slot} must skip");
+                            }
+                        }
+
+                        if let Some(ref rw) = ref_weights {
+                            for (slot, (r, a)) in rw.iter().zip(after.iter()).enumerate() {
+                                let diff = max_abs_diff(r, a);
+                                assert!(diff < 1e-6, "clip={clip_norm} {pname} ema={ema_opt:?} slot={slot} vs burn_fallback diff={diff:.2e}");
+                            }
+                        } else {
+                            ref_weights = Some(after);
+                        }
+                    }
+                }
+            }
+
+            set_wave36b_max_bindings_override(0);
+            set_wave36b_adamw_group_size(DEFAULT_CUDA_GROUPED_SMALL_ARITY);
+            eprintln!("[Wave38C V4FusedAdamW threshold straddle parity] Burn fallback == G1 == G8 == binding-limit(6) across small/large x EMA on/off x clip off/1e20/1.0 PASS");
         }
 
         #[ignore = "Wave 36B RTX 5070 Ti synchronized A/B benchmark for Grouped V4FusedAdamW (G=1 vs G=4 vs G=8)"]
