@@ -1577,3 +1577,43 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 
 `infer_mixed_bench` (12 hot + 2 cold workers, `max_wait=1.5 ms`, `fixed_batch=8`, `200 µs` batch):
 - `cold_p99`: `75,977 / 18,739 µs` → **`2,199 / 2,025 µs`** (**`8.5×–34.5×` lower**); `cold_p50`: `2,086/2,087 → 2,010/1,993 µs`; `fill`: **`94.2%`** (unchanged); `total`: `152.7/145.3 → 89.5/89.7 ms` (**`1.66×` faster**); `overflow = 0`.
+
+
+---
+
+## 54. Wave 40A — CPU Monotonic Cache Coherence, Transactional Zero-Alloc Refresh & FFI Bounds Hardening (`v4_cpu.rs`, `v4_vnni.rs`, `v4_w4_vnni.rs`, `v4_moe.rs`, `layer0_delta_cache.rs`, `simd.rs`, `ffi.rs`)
+
+- **Goal**: Close subtle pointer-aliasing cache coherence hazards, partial-mutation refresh bugs, and release-mode SIMD/FFI bounds checks across all 6 CPU inference models (`CpuV4Net`, `CpuV4VnniNet`, `CpuV4W4Net`, `CpuV4MoeNet`, `CpuV4VnniMoeNet`, `CpuV4W4MoeNet`) + `Layer0DeltaCache` + `ffi.rs`.
+- **Changes**:
+  - **Monotonic `model_gen`**: Replaced `self as *const _ as usize` pointer identity with shared monotonic `next_model_gen() -> usize` (`AtomicUsize::fetch_add(1, Relaxed)` ONLY on construction, manual `Clone`, successful weight refresh, tier/backend change, and `layer_ffn_mut` — **0 per-eval atomics**; `TrunkSlotKey <= 32B`). Added `kv_model_gen` validation before lazy K/V reuse in `ensure_policy_kv` across all 6 models.
+  - **Transactional & Zero-Alloc Refresh**: Preflighted length + full finiteness BEFORE any mutation or `model_gen` bump in `update_weights_inplace` and all constructors, preserving previous weights & generation on `Err`. Cached `V4WeightLayout` inside `CpuV4Net` and `CpuV4VnniNet`, eliminating **24 → 0 heap allocations** across 4 warmed `update_weights_inplace` refreshes.
+  - **Release Bounds & FFI Hardening**: Upgraded input/output slice checks from `debug_assert!` to release-mode `assert!` before `unsafe` SIMD calls; added `checked_mul` + `<= isize::MAX / size_of::<f32>()` validation in `ffi.rs::cortex_nn_eval_tensors` returning `CORTEX_NN_ERR_ARGS` on overflow without writing outputs.
+- **Verification (`server` `D:\aegis-stand`, `rustc 1.101.0`)**: `clippy -D warnings` PASS, `75/75` `cortex-nn` tests PASS (incl. encoder refresh, MoE `routing_bias_mut` winner flip, same-address `Box` replacement, `Clone`, transactional non-finite rejection, malformed bounds, FFI overflow), **`19/19` release `v4_zero_alloc = 0` allocs** (incl. `wave40a_warmed_weight_refresh_and_inference_zero_heap_allocations`).
+
+---
+
+## 55. Wave 40B — Gumbel Completed-Q Weight Reuse Across Sequential Halving Rounds (`gumbel.rs`)
+
+- **Goal**: Eliminate redundant per-round `f64::exp` and full-`K` scans in `GumbelSearch` (`crates/cortex-search/src/gumbel.rs`), cutting `64 → 16` completed-Q exponentials on `K=32, m=16, B=48` with 0 new `GumbelScratch` fields and 0 heap allocations.
+- **Changes**:
+  - Reused existing `sc.order` (ascending visited action indices) and `sc.softmax_weights` (shifted unnormalized `exp((raw_logits[a] - max_vis_logit) as f64)`) once visited membership stabilizes after the first complete round (`r = 0` or singleton `m_eff = 1`), recomputing `weighted_q` in identical ascending action order (including eliminated actions) and materializing `out.completed_q` / `sc.improved_logits` once post-loop.
+- **Verification (`server` `D:\aegis-stand`, `-C target-cpu=native`)**:
+  - **`K=32, m=16, B=48`** (2 runs): `4be4579` scratch `5,823.9 / 5,763.2 ns` → **`4,541.5 / 4,598.7 ns`** (**`1.25×–1.28×`** faster vs previous scratch; **`1.61×–1.64×`** vs reference `7,466.6 / 7,391.3 ns`).
+  - **100% bit-exact (`to_bits()`) parity** across `K ∈ {32,128,512} × m ∈ {4,16,32}`, safety injection, insufficient budgets, ties, signed zeros, and chance search (`val=0x3f30a6e2`, `vmix=0xc002bd34`).
+  - `search_zero_alloc` (4/4) & `zero_alloc_hot_search` (1/1) = **0 heap allocations**.
+
+---
+
+## 56. Wave 40C — Allocation-Free `DistillScratch` Calibration & Non-Finite / Length Rejection (`distill.rs`)
+
+- **Goal**: Fix silent `[+Inf, 0]` → `0.0` fake KL and silent unequal-row drops in `crates/cortex-train/src/distill.rs`, and eliminate 2–4 per-row heap allocations in policy KL, value KL, and Spearman rank correlation.
+- **Changes**:
+  - Added typed `DistillError` (`LengthMismatch`, `NonFinite`, `InvalidTemperature`), reusable caller-owned `DistillScratch` (`buf_a`, `buf_b`, `order`), and checked/scratch APIs (`masked_softmax_temp_into`, `masked_t2_kl_loss_f32_with_scratch`, `distill_value_kl_f32_with_scratch`, `distill_q_mse_f32_checked`, `compute_calibration_metrics_with_scratch`) using `sort_unstable_by(total_cmp)` with exact average-tie Spearman ranks, closed-form rank mean, exact `f32` KL, and `f64` Pearson accumulation.
+- **Verification (`server` `D:\aegis-stand`, `-C target-cpu=native`, 1,024 states, 2 interleaved runs)**:
+  - `replay_zero_alloc` **3/3 = 0 allocs** (incl. `distill_scratch_warmed_zero_heap_allocations`).
+
+| Workload (`1,024` states, 2 runs) | Old allocating (`R1 / R2 µs`) | **Wave 40C `DistillScratch` (`R1 / R2 µs`)** | **Speedup** |
+|---|---:|---:|---:|
+| **`A=4` 1T / 16T** | `453.7 / 451.1` \| `1,034.9 / 1,033.5` | **`148.1 / 143.6`** \| **`292.2 / 292.3`** | **`3.06–3.14×`** \| **`3.54×`** |
+| **`A=16` 1T / 16T** | `1,137.4 / 1,128.3` \| `2,137.4 / 2,113.5` | **`713.3 / 712.0`** \| **`1,362.2 / 1,355.6`** | **`1.58–1.59×`** \| **`1.56–1.57×`** |
+| **`A=64` 1T / 16T** | `4,667.8 / 4,723.6` \| `7,765.4 / 7,751.6` | **`4,068.8 / 4,047.0`** \| **`7,084.3 / 7,027.5`** | **`1.15–1.17×`** \| **`1.10×`** |

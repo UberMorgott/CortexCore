@@ -150,3 +150,111 @@ fn infer_server_warmed_client_zero_heap_allocations() {
         "expected 0 heap allocations across 100 warmed InferClient::infer calls, got {allocs}"
     );
 }
+
+#[test]
+fn distill_scratch_warmed_zero_heap_allocations() {
+    use std::hint::black_box;
+
+    use cortex_train::distill::{
+        DistillScratch, compute_calibration_metrics_with_scratch, distill_value_kl_f32_with_scratch,
+        masked_softmax_temp_into, masked_t2_kl_loss_f32_with_scratch,
+    };
+
+    let n_states = 32usize;
+    let sizes = [4usize, 16, 64];
+    let mut ref_vals = Vec::with_capacity(n_states);
+    let mut cand_vals = Vec::with_capacity(n_states);
+    let mut ref_pols = Vec::with_capacity(n_states);
+    let mut cand_pols = Vec::with_capacity(n_states);
+    let mut ref_qs = Vec::with_capacity(n_states);
+    let mut cand_qs = Vec::with_capacity(n_states);
+    let mut masks = Vec::with_capacity(n_states);
+
+    let mut rng = SplitMix64::new(0x40C0_2E20);
+    for i in 0..n_states {
+        let a = sizes[i % sizes.len()];
+        ref_vals.push((rng.next_f32() - 0.5) * 2.0);
+        cand_vals.push((rng.next_f32() - 0.5) * 2.0);
+        ref_pols.push((0..a).map(|_| (rng.next_f32() - 0.5) * 4.0).collect::<Vec<_>>());
+        cand_pols.push((0..a).map(|_| (rng.next_f32() - 0.5) * 4.0).collect::<Vec<_>>());
+        ref_qs.push(
+            (0..a)
+                .map(|k| if k % 5 == 0 { 0.25 } else { rng.next_f32() - 0.5 })
+                .collect::<Vec<_>>(),
+        );
+        cand_qs.push(
+            (0..a)
+                .map(|k| if k % 7 == 0 { -0.0 } else { rng.next_f32() - 0.5 })
+                .collect::<Vec<_>>(),
+        );
+        masks.push((0..a).map(|k| if k % 9 == 8 { 0.0 } else { 1.0 }).collect::<Vec<_>>());
+    }
+    let val_logits = vec![0.1f32; 64];
+    let val_probs = vec![1.0f32 / 64.0; 64];
+
+    let mut scratch = DistillScratch::new();
+    let mut probs_out = Vec::new();
+
+    // Warm up scratch and output buffers up to max A=64.
+    masked_softmax_temp_into(&ref_pols[2], &masks[2], 2.0, &mut probs_out).unwrap();
+    let _ = masked_t2_kl_loss_f32_with_scratch(&cand_pols[2], &ref_pols[2], &masks[2], 2.0, &mut scratch)
+        .unwrap();
+    let _ = distill_value_kl_f32_with_scratch(&val_logits, &val_probs, &mut scratch).unwrap();
+    let _ = compute_calibration_metrics_with_scratch(
+        &ref_vals,
+        &cand_vals,
+        &ref_pols,
+        &cand_pols,
+        &ref_qs,
+        &cand_qs,
+        &mut scratch,
+    )
+    .unwrap();
+
+    ALLOC_COUNT.with(|c| c.set(Some(0)));
+    let mut acc = 0.0f64;
+    for r in 0..100 {
+        let idx = r % n_states;
+        masked_softmax_temp_into(
+            black_box(&ref_pols[idx]),
+            black_box(&masks[idx]),
+            2.0,
+            &mut probs_out,
+        )
+        .unwrap();
+        acc += black_box(probs_out[0]) as f64;
+        let kl = masked_t2_kl_loss_f32_with_scratch(
+            black_box(&cand_pols[idx]),
+            black_box(&ref_pols[idx]),
+            black_box(&masks[idx]),
+            2.0,
+            &mut scratch,
+        )
+        .unwrap();
+        acc += black_box(kl) as f64;
+        let vkl = distill_value_kl_f32_with_scratch(
+            black_box(&val_logits),
+            black_box(&val_probs),
+            &mut scratch,
+        )
+        .unwrap();
+        acc += black_box(vkl) as f64;
+        let cal = compute_calibration_metrics_with_scratch(
+            black_box(&ref_vals),
+            black_box(&cand_vals),
+            black_box(&ref_pols),
+            black_box(&cand_pols),
+            black_box(&ref_qs),
+            black_box(&cand_qs),
+            &mut scratch,
+        )
+        .unwrap();
+        acc += black_box(cal.q_spearman) as f64;
+    }
+    let allocs = ALLOC_COUNT.with(|c| c.replace(None).unwrap());
+    assert!(acc.is_finite());
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations across 100 warmed DistillScratch calls, got {allocs}"
+    );
+}

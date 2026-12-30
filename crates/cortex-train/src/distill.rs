@@ -161,93 +161,431 @@ impl DistillLadderSpec {
     }
 }
 
-/// Computes masked temperature-scaled softmax probabilities over `logits` (`mask[i] > 0` valid).
-pub fn masked_softmax_temp(logits: &[f32], action_mask: &[f32], temperature: f32) -> Vec<f32> {
-    assert_eq!(logits.len(), action_mask.len());
+/// Validation error returned by checked distillation and calibration helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DistillError {
+    /// Two input slices had mismatched lengths (outer batch or per-state row).
+    LengthMismatch {
+        context: &'static str,
+        state_index: Option<usize>,
+        expected: usize,
+        actual: usize,
+    },
+    /// An active input element was `NaN` or `±Inf` (or a temperature-scaled logit overflowed).
+    NonFinite {
+        context: &'static str,
+        state_index: Option<usize>,
+        index: usize,
+    },
+    /// Softmax temperature was non-finite or `<= 0.0`.
+    InvalidTemperature,
+}
+
+impl fmt::Display for DistillError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DistillError::LengthMismatch {
+                context,
+                state_index: Some(s),
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{context}[{s}] length mismatch: expected {expected}, got {actual}"
+            ),
+            DistillError::LengthMismatch {
+                context,
+                state_index: None,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{context} length mismatch: expected {expected}, got {actual}"
+            ),
+            DistillError::NonFinite {
+                context,
+                state_index: Some(s),
+                index,
+            } => write!(f, "non-finite value in {context}[{s}][{index}]"),
+            DistillError::NonFinite {
+                context,
+                state_index: None,
+                index,
+            } => write!(f, "non-finite value in {context}[{index}]"),
+            DistillError::InvalidTemperature => {
+                f.write_str("temperature must be finite and > 0.0")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DistillError {}
+
+/// Caller-owned reusable scratch buffers for zero-allocation distillation KL and calibration.
+#[derive(Debug, Clone, Default)]
+pub struct DistillScratch {
+    buf_a: Vec<f32>,
+    buf_b: Vec<f32>,
+    order: Vec<usize>,
+}
+
+impl DistillScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(max_len: usize) -> Self {
+        Self {
+            buf_a: Vec::with_capacity(max_len),
+            buf_b: Vec::with_capacity(max_len),
+            order: Vec::with_capacity(max_len),
+        }
+    }
+}
+
+#[inline]
+fn ensure_f32_len(buf: &mut Vec<f32>, len: usize) {
+    if buf.len() < len {
+        buf.resize(len, 0.0);
+    } else {
+        buf.truncate(len);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn non_finite_err(context: &'static str, state_index: Option<usize>, index: usize) -> DistillError {
+    DistillError::NonFinite {
+        context,
+        state_index,
+        index,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn length_mismatch_err(
+    context: &'static str,
+    state_index: Option<usize>,
+    expected: usize,
+    actual: usize,
+) -> DistillError {
+    DistillError::LengthMismatch {
+        context,
+        state_index,
+        expected,
+        actual,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn first_non_finite_err(
+    xs: &[f32],
+    context: &'static str,
+    state_index: Option<usize>,
+) -> DistillError {
+    let index = xs.iter().position(|v| !v.is_finite()).unwrap_or(0);
+    DistillError::NonFinite {
+        context,
+        state_index,
+        index,
+    }
+}
+
+fn masked_softmax_temp_checked_into(
+    logits: &[f32],
+    action_mask: &[f32],
+    temperature: f32,
+    logits_context: &'static str,
+    out: &mut Vec<f32>,
+) -> Result<bool, DistillError> {
+    if logits.len() != action_mask.len() {
+        return Err(length_mismatch_err(
+            "action_mask",
+            None,
+            logits.len(),
+            action_mask.len(),
+        ));
+    }
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return Err(DistillError::InvalidTemperature);
+    }
+    let n = logits.len();
     let inv_t = 1.0f32 / temperature.max(1e-4);
     let mut max_v = f32::NEG_INFINITY;
-    for (&z, &m) in logits.iter().zip(action_mask.iter()) {
+    let mut any_active = false;
+    for (idx, (&z, &m)) in logits.iter().zip(action_mask.iter()).enumerate() {
+        if !m.is_finite() {
+            return Err(non_finite_err("action_mask", None, idx));
+        }
         if m > 0.0 {
             let v = z * inv_t;
+            if !v.is_finite() {
+                return Err(non_finite_err(logits_context, None, idx));
+            }
+            any_active = true;
             if v > max_v {
                 max_v = v;
             }
         }
     }
-    if !max_v.is_finite() {
-        return vec![0.0; logits.len()];
+    ensure_f32_len(out, n);
+    if !any_active {
+        out.fill(0.0);
+        return Ok(false);
     }
-    let mut probs = vec![0.0f32; logits.len()];
     let mut sum = 0.0f32;
-    for ((&z, &m), dst) in logits.iter().zip(action_mask.iter()).zip(probs.iter_mut()) {
+    for ((&z, &m), dst) in logits.iter().zip(action_mask.iter()).zip(out.iter_mut()) {
         if m > 0.0 {
             let e = (z * inv_t - max_v).exp();
             *dst = e;
             sum += e;
+        } else {
+            *dst = 0.0;
         }
     }
     let inv_sum = 1.0 / sum.max(1e-20);
-    for p in &mut probs {
+    for p in out.iter_mut() {
         *p *= inv_sum;
     }
-    probs
+    Ok(true)
+}
+
+/// Checked zero-allocation masked temperature-scaled softmax over `logits` (`mask[i] > 0` valid).
+/// Writes probabilities into `out` (all `0.0` if no actions are active).
+pub fn masked_softmax_temp_into(
+    logits: &[f32],
+    action_mask: &[f32],
+    temperature: f32,
+    out: &mut Vec<f32>,
+) -> Result<(), DistillError> {
+    masked_softmax_temp_checked_into(logits, action_mask, temperature, "logits", out)?;
+    Ok(())
+}
+
+/// Computes masked temperature-scaled softmax probabilities over `logits` (`mask[i] > 0` valid).
+///
+/// # Panics
+/// Panics if lengths mismatch, `temperature` is not finite `> 0`, or any mask / active logit is
+/// non-finite. Use [`masked_softmax_temp_into`] for fallible, zero-allocation evaluation.
+pub fn masked_softmax_temp(logits: &[f32], action_mask: &[f32], temperature: f32) -> Vec<f32> {
+    let mut out = Vec::with_capacity(logits.len());
+    masked_softmax_temp_into(logits, action_mask, temperature, &mut out)
+        .unwrap_or_else(|e| panic!("{e}"));
+    out
+}
+
+/// Checked zero-allocation masked `T^2`-scaled policy KL divergence
+/// `T^2 * KL(softmax(z_t / T) || softmax(z_s / T))` reusing `scratch`.
+/// Returns `Ok(0.0)` when no actions are valid or when valid logits match identically.
+pub fn masked_t2_kl_loss_f32_with_scratch(
+    student_logits: &[f32],
+    teacher_logits: &[f32],
+    action_mask: &[f32],
+    temperature: f32,
+    scratch: &mut DistillScratch,
+) -> Result<f32, DistillError> {
+    if student_logits.len() != teacher_logits.len() {
+        return Err(length_mismatch_err(
+            "teacher_logits",
+            None,
+            student_logits.len(),
+            teacher_logits.len(),
+        ));
+    }
+    if student_logits.len() != action_mask.len() {
+        return Err(length_mismatch_err(
+            "action_mask",
+            None,
+            student_logits.len(),
+            action_mask.len(),
+        ));
+    }
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return Err(DistillError::InvalidTemperature);
+    }
+    let t = temperature.max(1e-4);
+    let any_active = masked_softmax_temp_checked_into(
+        teacher_logits,
+        action_mask,
+        t,
+        "teacher_logits",
+        &mut scratch.buf_a,
+    )?;
+    if !any_active {
+        return Ok(0.0);
+    }
+    masked_softmax_temp_checked_into(
+        student_logits,
+        action_mask,
+        t,
+        "student_logits",
+        &mut scratch.buf_b,
+    )?;
+
+    let mut kl = 0.0f32;
+    for ((&pt, &ps), &m) in scratch
+        .buf_a
+        .iter()
+        .zip(scratch.buf_b.iter())
+        .zip(action_mask.iter())
+    {
+        if m > 0.0 && pt > 1e-20 {
+            kl += pt * (pt.ln() - ps.max(1e-20).ln());
+        }
+    }
+    Ok((kl * t * t).max(0.0))
 }
 
 /// Pure-Rust masked `T^2`-scaled policy KL divergence `T^2 * KL(softmax(z_t / T) || softmax(z_s / T))`.
 /// Returns `0.0` when no actions are valid or when valid logits match identically.
+///
+/// # Panics
+/// Panics on mismatched lengths, invalid `temperature`, or active non-finite values.
+/// Use [`masked_t2_kl_loss_f32_with_scratch`] for fallible, zero-allocation evaluation.
 pub fn masked_t2_kl_loss_f32(
     student_logits: &[f32],
     teacher_logits: &[f32],
     action_mask: &[f32],
     temperature: f32,
 ) -> f32 {
-    assert_eq!(student_logits.len(), teacher_logits.len());
-    assert_eq!(student_logits.len(), action_mask.len());
-    let t = temperature.max(1e-4);
-    let p_t = masked_softmax_temp(teacher_logits, action_mask, t);
-    let p_s = masked_softmax_temp(student_logits, action_mask, t);
+    let mut scratch = DistillScratch::new();
+    masked_t2_kl_loss_f32_with_scratch(
+        student_logits,
+        teacher_logits,
+        action_mask,
+        temperature,
+        &mut scratch,
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
 
-    let mut kl = 0.0f32;
-    for ((&pt, &ps), &m) in p_t.iter().zip(p_s.iter()).zip(action_mask.iter()) {
-        if m > 0.0 && pt > 1e-20 {
-            kl += pt * (pt.ln() - ps.max(1e-20).ln());
+/// Checked zero-allocation distributional KL divergence
+/// `KL(teacher_value_probs || softmax(student_hl_logits))` reusing `scratch`.
+pub fn distill_value_kl_f32_with_scratch(
+    student_hl_logits: &[f32],
+    teacher_value_probs: &[f32],
+    scratch: &mut DistillScratch,
+) -> Result<f32, DistillError> {
+    if student_hl_logits.len() != teacher_value_probs.len() {
+        return Err(length_mismatch_err(
+            "teacher_value_probs",
+            None,
+            student_hl_logits.len(),
+            teacher_value_probs.len(),
+        ));
+    }
+    let n = student_hl_logits.len();
+    if n == 0 {
+        return Ok(0.0);
+    }
+
+    let mut max_v = f32::NEG_INFINITY;
+    for (idx, (&z, &pt)) in student_hl_logits
+        .iter()
+        .zip(teacher_value_probs.iter())
+        .enumerate()
+    {
+        if !z.is_finite() {
+            return Err(non_finite_err("student_hl_logits", None, idx));
+        }
+        if !pt.is_finite() {
+            return Err(non_finite_err("teacher_value_probs", None, idx));
+        }
+        if z > max_v {
+            max_v = z;
         }
     }
-    (kl * t * t).max(0.0)
+
+    ensure_f32_len(&mut scratch.buf_a, n);
+    let mut sum = 0.0f32;
+    for (&z, dst) in student_hl_logits.iter().zip(scratch.buf_a.iter_mut()) {
+        let e = (z - max_v).exp();
+        *dst = e;
+        sum += e;
+    }
+    let inv_sum = 1.0 / sum.max(1e-20);
+    let mut kl = 0.0f32;
+    for (&pt, ps) in teacher_value_probs.iter().zip(scratch.buf_a.iter_mut()) {
+        *ps *= inv_sum;
+        if pt > 1e-20 {
+            kl += pt * (pt.ln() - (*ps).max(1e-20).ln());
+        }
+    }
+    Ok(kl.max(0.0))
 }
 
 /// Distributional KL divergence `KL(teacher_value_probs || softmax(student_hl_logits))`.
+///
+/// # Panics
+/// Panics on mismatched lengths or non-finite values.
+/// Use [`distill_value_kl_f32_with_scratch`] for fallible, zero-allocation evaluation.
 pub fn distill_value_kl_f32(student_hl_logits: &[f32], teacher_value_probs: &[f32]) -> f32 {
-    assert_eq!(student_hl_logits.len(), teacher_value_probs.len());
-    let mask = vec![1.0f32; student_hl_logits.len()];
-    let p_s = masked_softmax_temp(student_hl_logits, &mask, 1.0);
-    let mut kl = 0.0f32;
-    for (&pt, &ps) in teacher_value_probs.iter().zip(p_s.iter()) {
-        if pt > 1e-20 {
-            kl += pt * (pt.ln() - ps.max(1e-20).ln());
-        }
-    }
-    kl.max(0.0)
+    let mut scratch = DistillScratch::new();
+    distill_value_kl_f32_with_scratch(student_hl_logits, teacher_value_probs, &mut scratch)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Masked MSE between student and teacher sibling-Q predictions (`0.0` if no valid actions).
-pub fn distill_q_mse_f32(
+/// Checked masked MSE between student and teacher sibling-Q predictions (`0.0` if no valid actions).
+pub fn distill_q_mse_f32_checked(
     student_q: &[f32],
     teacher_q: &[f32],
     action_mask: &[f32],
-) -> f32 {
-    assert_eq!(student_q.len(), teacher_q.len());
-    assert_eq!(student_q.len(), action_mask.len());
+) -> Result<f32, DistillError> {
+    if student_q.len() != teacher_q.len() {
+        return Err(length_mismatch_err(
+            "teacher_q",
+            None,
+            student_q.len(),
+            teacher_q.len(),
+        ));
+    }
+    if student_q.len() != action_mask.len() {
+        return Err(length_mismatch_err(
+            "action_mask",
+            None,
+            student_q.len(),
+            action_mask.len(),
+        ));
+    }
     let mut sum_sq = 0.0f32;
     let mut count = 0.0f32;
-    for ((&sq, &tq), &m) in student_q.iter().zip(teacher_q.iter()).zip(action_mask.iter()) {
+    for (idx, ((&sq, &tq), &m)) in student_q
+        .iter()
+        .zip(teacher_q.iter())
+        .zip(action_mask.iter())
+        .enumerate()
+    {
+        if !m.is_finite() {
+            return Err(non_finite_err("action_mask", None, idx));
+        }
         if m > 0.0 {
+            if !sq.is_finite() {
+                return Err(non_finite_err("student_q", None, idx));
+            }
+            if !tq.is_finite() {
+                return Err(non_finite_err("teacher_q", None, idx));
+            }
             let d = sq - tq;
             sum_sq += d * d;
             count += 1.0;
         }
     }
-    if count > 0.0 { sum_sq / count } else { 0.0 }
+    Ok(if count > 0.0 { sum_sq / count } else { 0.0 })
+}
+
+/// Masked MSE between student and teacher sibling-Q predictions (`0.0` if no valid actions).
+///
+/// # Panics
+/// Panics on mismatched lengths or non-finite mask / active values.
+/// Use [`distill_q_mse_f32_checked`] for fallible evaluation.
+pub fn distill_q_mse_f32(
+    student_q: &[f32],
+    teacher_q: &[f32],
+    action_mask: &[f32],
+) -> f32 {
+    distill_q_mse_f32_checked(student_q, teacher_q, action_mask).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Quantization / student calibration metrics comparing candidate predictions against a reference
@@ -265,25 +603,39 @@ pub struct CalibrationMetrics {
     pub q_top1: f64,
 }
 
-/// Pure domain-agnostic calibration helper for compressed `.cbin` v5 (`W8` / `W4Group32`) or
-/// distilled student models against reference FP32 outputs.
-pub fn compute_calibration_metrics<P: AsRef<[f32]>, Q: AsRef<[f32]>>(
+/// Checked zero-allocation calibration helper for compressed `.cbin` v5 (`W8` / `W4Group32`) or
+/// distilled student models against reference FP32 outputs, reusing caller-owned `scratch`.
+///
+/// Rejects outer batch length mismatches, per-state policy/Q row length mismatches, and any
+/// non-finite (`NaN`/`±Inf`) values.
+pub fn compute_calibration_metrics_with_scratch<P: AsRef<[f32]>, Q: AsRef<[f32]>>(
     ref_vals: &[f32],
     cand_vals: &[f32],
     ref_pols: &[P],
     cand_pols: &[P],
     ref_qs: &[Q],
     cand_qs: &[Q],
-) -> CalibrationMetrics {
+    scratch: &mut DistillScratch,
+) -> Result<CalibrationMetrics, DistillError> {
     let n_states = ref_vals.len();
-    assert_eq!(cand_vals.len(), n_states, "cand_vals length mismatch");
-    assert_eq!(ref_pols.len(), n_states, "ref_pols length mismatch");
-    assert_eq!(cand_pols.len(), n_states, "cand_pols length mismatch");
-    assert_eq!(ref_qs.len(), n_states, "ref_qs length mismatch");
-    assert_eq!(cand_qs.len(), n_states, "cand_qs length mismatch");
+    if cand_vals.len() != n_states {
+        return Err(length_mismatch_err("cand_vals", None, n_states, cand_vals.len()));
+    }
+    if ref_pols.len() != n_states {
+        return Err(length_mismatch_err("ref_pols", None, n_states, ref_pols.len()));
+    }
+    if cand_pols.len() != n_states {
+        return Err(length_mismatch_err("cand_pols", None, n_states, cand_pols.len()));
+    }
+    if ref_qs.len() != n_states {
+        return Err(length_mismatch_err("ref_qs", None, n_states, ref_qs.len()));
+    }
+    if cand_qs.len() != n_states {
+        return Err(length_mismatch_err("cand_qs", None, n_states, cand_qs.len()));
+    }
 
     if n_states == 0 {
-        return CalibrationMetrics::default();
+        return Ok(CalibrationMetrics::default());
     }
 
     let mut val_mae_sum = 0.0f64;
@@ -298,18 +650,30 @@ pub fn compute_calibration_metrics<P: AsRef<[f32]>, Q: AsRef<[f32]>>(
     let mut q_top1_cnt = 0usize;
 
     for i in 0..n_states {
-        let verr = (cand_vals[i] - ref_vals[i]).abs();
+        let rv = ref_vals[i];
+        if !rv.is_finite() {
+            return Err(non_finite_err("ref_vals", Some(i), i));
+        }
+        let cv = cand_vals[i];
+        if !cv.is_finite() {
+            return Err(non_finite_err("cand_vals", Some(i), i));
+        }
+        let verr = (cv - rv).abs();
         val_mae_sum += verr as f64;
         val_max_err = val_max_err.max(verr);
 
         let rp = ref_pols[i].as_ref();
         let cp = cand_pols[i].as_ref();
-        if !rp.is_empty() && rp.len() == cp.len() {
+        if rp.len() != cp.len() {
+            return Err(length_mismatch_err("policy_row", Some(i), rp.len(), cp.len()));
+        }
+        if !rp.is_empty() {
+            let (top1_hit, cos) = policy_row_stats(rp, cp, i)?;
             pol_top1_cnt += 1;
-            if argmax_slice(cp) == argmax_slice(rp) {
+            if top1_hit {
                 pol_top1_hits += 1;
             }
-            if let Some(c) = cosine_sim_f32(rp, cp) {
+            if let Some(c) = cos {
                 pol_cos_sum += c as f64;
                 pol_cos_cnt += 1;
             }
@@ -317,19 +681,51 @@ pub fn compute_calibration_metrics<P: AsRef<[f32]>, Q: AsRef<[f32]>>(
 
         let rq = ref_qs[i].as_ref();
         let cq = cand_qs[i].as_ref();
-        if !rq.is_empty() && rq.len() == cq.len() {
-            q_top1_cnt += 1;
-            if argmax_slice(cq) == argmax_slice(rq) {
-                q_top1_hits += 1;
+        if rq.len() != cq.len() {
+            return Err(length_mismatch_err("q_row", Some(i), rq.len(), cq.len()));
+        }
+        let qn = rq.len();
+        if qn == 1 {
+            if !rq[0].is_finite() {
+                return Err(non_finite_err("ref_qs", Some(i), 0));
             }
-            if let Some(sp) = spearman_corr_f32(cq, rq) {
-                q_spear_sum += sp as f64;
-                q_spear_cnt += 1;
+            if !cq[0].is_finite() {
+                return Err(non_finite_err("cand_qs", Some(i), 0));
+            }
+            q_top1_cnt += 1;
+            q_top1_hits += 1;
+        } else if qn >= 2 {
+            let (r_argmax, r_non_const) =
+                ranks_and_argmax_into(rq, "ref_qs", Some(i), &mut scratch.order, &mut scratch.buf_a)?;
+            q_top1_cnt += 1;
+            if !r_non_const {
+                let c_argmax = argmax_and_check_finite(cq, "cand_qs", Some(i))?;
+                if c_argmax == r_argmax {
+                    q_top1_hits += 1;
+                }
+            } else {
+                let (c_argmax, c_non_const) = ranks_and_argmax_into(
+                    cq,
+                    "cand_qs",
+                    Some(i),
+                    &mut scratch.order,
+                    &mut scratch.buf_b,
+                )?;
+                if c_argmax == r_argmax {
+                    q_top1_hits += 1;
+                }
+                if c_non_const
+                    && let Some(sp) =
+                        pearson_corr_ranks_f32(&scratch.buf_b[..qn], &scratch.buf_a[..qn])
+                {
+                    q_spear_sum += sp as f64;
+                    q_spear_cnt += 1;
+                }
             }
         }
     }
 
-    CalibrationMetrics {
+    Ok(CalibrationMetrics {
         n_states,
         val_mae: (val_mae_sum / n_states as f64) as f32,
         val_max_err,
@@ -353,66 +749,181 @@ pub fn compute_calibration_metrics<P: AsRef<[f32]>, Q: AsRef<[f32]>>(
         } else {
             0.0
         },
-    }
+    })
+}
+
+/// Pure domain-agnostic calibration helper for compressed `.cbin` v5 (`W8` / `W4Group32`) or
+/// distilled student models against reference FP32 outputs.
+///
+/// # Panics
+/// Panics if batch or per-state row lengths mismatch, or if any input value is non-finite.
+/// Use [`compute_calibration_metrics_with_scratch`] for fallible, zero-allocation evaluation.
+pub fn compute_calibration_metrics<P: AsRef<[f32]>, Q: AsRef<[f32]>>(
+    ref_vals: &[f32],
+    cand_vals: &[f32],
+    ref_pols: &[P],
+    cand_pols: &[P],
+    ref_qs: &[Q],
+    cand_qs: &[Q],
+) -> CalibrationMetrics {
+    let mut scratch = DistillScratch::new();
+    compute_calibration_metrics_with_scratch(
+        ref_vals,
+        cand_vals,
+        ref_pols,
+        cand_pols,
+        ref_qs,
+        cand_qs,
+        &mut scratch,
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[inline]
 fn argmax_slice(xs: &[f32]) -> usize {
-    xs.iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(i, _)| i)
-        .unwrap_or(0)
+    let mut best_i = 0usize;
+    let mut best_v = xs[0];
+    for (i, &v) in xs.iter().enumerate().skip(1) {
+        if !v.total_cmp(&best_v).is_lt() {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i
 }
 
 #[inline]
-fn cosine_sim_f32(a: &[f32], b: &[f32]) -> Option<f32> {
-    if a.len() != b.len() || a.is_empty() {
-        return None;
+fn argmax_and_check_finite(
+    xs: &[f32],
+    context: &'static str,
+    state_index: Option<usize>,
+) -> Result<usize, DistillError> {
+    let mut best_i = 0usize;
+    let mut best_v = xs[0];
+    if !best_v.is_finite() {
+        return Err(non_finite_err(context, state_index, 0));
     }
+    for (i, &v) in xs.iter().enumerate().skip(1) {
+        if !v.is_finite() {
+            return Err(non_finite_err(context, state_index, i));
+        }
+        if !v.total_cmp(&best_v).is_lt() {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    Ok(best_i)
+}
+
+#[inline]
+fn policy_row_stats(
+    rp: &[f32],
+    cp: &[f32],
+    state_index: usize,
+) -> Result<(bool, Option<f32>), DistillError> {
     let mut dot = 0.0f64;
     let mut na = 0.0f64;
     let mut nb = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += (x as f64) * (y as f64);
-        na += (x as f64) * (x as f64);
-        nb += (y as f64) * (y as f64);
+    for (&x, &y) in rp.iter().zip(cp.iter()) {
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
     }
+    // Every finite f32 squared in f64 is <= 1.16e77, so na/nb stay finite iff all elements are finite.
+    if !na.is_finite() {
+        return Err(first_non_finite_err(rp, "ref_pols", Some(state_index)));
+    }
+    if !nb.is_finite() {
+        return Err(first_non_finite_err(cp, "cand_pols", Some(state_index)));
+    }
+    let top1_hit = argmax_slice(cp) == argmax_slice(rp);
     let denom = (na * nb).sqrt();
-    if denom < 1e-12 {
+    let cos = if denom < 1e-12 {
         None
     } else {
         Some((dot / denom) as f32)
-    }
+    };
+    Ok((top1_hit, cos))
 }
 
-fn ranks_average_ties(xs: &[f32]) -> Vec<f32> {
+fn ranks_and_argmax_into(
+    xs: &[f32],
+    context: &'static str,
+    state_index: Option<usize>,
+    order: &mut Vec<usize>,
+    ranks: &mut Vec<f32>,
+) -> Result<(usize, bool), DistillError> {
     let n = xs.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| xs[a].total_cmp(&xs[b]));
-    let mut ranks = vec![0.0f32; n];
+    order.clear();
+    order.extend(0..n);
+    let ord = order.as_mut_slice();
+    ord.sort_unstable_by(|&a, &b| xs[a].total_cmp(&xs[b]));
+
+    // Under IEEE total_cmp, -NaN/-Inf sort first and +Inf/+NaN sort last, so checking both ends
+    // guarantees every element in xs is finite.
+    let min_val = xs[ord[0]];
+    let max_val = xs[ord[n - 1]];
+    if !min_val.is_finite() || !max_val.is_finite() {
+        return Err(first_non_finite_err(xs, context, state_index));
+    }
+
+    let max_bits = max_val.to_bits();
+    if min_val.to_bits() == max_bits {
+        return Ok((n - 1, false));
+    }
+
+    // Preserve Iterator::max_by tie-breaking (last index achieving max_val in total_cmp order).
+    let mut best_idx = ord[n - 1];
+    let mut k = n - 1;
+    while k > 0 && xs[ord[k - 1]].to_bits() == max_bits {
+        k -= 1;
+        if ord[k] > best_idx {
+            best_idx = ord[k];
+        }
+    }
+
+    ensure_f32_len(ranks, n);
+    let ranks_slice = &mut ranks[..n];
     let mut i = 0usize;
     while i < n {
+        let first_bits = xs[ord[i]].to_bits();
         let mut j = i + 1;
-        while j < n && xs[order[j]].total_cmp(&xs[order[i]]).is_eq() {
+        while j < n && xs[ord[j]].to_bits() == first_bits {
             j += 1;
         }
-        let avg_rank = 0.5 * ((i + j - 1) as f32);
-        for &idx in &order[i..j] {
-            ranks[idx] = avg_rank;
+        if j == i + 1 {
+            ranks_slice[ord[i]] = i as f32;
+        } else {
+            let avg_rank = 0.5 * ((i + j - 1) as f32);
+            for &idx in &ord[i..j] {
+                ranks_slice[idx] = avg_rank;
+            }
         }
         i = j;
     }
-    ranks
+
+    Ok((best_idx, true))
 }
 
-fn pearson_corr_f32(xs: &[f32], ys: &[f32]) -> Option<f32> {
-    if xs.len() != ys.len() || xs.len() < 2 {
+#[inline]
+fn pearson_corr_ranks_f32(xs: &[f32], ys: &[f32]) -> Option<f32> {
+    let n = xs.len();
+    if n != ys.len() || n < 2 {
         return None;
     }
-    let n = xs.len() as f64;
-    let mx = xs.iter().map(|&v| v as f64).sum::<f64>() / n;
-    let my = ys.iter().map(|&v| v as f64).sum::<f64>() / n;
+    // Average-tie ranks of 0..n sum to exact n*(n-1)/2 in f64 whenever half-integers fit in f32.
+    let (mx, my) = if n <= (1 << 23) {
+        let m = 0.5 * ((n - 1) as f64);
+        (m, m)
+    } else {
+        let nf = n as f64;
+        (
+            xs.iter().map(|&v| v as f64).sum::<f64>() / nf,
+            ys.iter().map(|&v| v as f64).sum::<f64>() / nf,
+        )
+    };
     let mut cov = 0.0f64;
     let mut vx = 0.0f64;
     let mut vy = 0.0f64;
@@ -429,15 +940,6 @@ fn pearson_corr_f32(xs: &[f32], ys: &[f32]) -> Option<f32> {
     } else {
         Some((cov / denom) as f32)
     }
-}
-
-fn spearman_corr_f32(xs: &[f32], ys: &[f32]) -> Option<f32> {
-    if xs.len() != ys.len() || xs.len() < 2 {
-        return None;
-    }
-    let rx = ranks_average_ties(xs);
-    let ry = ranks_average_ties(ys);
-    pearson_corr_f32(&rx, &ry)
 }
 
 /// Measured point on the quality-vs-size-vs-latency compression Pareto frontier.
@@ -815,5 +1317,632 @@ mod tests {
         assert!((m.pol_top1 - 0.5).abs() < 1e-9);
         assert!(m.q_spearman.abs() < 1e-5, "spearman(+1, -1) average must be 0, got {}", m.q_spearman);
         assert!((m.q_top1 - 0.5).abs() < 1e-9);
+    }
+
+    // Old allocating reference implementations kept test-only for bit-exact parity & A/B benchmarking.
+    fn ref_old_masked_softmax_temp(logits: &[f32], action_mask: &[f32], temperature: f32) -> Vec<f32> {
+        let inv_t = 1.0f32 / temperature.max(1e-4);
+        let mut max_v = f32::NEG_INFINITY;
+        for (&z, &m) in logits.iter().zip(action_mask.iter()) {
+            if m > 0.0 {
+                let v = z * inv_t;
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+        }
+        if !max_v.is_finite() {
+            return vec![0.0; logits.len()];
+        }
+        let mut probs = vec![0.0f32; logits.len()];
+        let mut sum = 0.0f32;
+        for ((&z, &m), dst) in logits.iter().zip(action_mask.iter()).zip(probs.iter_mut()) {
+            if m > 0.0 {
+                let e = (z * inv_t - max_v).exp();
+                *dst = e;
+                sum += e;
+            }
+        }
+        let inv_sum = 1.0 / sum.max(1e-20);
+        for p in &mut probs {
+            *p *= inv_sum;
+        }
+        probs
+    }
+
+    fn ref_old_masked_t2_kl(
+        student_logits: &[f32],
+        teacher_logits: &[f32],
+        action_mask: &[f32],
+        temperature: f32,
+    ) -> f32 {
+        let t = temperature.max(1e-4);
+        let p_t = ref_old_masked_softmax_temp(teacher_logits, action_mask, t);
+        let p_s = ref_old_masked_softmax_temp(student_logits, action_mask, t);
+        let mut kl = 0.0f32;
+        for ((&pt, &ps), &m) in p_t.iter().zip(p_s.iter()).zip(action_mask.iter()) {
+            if m > 0.0 && pt > 1e-20 {
+                kl += pt * (pt.ln() - ps.max(1e-20).ln());
+            }
+        }
+        (kl * t * t).max(0.0)
+    }
+
+    fn ref_old_value_kl(student_hl_logits: &[f32], teacher_value_probs: &[f32]) -> f32 {
+        let mask = vec![1.0f32; student_hl_logits.len()];
+        let p_s = ref_old_masked_softmax_temp(student_hl_logits, &mask, 1.0);
+        let mut kl = 0.0f32;
+        for (&pt, &ps) in teacher_value_probs.iter().zip(p_s.iter()) {
+            if pt > 1e-20 {
+                kl += pt * (pt.ln() - ps.max(1e-20).ln());
+            }
+        }
+        kl.max(0.0)
+    }
+
+    fn ref_old_calibration_metrics<P: AsRef<[f32]>, Q: AsRef<[f32]>>(
+        ref_vals: &[f32],
+        cand_vals: &[f32],
+        ref_pols: &[P],
+        cand_pols: &[P],
+        ref_qs: &[Q],
+        cand_qs: &[Q],
+    ) -> CalibrationMetrics {
+        fn old_argmax(xs: &[f32]) -> usize {
+            xs.iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        }
+        fn old_cos(a: &[f32], b: &[f32]) -> Option<f32> {
+            if a.len() != b.len() || a.is_empty() {
+                return None;
+            }
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            let denom = (na * nb).sqrt();
+            if denom < 1e-12 { None } else { Some((dot / denom) as f32) }
+        }
+        fn old_ranks(xs: &[f32]) -> Vec<f32> {
+            let n = xs.len();
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| xs[a].total_cmp(&xs[b]));
+            let mut ranks = vec![0.0f32; n];
+            let mut i = 0;
+            while i < n {
+                let mut j = i + 1;
+                while j < n && xs[order[j]].total_cmp(&xs[order[i]]).is_eq() {
+                    j += 1;
+                }
+                let avg = 0.5 * ((i + j - 1) as f32);
+                for &idx in &order[i..j] {
+                    ranks[idx] = avg;
+                }
+                i = j;
+            }
+            ranks
+        }
+        fn old_spearman(xs: &[f32], ys: &[f32]) -> Option<f32> {
+            if xs.len() != ys.len() || xs.len() < 2 {
+                return None;
+            }
+            let rx = old_ranks(xs);
+            let ry = old_ranks(ys);
+            let n = rx.len() as f64;
+            let mx = rx.iter().map(|&v| v as f64).sum::<f64>() / n;
+            let my = ry.iter().map(|&v| v as f64).sum::<f64>() / n;
+            let (mut cov, mut vx, mut vy) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in rx.iter().zip(ry.iter()) {
+                let dx = x as f64 - mx;
+                let dy = y as f64 - my;
+                cov += dx * dy;
+                vx += dx * dx;
+                vy += dy * dy;
+            }
+            let denom = (vx * vy).sqrt();
+            if denom < 1e-12 { None } else { Some((cov / denom) as f32) }
+        }
+
+        let n_states = ref_vals.len();
+        if n_states == 0 {
+            return CalibrationMetrics::default();
+        }
+        let mut val_mae_sum = 0.0f64;
+        let mut val_max_err = 0.0f32;
+        let mut pol_cos_sum = 0.0f64;
+        let mut pol_cos_cnt = 0usize;
+        let mut pol_top1_hits = 0usize;
+        let mut pol_top1_cnt = 0usize;
+        let mut q_spear_sum = 0.0f64;
+        let mut q_spear_cnt = 0usize;
+        let mut q_top1_hits = 0usize;
+        let mut q_top1_cnt = 0usize;
+        for i in 0..n_states {
+            let verr = (cand_vals[i] - ref_vals[i]).abs();
+            val_mae_sum += verr as f64;
+            val_max_err = val_max_err.max(verr);
+            let (rp, cp) = (ref_pols[i].as_ref(), cand_pols[i].as_ref());
+            if !rp.is_empty() && rp.len() == cp.len() {
+                pol_top1_cnt += 1;
+                if old_argmax(cp) == old_argmax(rp) {
+                    pol_top1_hits += 1;
+                }
+                if let Some(c) = old_cos(rp, cp) {
+                    pol_cos_sum += c as f64;
+                    pol_cos_cnt += 1;
+                }
+            }
+            let (rq, cq) = (ref_qs[i].as_ref(), cand_qs[i].as_ref());
+            if !rq.is_empty() && rq.len() == cq.len() {
+                q_top1_cnt += 1;
+                if old_argmax(cq) == old_argmax(rq) {
+                    q_top1_hits += 1;
+                }
+                if let Some(sp) = old_spearman(cq, rq) {
+                    q_spear_sum += sp as f64;
+                    q_spear_cnt += 1;
+                }
+            }
+        }
+        CalibrationMetrics {
+            n_states,
+            val_mae: (val_mae_sum / n_states as f64) as f32,
+            val_max_err,
+            pol_cos: if pol_cos_cnt > 0 { (pol_cos_sum / pol_cos_cnt as f64) as f32 } else { 0.0 },
+            pol_top1: if pol_top1_cnt > 0 { pol_top1_hits as f64 / pol_top1_cnt as f64 } else { 0.0 },
+            q_spearman: if q_spear_cnt > 0 { (q_spear_sum / q_spear_cnt as f64) as f32 } else { 0.0 },
+            q_top1: if q_top1_cnt > 0 { q_top1_hits as f64 / q_top1_cnt as f64 } else { 0.0 },
+        }
+    }
+
+    #[test]
+    fn distill_rejects_active_non_finite_and_mismatched_lengths() {
+        let mut scratch = DistillScratch::with_capacity(8);
+        let mut probs = Vec::with_capacity(8);
+
+        // Active [+Inf, 0.0], [-Inf, 0.0], [NaN, 0.0] MUST be rejected (never fake 0.0 KL).
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let err = masked_softmax_temp_into(&[bad, 0.0], &[1.0, 1.0], 2.0, &mut probs).unwrap_err();
+            assert_eq!(
+                err,
+                DistillError::NonFinite {
+                    context: "logits",
+                    state_index: None,
+                    index: 0,
+                }
+            );
+            let err = masked_t2_kl_loss_f32_with_scratch(
+                &[0.0, 0.0],
+                &[bad, 0.0],
+                &[1.0, 1.0],
+                2.0,
+                &mut scratch,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                DistillError::NonFinite {
+                    context: "teacher_logits",
+                    state_index: None,
+                    index: 0,
+                }
+            );
+            let err = masked_t2_kl_loss_f32_with_scratch(
+                &[0.0, bad],
+                &[0.5, -0.5],
+                &[1.0, 1.0],
+                2.0,
+                &mut scratch,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                DistillError::NonFinite {
+                    context: "student_logits",
+                    state_index: None,
+                    index: 1,
+                }
+            );
+            assert!(distill_value_kl_f32_with_scratch(&[bad, 0.0], &[0.5, 0.5], &mut scratch).is_err());
+            assert!(distill_value_kl_f32_with_scratch(&[0.0, 0.0], &[bad, 0.5], &mut scratch).is_err());
+            assert!(distill_q_mse_f32_checked(&[bad, 0.0], &[0.0, 0.0], &[1.0, 1.0]).is_err());
+            assert!(distill_q_mse_f32_checked(&[0.0, 0.0], &[bad, 0.0], &[1.0, 1.0]).is_err());
+            assert!(masked_softmax_temp_into(&[0.0, 0.0], &[bad, 1.0], 2.0, &mut probs).is_err());
+            assert!(distill_q_mse_f32_checked(&[0.0, 0.0], &[0.0, 0.0], &[bad, 1.0]).is_err());
+        }
+
+        // Scaled-logit overflow (finite logit * inv_t -> +Inf) is also rejected.
+        assert!(
+            masked_t2_kl_loss_f32_with_scratch(
+                &[0.0, 0.0],
+                &[1e38, 0.0],
+                &[1.0, 1.0],
+                1e-4,
+                &mut scratch,
+            )
+            .is_err()
+        );
+
+        // Invalid temperatures rejected cleanly.
+        for bad_t in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                masked_softmax_temp_into(&[0.0, 1.0], &[1.0, 1.0], bad_t, &mut probs),
+                Err(DistillError::InvalidTemperature)
+            );
+            assert_eq!(
+                masked_t2_kl_loss_f32_with_scratch(&[0.0, 1.0], &[0.0, 1.0], &[1.0, 1.0], bad_t, &mut scratch),
+                Err(DistillError::InvalidTemperature)
+            );
+        }
+
+        // Convenience APIs MUST NOT silently return fake 0.0 KL on active [+Inf, 0.0] or NaN.
+        assert!(std::panic::catch_unwind(|| {
+            masked_t2_kl_loss_f32(&[0.0, 0.0], &[f32::INFINITY, 0.0], &[1.0, 1.0], 2.0)
+        })
+        .is_err());
+        assert!(std::panic::catch_unwind(|| {
+            masked_softmax_temp(&[f32::INFINITY, 0.0], &[1.0, 1.0], 2.0)
+        })
+        .is_err());
+        assert!(std::panic::catch_unwind(|| {
+            distill_value_kl_f32(&[f32::INFINITY, 0.0], &[0.5, 0.5])
+        })
+        .is_err());
+
+        // Masked-out slots with non-finite values and masked-empty rows MUST succeed cleanly.
+        masked_softmax_temp_into(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY], &[0.0, 0.0, 0.0], 2.0, &mut probs)
+            .expect("masked-empty succeeds");
+        assert_eq!(probs, [0.0, 0.0, 0.0]);
+        assert_eq!(
+            masked_t2_kl_loss_f32_with_scratch(
+                &[f32::NAN, f32::INFINITY],
+                &[f32::NEG_INFINITY, f32::NAN],
+                &[0.0, 0.0],
+                2.0,
+                &mut scratch,
+            )
+            .unwrap(),
+            0.0
+        );
+        assert_eq!(
+            distill_q_mse_f32_checked(&[f32::NAN, 1.0], &[f32::INFINITY, 1.0], &[0.0, 1.0]).unwrap(),
+            0.0
+        );
+        assert_eq!(distill_value_kl_f32_with_scratch(&[], &[], &mut scratch).unwrap(), 0.0);
+
+        // Length mismatches on KL/softmax/MSE helpers.
+        assert!(masked_softmax_temp_into(&[0.0, 1.0], &[1.0], 1.0, &mut probs).is_err());
+        assert!(masked_t2_kl_loss_f32_with_scratch(&[0.0], &[0.0, 1.0], &[1.0], 1.0, &mut scratch).is_err());
+        assert!(distill_value_kl_f32_with_scratch(&[0.0], &[0.5, 0.5], &mut scratch).is_err());
+        assert!(distill_q_mse_f32_checked(&[0.0], &[0.0, 1.0], &[1.0]).is_err());
+    }
+
+    #[test]
+    fn calibration_rejects_unequal_rows_and_non_finite_and_handles_edge_cases() {
+        let mut scratch = DistillScratch::new();
+
+        // 1. Unequal policy row lengths MUST be rejected (not silently excluded).
+        let err = compute_calibration_metrics_with_scratch(
+            &[0.1, 0.2],
+            &[0.1, 0.2],
+            &[vec![1.0, 2.0], vec![1.0, 2.0, 3.0]],
+            &[vec![1.0, 2.0], vec![1.0, 2.0]],
+            &[vec![0.1, 0.2], vec![0.1, 0.2]],
+            &[vec![0.1, 0.2], vec![0.1, 0.2]],
+            &mut scratch,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            DistillError::LengthMismatch {
+                context: "policy_row",
+                state_index: Some(1),
+                expected: 3,
+                actual: 2,
+            }
+        );
+
+        // 2. Unequal Q row lengths MUST be rejected (including in convenience wrapper).
+        let err = compute_calibration_metrics_with_scratch(
+            &[0.1, 0.2],
+            &[0.1, 0.2],
+            &[vec![1.0, 2.0], vec![1.0, 2.0]],
+            &[vec![1.0, 2.0], vec![1.0, 2.0]],
+            &[vec![0.1, 0.2], vec![0.1, 0.2, 0.3]],
+            &[vec![0.1, 0.2], vec![0.1, 0.2, 0.3, 0.4]],
+            &mut scratch,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            DistillError::LengthMismatch {
+                context: "q_row",
+                state_index: Some(1),
+                expected: 3,
+                actual: 4,
+            }
+        );
+        assert!(std::panic::catch_unwind(|| {
+            compute_calibration_metrics(
+                &[0.1],
+                &[0.1],
+                &[vec![1.0, 2.0]],
+                &[vec![1.0]],
+                &[vec![0.1, 0.2]],
+                &[vec![0.1, 0.2]],
+            )
+        })
+        .is_err());
+
+        // 3. Non-finite values in any calibration input rejected cleanly (incl. constant-ref + NaN-cand).
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(compute_calibration_metrics_with_scratch(
+                &[bad], &[0.0], &[vec![1.0]], &[vec![1.0]], &[vec![1.0]], &[vec![1.0]], &mut scratch
+            ).is_err());
+            assert!(compute_calibration_metrics_with_scratch(
+                &[0.0], &[bad], &[vec![1.0]], &[vec![1.0]], &[vec![1.0]], &[vec![1.0]], &mut scratch
+            ).is_err());
+            assert!(compute_calibration_metrics_with_scratch(
+                &[0.0], &[0.0], &[vec![bad, 1.0]], &[vec![1.0, 1.0]], &[vec![1.0]], &[vec![1.0]], &mut scratch
+            ).is_err());
+            assert!(compute_calibration_metrics_with_scratch(
+                &[0.0], &[0.0], &[vec![1.0, 1.0]], &[vec![1.0, bad]], &[vec![1.0]], &[vec![1.0]], &mut scratch
+            ).is_err());
+            assert!(compute_calibration_metrics_with_scratch(
+                &[0.0], &[0.0], &[vec![1.0]], &[vec![1.0]], &[vec![bad, 1.0]], &[vec![1.0, 2.0]], &mut scratch
+            ).is_err());
+            assert!(compute_calibration_metrics_with_scratch(
+                &[0.0], &[0.0], &[vec![1.0]], &[vec![1.0]], &[vec![1.0, 1.0]], &[vec![1.0, bad]], &mut scratch
+            ).is_err());
+            assert!(compute_calibration_metrics_with_scratch(
+                &[0.0], &[0.0], &[vec![1.0]], &[vec![1.0]], &[vec![bad]], &[vec![1.0]], &mut scratch
+            ).is_err());
+        }
+
+        // 4. Signed-zero (-0.0 vs +0.0) ordering, constant-row None, ties at max, and empty rows.
+        let rv = [0.0f32, 0.5, -0.2, 0.1];
+        let cv = [0.0f32, 0.5, -0.2, 0.1];
+        let rp = [
+            vec![-0.0f32, 0.0, -0.0, 0.0], // signed-zero tie at max -> argmax 3
+            vec![],                         // empty row -> skipped
+            vec![0.5, 0.5, 0.5],           // constant policy -> argmax 2
+            vec![0.2],                      // single action
+        ];
+        let cp = [
+            vec![0.0f32, -0.0, 0.0, -0.0], // argmax 2 != 3
+            vec![],
+            vec![0.5, 0.5, 0.5],
+            vec![0.2],
+        ];
+        let rq = [
+            vec![-0.0f32, 0.0, -0.0, 0.0], // distinct ranks for -0.0 (0.5) vs +0.0 (2.5)
+            vec![0.5, 0.5, 0.5, 0.5],      // constant ref -> Spearman None, argmax 3
+            vec![0.1, 0.4, 0.4, 0.9],      // ties in middle
+            vec![],                         // empty Q row -> skipped
+        ];
+        let cq = [
+            vec![0.0f32, -0.0, 0.0, -0.0], // exact inverse of rq -> Spearman = -1.0
+            vec![0.1, 0.2, 0.3, 0.4],      // argmax 3 matches constant ref argmax 3
+            vec![0.9, 0.9, 0.9, 0.9],      // constant cand -> Spearman None, argmax 3 matches
+            vec![],
+        ];
+        let got = compute_calibration_metrics_with_scratch(&rv, &cv, &rp, &cp, &rq, &cq, &mut scratch)
+            .expect("valid edge-case calibration");
+        let expected = ref_old_calibration_metrics(&rv, &cv, &rp, &cp, &rq, &cq);
+        assert_eq!(got, expected);
+        assert!((got.q_spearman - (-1.0)).abs() < 1e-6);
+        assert!((got.q_top1 - (2.0 / 3.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn distill_bit_exact_parity_vs_old_reference() {
+        let mut rng = cortex_env::SplitMix64::new(0x5EED_40C0);
+        let sample_f32 = |rng: &mut cortex_env::SplitMix64, ties: bool| -> f32 {
+            let r = (rng.next_u64() >> 32) as u32;
+            if ties {
+                match r % 7 {
+                    0 => -0.0,
+                    1 => 0.0,
+                    2 => 0.5,
+                    3 => -0.5,
+                    4 => 1.0,
+                    5 => -1.0,
+                    _ => ((r >> 8) as f32 / (u32::MAX >> 8) as f32) * 4.0 - 2.0,
+                }
+            } else {
+                (r as f32 / u32::MAX as f32) * 6.0 - 3.0
+            }
+        };
+
+        let mut scratch = DistillScratch::new();
+        let mut probs = Vec::new();
+        for a in [0usize, 1, 2, 4, 16, 64] {
+            for temp in [1e-4f32, 0.5, 1.0, 2.0, 4.0] {
+                let t_logits: Vec<f32> = (0..a).map(|_| sample_f32(&mut rng, true)).collect();
+                let s_logits: Vec<f32> = (0..a).map(|_| sample_f32(&mut rng, true)).collect();
+                let mask: Vec<f32> = (0..a).map(|k| if k % 5 == 4 { 0.0 } else { 1.0 }).collect();
+
+                masked_softmax_temp_into(&t_logits, &mask, temp, &mut probs).unwrap();
+                let old_probs = ref_old_masked_softmax_temp(&t_logits, &mask, temp);
+                assert_eq!(probs.len(), old_probs.len());
+                for (p, op) in probs.iter().zip(old_probs.iter()) {
+                    assert_eq!(p.to_bits(), op.to_bits(), "softmax parity mismatch at A={a}, T={temp}");
+                }
+
+                let kl_new =
+                    masked_t2_kl_loss_f32_with_scratch(&s_logits, &t_logits, &mask, temp, &mut scratch)
+                        .unwrap();
+                let kl_old = ref_old_masked_t2_kl(&s_logits, &t_logits, &mask, temp);
+                assert_eq!(kl_new.to_bits(), kl_old.to_bits(), "policy KL parity mismatch at A={a}, T={temp}");
+            }
+
+            if a > 0 {
+                let s_val: Vec<f32> = (0..a).map(|_| sample_f32(&mut rng, false)).collect();
+                let raw: Vec<f32> = (0..a).map(|_| (rng.next_u64() % 100) as f32).collect();
+                let sum: f32 = raw.iter().sum::<f32>().max(1.0);
+                let t_val: Vec<f32> = raw.into_iter().map(|x| x / sum).collect();
+                let vkl_new = distill_value_kl_f32_with_scratch(&s_val, &t_val, &mut scratch).unwrap();
+                let vkl_old = ref_old_value_kl(&s_val, &t_val);
+                assert_eq!(vkl_new.to_bits(), vkl_old.to_bits(), "value KL parity mismatch at A={a}");
+            }
+        }
+
+        // Calibration parity over 256 mixed states (varying A = 0, 1, 2, 4, 16, 64 with ties & signed zeros).
+        let n_states = 256usize;
+        let sizes = [0usize, 1, 2, 4, 16, 64];
+        let mut rv = Vec::with_capacity(n_states);
+        let mut cv = Vec::with_capacity(n_states);
+        let mut rp = Vec::with_capacity(n_states);
+        let mut cp = Vec::with_capacity(n_states);
+        let mut rq = Vec::with_capacity(n_states);
+        let mut cq = Vec::with_capacity(n_states);
+        for i in 0..n_states {
+            let a = sizes[i % sizes.len()];
+            let ties = i % 3 == 0;
+            rv.push(sample_f32(&mut rng, false));
+            cv.push(sample_f32(&mut rng, false));
+            rp.push((0..a).map(|_| sample_f32(&mut rng, ties)).collect::<Vec<_>>());
+            cp.push((0..a).map(|_| sample_f32(&mut rng, ties)).collect::<Vec<_>>());
+            if i % 11 == 0 && a > 0 {
+                rq.push(vec![0.25; a]);
+            } else {
+                rq.push((0..a).map(|_| sample_f32(&mut rng, ties)).collect::<Vec<_>>());
+            }
+            if i % 13 == 0 && a > 0 {
+                cq.push(vec![-0.5; a]);
+            } else {
+                cq.push((0..a).map(|_| sample_f32(&mut rng, ties)).collect::<Vec<_>>());
+            }
+        }
+        let got = compute_calibration_metrics_with_scratch(&rv, &cv, &rp, &cp, &rq, &cq, &mut scratch)
+            .unwrap();
+        let expected = ref_old_calibration_metrics(&rv, &cv, &rp, &cp, &rq, &cq);
+        assert_eq!(got.n_states, expected.n_states);
+        assert_eq!(got.val_mae.to_bits(), expected.val_mae.to_bits());
+        assert_eq!(got.val_max_err.to_bits(), expected.val_max_err.to_bits());
+        assert_eq!(got.pol_cos.to_bits(), expected.pol_cos.to_bits());
+        assert_eq!(got.pol_top1.to_bits(), expected.pol_top1.to_bits());
+        assert_eq!(got.q_spearman.to_bits(), expected.q_spearman.to_bits());
+        assert_eq!(got.q_top1.to_bits(), expected.q_top1.to_bits());
+    }
+
+    #[test]
+    #[ignore = "Wave 40C Zen-5 interleaved native A/B calibration benchmark (1T + 16T)"]
+    fn bench_wave40c_distill_calibration_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let n_states = 1024usize;
+        let rounds = 9usize;
+
+        for a in [4usize, 16, 64] {
+            let mut state = 0x40C0_0001u64 ^ (a as u64);
+            let mut next_f32 = || -> f32 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = (state >> 32) as u32;
+                if u % 17 == 0 {
+                    0.25
+                } else {
+                    (u as f32 / u32::MAX as f32) * 4.0 - 2.0
+                }
+            };
+            let rv: Vec<f32> = (0..n_states).map(|_| next_f32()).collect();
+            let cv: Vec<f32> = (0..n_states).map(|_| next_f32()).collect();
+            let rp: Vec<Vec<f32>> = (0..n_states).map(|_| (0..a).map(|_| next_f32()).collect()).collect();
+            let cp: Vec<Vec<f32>> = (0..n_states).map(|_| (0..a).map(|_| next_f32()).collect()).collect();
+            let rq: Vec<Vec<f32>> = (0..n_states).map(|_| (0..a).map(|_| next_f32()).collect()).collect();
+            let cq: Vec<Vec<f32>> = (0..n_states).map(|_| (0..a).map(|_| next_f32()).collect()).collect();
+
+            // Verify bit-exact parity before timing.
+            let mut check_scratch = DistillScratch::with_capacity(a);
+            let m_old = ref_old_calibration_metrics(&rv, &cv, &rp, &cp, &rq, &cq);
+            let m_new = compute_calibration_metrics_with_scratch(&rv, &cv, &rp, &cp, &rq, &cq, &mut check_scratch).unwrap();
+            assert_eq!(m_old, m_new, "parity mismatch at A={a}");
+
+            let iters = match a {
+                4 => 40usize,
+                16 => 20usize,
+                _ => 8usize,
+            };
+
+            for threads in [1usize, 16usize] {
+                let mut old_us = Vec::with_capacity(rounds);
+                let mut new_us = Vec::with_capacity(rounds);
+
+                for r in 0..rounds {
+                    let run_old = || {
+                        let t0 = Instant::now();
+                        if threads == 1 {
+                            for _ in 0..iters {
+                                black_box(ref_old_calibration_metrics(&rv, &cv, &rp, &cp, &rq, &cq));
+                            }
+                        } else {
+                            std::thread::scope(|s| {
+                                for _ in 0..threads {
+                                    s.spawn(|| {
+                                        for _ in 0..iters {
+                                            black_box(ref_old_calibration_metrics(&rv, &cv, &rp, &cp, &rq, &cq));
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                        t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+                    };
+                    let run_new = || {
+                        let t0 = Instant::now();
+                        if threads == 1 {
+                            let mut scratch = DistillScratch::with_capacity(a);
+                            for _ in 0..iters {
+                                black_box(
+                                    compute_calibration_metrics_with_scratch(
+                                        &rv, &cv, &rp, &cp, &rq, &cq, &mut scratch,
+                                    )
+                                    .unwrap(),
+                                );
+                            }
+                        } else {
+                            std::thread::scope(|s| {
+                                for _ in 0..threads {
+                                    s.spawn(|| {
+                                        let mut scratch = DistillScratch::with_capacity(a);
+                                        for _ in 0..iters {
+                                            black_box(
+                                                compute_calibration_metrics_with_scratch(
+                                                    &rv, &cv, &rp, &cp, &rq, &cq, &mut scratch,
+                                                )
+                                                .unwrap(),
+                                            );
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                        t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+                    };
+
+                    if r % 2 == 0 {
+                        old_us.push(run_old());
+                        new_us.push(run_new());
+                    } else {
+                        new_us.push(run_new());
+                        old_us.push(run_old());
+                    }
+                }
+                old_us.sort_by(f64::total_cmp);
+                new_us.sort_by(f64::total_cmp);
+                let med_old = old_us[rounds / 2];
+                let med_new = new_us[rounds / 2];
+                let speedup = med_old / med_new;
+                println!(
+                    "WAVE40C_AB threads={threads:>2} A={a:>2} states={n_states} old_us={med_old:8.2} new_us={med_new:8.2} speedup={speedup:5.2}x"
+                );
+            }
+        }
     }
 }
