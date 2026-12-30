@@ -11,7 +11,8 @@ use cortex_nn::{
     CpuV4VnniBatchScratch, CpuV4VnniMoeNetBatchScratch, CpuV4VnniMoeNetScratch, CpuV4VnniNet,
     CpuV4VnniScratch, CpuV4W4BatchScratch, CpuV4W4MoeNetBatchScratch, CpuV4W4MoeNetScratch,
     CpuV4W4MoeScratch, CpuV4W4Scratch, Layer0DeltaCache, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS,
-    PairBiasSpec, V4Config, V4StateRef, load_cbin_v5_vnni, load_cbin_v5_w4_native,
+    PairBiasSpec, QuantLinearScratch, QuantLinearW4, QuantLinearW8, V4Config, V4StateRef,
+    load_cbin_v5_vnni, load_cbin_v5_w4_native,
 };
 
 struct CountingAlloc;
@@ -1702,6 +1703,84 @@ fn cpu_v4_moe_all_three_l0_delta_incremental_zero_heap_allocations() {
         assert_eq!(
             allocs, 0,
             "expected 0 heap allocations in Layer0DeltaCache incremental hot path on all 3 MoE nets (smolgen={has_smolgen}), observed {allocs}"
+        );
+    }
+}
+
+#[test]
+fn quant_linear_w8_and_w4_zero_heap_allocations() {
+    use std::hint::black_box;
+
+    let shapes: &[(&str, usize, usize, usize)] = &[
+        ("ItemForge_768x1344_b1", 1, 768, 1344),
+        ("CodeDungeon_96x128_b64", 64, 96, 128),
+    ];
+
+    let mut rng = SplitMix64::new(33_099);
+    for &(name, rows, in_dim, out_dim) in shapes {
+        let w_f32: Vec<f32> = (0..in_dim * out_dim)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.05)
+            .collect();
+        let b_f32: Vec<f32> = (0..out_dim)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.1)
+            .collect();
+        let x_f32: Vec<f32> = (0..rows * in_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+
+        let l_w8 = QuantLinearW8::from_f32_row_major(&w_f32, Some(&b_f32), in_dim, out_dim);
+        let l_w4 = QuantLinearW4::from_f32_row_major(&w_f32, Some(&b_f32), in_dim, out_dim);
+        let mut scratch = QuantLinearScratch::for_dims(rows, in_dim);
+        let mut out_w8 = vec![0.0f32; rows * out_dim];
+        let mut out_w4 = vec![0.0f32; rows * out_dim];
+
+        // Warmup once before enabling allocation tracking.
+        l_w8.forward(&x_f32, rows, &mut scratch, &mut out_w8);
+        l_w8.forward_add_residual(&x_f32, rows, &mut scratch, &mut out_w8);
+        scratch.quantize_w8(&x_f32, rows, in_dim);
+        l_w8.forward_prequant(rows, &scratch, &mut out_w8);
+        l_w8.forward_prequant_add_residual(rows, &scratch, &mut out_w8);
+
+        l_w4.forward(&x_f32, rows, &mut scratch, &mut out_w4);
+        l_w4.forward_add_residual(&x_f32, rows, &mut scratch, &mut out_w4);
+        scratch.quantize_w4(&x_f32, rows, in_dim);
+        l_w4.forward_prequant(rows, &scratch, &mut out_w4);
+        l_w4.forward_prequant_add_residual(rows, &scratch, &mut out_w4);
+
+        ALLOC_COUNT.with(|count| count.set(Some(0)));
+
+        let mut sink = 0.0f32;
+        for _ in 0..16 {
+            l_w8.forward(black_box(&x_f32), rows, &mut scratch, black_box(&mut out_w8));
+            l_w8.forward_add_residual(
+                black_box(&x_f32),
+                rows,
+                &mut scratch,
+                black_box(&mut out_w8),
+            );
+            scratch.quantize_w8(black_box(&x_f32), rows, in_dim);
+            l_w8.forward_prequant(rows, &scratch, black_box(&mut out_w8));
+            l_w8.forward_prequant_add_residual(rows, &scratch, black_box(&mut out_w8));
+
+            l_w4.forward(black_box(&x_f32), rows, &mut scratch, black_box(&mut out_w4));
+            l_w4.forward_add_residual(
+                black_box(&x_f32),
+                rows,
+                &mut scratch,
+                black_box(&mut out_w4),
+            );
+            scratch.quantize_w4(black_box(&x_f32), rows, in_dim);
+            l_w4.forward_prequant(rows, &scratch, black_box(&mut out_w4));
+            l_w4.forward_prequant_add_residual(rows, &scratch, black_box(&mut out_w4));
+
+            sink += black_box(out_w8[0]) + black_box(out_w4[out_dim - 1]);
+        }
+
+        let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+        assert!(sink.is_finite());
+        assert_eq!(
+            allocs, 0,
+            "expected 0 heap allocations in QuantLinearW8/W4 hot path ({name}), observed {allocs}"
         );
     }
 }

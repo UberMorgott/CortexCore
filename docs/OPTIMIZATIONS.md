@@ -985,3 +985,27 @@ Synced RTX 5070 Ti (`sm_120`, 2 warm release interleaved A/B runs + separate-pro
 | **`V4MoeModel` Train `smolgen N=32`** | `28.60 / 30.18 ms` | **`25.85 / 27.17 ms`** | **`1.11×`** | **`19,807`** | — |
 | **`V4MoeModel` Train `smolgen N=64` (R1 / R2)** | `51.41 / 51.54 ms` | **`46.91 / 46.30 ms`** (min `44.61`) | **`1.10× / 1.11×`** | **`11,477`** | `3,460 → 2,150 MiB` (**`-1,310 MiB, -37.9%`**) |
 | **`V4MoeModel` Pure `BF16` `static N=64(iso)` / `smolgen N=16`** | `16.59 / 8.59 ms` | **`15.97 / 7.73 ms`** | **`1.04× / 1.11×`** | **`32,055` / `69,945`** | `1,534 → 1,553 MiB` (pool parity) |
+
+---
+
+### Wave 33B — Standalone Safe Zero-Alloc Quantized Dense Linear Primitives (`QuantLinearW8`, `QuantLinearW4`, `QuantLinearScratch`)
+
+- **Goal**: Expose the crate's bit-exact `W8/u7` (`PackedI8Matrix`) and native `W4Group32/u7` (`PackedW4Group32Matrix`) VNNI kernels as standalone, zero-`unsafe`, zero-allocation dense linear primitives (`crates/cortex-nn/src/dense_quant.rs`, re-exported from `cortex_nn`) for non-V4 MLPs and embeddings (ItemForge `768 -> 1344 -> 32` batch=1 GEMV; CodeDungeon `96 -> 128 -> 48` batch=1..64 motion MLP) with zero transformer overhead.
+- **API**:
+  - `QuantLinearScratch`: caller-owned reusable `u7` / `x_scale` / `x_min` / `x_neg_gsum` scratch (`for_dims`, `ensure_capacity` with `#[cold] #[inline(never)]` grow path, `quantize_w8`, `quantize_w4`, plus `*_with_backend` for parity tests) allowing shared-input multi-projection layers to quantize once and reuse across projections.
+  - `QuantLinearW8` & `QuantLinearW4`: symmetric API (`try_from_f32_row_major`, `from_f32_row_major`, `in_dim`, `out_dim`, `ram_bytes`, `forward`, `forward_add_residual`, `forward_prequant`, `forward_prequant_add_residual`, plus `*_with_backend` guarded by runtime CPU feature checks).
+- **Verification**:
+  - **0 `unsafe`** in `crates/cortex-nn/src/dense_quant.rs`; **0 kernel edits** to `v4_vnni.rs` / `v4_w4_vnni.rs`.
+  - **0-ULP bit-exact `to_bits()` parity** across all 4 `VnniBackend`s (`Scalar == Avx2 == AvxVnni == Avx512Vnni`) across `rows ∈ {1, 3, 7, 16, 64}`, `in_dim ∈ {13, 32, 96, 768}`, `out_dim ∈ {7, 32, 48, 64, 128, 1344}`, with/without bias, direct + residual + prequant.
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`, and `cargo test --release -p cortex-nn --test v4_zero_alloc` (**17/17 = 0 heap allocations**, incl. `quant_linear_w8_and_w4_zero_heap_allocations` on ItemForge `768->1344 b=1` and CodeDungeon `96->128 b=64`).
+
+Zen-5 AMD Ryzen 7 9800X3D (`RUSTFLAGS="-C target-cpu=native"`, 2 interleaved release runs, `FP32` = `simd::gemm_packed64` AVX-512F+FMA vs `QuantLinearW8` & `QuantLinearW4` AVX-512 VNNI **including `u7` activation quantization**):
+
+| Shape (`rows × in → out`) | FP32 p50 (R1 / R2) | **W8 p50 (R1 / R2)** | **W8 Speedup** | **W4 p50 (R1 / R2)** | **W4 Speedup** | RAM (`FP32 → W8 / W4`) | MAE / Cos (`W8` \| `W4`) |
+|---|---:|---:|---:|---:|---:|---|---|
+| **ItemForge `1 × 768 → 1344`** | `37.33 / 37.04 us` (p95 `51.06 / 46.72`) | **`8.68 / 8.66 us`** (p95 `9.85 / 9.44`) | **`4.30× / 4.28×`** | **`5.13 / 5.32 us`** (p95 `6.90 / 6.80`) | **`7.28× / 6.96×`** | `4.13 MB → 1.05 MB (3.94×) / 591 KB (6.99×)` | `0.00118 / 0.99996` \| `0.00934 / 0.99786` |
+| **CodeDungeon `1 × 96 → 128`** | `0.191 / 0.215 us` | **`0.096 / 0.098 us`** | **`1.98× / 2.20×`** | **`0.096 / 0.108 us`** | **`1.98× / 2.00×`** | `49.7 KB → 13.8 KB (3.59×) / 7.9 KB (6.26×)` | `0.00122 / 0.99996` \| `0.01006 / 0.99731` |
+| **CodeDungeon `64 × 96 → 128`** | `6.96 / 7.15 us` (`0.109 / 0.112 us/u`) | **`2.86 / 3.43 us`** (`0.045 / 0.054 us/u`) | **`2.44× / 2.08×`** | **`3.92 / 4.09 us`** (`0.061 / 0.064 us/u`) | **`1.78× / 1.75×`** | `49.7 KB → 13.8 KB (3.59×) / 7.9 KB (6.26×)` | `0.00113 / 0.99997` \| `0.00913 / 0.99793` |
+| **CodeDungeon `1 × 128 → 48`** | `0.258 / 0.264 us` | **`0.093 / 0.093 us`** | **`2.76× / 2.84×`** | **`0.090 / 0.101 us`** | **`2.86× / 2.62×`** | `33.0 KB → 6.7 KB (4.90×) / 3.8 KB (8.58×)` | `0.00095 / 0.99998` \| `0.00962 / 0.99771` |
+| **CodeDungeon `64 × 128 → 48`** | `5.04 / 4.98 us` (`0.079 / 0.078 us/u`) | **`2.44 / 2.24 us`** (`0.038 / 0.035 us/u`) | **`2.07× / 2.23×`** | **`2.68 / 2.38 us`** (`0.042 / 0.037 us/u`) | **`1.88× / 2.09×`** | `33.0 KB → 6.7 KB (4.90×) / 3.8 KB (8.58×)` | `0.00113 / 0.99997` \| `0.00934 / 0.99780` |
+

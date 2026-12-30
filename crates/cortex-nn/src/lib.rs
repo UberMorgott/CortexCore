@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod cpu_net;
+pub mod dense_quant;
 pub mod dirty_pair_cache;
 pub mod ffi;
 pub mod layer0_delta_cache;
@@ -38,6 +39,7 @@ pub use config::{
     read_cbin_header, save_cbin, save_cbin_with_options,
 };
 pub use cpu_net::{CpuNet, CpuScratch, CpuValueDecoded};
+pub use dense_quant::{QuantLinearScratch, QuantLinearW4, QuantLinearW8};
 pub use dirty_pair_cache::{DirtyPairCache, DirtyPairCacheStats};
 pub use layer0_delta_cache::{Layer0DeltaCache, Layer0DeltaCacheStats};
 pub use ffi::{
