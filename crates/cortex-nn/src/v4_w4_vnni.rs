@@ -43,7 +43,7 @@ use core::arch::x86_64::*;
 struct Align64U8([u8; 64]);
 
 #[derive(Debug, Clone)]
-struct AlignedU8Buf {
+pub(crate) struct AlignedU8Buf {
     blocks: Vec<Align64U8>,
 }
 
@@ -56,7 +56,7 @@ impl AlignedU8Buf {
     }
 
     #[inline]
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         // SAFETY: Align64U8 is #[repr(C, align(64))] wrapping [u8; 64] with no padding.
         unsafe {
             core::slice::from_raw_parts(self.blocks.as_ptr().cast::<u8>(), self.blocks.len() * 64)
@@ -81,7 +81,7 @@ impl AlignedU8Buf {
 struct Align32U16([u16; 16]);
 
 #[derive(Debug, Clone)]
-struct AlignedU16Buf {
+pub(crate) struct AlignedU16Buf {
     blocks: Vec<Align32U16>,
 }
 
@@ -94,7 +94,7 @@ impl AlignedU16Buf {
     }
 
     #[inline]
-    fn as_slice(&self) -> &[u16] {
+    pub(crate) fn as_slice(&self) -> &[u16] {
         // SAFETY: Align32U16 is #[repr(C, align(32))] wrapping [u16; 16] with no padding.
         unsafe {
             core::slice::from_raw_parts(self.blocks.as_ptr().cast::<u16>(), self.blocks.len() * 16)
@@ -134,8 +134,8 @@ pub struct PackedW4Group32Matrix {
     k_pad32: usize,
     o_pad16: usize,
     n_groups: usize,
-    nibbles: AlignedU8Buf,
-    group_scales_f16: AlignedU16Buf,
+    pub(crate) nibbles: AlignedU8Buf,
+    pub(crate) group_scales_f16: AlignedU16Buf,
     total_w_sum_scaled: AlignedBuf,
 }
 
@@ -265,7 +265,7 @@ impl PackedW4Group32Matrix {
         }
     }
 
-    fn from_concat4_f32(
+    pub(crate) fn from_concat4_f32(
         s0: &[f32],
         s1: &[f32],
         s2: &[f32],
@@ -281,7 +281,7 @@ impl PackedW4Group32Matrix {
         Self::concat4(&m0, &m1, &m2, &m3)
     }
 
-    fn concat4(m0: &Self, m1: &Self, m2: &Self, m3: &Self) -> Self {
+    pub(crate) fn concat4(m0: &Self, m1: &Self, m2: &Self, m3: &Self) -> Self {
         let d_in = m0.d_in;
         let d_part = m0.d_out;
         debug_assert_eq!(d_part % 16, 0);
@@ -306,7 +306,7 @@ impl PackedW4Group32Matrix {
 
     /// Reads a `.cbin` v5 `W4Group32` matrix straight into native packed 4-bit panels with
     /// **zero W8 expansion and zero double quantization**.
-    fn read_cbin_v5_w4_group32<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> io::Result<Self> {
+    pub(crate) fn read_cbin_v5_w4_group32<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> io::Result<Self> {
         let mut mat = Self::alloc(d_in, d_out);
         let n_groups = mat.n_groups;
         let packed_col_bytes = d_in.div_ceil(2);
@@ -378,13 +378,13 @@ impl PackedW4Group32Matrix {
 
 /// Quantized native `W4Group32` linear layer with exact FP32 bias vector.
 #[derive(Debug, Clone)]
-struct PackedW4Linear {
-    w: PackedW4Group32Matrix,
-    b: AlignedBuf,
+pub(crate) struct PackedW4Linear {
+    pub(crate) w: PackedW4Group32Matrix,
+    pub(crate) b: AlignedBuf,
 }
 
 impl PackedW4Linear {
-    fn from_f32(w_src: &[f32], b_src: &[f32], d_in: usize, d_out: usize) -> Self {
+    pub(crate) fn from_f32(w_src: &[f32], b_src: &[f32], d_in: usize, d_out: usize) -> Self {
         Self {
             w: PackedW4Group32Matrix::from_f32(w_src, d_in, d_out),
             b: AlignedBuf::from_slice_padded(b_src),
@@ -392,7 +392,7 @@ impl PackedW4Linear {
     }
 
     #[inline]
-    fn resident_bytes(&self) -> usize {
+    pub(crate) fn resident_bytes(&self) -> usize {
         self.w.resident_bytes() + self.b.as_slice().len() * 4
     }
 }
@@ -2015,7 +2015,7 @@ fn quantize_row_u7_gsum_with_extrema(
 /// Batched L1-fused RMSNorm -> `u7` + inline `neg_gsum_x8` over `n` rows.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn rms_norm_batch_u7_gsum(
+pub(crate) fn rms_norm_batch_u7_gsum(
     tier: SimdTier,
     backend: VnniBackend,
     n: usize,
@@ -2142,7 +2142,7 @@ fn rms_norm_batch_u7_gsum(
 /// Batched L1-fused RMSNorm + FiLM -> `u7` + inline `neg_gsum_x8` over `n` rows.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn rms_norm_film_batch_u7_gsum(
+pub(crate) fn rms_norm_film_batch_u7_gsum(
     tier: SimdTier,
     backend: VnniBackend,
     n: usize,
@@ -2287,7 +2287,7 @@ fn rms_norm_film_batch_u7_gsum(
 /// Batched L1-fused SwiGLU -> `u7` + inline `neg_gsum_x8` over `n` rows.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn swiglu_batch_u7_gsum(
+pub(crate) fn swiglu_batch_u7_gsum(
     tier: SimdTier,
     backend: VnniBackend,
     n: usize,
@@ -4267,10 +4267,10 @@ pub const DEFAULT_W4_BATCH_CHUNK_TOKENS: usize = 128;
 pub struct CpuV4W4Scratch {
     pub v4: CpuV4Scratch,
     max_k_pad32: usize,
-    act_u7: Vec<u8>,
-    act_scales: Vec<f32>,
-    act_mins: Vec<f32>,
-    act_neg_gsum: Vec<i32>,
+    pub(crate) act_u7: Vec<u8>,
+    pub(crate) act_scales: Vec<f32>,
+    pub(crate) act_mins: Vec<f32>,
+    pub(crate) act_neg_gsum: Vec<i32>,
 }
 
 impl CpuV4W4Scratch {
@@ -4345,7 +4345,7 @@ impl CpuV4W4Scratch {
     }
 
     #[inline]
-    fn ensure_w4_capacity(&mut self, n_rows: usize, k_pad32: usize) {
+    pub(crate) fn ensure_w4_capacity(&mut self, n_rows: usize, k_pad32: usize) {
         let eff_k = k_pad32.max(self.max_k_pad32);
         let needed = n_rows * eff_k;
         let needed_g = n_rows * (eff_k / 32);
