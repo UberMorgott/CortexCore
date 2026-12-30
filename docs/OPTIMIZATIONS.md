@@ -1275,3 +1275,35 @@ Separate-process steady-state throughput & `nvidia-smi` VRAM delta (`B=512, N=64
 | **Pure-BF16 Infer `smolgen`** | `5.92 ms` (`86,494`) | **`5.44 ms` (`94,172`)** | **`1.09×` (`-0.48 ms`)** | `561 → 579 MiB` (Smolgen infer tax eliminated to **`+0.04 ms`** vs static) |
 
 *(Note: Although `try_fused_extract_row0` eliminates transient `[B, N, D]` zero-fill/slice-assign backward allocations in-place, CubeCL's steady-state VRAM pool high-water mark at `B=512 N=64` is governed by the 3-layer trunk `dW`/FFN buffers, so process-level `nvidia-smi` delta remains roughly pool-neutral.)*
+
+---
+
+## 44. Wave 36B — Multi-Tensor Grouped `V4FusedAdamW` + CubeCL `max_bindings` Guard + Wave 34C MMA Bwd 4-Warp `d_weff` & `bf16x2` I/O (`v4_optim_cuda.rs`, `v4_cuda_kernels.rs`)
+
+- **Goal**: Eliminate small-tensor host launch overhead in CUDA `V4FusedAdamW` (`41–100` params/step), guard CubeCL storage-buffer binding limits across CUDA & WGPU/Vulkan, and accelerate Wave 34C Blackwell `mma.m16n8k16` FlashPairBias backward Phase-3 `d_weff` + global BF16 I/O while validating `pb=64 / N=63` edge cases against FP64.
+- **Changes** *(only `v4_optim_cuda.rs`, `v4_cuda_kernels.rs`, `benchmarks/experiments.jsonl`, `docs/OPTIMIZATIONS.md`; `v4_burn.rs`, `v4_moe_*.rs`, `Cargo.toml`, `Cargo.lock` 100% untouched)*:
+  - **Part B1 — Binding-Limit Guard + CUDA Grouped Small-Tensor `V4FusedAdamW`** (`crates/cortex-nn/src/v4_optim_cuda.rs`):
+    - **Binding-limit guard (CUDA + WGPU/Vulkan)**: queries `R::client(&device).properties().hardware.max_bindings` (`1024` on CUDA; `max_storage_buffers_per_shader_stage - 1` on WGPU/Vulkan) before submitting single-tensor (`7/9` small, `8/10` large, `3` EMA-only) or grouped (`7G/9G`) ops, cleanly falling back to generic Burn on tight adapters without crashing.
+    - **Zero-reshape CUDA grouped launch (`G=8, len <= 65536`)**: collects rank-erased `FusionTensor`s via `ModuleVisitor` (0 `.reshape()` fusion IR ops, flat traversal-order `Vec<Option<SlotAction>>` instead of `HashMap`), buckets eligible CUDA F32 small params by `(device, vec_size, init_mv)`, and launches `1` CTA (`256` threads) per parameter (`CubeCount::Static(G, 1, 1)`) via distinctly named `fused_adamw_grouped[_ema]_w36b_kernel` (`Sequence<Array<Vector<f32, N>>>`, single shared 2 KiB SMEM reused across slots, independent per-slot `step_size`/`inv_bc2`/`len_vec`, full P0 IEEE-754 integer-bit NaN/Inf + `|g| < 2^60` overflow guards). Large tensors (`len > 65536`) and WGPU/Vulkan Wave64 paths stay on the portable path.
+  - **Part B2 — Wave 34C MMA Bwd Multi-Warp Phase-3 `d_weff` + `bf16x2` I/O + `pb=64/N=63` Parity** (`crates/cortex-nn/src/v4_cuda_kernels.rs`):
+    - Distinctly named `flash_fused_pair_attn_mma_bwd_v2_w36b_kernel` (busting CubeCL 0.10.0 on-disk PTX cache):
+      - **Multi-warp Phase-3 `d_weff` histogram**: `hist_warps = min(num_tiles, 4)` for `pb <= 32` and capped at `2` for `pb > 32` (keeping SMEM `<= 44.25 KiB`, never aliasing BF16/F32 SMEM), independent `[bucket][warp][lane]` FP32 slots, unconditional `sync_cube()`, distributed cross-warp bucket reduction in fixed warp order `w = 0..hist_warps`.
+      - **Aligned 32-bit `Vector<bf16, Const<2>>` I/O**: halves global load/store instructions for `Q`, `K`, `V`, `Out`, `dO`, `dQ`, `dK`, `dV` across both packed QKV and unpacked BNHD layouts while preserving guarded tail rows (`r < N`).
+- **Verification**:
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`, `cargo test -p cortex-nn --features burn-ndarray --lib -- v4_optim`, `cargo check -p cortex-nn --features burn-ndarray,gpu-wgpu,gpu-cuda --tests`, `cargo check -p cortex-nn --features gpu-cuda` ALL PASS.
+  - GPU parity (`--release --features gpu-cuda`): `v4_optim_cuda_` **5/5 PASS** (incl. `v4_optim_cuda_binding_limit_guard_fallback` at simulated limits `6/8/10`, `v4_optim_cuda_grouped_parity_and_edge_cases` `< 1e-7` vs `G=1` across 10-step `V4Model` & `V4MoeModel`, frozen/thawed `bc1`/`bc2`, missing-grad EMA-only, single-slot NaN/±Inf/`1e20`/zero, checkpoint resume), `wave36b_w34c_edge_and_dweff_parity` (`N ∈ {15,31,33,47,63} × pb ∈ {32,33,64}` × repeated buckets × cancellation-sensitive `d_weff` × static/Smolgen × packed/unpacked × `d_weff`-only vs FP64: `qkv=2.54e-3`, `dweff=1.68e-2`, `dweff_only=0.00e0`, **`bf16x2` vs scalar = `0.00e0` bit-exact**), plus full regressions `wave34c_`, `wave35b_` (2/2), `wave28_` (2/2), `wave31b_` (2/2) ALL PASS.
+
+Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs, `B=512, A=16`, `AMP-BF16 + W28 + W31B + W34C + W35B + V4FusedAdamW`):
+
+| Sub-Part / Workload (`med ms`: R1 \| R2) | Baseline | **Wave 36B Winner** | Speedup (R1 \| R2) | Kept? |
+|---|---|---|---:|---|
+| **B1 Iso `V4FusedAdamW` `MoE_static` (`93` p)** | `G1`: `2.269 \| 2.273 ms` | **`G8_64k`: `1.848 \| 1.998 ms`** (`G4_64k` R2 `1.821`) | **`1.23× \| 1.14×`** (`1.25×` `G4`) | **KEPT (`G=8, <=64k`)** |
+| **B1 Iso `V4FusedAdamW` `MoE_smolgen` (`100` p)** | `G1`: `2.317 \| 2.315 ms` | **`G8_64k`: `1.804 \| 1.926 ms`** (min `1.630`) | **`1.28× \| 1.20×`** | **KEPT** |
+| **B1 Full `V4_static N=16 / 32 / 64` (R2)** | `G1`: `9.60 / 11.00 / 19.26 ms` | **`G8`: `9.03 / 10.69 / 19.06 ms`** (min `18.97`) | **`1.06× / 1.03× / 1.01×`** (R1 `N=64` `1.15×`) | **KEPT** |
+| **B1 Full `MoE_static N=16 / 32 / 64`** | `G1`: `13.85(R2) / 16.38(R1) / 25.24(R1)` | **`G8`: `13.04 / 15.68 / 25.05 ms`** (min `24.40`) | **`1.06× / 1.04× / 1.01×`** | **KEPT** |
+| **B1 Full `MoE_smolgen N=16 / 32 / 64`** | `G1`: `15.91 / 18.61(R2) / 27.55\|27.63` | **`G8`: `15.24 / 17.73 / 26.66\|27.02 ms`** | **`1.04× / 1.05× / 1.03×\|1.02×`** | **KEPT** |
+| **B2 Micro `pb=32` packed `N=32 / 64`** | `h1_s`: `1.16\|1.18` / `2.47\|2.51 ms` | **`h4_v2`: `1.05\|1.06` / `1.96\|1.94 ms`** (min `1.57`) | **`1.10–1.11×` / `1.26–1.29×`** | **KEPT (`4w + bf16x2`)** |
+| **B2 Micro `pb=32` unpacked `N=32 / 64`** | `h1_s`: `1.21\|1.26` / `2.45\|2.46 ms` | **`h4_v2`: `1.07\|1.13` / `1.99\|1.98 ms`** | **`1.13–1.11×` / `1.24×`** | **KEPT** |
+| **B2 Micro `pb=64` generic `N=64` (`2w` cap)** | `h1_s`: `1.98 \| 1.91 ms` | **`h4_v2`: `1.61 \| 1.59 ms`** (min `1.16`) | **`1.23× \| 1.20×`** | **KEPT (`<=44.25 KiB`)** |
+| **B2 Full `V4_static N=32 / 64` (G1 fixed)** | `h1_s`: `11.78\|11.71` / `22.17\|21.50 ms` | **`h4_v2`: `11.56\|11.25` / `19.33\|19.26 ms`** | **`1.02–1.04×` / `1.15–1.12×`** (`-2.2..-2.8 ms`) | **KEPT** |
+| **B2 Full `V4_smolgen N=32 / 64` (G1 fixed)** | `h1_s`: `12.89\|12.98` / `22.17\|22.01 ms` | **`h4_v2`: `12.40\|12.15` / `21.14\|21.16 ms`** | **`1.04–1.07×` / `1.05–1.04×`** | **KEPT** |
