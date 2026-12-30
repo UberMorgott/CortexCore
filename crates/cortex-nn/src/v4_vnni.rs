@@ -992,6 +992,179 @@ pub(crate) fn rms_norm_film_batch_u7(
     }
 }
 
+/// L1D-tiled (`16` rows = `12 KiB` @ `d=192`, 100% resident even under 2-way SMT) batched RMSNorm
+/// producing BOTH exact FP32 `out_fp32[n, d]` (for FP32 MoE routers) AND quantized `u7`
+/// `(out_u7[n, d_pad4], out_scales[n], out_mins[n])` (for W8/u7 MoE experts).
+///
+/// Tiling keeps `out_fp32` hot in L1D for quantization while preserving short independent inner
+/// loops so Zen-5's ROB overlaps `vsqrtss`/`vdivss` across multiple rows (1.3–1.4× faster than a
+/// single-row register-resident norm+quant loop, which serializes both horizontal reductions and
+/// triggers LICM gamma stack-copies). **0 ULP bit-exact** across all 4 `VnniBackend`s and vs
+/// `simd::rms_norm_batch_into` + `quantize_activations_u7`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn rms_norm_batch_fp32_and_u7(
+    tier: SimdTier,
+    backend: VnniBackend,
+    n: usize,
+    d: usize,
+    d_pad4: usize,
+    x: &[f32],
+    gamma: &[f32],
+    eps: f32,
+    out_fp32: &mut [f32],
+    out_u7: &mut [u8],
+    out_scales: &mut [f32],
+    out_mins: &mut [f32],
+) {
+    debug_assert_eq!(d % 16, 0);
+    debug_assert!(x.len() >= n * d && gamma.len() >= d && out_fp32.len() >= n * d);
+    debug_assert!(out_u7.len() >= n * d_pad4 && out_scales.len() >= n && out_mins.len() >= n);
+    if n == 0 {
+        return;
+    }
+    if d_pad4 == d.div_ceil(4) * 4 {
+        // 24 KiB L1D tile (fits 100% even under 2-way SMT while avoiding extra calls for small n).
+        let tile_rows = (6144 / d).max(16);
+        let mut off = 0usize;
+        while off < n {
+            let take = (n - off).min(tile_rows);
+            let fp = &mut out_fp32[off * d..(off + take) * d];
+            simd::rms_norm_batch_into(
+                tier,
+                take,
+                d,
+                &x[off * d..(off + take) * d],
+                gamma,
+                eps,
+                fp,
+            );
+            quantize_activations_u7(
+                backend,
+                take,
+                d,
+                fp,
+                &mut out_u7[off * d_pad4..(off + take) * d_pad4],
+                &mut out_scales[off..off + take],
+                &mut out_mins[off..off + take],
+            );
+            off += take;
+        }
+        return;
+    }
+    for i in 0..n {
+        let row_dst = &mut out_fp32[i * d..(i + 1) * d];
+        let (mn, mx) = simd::rms_norm_row_with_minmax(
+            tier,
+            &x[i * d..(i + 1) * d],
+            gamma,
+            eps,
+            row_dst,
+        );
+        quantize_row_u7_with_extrema(
+            backend,
+            d,
+            d_pad4,
+            row_dst,
+            mn,
+            mx,
+            &mut out_u7[i * d_pad4..(i + 1) * d_pad4],
+            &mut out_scales[i],
+            &mut out_mins[i],
+        );
+    }
+}
+
+/// L1D-tiled (`16` rows = `12 KiB` @ `d=192`) batched RMSNorm + FiLM producing BOTH exact FP32
+/// `out_fp32[n, d]` (for FP32 MoE routers) AND quantized `u7` `(out_u7[n, d_pad4], out_scales[n],
+/// out_mins[n])`. **0 ULP bit-exact** across all 4 `VnniBackend`s and vs
+/// `simd::rms_norm_film_batch_into` + `quantize_activations_u7`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn rms_norm_film_batch_fp32_and_u7(
+    tier: SimdTier,
+    backend: VnniBackend,
+    n: usize,
+    d: usize,
+    d_pad4: usize,
+    x: &[f32],
+    gamma: &[f32],
+    film_g: &[f32],
+    film_b: &[f32],
+    eps: f32,
+    out_fp32: &mut [f32],
+    out_u7: &mut [u8],
+    out_scales: &mut [f32],
+    out_mins: &mut [f32],
+) {
+    debug_assert_eq!(d % 16, 0);
+    debug_assert!(
+        x.len() >= n * d
+            && gamma.len() >= d
+            && film_g.len() >= d
+            && film_b.len() >= d
+            && out_fp32.len() >= n * d
+    );
+    debug_assert!(out_u7.len() >= n * d_pad4 && out_scales.len() >= n && out_mins.len() >= n);
+    if n == 0 {
+        return;
+    }
+    if d_pad4 == d.div_ceil(4) * 4 {
+        // 24 KiB L1D tile (fits 100% even under 2-way SMT while avoiding extra calls for small n).
+        let tile_rows = (6144 / d).max(16);
+        let mut off = 0usize;
+        while off < n {
+            let take = (n - off).min(tile_rows);
+            let fp = &mut out_fp32[off * d..(off + take) * d];
+            simd::rms_norm_film_batch_into(
+                tier,
+                take,
+                d,
+                &x[off * d..(off + take) * d],
+                gamma,
+                film_g,
+                film_b,
+                eps,
+                fp,
+            );
+            quantize_activations_u7(
+                backend,
+                take,
+                d,
+                fp,
+                &mut out_u7[off * d_pad4..(off + take) * d_pad4],
+                &mut out_scales[off..off + take],
+                &mut out_mins[off..off + take],
+            );
+            off += take;
+        }
+        return;
+    }
+    for i in 0..n {
+        let row_dst = &mut out_fp32[i * d..(i + 1) * d];
+        let (mn, mx) = simd::rms_norm_film_row_with_minmax(
+            tier,
+            &x[i * d..(i + 1) * d],
+            gamma,
+            film_g,
+            film_b,
+            eps,
+            row_dst,
+        );
+        quantize_row_u7_with_extrema(
+            backend,
+            d,
+            d_pad4,
+            row_dst,
+            mn,
+            mx,
+            &mut out_u7[i * d_pad4..(i + 1) * d_pad4],
+            &mut out_scales[i],
+            &mut out_mins[i],
+        );
+    }
+}
+
 /// Batched L1-fused SwiGLU -> `u7` quantization over `n` rows (`d_ff % 16 == 0`), dispatching ONCE
 /// on `(fp32_tier, backend)` with 100% bit-exactness across all `VnniBackend`s.
 #[allow(clippy::too_many_arguments)]
@@ -8152,6 +8325,359 @@ mod wave32b_tests {
                 t_old[0], t_old[rounds / 2], t_new[0], t_new[rounds / 2],
                 t_old[0] / t_new[0], t_old[rounds / 2] / t_new[rounds / 2],
             );
+        }
+    }
+
+    #[test]
+    fn wave32c_rms_norm_fp32_and_u7_bit_exact_all_backends() {
+        let tier = simd::active_tier();
+        let mut avail_backends = vec![VnniBackend::Scalar];
+        if has_avx2_u7() {
+            avail_backends.push(VnniBackend::Avx2);
+        }
+        if has_avx_vnni() {
+            avail_backends.push(VnniBackend::AvxVnni);
+        }
+        if has_avx512_vnni() {
+            avail_backends.push(VnniBackend::Avx512Vnni);
+        }
+
+        let mut rng = SplitMix64::new(0x32C0_0001);
+        for &d in &[64usize, 96, 128, 160, 192, 256] {
+            for &extra_pad in &[0usize, 4] {
+                let d_pad4 = d + extra_pad;
+                let n = 10usize;
+                let mut x: Vec<f32> = (0..n * d).map(|_| rng.next_f32() * 6.0 - 3.0).collect();
+                x[d..2 * d].fill(0.0);
+                x[2 * d..3 * d].fill(2.5);
+                x[3 * d + d / 2] = f32::NAN;
+                let gamma: Vec<f32> = (0..d).map(|_| rng.next_f32() * 1.5 + 0.25).collect();
+                let film_g: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+                let film_b: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+
+                // Reference: unfused simd::rms_norm[_film]_batch_into + quantize_activations_u7 (Scalar)
+                let mut ref_fp = vec![0.0f32; n * d];
+                let mut ref_u7 = vec![0xAAu8; n * d_pad4];
+                let mut ref_sc = vec![0.0f32; n];
+                let mut ref_mn = vec![0.0f32; n];
+                rms_norm_batch_fp32_and_u7(
+                    tier,
+                    VnniBackend::Scalar,
+                    n,
+                    d,
+                    d_pad4,
+                    &x,
+                    &gamma,
+                    RMS_NORM_EPS,
+                    &mut ref_fp,
+                    &mut ref_u7,
+                    &mut ref_sc,
+                    &mut ref_mn,
+                );
+                let mut unfused_fp = vec![0.0f32; n * d];
+                simd::rms_norm_batch_into(tier, n, d, &x, &gamma, RMS_NORM_EPS, &mut unfused_fp);
+                for i in 0..n * d {
+                    if unfused_fp[i].is_nan() {
+                        assert!(ref_fp[i].is_nan(), "rms_norm fp32 NaN mismatch d={d} i={i}");
+                    } else {
+                        assert_eq!(
+                            ref_fp[i].to_bits(),
+                            unfused_fp[i].to_bits(),
+                            "rms_norm fp32 vs unfused mismatch d={d} i={i}"
+                        );
+                    }
+                }
+                if extra_pad == 0 {
+                    let mut u_u7 = vec![0xCCu8; n * d];
+                    let mut u_sc = vec![0.0f32; n];
+                    let mut u_mn = vec![0.0f32; n];
+                    quantize_activations_u7(
+                        VnniBackend::Scalar,
+                        n,
+                        d,
+                        &unfused_fp,
+                        &mut u_u7,
+                        &mut u_sc,
+                        &mut u_mn,
+                    );
+                    assert_eq!(ref_u7, u_u7, "rms_norm u7 vs unfused mismatch d={d}");
+                    for i in 0..n {
+                        assert_eq!(ref_sc[i].to_bits(), u_sc[i].to_bits());
+                        assert_eq!(ref_mn[i].to_bits(), u_mn[i].to_bits());
+                    }
+                }
+
+                for &bk in &avail_backends {
+                    let mut got_fp = vec![-1.0f32; n * d];
+                    let mut got_u7 = vec![0x55u8; n * d_pad4];
+                    let mut got_sc = vec![0.0f32; n];
+                    let mut got_mn = vec![0.0f32; n];
+                    rms_norm_batch_fp32_and_u7(
+                        tier,
+                        bk,
+                        n,
+                        d,
+                        d_pad4,
+                        &x,
+                        &gamma,
+                        RMS_NORM_EPS,
+                        &mut got_fp,
+                        &mut got_u7,
+                        &mut got_sc,
+                        &mut got_mn,
+                    );
+                    for i in 0..n * d {
+                        if ref_fp[i].is_nan() {
+                            assert!(got_fp[i].is_nan());
+                        } else {
+                            assert_eq!(
+                                got_fp[i].to_bits(),
+                                ref_fp[i].to_bits(),
+                                "rms_norm fp32 mismatch d={d} pad={extra_pad} bk={bk:?} i={i}"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        got_u7, ref_u7,
+                        "rms_norm u7 mismatch d={d} pad={extra_pad} bk={bk:?}"
+                    );
+                    for i in 0..n {
+                        assert_eq!(got_sc[i].to_bits(), ref_sc[i].to_bits());
+                        assert_eq!(got_mn[i].to_bits(), ref_mn[i].to_bits());
+                    }
+                }
+
+                // With FiLM
+                let mut ref_ffp = vec![0.0f32; n * d];
+                let mut ref_fu7 = vec![0xAAu8; n * d_pad4];
+                let mut ref_fsc = vec![0.0f32; n];
+                let mut ref_fmn = vec![0.0f32; n];
+                rms_norm_film_batch_fp32_and_u7(
+                    tier,
+                    VnniBackend::Scalar,
+                    n,
+                    d,
+                    d_pad4,
+                    &x,
+                    &gamma,
+                    &film_g,
+                    &film_b,
+                    RMS_NORM_EPS,
+                    &mut ref_ffp,
+                    &mut ref_fu7,
+                    &mut ref_fsc,
+                    &mut ref_fmn,
+                );
+                let mut unfused_ffp = vec![0.0f32; n * d];
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    n,
+                    d,
+                    &x,
+                    &gamma,
+                    &film_g,
+                    &film_b,
+                    RMS_NORM_EPS,
+                    &mut unfused_ffp,
+                );
+                for i in 0..n * d {
+                    if unfused_ffp[i].is_nan() {
+                        assert!(ref_ffp[i].is_nan());
+                    } else {
+                        assert_eq!(
+                            ref_ffp[i].to_bits(),
+                            unfused_ffp[i].to_bits(),
+                            "rms_norm_film fp32 vs unfused mismatch d={d} i={i}"
+                        );
+                    }
+                }
+                for &bk in &avail_backends {
+                    let mut got_fp = vec![-1.0f32; n * d];
+                    let mut got_u7 = vec![0x55u8; n * d_pad4];
+                    let mut got_sc = vec![0.0f32; n];
+                    let mut got_mn = vec![0.0f32; n];
+                    rms_norm_film_batch_fp32_and_u7(
+                        tier,
+                        bk,
+                        n,
+                        d,
+                        d_pad4,
+                        &x,
+                        &gamma,
+                        &film_g,
+                        &film_b,
+                        RMS_NORM_EPS,
+                        &mut got_fp,
+                        &mut got_u7,
+                        &mut got_sc,
+                        &mut got_mn,
+                    );
+                    for i in 0..n * d {
+                        if ref_ffp[i].is_nan() {
+                            assert!(got_fp[i].is_nan());
+                        } else {
+                            assert_eq!(
+                                got_fp[i].to_bits(),
+                                ref_ffp[i].to_bits(),
+                                "rms_norm_film fp32 mismatch d={d} pad={extra_pad} bk={bk:?} i={i}"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        got_u7, ref_fu7,
+                        "rms_norm_film u7 mismatch d={d} pad={extra_pad} bk={bk:?}"
+                    );
+                    for i in 0..n {
+                        assert_eq!(got_sc[i].to_bits(), ref_fsc[i].to_bits());
+                        assert_eq!(got_mn[i].to_bits(), ref_fmn[i].to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "Wave 32C isolated interleaved A/B microbench (unfused rms_norm+quant vs fused rms_norm_batch_fp32_and_u7): RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn wave32c_vnni_fp32_and_u7_ab_bench -- --ignored --nocapture"]
+    fn wave32c_vnni_fp32_and_u7_ab_bench() {
+        if simd::active_tier() != SimdTier::Avx512 || !has_avx512_vnni() {
+            eprintln!("skip: requires AVX-512 VNNI");
+            return;
+        }
+        let mut rng = SplitMix64::new(0x32C0_A001);
+        let rounds = 15usize;
+        for &(n, iters) in &[(64usize, 3000usize), (256usize, 800usize)] {
+            eprintln!(
+                "\n=== Wave 32C Interleaved A/B: W8 rms_norm[_film]_batch_fp32_and_u7 (n={n}) ==="
+            );
+            for &d in &[96usize, 128, 192] {
+                let x: Vec<f32> = (0..n * d).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let g: Vec<f32> = (0..d).map(|_| rng.next_f32() + 0.5).collect();
+                let fg: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+                let fb: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+                let mut fp = vec![0.0f32; n * d];
+                let mut u7 = vec![0u8; n * d];
+                let mut sc = vec![0.0f32; n];
+                let mut mn = vec![0.0f32; n];
+
+                let (mut t_old, mut t_new) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+                let (mut tf_old, mut tf_new) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+                for _ in 0..rounds {
+                    let ta = Instant::now();
+                    for _ in 0..iters {
+                        simd::rms_norm_batch_into(
+                            SimdTier::Avx512,
+                            n,
+                            d,
+                            black_box(&x),
+                            &g,
+                            RMS_NORM_EPS,
+                            &mut fp,
+                        );
+                        quantize_activations_u7(
+                            VnniBackend::Avx512Vnni,
+                            n,
+                            d,
+                            &fp,
+                            &mut u7,
+                            &mut sc,
+                            &mut mn,
+                        );
+                        black_box((fp[0], u7[0]));
+                    }
+                    t_old.push(ta.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let tb = Instant::now();
+                    for _ in 0..iters {
+                        rms_norm_batch_fp32_and_u7(
+                            SimdTier::Avx512,
+                            VnniBackend::Avx512Vnni,
+                            n,
+                            d,
+                            d,
+                            black_box(&x),
+                            &g,
+                            RMS_NORM_EPS,
+                            &mut fp,
+                            &mut u7,
+                            &mut sc,
+                            &mut mn,
+                        );
+                        black_box((fp[0], u7[0]));
+                    }
+                    t_new.push(tb.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let tc = Instant::now();
+                    for _ in 0..iters {
+                        simd::rms_norm_film_batch_into(
+                            SimdTier::Avx512,
+                            n,
+                            d,
+                            black_box(&x),
+                            &g,
+                            &fg,
+                            &fb,
+                            RMS_NORM_EPS,
+                            &mut fp,
+                        );
+                        quantize_activations_u7(
+                            VnniBackend::Avx512Vnni,
+                            n,
+                            d,
+                            &fp,
+                            &mut u7,
+                            &mut sc,
+                            &mut mn,
+                        );
+                        black_box((fp[0], u7[0]));
+                    }
+                    tf_old.push(tc.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let td = Instant::now();
+                    for _ in 0..iters {
+                        rms_norm_film_batch_fp32_and_u7(
+                            SimdTier::Avx512,
+                            VnniBackend::Avx512Vnni,
+                            n,
+                            d,
+                            d,
+                            black_box(&x),
+                            &g,
+                            &fg,
+                            &fb,
+                            RMS_NORM_EPS,
+                            &mut fp,
+                            &mut u7,
+                            &mut sc,
+                            &mut mn,
+                        );
+                        black_box((fp[0], u7[0]));
+                    }
+                    tf_new.push(td.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                }
+                t_old.sort_by(|a, b| a.total_cmp(b));
+                t_new.sort_by(|a, b| a.total_cmp(b));
+                tf_old.sort_by(|a, b| a.total_cmp(b));
+                tf_new.sort_by(|a, b| a.total_cmp(b));
+                eprintln!(
+                    "  d={d:3} norm     : unfused={:5.3} (med {:5.3}) -> fused={:5.3} (med {:5.3}) us | {:.2}x (med {:.2}x)",
+                    t_old[0],
+                    t_old[rounds / 2],
+                    t_new[0],
+                    t_new[rounds / 2],
+                    t_old[0] / t_new[0],
+                    t_old[rounds / 2] / t_new[rounds / 2],
+                );
+                eprintln!(
+                    "  d={d:3} norm+film: unfused={:5.3} (med {:5.3}) -> fused={:5.3} (med {:5.3}) us | {:.2}x (med {:.2}x)",
+                    tf_old[0],
+                    tf_old[rounds / 2],
+                    tf_new[0],
+                    tf_new[rounds / 2],
+                    tf_old[0] / tf_new[0],
+                    tf_old[rounds / 2] / tf_new[rounds / 2],
+                );
+            }
         }
     }
 }

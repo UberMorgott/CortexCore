@@ -26,12 +26,14 @@ use crate::v4_cpu::{
 };
 use crate::v4_vnni::{
     CpuV4VnniScratch, PackedI8Linear, PackedI8Matrix, VnniBackend, active_vnni_backend, gemm_w8u7,
-    gemm_w8u7_add_residual, gemm_w8u7_ob_range, quantize_activations_u7, rms_norm_batch_u7,
+    gemm_w8u7_add_residual, gemm_w8u7_ob_range, quantize_activations_u7,
+    rms_norm_batch_fp32_and_u7, rms_norm_batch_u7, rms_norm_film_batch_fp32_and_u7,
     rms_norm_film_batch_u7, swiglu_batch_u7,
 };
 use crate::v4_w4_vnni::{
     CpuV4W4Scratch, PackedW4Group32Matrix, PackedW4Linear, gemm_w4u7_add_residual_gsum,
-    gemm_w4u7_gsum, gemm_w4u7_ob_range_gsum, quantize_activations_u7_gsum, rms_norm_batch_u7_gsum,
+    gemm_w4u7_gsum, gemm_w4u7_ob_range_gsum, quantize_activations_u7_gsum,
+    rms_norm_batch_fp32_and_u7_gsum, rms_norm_batch_u7_gsum, rms_norm_film_batch_fp32_and_u7_gsum,
     rms_norm_film_batch_u7_gsum, swiglu_batch_u7_gsum,
 };
 
@@ -1757,31 +1759,45 @@ impl CpuV4VnniMoeFfn {
             let toks = &scratch.sorted_tokens[start..end];
             let wts = &scratch.sorted_weights[start..end];
 
-            // Gather pre-quantized u7 rows + (scale, min) into contiguous buffers
-            let ein_u7 = &mut scratch.expert_in_u7[..cnt * d_pad4];
-            let ein_sc = &mut scratch.expert_in_scales[..cnt];
-            let ein_mn = &mut scratch.expert_in_mins[..cnt];
-            let x_u7 = &scratch.x_u7[..t * d_pad4];
-            let x_sc = &scratch.x_scales[..t];
-            let x_mn = &scratch.x_mins[..t];
-            for (i, &tok) in toks.iter().enumerate() {
-                let ti = tok as usize;
-                let s = ti * d_pad4;
-                ein_u7[i * d_pad4..(i + 1) * d_pad4].copy_from_slice(&x_u7[s..s + d_pad4]);
-                ein_sc[i] = x_sc[ti];
-                ein_mn[i] = x_mn[ti];
-            }
+            // Gather pre-quantized u7 rows + (scale, min) into contiguous buffers (zero-copy when cnt == 1)
+            if cnt == 1 {
+                let ti = toks[0] as usize;
+                gemm_w8u7(
+                    backend,
+                    1,
+                    &expert.gate_up,
+                    &scratch.x_u7[ti * d_pad4..(ti + 1) * d_pad4],
+                    &scratch.x_scales[ti..ti + 1],
+                    &scratch.x_mins[ti..ti + 1],
+                    None,
+                    &mut scratch.expert_gate_up[..2 * e_ff],
+                );
+            } else {
+                let ein_u7 = &mut scratch.expert_in_u7[..cnt * d_pad4];
+                let ein_sc = &mut scratch.expert_in_scales[..cnt];
+                let ein_mn = &mut scratch.expert_in_mins[..cnt];
+                let x_u7 = &scratch.x_u7[..t * d_pad4];
+                let x_sc = &scratch.x_scales[..t];
+                let x_mn = &scratch.x_mins[..t];
+                for (i, &tok) in toks.iter().enumerate() {
+                    let ti = tok as usize;
+                    let s = ti * d_pad4;
+                    ein_u7[i * d_pad4..(i + 1) * d_pad4].copy_from_slice(&x_u7[s..s + d_pad4]);
+                    ein_sc[i] = x_sc[ti];
+                    ein_mn[i] = x_mn[ti];
+                }
 
-            gemm_w8u7(
-                backend,
-                cnt,
-                &expert.gate_up,
-                ein_u7,
-                ein_sc,
-                ein_mn,
-                None,
-                &mut scratch.expert_gate_up[..cnt * 2 * e_ff],
-            );
+                gemm_w8u7(
+                    backend,
+                    cnt,
+                    &expert.gate_up,
+                    ein_u7,
+                    ein_sc,
+                    ein_mn,
+                    None,
+                    &mut scratch.expert_gate_up[..cnt * 2 * e_ff],
+                );
+            }
             swiglu_batch_u7(
                 fp32_tier,
                 backend,
@@ -1812,6 +1828,187 @@ impl CpuV4VnniMoeFfn {
                 wts,
                 &scratch.expert_out[..cnt * d],
                 &mut out[..t * d],
+            );
+        }
+    }
+
+    /// Fused pre-quantized `W8/u7` MoE FFN accumulating directly into residual `h_buf[T, d_model]`:
+    /// `h_buf += shared(x_u7) + Σ_{i in top_k(router(x_fp32))} p_i * expert_i(x_u7)`.
+    ///
+    /// Eliminates redundant `norm2` quantization reread and the separate `ffn_out` write +
+    /// `add_inplace` residual pass, with **0 steady-state heap allocations** and **0 ULP bit-exact**
+    /// parity across all 4 `VnniBackend`s (`Scalar == AVX2 == AVX-VNNI == AVX512-VNNI`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_add_residual_prequant(
+        &self,
+        x_fp32: &[f32],
+        x_u7: &[u8],
+        x_scales: &[f32],
+        x_mins: &[f32],
+        entity_mask: Option<&[f32]>,
+        h_buf: &mut [f32],
+        expert_counts_out: Option<&mut [u64]>,
+        scratch: &mut CpuV4MoeScratch,
+    ) {
+        let d = self.d_model;
+        assert!(
+            x_fp32.len().is_multiple_of(d),
+            "x_fp32 len must be a multiple of d_model"
+        );
+        let t = x_fp32.len() / d;
+        let d_pad4 = self.shared.gate_up.k_pad4;
+        assert!(h_buf.len() >= t * d, "h_buf buffer too short");
+        assert!(
+            x_u7.len() >= t * d_pad4 && x_scales.len() >= t && x_mins.len() >= t,
+            "pre-quantized u7 activation buffer too short"
+        );
+        if let Some(m) = entity_mask {
+            assert_eq!(m.len(), t, "entity_mask len mismatch");
+        }
+        if t == 0 {
+            if let Some(c) = expert_counts_out {
+                c.fill(0);
+            }
+            return;
+        }
+
+        let k = self.num_routed_experts;
+        let top_k = self.top_k;
+        let backend = self.backend;
+        let fp32_tier = self.fp32_tier;
+        scratch.ensure_capacity(t, d, k, top_k, self.shared_d_ff, self.expert_d_ff);
+
+        route_tokens(
+            fp32_tier,
+            t,
+            d,
+            k,
+            self.k_pad16,
+            top_k,
+            x_fp32,
+            entity_mask,
+            self.router_w.as_slice(),
+            self.router_bias.as_slice(),
+            &self.routing_bias,
+            expert_counts_out,
+            scratch,
+        );
+
+        // Shared expert fused directly into residual `h_buf[..t * d]`
+        let s_ff = self.shared_d_ff;
+        let s_ff_pad4 = self.shared.down.k_pad4;
+        gemm_w8u7(
+            backend,
+            t,
+            &self.shared.gate_up,
+            &x_u7[..t * d_pad4],
+            &x_scales[..t],
+            &x_mins[..t],
+            None,
+            &mut scratch.shared_gate_up[..t * 2 * s_ff],
+        );
+        swiglu_batch_u7(
+            fp32_tier,
+            backend,
+            t,
+            s_ff,
+            s_ff_pad4,
+            &scratch.shared_gate_up[..t * 2 * s_ff],
+            &mut scratch.swiglu_row[..s_ff],
+            &mut scratch.act_u7[..t * s_ff_pad4],
+            &mut scratch.act_scales[..t],
+            &mut scratch.act_mins[..t],
+        );
+        gemm_w8u7_add_residual(
+            backend,
+            t,
+            &self.shared.down,
+            &scratch.act_u7[..t * s_ff_pad4],
+            &scratch.act_scales[..t],
+            &scratch.act_mins[..t],
+            None,
+            &mut h_buf[..t * d],
+        );
+
+        // Routed experts in strictly ascending index order `0..K`, scattering directly into `h_buf`
+        let e_ff = self.expert_d_ff;
+        let e_ff_pad4 = self.routed[0].down.k_pad4;
+        for (e, expert) in self.routed.iter().enumerate() {
+            let start = scratch.expert_offsets[e];
+            let end = scratch.expert_offsets[e + 1];
+            let cnt = end - start;
+            if cnt == 0 {
+                continue;
+            }
+            let toks = &scratch.sorted_tokens[start..end];
+            let wts = &scratch.sorted_weights[start..end];
+
+            if cnt == 1 {
+                let ti = toks[0] as usize;
+                gemm_w8u7(
+                    backend,
+                    1,
+                    &expert.gate_up,
+                    &x_u7[ti * d_pad4..(ti + 1) * d_pad4],
+                    &x_scales[ti..ti + 1],
+                    &x_mins[ti..ti + 1],
+                    None,
+                    &mut scratch.expert_gate_up[..2 * e_ff],
+                );
+            } else {
+                let ein_u7 = &mut scratch.expert_in_u7[..cnt * d_pad4];
+                let ein_sc = &mut scratch.expert_in_scales[..cnt];
+                let ein_mn = &mut scratch.expert_in_mins[..cnt];
+                for (i, &tok) in toks.iter().enumerate() {
+                    let ti = tok as usize;
+                    let s = ti * d_pad4;
+                    ein_u7[i * d_pad4..(i + 1) * d_pad4].copy_from_slice(&x_u7[s..s + d_pad4]);
+                    ein_sc[i] = x_scales[ti];
+                    ein_mn[i] = x_mins[ti];
+                }
+
+                gemm_w8u7(
+                    backend,
+                    cnt,
+                    &expert.gate_up,
+                    ein_u7,
+                    ein_sc,
+                    ein_mn,
+                    None,
+                    &mut scratch.expert_gate_up[..cnt * 2 * e_ff],
+                );
+            }
+
+            swiglu_batch_u7(
+                fp32_tier,
+                backend,
+                cnt,
+                e_ff,
+                e_ff_pad4,
+                &scratch.expert_gate_up[..cnt * 2 * e_ff],
+                &mut scratch.swiglu_row[..e_ff],
+                &mut scratch.act_u7[..cnt * e_ff_pad4],
+                &mut scratch.act_scales[..cnt],
+                &mut scratch.act_mins[..cnt],
+            );
+            gemm_w8u7(
+                backend,
+                cnt,
+                &expert.down,
+                &scratch.act_u7[..cnt * e_ff_pad4],
+                &scratch.act_scales[..cnt],
+                &scratch.act_mins[..cnt],
+                None,
+                &mut scratch.expert_out[..cnt * d],
+            );
+
+            scatter_axpy_rows(
+                fp32_tier,
+                d,
+                toks,
+                wts,
+                &scratch.expert_out[..cnt * d],
+                &mut h_buf[..t * d],
             );
         }
     }
@@ -2181,6 +2378,206 @@ impl CpuV4W4MoeFfn {
                 wts,
                 &scratch.moe.expert_out[..cnt * d],
                 &mut out[..t * d],
+            );
+        }
+    }
+
+    /// Fused pre-quantized native `W4Group32 / u7` MoE FFN accumulating directly into residual
+    /// `h_buf[T, d_model]`:
+    /// `h_buf += shared(x_u7) + Σ_{i in top_k(router(x_fp32))} p_i * expert_i(x_u7)`.
+    ///
+    /// Eliminates redundant `norm2` quantization reread and the separate `ffn_out` write +
+    /// `add_inplace` residual pass, with **0 steady-state heap allocations** and **0 ULP bit-exact**
+    /// parity across all 4 `VnniBackend`s (`Scalar == AVX2 == AVX-VNNI == AVX512-VNNI`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_add_residual_prequant(
+        &self,
+        x_fp32: &[f32],
+        x_u7: &[u8],
+        x_scales: &[f32],
+        x_mins: &[f32],
+        x_neg_gsum: &[i32],
+        entity_mask: Option<&[f32]>,
+        h_buf: &mut [f32],
+        expert_counts_out: Option<&mut [u64]>,
+        scratch: &mut CpuV4W4MoeScratch,
+    ) {
+        let d = self.d_model;
+        assert!(
+            x_fp32.len().is_multiple_of(d),
+            "x_fp32 len must be a multiple of d_model"
+        );
+        let t = x_fp32.len() / d;
+        let d_pad32 = self.shared.gate_up.k_pad32();
+        let d_groups = self.shared.gate_up.n_groups();
+        assert!(h_buf.len() >= t * d, "h_buf buffer too short");
+        assert!(
+            x_u7.len() >= t * d_pad32
+                && x_scales.len() >= t
+                && x_mins.len() >= t
+                && x_neg_gsum.len() >= t * d_groups,
+            "pre-quantized u7+gsum activation buffer too short"
+        );
+        if let Some(m) = entity_mask {
+            assert_eq!(m.len(), t, "entity_mask len mismatch");
+        }
+        if t == 0 {
+            if let Some(c) = expert_counts_out {
+                c.fill(0);
+            }
+            return;
+        }
+
+        let k = self.num_routed_experts;
+        let top_k = self.top_k;
+        let backend = self.backend;
+        let fp32_tier = self.fp32_tier;
+        scratch.ensure_capacity(t, d, k, top_k, self.shared_d_ff, self.expert_d_ff);
+
+        route_tokens(
+            fp32_tier,
+            t,
+            d,
+            k,
+            self.k_pad16,
+            top_k,
+            x_fp32,
+            entity_mask,
+            self.router_w.as_slice(),
+            self.router_bias.as_slice(),
+            &self.routing_bias,
+            expert_counts_out,
+            &mut scratch.moe,
+        );
+
+        // Shared expert fused directly into residual `h_buf[..t * d]`
+        let s_ff = self.shared_d_ff;
+        let s_ff_pad32 = self.shared.down.k_pad32();
+        let s_ff_groups = self.shared.down.n_groups();
+        gemm_w4u7_gsum(
+            backend,
+            t,
+            &self.shared.gate_up,
+            &x_u7[..t * d_pad32],
+            &x_scales[..t],
+            &x_mins[..t],
+            &x_neg_gsum[..t * d_groups],
+            None,
+            &mut scratch.moe.shared_gate_up[..t * 2 * s_ff],
+        );
+        swiglu_batch_u7_gsum(
+            fp32_tier,
+            backend,
+            t,
+            s_ff,
+            s_ff_pad32,
+            &scratch.moe.shared_gate_up[..t * 2 * s_ff],
+            &mut scratch.moe.swiglu_row[..s_ff],
+            &mut scratch.act_u7_pad32[..t * s_ff_pad32],
+            &mut scratch.moe.act_scales[..t],
+            &mut scratch.moe.act_mins[..t],
+            &mut scratch.act_neg_gsum[..t * s_ff_groups],
+        );
+        gemm_w4u7_add_residual_gsum(
+            backend,
+            t,
+            &self.shared.down,
+            &scratch.act_u7_pad32[..t * s_ff_pad32],
+            &scratch.moe.act_scales[..t],
+            &scratch.moe.act_mins[..t],
+            &scratch.act_neg_gsum[..t * s_ff_groups],
+            None,
+            &mut h_buf[..t * d],
+        );
+
+        // Routed experts in strictly ascending index order `0..K`, scattering directly into `h_buf`
+        let e_ff = self.expert_d_ff;
+        let e_ff_pad32 = self.routed[0].down.k_pad32();
+        let e_ff_groups = self.routed[0].down.n_groups();
+        for (e, expert) in self.routed.iter().enumerate() {
+            let start = scratch.moe.expert_offsets[e];
+            let end = scratch.moe.expert_offsets[e + 1];
+            let cnt = end - start;
+            if cnt == 0 {
+                continue;
+            }
+            let toks = &scratch.moe.sorted_tokens[start..end];
+            let wts = &scratch.moe.sorted_weights[start..end];
+
+            if cnt == 1 {
+                let ti = toks[0] as usize;
+                gemm_w4u7_gsum(
+                    backend,
+                    1,
+                    &expert.gate_up,
+                    &x_u7[ti * d_pad32..(ti + 1) * d_pad32],
+                    &x_scales[ti..ti + 1],
+                    &x_mins[ti..ti + 1],
+                    &x_neg_gsum[ti * d_groups..(ti + 1) * d_groups],
+                    None,
+                    &mut scratch.moe.expert_gate_up[..2 * e_ff],
+                );
+            } else {
+                let ein_u7 = &mut scratch.expert_in_u7_pad32[..cnt * d_pad32];
+                let ein_sc = &mut scratch.moe.expert_in_scales[..cnt];
+                let ein_mn = &mut scratch.moe.expert_in_mins[..cnt];
+                let ein_gs = &mut scratch.expert_in_neg_gsum[..cnt * d_groups];
+                for (i, &tok) in toks.iter().enumerate() {
+                    let ti = tok as usize;
+                    let s = ti * d_pad32;
+                    ein_u7[i * d_pad32..(i + 1) * d_pad32].copy_from_slice(&x_u7[s..s + d_pad32]);
+                    ein_sc[i] = x_scales[ti];
+                    ein_mn[i] = x_mins[ti];
+                    let gs = ti * d_groups;
+                    ein_gs[i * d_groups..(i + 1) * d_groups]
+                        .copy_from_slice(&x_neg_gsum[gs..gs + d_groups]);
+                }
+
+                gemm_w4u7_gsum(
+                    backend,
+                    cnt,
+                    &expert.gate_up,
+                    ein_u7,
+                    ein_sc,
+                    ein_mn,
+                    ein_gs,
+                    None,
+                    &mut scratch.moe.expert_gate_up[..cnt * 2 * e_ff],
+                );
+            }
+
+            swiglu_batch_u7_gsum(
+                fp32_tier,
+                backend,
+                cnt,
+                e_ff,
+                e_ff_pad32,
+                &scratch.moe.expert_gate_up[..cnt * 2 * e_ff],
+                &mut scratch.moe.swiglu_row[..e_ff],
+                &mut scratch.act_u7_pad32[..cnt * e_ff_pad32],
+                &mut scratch.moe.act_scales[..cnt],
+                &mut scratch.moe.act_mins[..cnt],
+                &mut scratch.act_neg_gsum[..cnt * e_ff_groups],
+            );
+            gemm_w4u7_gsum(
+                backend,
+                cnt,
+                &expert.down,
+                &scratch.act_u7_pad32[..cnt * e_ff_pad32],
+                &scratch.moe.act_scales[..cnt],
+                &scratch.moe.act_mins[..cnt],
+                &scratch.act_neg_gsum[..cnt * e_ff_groups],
+                None,
+                &mut scratch.moe.expert_out[..cnt * d],
+            );
+
+            scatter_axpy_rows(
+                fp32_tier,
+                d,
+                toks,
+                wts,
+                &scratch.moe.expert_out[..cnt * d],
+                &mut h_buf[..t * d],
             );
         }
     }
@@ -6209,42 +6606,55 @@ impl CpuV4VnniMoeNet {
                 h_buf,
             );
 
-            // Exact FP32 Pre-RMSNorm (+ optional FiLM) for FP32 router + single-u7 MoE FFN
+            // Single-pass Pre-RMSNorm (+ optional FiLM) -> FP32 (router) + u7 (experts),
+            // then fused residual-accumulating W8/u7 MoE FFN directly into `h_buf`.
             let n2_g = layer.norm2.as_slice();
             if has_film {
                 let fg = &v4.film[film_base + 2 * d..film_base + 3 * d];
                 let fb = &v4.film[film_base + 3 * d..film_base + 4 * d];
-                simd::rms_norm_film_batch_into(
+                rms_norm_film_batch_fp32_and_u7(
                     tier,
+                    backend,
                     n,
                     d,
+                    d_pad4,
                     h_buf,
                     n2_g,
                     fg,
                     fb,
                     RMS_NORM_EPS,
                     &mut v4.normed[..n * d],
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
                 );
             } else {
-                simd::rms_norm_batch_into(
+                rms_norm_batch_fp32_and_u7(
                     tier,
+                    backend,
                     n,
                     d,
+                    d_pad4,
                     h_buf,
                     n2_g,
                     RMS_NORM_EPS,
                     &mut v4.normed[..n * d],
+                    &mut act_u7[..n * d_pad4],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
                 );
             }
 
-            layer.ffn.forward(
+            layer.ffn.forward_add_residual_prequant(
                 &v4.normed[..n * d],
+                &act_u7[..n * d_pad4],
+                &act_scales[..n],
+                &act_mins[..n],
                 Some(entity_mask),
-                &mut v4.ffn_out[..n * d],
+                h_buf,
                 None,
                 &mut scratch.moe,
             );
-            simd::add_inplace(tier, h_buf, &v4.ffn_out[..n * d]);
         }
 
         simd::rms_norm_batch_inplace(tier, n, d, h_buf, self.final_norm.as_slice(), RMS_NORM_EPS);
@@ -6579,37 +6989,49 @@ impl CpuV4VnniMoeNet {
             if has_film {
                 let fg = &v4.film[film_base + 2 * d..film_base + 3 * d];
                 let fb = &v4.film[film_base + 3 * d..film_base + 4 * d];
-                simd::rms_norm_film_batch_into(
+                rms_norm_film_batch_fp32_and_u7(
                     tier,
+                    backend,
                     m_out,
                     d,
+                    d_pad4,
                     &h_buf[..m_out * d],
                     n2_g,
                     fg,
                     fb,
                     RMS_NORM_EPS,
                     &mut v4.normed[..m_out * d],
+                    &mut act_u7[..m_out * d_pad4],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
                 );
             } else {
-                simd::rms_norm_batch_into(
+                rms_norm_batch_fp32_and_u7(
                     tier,
+                    backend,
                     m_out,
                     d,
+                    d_pad4,
                     &h_buf[..m_out * d],
                     n2_g,
                     RMS_NORM_EPS,
                     &mut v4.normed[..m_out * d],
+                    &mut act_u7[..m_out * d_pad4],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
                 );
             }
 
-            layer.ffn.forward(
+            layer.ffn.forward_add_residual_prequant(
                 &v4.normed[..m_out * d],
+                &act_u7[..m_out * d_pad4],
+                &act_scales[..m_out],
+                &act_mins[..m_out],
                 Some(&entity_mask[..m_out]),
-                &mut v4.ffn_out[..m_out * d],
+                &mut h_buf[..m_out * d],
                 None,
                 &mut scratch.moe,
             );
-            simd::add_inplace(tier, &mut h_buf[..m_out * d], &v4.ffn_out[..m_out * d]);
         }
 
         let d_pad4 = self.val_fc1.w.k_pad4;
@@ -7309,37 +7731,49 @@ impl CpuV4VnniMoeNet {
             if has_film {
                 let fg = &film[film_base + 2 * d..film_base + 3 * d];
                 let fb = &film[film_base + 3 * d..film_base + 4 * d];
-                simd::rms_norm_film_batch_into(
+                rms_norm_film_batch_fp32_and_u7(
                     tier,
+                    backend,
                     m_out,
                     d,
+                    d_pad4,
                     &h_buf[..m_out * d],
                     n2_g,
                     fg,
                     fb,
                     RMS_NORM_EPS,
                     &mut v4.normed[..m_out * d],
+                    &mut act_u7[..m_out * d_pad4],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
                 );
             } else {
-                simd::rms_norm_batch_into(
+                rms_norm_batch_fp32_and_u7(
                     tier,
+                    backend,
                     m_out,
                     d,
+                    d_pad4,
                     &h_buf[..m_out * d],
                     n2_g,
                     RMS_NORM_EPS,
                     &mut v4.normed[..m_out * d],
+                    &mut act_u7[..m_out * d_pad4],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
                 );
             }
 
-            layer.ffn.forward(
+            layer.ffn.forward_add_residual_prequant(
                 &v4.normed[..m_out * d],
+                &act_u7[..m_out * d_pad4],
+                &act_scales[..m_out],
+                &act_mins[..m_out],
                 Some(&entity_mask[..m_out]),
-                &mut v4.ffn_out[..m_out * d],
+                &mut h_buf[..m_out * d],
                 None,
                 &mut scratch.moe,
             );
-            simd::add_inplace(tier, &mut h_buf[..m_out * d], &v4.ffn_out[..m_out * d]);
         }
     }
 
@@ -8087,45 +8521,58 @@ impl CpuV4VnniMoeNet {
                     h0_out,
                 );
 
-                // Exact FP32 Pre-RMSNorm (+ per-state FiLM) for FP32 router + single-u7 MoE FFN
+                // Single-pass Pre-RMSNorm (+ per-state FiLM) -> FP32 (router) + u7 (experts),
+                // then fused residual-accumulating W8/u7 MoE FFN directly into `h0_out`.
                 let n2_g = layer.norm2.as_slice();
                 if has_film {
                     for b in 0..chunk_b {
                         let f_off = b * film_dim + film_base;
                         let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
                         let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
-                        simd::rms_norm_film_batch_into(
+                        rms_norm_film_batch_fp32_and_u7(
                             tier,
+                            backend,
                             1,
                             d,
+                            d_pad4,
                             &h0_out[b * d..(b + 1) * d],
                             n2_g,
                             fg,
                             fb,
                             RMS_NORM_EPS,
                             &mut scratch.buf_d0[b * d..(b + 1) * d],
+                            &mut scratch.act_u7[b * d_pad4..(b + 1) * d_pad4],
+                            &mut scratch.act_scales[b..b + 1],
+                            &mut scratch.act_mins[b..b + 1],
                         );
                     }
                 } else {
-                    simd::rms_norm_batch_into(
+                    rms_norm_batch_fp32_and_u7(
                         tier,
+                        backend,
                         chunk_b,
                         d,
+                        d_pad4,
                         h0_out,
                         n2_g,
                         RMS_NORM_EPS,
                         &mut scratch.buf_d0[..chunk_b * d],
+                        &mut scratch.act_u7[..chunk_b * d_pad4],
+                        &mut scratch.act_scales[..chunk_b],
+                        &mut scratch.act_mins[..chunk_b],
                     );
                 }
 
-                layer.ffn.forward(
+                layer.ffn.forward_add_residual_prequant(
                     &scratch.buf_d0[..chunk_b * d],
+                    &scratch.act_u7[..chunk_b * d_pad4],
+                    &scratch.act_scales[..chunk_b],
+                    &scratch.act_mins[..chunk_b],
                     Some(&scratch.chunk_tok0_mask[..chunk_b]),
-                    &mut scratch.buf_d1[..chunk_b * d],
+                    h0_out,
                     None,
                     &mut scratch.moe,
                 );
-                simd::add_inplace(tier, h0_out, &scratch.buf_d1[..chunk_b * d]);
             } else {
                 // Batched W8/u7 output projection + fused FP32 residual directly into h_buf
                 quantize_activations_u7(
@@ -8148,7 +8595,8 @@ impl CpuV4VnniMoeNet {
                     h_buf,
                 );
 
-                // 2b. Exact FP32 Pre-RMSNorm (+ per-state FiLM) for FP32 router + single-u7 MoE FFN
+                // 2b. Single-pass Pre-RMSNorm (+ per-state FiLM) -> FP32 (router) + u7 (experts),
+                // then ONE fused residual-accumulating batched VNNI MoE FFN directly into `h_buf`!
                 let n2_g = layer.norm2.as_slice();
                 if has_film {
                     for b in 0..chunk_b {
@@ -8158,39 +8606,50 @@ impl CpuV4VnniMoeNet {
                         let f_off = b * film_dim + film_base;
                         let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
                         let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
-                        simd::rms_norm_film_batch_into(
+                        rms_norm_film_batch_fp32_and_u7(
                             tier,
+                            backend,
                             n_b,
                             d,
+                            d_pad4,
                             &h_buf[off * d..end_off * d],
                             n2_g,
                             fg,
                             fb,
                             RMS_NORM_EPS,
                             &mut scratch.buf_d0[off * d..end_off * d],
+                            &mut scratch.act_u7[off * d_pad4..end_off * d_pad4],
+                            &mut scratch.act_scales[off..end_off],
+                            &mut scratch.act_mins[off..end_off],
                         );
                     }
                 } else {
-                    simd::rms_norm_batch_into(
+                    rms_norm_batch_fp32_and_u7(
                         tier,
+                        backend,
                         chunk_m,
                         d,
+                        d_pad4,
                         h_buf,
                         n2_g,
                         RMS_NORM_EPS,
                         &mut scratch.buf_d0[..chunk_m * d],
+                        &mut scratch.act_u7[..chunk_m * d_pad4],
+                        &mut scratch.act_scales[..chunk_m],
+                        &mut scratch.act_mins[..chunk_m],
                     );
                 }
 
-                // ONE single batched VNNI MoE FFN across ALL chunk_m tokens of the chunk!
-                layer.ffn.forward(
+                layer.ffn.forward_add_residual_prequant(
                     &scratch.buf_d0[..chunk_m * d],
+                    &scratch.act_u7[..chunk_m * d_pad4],
+                    &scratch.act_scales[..chunk_m],
+                    &scratch.act_mins[..chunk_m],
                     Some(&scratch.chunk_mask[..chunk_m]),
-                    &mut scratch.buf_d1[..chunk_m * d],
+                    h_buf,
                     None,
                     &mut scratch.moe,
                 );
-                simd::add_inplace(tier, h_buf, &scratch.buf_d1[..chunk_m * d]);
             }
         }
 
@@ -8839,42 +9298,58 @@ impl CpuV4W4MoeNet {
                 h_buf,
             );
 
-            // Exact FP32 Pre-RMSNorm (+ optional FiLM) for FP32 router + single-u7+gsum W4 MoE FFN
+            // Single-pass Pre-RMSNorm (+ optional FiLM) -> FP32 (router) + (u7, gsum) (experts),
+            // then fused residual-accumulating W4 MoE FFN directly into `h_buf`.
             let n2_g = layer.norm2.as_slice();
             if has_film {
                 let fg = &v4.film[film_base + 2 * d..film_base + 3 * d];
                 let fb = &v4.film[film_base + 3 * d..film_base + 4 * d];
-                simd::rms_norm_film_batch_into(
+                rms_norm_film_batch_fp32_and_u7_gsum(
                     tier,
+                    backend,
                     n,
                     d,
+                    d_pad32,
                     h_buf,
                     n2_g,
                     fg,
                     fb,
                     RMS_NORM_EPS,
                     &mut v4.normed[..n * d],
+                    &mut act_u7[..n * d_pad32],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                    &mut act_neg_gsum[..n * d_groups],
                 );
             } else {
-                simd::rms_norm_batch_into(
+                rms_norm_batch_fp32_and_u7_gsum(
                     tier,
+                    backend,
                     n,
                     d,
+                    d_pad32,
                     h_buf,
                     n2_g,
                     RMS_NORM_EPS,
                     &mut v4.normed[..n * d],
+                    &mut act_u7[..n * d_pad32],
+                    &mut act_scales[..n],
+                    &mut act_mins[..n],
+                    &mut act_neg_gsum[..n * d_groups],
                 );
             }
 
-            layer.ffn.forward(
+            layer.ffn.forward_add_residual_prequant(
                 &v4.normed[..n * d],
+                &act_u7[..n * d_pad32],
+                &act_scales[..n],
+                &act_mins[..n],
+                &act_neg_gsum[..n * d_groups],
                 Some(entity_mask),
-                &mut v4.ffn_out[..n * d],
+                h_buf,
                 None,
                 &mut scratch.moe,
             );
-            simd::add_inplace(tier, h_buf, &v4.ffn_out[..n * d]);
         }
 
         simd::rms_norm_batch_inplace(tier, n, d, h_buf, self.final_norm.as_slice(), RMS_NORM_EPS);
@@ -9233,37 +9708,52 @@ impl CpuV4W4MoeNet {
             if has_film {
                 let fg = &v4.film[film_base + 2 * d..film_base + 3 * d];
                 let fb = &v4.film[film_base + 3 * d..film_base + 4 * d];
-                simd::rms_norm_film_batch_into(
+                rms_norm_film_batch_fp32_and_u7_gsum(
                     tier,
+                    backend,
                     m_out,
                     d,
+                    d_pad32,
                     &h_buf[..m_out * d],
                     n2_g,
                     fg,
                     fb,
                     RMS_NORM_EPS,
                     &mut v4.normed[..m_out * d],
+                    &mut act_u7[..m_out * d_pad32],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
+                    &mut act_neg_gsum[..m_out * d_groups],
                 );
             } else {
-                simd::rms_norm_batch_into(
+                rms_norm_batch_fp32_and_u7_gsum(
                     tier,
+                    backend,
                     m_out,
                     d,
+                    d_pad32,
                     &h_buf[..m_out * d],
                     n2_g,
                     RMS_NORM_EPS,
                     &mut v4.normed[..m_out * d],
+                    &mut act_u7[..m_out * d_pad32],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
+                    &mut act_neg_gsum[..m_out * d_groups],
                 );
             }
 
-            layer.ffn.forward(
+            layer.ffn.forward_add_residual_prequant(
                 &v4.normed[..m_out * d],
+                &act_u7[..m_out * d_pad32],
+                &act_scales[..m_out],
+                &act_mins[..m_out],
+                &act_neg_gsum[..m_out * d_groups],
                 Some(&entity_mask[..m_out]),
-                &mut v4.ffn_out[..m_out * d],
+                &mut h_buf[..m_out * d],
                 None,
                 &mut scratch.moe,
             );
-            simd::add_inplace(tier, &mut h_buf[..m_out * d], &v4.ffn_out[..m_out * d]);
         }
 
         let d_pad32 = self.val_fc1.w.k_pad32();
@@ -10028,37 +10518,52 @@ impl CpuV4W4MoeNet {
             if has_film {
                 let fg = &film[film_base + 2 * d..film_base + 3 * d];
                 let fb = &film[film_base + 3 * d..film_base + 4 * d];
-                simd::rms_norm_film_batch_into(
+                rms_norm_film_batch_fp32_and_u7_gsum(
                     tier,
+                    backend,
                     m_out,
                     d,
+                    d_pad32,
                     &h_buf[..m_out * d],
                     n2_g,
                     fg,
                     fb,
                     RMS_NORM_EPS,
                     &mut v4.normed[..m_out * d],
+                    &mut act_u7[..m_out * d_pad32],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
+                    &mut act_neg_gsum[..m_out * d_groups],
                 );
             } else {
-                simd::rms_norm_batch_into(
+                rms_norm_batch_fp32_and_u7_gsum(
                     tier,
+                    backend,
                     m_out,
                     d,
+                    d_pad32,
                     &h_buf[..m_out * d],
                     n2_g,
                     RMS_NORM_EPS,
                     &mut v4.normed[..m_out * d],
+                    &mut act_u7[..m_out * d_pad32],
+                    &mut act_scales[..m_out],
+                    &mut act_mins[..m_out],
+                    &mut act_neg_gsum[..m_out * d_groups],
                 );
             }
 
-            layer.ffn.forward(
+            layer.ffn.forward_add_residual_prequant(
                 &v4.normed[..m_out * d],
+                &act_u7[..m_out * d_pad32],
+                &act_scales[..m_out],
+                &act_mins[..m_out],
+                &act_neg_gsum[..m_out * d_groups],
                 Some(&entity_mask[..m_out]),
-                &mut v4.ffn_out[..m_out * d],
+                &mut h_buf[..m_out * d],
                 None,
                 &mut scratch.moe,
             );
-            simd::add_inplace(tier, &mut h_buf[..m_out * d], &v4.ffn_out[..m_out * d]);
         }
     }
 
@@ -10830,38 +11335,53 @@ impl CpuV4W4MoeNet {
                         let f_off = b * film_dim + film_base;
                         let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
                         let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
-                        simd::rms_norm_film_batch_into(
+                        rms_norm_film_batch_fp32_and_u7_gsum(
                             tier,
+                            backend,
                             1,
                             d,
+                            d_pad32,
                             &h0_out[b * d..(b + 1) * d],
                             n2_g,
                             fg,
                             fb,
                             RMS_NORM_EPS,
                             &mut scratch.buf_d0[b * d..(b + 1) * d],
+                            &mut scratch.act_u7[b * d_pad32..(b + 1) * d_pad32],
+                            &mut scratch.act_scales[b..b + 1],
+                            &mut scratch.act_mins[b..b + 1],
+                            &mut scratch.act_neg_gsum[b * d_groups..(b + 1) * d_groups],
                         );
                     }
                 } else {
-                    simd::rms_norm_batch_into(
+                    rms_norm_batch_fp32_and_u7_gsum(
                         tier,
+                        backend,
                         chunk_b,
                         d,
+                        d_pad32,
                         h0_out,
                         n2_g,
                         RMS_NORM_EPS,
                         &mut scratch.buf_d0[..chunk_b * d],
+                        &mut scratch.act_u7[..chunk_b * d_pad32],
+                        &mut scratch.act_scales[..chunk_b],
+                        &mut scratch.act_mins[..chunk_b],
+                        &mut scratch.act_neg_gsum[..chunk_b * d_groups],
                     );
                 }
 
-                layer.ffn.forward(
+                layer.ffn.forward_add_residual_prequant(
                     &scratch.buf_d0[..chunk_b * d],
+                    &scratch.act_u7[..chunk_b * d_pad32],
+                    &scratch.act_scales[..chunk_b],
+                    &scratch.act_mins[..chunk_b],
+                    &scratch.act_neg_gsum[..chunk_b * d_groups],
                     Some(&scratch.chunk_tok0_mask[..chunk_b]),
-                    &mut scratch.buf_d1[..chunk_b * d],
+                    h0_out,
                     None,
                     &mut scratch.moe,
                 );
-                simd::add_inplace(tier, h0_out, &scratch.buf_d1[..chunk_b * d]);
             } else {
                 quantize_activations_u7_gsum(
                     backend,
@@ -10894,38 +11414,53 @@ impl CpuV4W4MoeNet {
                         let f_off = b * film_dim + film_base;
                         let fg = &scratch.film_batch[f_off + 2 * d..f_off + 3 * d];
                         let fb = &scratch.film_batch[f_off + 3 * d..f_off + 4 * d];
-                        simd::rms_norm_film_batch_into(
+                        rms_norm_film_batch_fp32_and_u7_gsum(
                             tier,
+                            backend,
                             n_b,
                             d,
+                            d_pad32,
                             &h_buf[off * d..end_off * d],
                             n2_g,
                             fg,
                             fb,
                             RMS_NORM_EPS,
                             &mut scratch.buf_d0[off * d..end_off * d],
+                            &mut scratch.act_u7[off * d_pad32..end_off * d_pad32],
+                            &mut scratch.act_scales[off..end_off],
+                            &mut scratch.act_mins[off..end_off],
+                            &mut scratch.act_neg_gsum[off * d_groups..end_off * d_groups],
                         );
                     }
                 } else {
-                    simd::rms_norm_batch_into(
+                    rms_norm_batch_fp32_and_u7_gsum(
                         tier,
+                        backend,
                         chunk_m,
                         d,
+                        d_pad32,
                         h_buf,
                         n2_g,
                         RMS_NORM_EPS,
                         &mut scratch.buf_d0[..chunk_m * d],
+                        &mut scratch.act_u7[..chunk_m * d_pad32],
+                        &mut scratch.act_scales[..chunk_m],
+                        &mut scratch.act_mins[..chunk_m],
+                        &mut scratch.act_neg_gsum[..chunk_m * d_groups],
                     );
                 }
 
-                layer.ffn.forward(
+                layer.ffn.forward_add_residual_prequant(
                     &scratch.buf_d0[..chunk_m * d],
+                    &scratch.act_u7[..chunk_m * d_pad32],
+                    &scratch.act_scales[..chunk_m],
+                    &scratch.act_mins[..chunk_m],
+                    &scratch.act_neg_gsum[..chunk_m * d_groups],
                     Some(&scratch.chunk_mask[..chunk_m]),
-                    &mut scratch.buf_d1[..chunk_m * d],
+                    h_buf,
                     None,
                     &mut scratch.moe,
                 );
-                simd::add_inplace(tier, h_buf, &scratch.buf_d1[..chunk_m * d]);
             }
         }
 
@@ -14608,6 +15143,293 @@ mod tests {
                 best_w[0] / best_w[2],
                 best_w[3],
                 best_w[0] / best_w[3],
+            );
+        }
+    }
+
+    #[test]
+    fn wave32c_moe_prequant_residual_parity() {
+        let tier = simd::active_tier();
+        let backends = supported_vnni_backends();
+        let mut rng = SplitMix64::new(0x32C0_1111);
+
+        for &d in &[96usize, 128, 192] {
+            let base = V4Config::for_domain(80, 64, 16, 16, d, 2, d / 32, 256, 64);
+            let cfg = base.with_moe(8, 2, 128, 128);
+            let fp32 = CpuV4MoeFfn::deterministic_init(&cfg, 32_900 + d as u64).expect("moe init");
+            let w8_base = fp32.to_vnni();
+            let w4_base = fp32.to_w4();
+
+            let gamma: Vec<f32> = (0..d).map(|_| rng.next_f32() * 1.5 + 0.25).collect();
+            let fg: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+            let fb: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+
+            for &t in &[1usize, 7, 32] {
+                for &use_film in &[false, true] {
+                    let h_init: Vec<f32> = (0..t * d).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                    let mut mask = vec![1.0f32; t];
+                    if t > 3 {
+                        mask[t - 1] = 0.0;
+                    }
+
+                    // Reference unfused FP32 norm2
+                    let mut norm_ref = vec![0.0f32; t * d];
+                    if use_film {
+                        simd::rms_norm_film_batch_into(
+                            tier, t, d, &h_init, &gamma, &fg, &fb, RMS_NORM_EPS, &mut norm_ref,
+                        );
+                    } else {
+                        simd::rms_norm_batch_into(
+                            tier, t, d, &h_init, &gamma, RMS_NORM_EPS, &mut norm_ref,
+                        );
+                    }
+
+                    // --- W8 MoE FFN ---
+                    let mut w8_unfused_h = h_init.clone();
+                    let mut w8_ffn_out = vec![0.0f32; t * d];
+                    let mut w8_sc = CpuV4MoeScratch::for_config(&cfg, t);
+                    let w8_scalar = w8_base.clone().with_backend(VnniBackend::Scalar);
+                    w8_scalar.forward(
+                        &norm_ref,
+                        Some(&mask),
+                        &mut w8_ffn_out,
+                        None,
+                        &mut w8_sc,
+                    );
+                    simd::add_inplace(tier, &mut w8_unfused_h, &w8_ffn_out);
+
+                    let d_pad4 = d.div_ceil(4) * 4;
+                    let mut w8_ref_fused_h = Vec::new();
+                    for &bk in &backends {
+                        let net = w8_base.clone().with_backend(bk);
+                        let mut h = h_init.clone();
+                        let mut n2 = vec![0.0f32; t * d];
+                        let mut u7 = vec![0u8; t * d_pad4];
+                        let mut sc = vec![0.0f32; t];
+                        let mut mn = vec![0.0f32; t];
+                        if use_film {
+                            rms_norm_film_batch_fp32_and_u7(
+                                tier, bk, t, d, d_pad4, &h, &gamma, &fg, &fb, RMS_NORM_EPS,
+                                &mut n2, &mut u7, &mut sc, &mut mn,
+                            );
+                        } else {
+                            rms_norm_batch_fp32_and_u7(
+                                tier, bk, t, d, d_pad4, &h, &gamma, RMS_NORM_EPS,
+                                &mut n2, &mut u7, &mut sc, &mut mn,
+                            );
+                        }
+                        net.forward_add_residual_prequant(
+                            &n2,
+                            &u7,
+                            &sc,
+                            &mn,
+                            Some(&mask),
+                            &mut h,
+                            None,
+                            &mut w8_sc,
+                        );
+                        if w8_ref_fused_h.is_empty() {
+                            let max_diff = h
+                                .iter()
+                                .zip(w8_unfused_h.iter())
+                                .map(|(a, b)| (a - b).abs())
+                                .fold(0.0f32, f32::max);
+                            assert!(
+                                max_diff <= 1e-5,
+                                "W8 fused vs unfused max_diff={max_diff} (d={d}, t={t}, film={use_film})"
+                            );
+                            w8_ref_fused_h = h;
+                        } else {
+                            for (i, (&a, &b)) in h.iter().zip(w8_ref_fused_h.iter()).enumerate() {
+                                assert_eq!(
+                                    a.to_bits(),
+                                    b.to_bits(),
+                                    "W8 cross-backend bit mismatch bk={bk:?} d={d} t={t} film={use_film} i={i}"
+                                );
+                            }
+                        }
+                    }
+
+                    // --- W4 MoE FFN ---
+                    let mut w4_unfused_h = h_init.clone();
+                    let mut w4_ffn_out = vec![0.0f32; t * d];
+                    let mut w4_sc = CpuV4W4MoeScratch::for_config(&cfg, t);
+                    let w4_scalar = w4_base.clone().with_backend(VnniBackend::Scalar);
+                    w4_scalar.forward(
+                        &norm_ref,
+                        Some(&mask),
+                        &mut w4_ffn_out,
+                        None,
+                        &mut w4_sc,
+                    );
+                    simd::add_inplace(tier, &mut w4_unfused_h, &w4_ffn_out);
+
+                    let d_pad32 = d.div_ceil(32) * 32;
+                    let d_groups = d_pad32 / 32;
+                    let mut w4_ref_fused_h = Vec::new();
+                    for &bk in &backends {
+                        let net = w4_base.clone().with_backend(bk);
+                        let mut h = h_init.clone();
+                        let mut n2 = vec![0.0f32; t * d];
+                        let mut u7 = vec![0u8; t * d_pad32];
+                        let mut sc = vec![0.0f32; t];
+                        let mut mn = vec![0.0f32; t];
+                        let mut gs = vec![0i32; t * d_groups];
+                        if use_film {
+                            rms_norm_film_batch_fp32_and_u7_gsum(
+                                tier, bk, t, d, d_pad32, &h, &gamma, &fg, &fb, RMS_NORM_EPS,
+                                &mut n2, &mut u7, &mut sc, &mut mn, &mut gs,
+                            );
+                        } else {
+                            rms_norm_batch_fp32_and_u7_gsum(
+                                tier, bk, t, d, d_pad32, &h, &gamma, RMS_NORM_EPS,
+                                &mut n2, &mut u7, &mut sc, &mut mn, &mut gs,
+                            );
+                        }
+                        net.forward_add_residual_prequant(
+                            &n2,
+                            &u7,
+                            &sc,
+                            &mn,
+                            &gs,
+                            Some(&mask),
+                            &mut h,
+                            None,
+                            &mut w4_sc,
+                        );
+                        if w4_ref_fused_h.is_empty() {
+                            let max_diff = h
+                                .iter()
+                                .zip(w4_unfused_h.iter())
+                                .map(|(a, b)| (a - b).abs())
+                                .fold(0.0f32, f32::max);
+                            assert!(
+                                max_diff <= 1e-5,
+                                "W4 fused vs unfused max_diff={max_diff} (d={d}, t={t}, film={use_film})"
+                            );
+                            w4_ref_fused_h = h;
+                        } else {
+                            for (i, (&a, &b)) in h.iter().zip(w4_ref_fused_h.iter()).enumerate() {
+                                assert_eq!(
+                                    a.to_bits(),
+                                    b.to_bits(),
+                                    "W4 cross-backend bit mismatch bk={bk:?} d={d} t={t} film={use_film} i={i}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Wave 32C isolated MoE layer fusion interleaved A/B bench: RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn v4_wave32c_moe_layer_ab_bench -- --ignored --nocapture"]
+    fn v4_wave32c_moe_layer_ab_bench() {
+        let tier = simd::active_tier();
+        let bk = active_vnni_backend();
+        let dense_cfg = V4Config::tactical_192x3();
+        let moe_cfg = dense_cfg.with_moe(8, 2, 128, 128);
+        let d = dense_cfg.d_model;
+        let d_pad4 = d.div_ceil(4) * 4;
+        let d_pad32 = d.div_ceil(32) * 32;
+        let d_groups = d_pad32 / 32;
+
+        let mut fp32 = CpuV4MoeFfn::deterministic_init(&moe_cfg, 32_950).expect("moe init");
+        let mut rng = SplitMix64::new(32_951);
+        let cal_x: Vec<f32> = (0..128 * d).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+        let mut cal_out = vec![0.0f32; cal_x.len()];
+        let mut cal_sc = CpuV4MoeScratch::for_config(&moe_cfg, 128);
+        let mut cal_cnt = vec![0u64; moe_cfg.num_routed_experts];
+        for _ in 0..60 {
+            fp32.forward(&cal_x, None, &mut cal_out, Some(&mut cal_cnt), &mut cal_sc);
+            update_routing_bias(fp32.routing_bias_mut(), &cal_cnt, 0.005);
+        }
+        let w8 = fp32.to_vnni();
+        let w4 = fp32.to_w4();
+        let gamma: Vec<f32> = (0..d).map(|_| rng.next_f32() + 0.5).collect();
+        let fg: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+        let fb: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+
+        eprintln!("\n=== Wave 32C Interleaved A/B: Single MoE Layer (norm2+FiLM + MoE FFN + residual, d=192 K=8 top2 128/128) ===");
+        let rounds = 11usize;
+        for &(t, iters) in &[(16usize, 800usize), (32, 500), (64, 300), (256, 100)] {
+            let h_init: Vec<f32> = (0..t * d).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let mask = vec![1.0f32; t];
+            let mut h_buf = vec![0.0f32; t * d];
+            let mut norm2 = vec![0.0f32; t * d];
+            let mut ffn_out = vec![0.0f32; t * d];
+            let mut u7_w8 = vec![0u8; t * d_pad4];
+            let mut u7_w4 = vec![0u8; t * d_pad32];
+            let mut sc = vec![0.0f32; t];
+            let mut mn = vec![0.0f32; t];
+            let mut gs = vec![0i32; t * d_groups];
+            let mut sc_w8 = CpuV4MoeScratch::for_config(&moe_cfg, t);
+            let mut sc_w4 = CpuV4W4MoeScratch::for_config(&moe_cfg, t);
+
+            let (mut w8_old, mut w8_new) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+            let (mut w4_old, mut w4_new) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+            for _ in 0..rounds {
+                let ta = Instant::now();
+                for _ in 0..iters {
+                    h_buf.copy_from_slice(black_box(&h_init));
+                    simd::rms_norm_film_batch_into(tier, t, d, &h_buf, &gamma, &fg, &fb, RMS_NORM_EPS, &mut norm2);
+                    w8.forward(&norm2, Some(&mask), &mut ffn_out, None, &mut sc_w8);
+                    simd::add_inplace(tier, &mut h_buf, &ffn_out);
+                    black_box(h_buf[0]);
+                }
+                w8_old.push(ta.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let tb = Instant::now();
+                for _ in 0..iters {
+                    h_buf.copy_from_slice(black_box(&h_init));
+                    rms_norm_film_batch_fp32_and_u7(
+                        tier, bk, t, d, d_pad4, &h_buf, &gamma, &fg, &fb, RMS_NORM_EPS,
+                        &mut norm2, &mut u7_w8, &mut sc, &mut mn,
+                    );
+                    w8.forward_add_residual_prequant(
+                        &norm2, &u7_w8, &sc, &mn, Some(&mask), &mut h_buf, None, &mut sc_w8,
+                    );
+                    black_box(h_buf[0]);
+                }
+                w8_new.push(tb.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let tc = Instant::now();
+                for _ in 0..iters {
+                    h_buf.copy_from_slice(black_box(&h_init));
+                    simd::rms_norm_film_batch_into(tier, t, d, &h_buf, &gamma, &fg, &fb, RMS_NORM_EPS, &mut norm2);
+                    w4.forward(&norm2, Some(&mask), &mut ffn_out, None, &mut sc_w4);
+                    simd::add_inplace(tier, &mut h_buf, &ffn_out);
+                    black_box(h_buf[0]);
+                }
+                w4_old.push(tc.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let td = Instant::now();
+                for _ in 0..iters {
+                    h_buf.copy_from_slice(black_box(&h_init));
+                    rms_norm_film_batch_fp32_and_u7_gsum(
+                        tier, bk, t, d, d_pad32, &h_buf, &gamma, &fg, &fb, RMS_NORM_EPS,
+                        &mut norm2, &mut u7_w4, &mut sc, &mut mn, &mut gs,
+                    );
+                    w4.forward_add_residual_prequant(
+                        &norm2, &u7_w4, &sc, &mn, &gs, Some(&mask), &mut h_buf, None, &mut sc_w4,
+                    );
+                    black_box(h_buf[0]);
+                }
+                w4_new.push(td.elapsed().as_secs_f64() * 1e6 / iters as f64);
+            }
+            for v in [&mut w8_old, &mut w8_new, &mut w4_old, &mut w4_new] {
+                v.sort_by(|a, b| a.total_cmp(b));
+            }
+            eprintln!(
+                "  T={t:3} W8 MoE: old={:6.2} (med {:6.2}) -> new={:6.2} (med {:6.2}) us | {:.2}x (med {:.2}x)",
+                w8_old[0], w8_old[rounds / 2], w8_new[0], w8_new[rounds / 2],
+                w8_old[0] / w8_new[0], w8_old[rounds / 2] / w8_new[rounds / 2],
+            );
+            eprintln!(
+                "  T={t:3} W4 MoE: old={:6.2} (med {:6.2}) -> new={:6.2} (med {:6.2}) us | {:.2}x (med {:.2}x)",
+                w4_old[0], w4_old[rounds / 2], w4_new[0], w4_new[rounds / 2],
+                w4_old[0] / w4_new[0], w4_old[rounds / 2] / w4_new[rounds / 2],
             );
         }
     }

@@ -870,3 +870,38 @@ Applied `Measure -> Read ASM -> Change -> Measure` across `crates/cortex-nn/src/
 | **`rms_norm_film_batch_u7` (`d=96 / d=128`, `n=64`)** | `1.593 / 1.821` (R2: `1.651 / 2.337`) | **`1.525 / 1.726`** (R2: `1.538 / 1.965`) | **`1.04–1.05×` / `1.07–1.19×`** |
 | **`swiglu_batch_u7` `d_ff=128` (`n=64`, MoE experts)** | `2.288` (R2: `2.975`) | **`2.284`** (R2: **`2.743`**) | **`1.00×` (med `1.01×`) / `1.08×` (med `1.14×`)** |
 | **`ReplayRing::pack_picked` (`B=512, max_n=64, ed=80`, `n_ent=16 / 32 / 48`)** | `287.1 / 343.5 / 400.0` | **`164.1 / 181.8 / 203.4`** | **`1.73–1.97×` / `1.75–1.97×`** (med **`2.00×`**) |
+
+---
+
+## 32. Wave 32C — CPU MoE `norm2` + Residual Memory-Pass Fusion & W4 Register-Resident `d_ff=128` SwiGLU / `d={96,128}` RMSNorm
+
+Applied `Measure -> Read ASM -> Change -> Measure` across `crates/cortex-nn/src/{v4_moe.rs, v4_vnni.rs, v4_w4_vnni.rs}` on AMD Ryzen 7 9800X3D (`RUSTFLAGS="-C target-cpu=native"`), keeping every proven speedup and pivoting/reverting sub-parts where ASM + A/B exposed Zen-5 bottlenecks:
+
+- **Kept — Direct-Dispatch Register-Resident AVX-512 `swiglu_batch_u7_gsum` (`d_ff == 128`) & `rms_norm[_film]_batch_u7_gsum` (`d in {96, 128}`) (`v4_w4_vnni.rs`)**:
+  - `quant_u7_gsum::avx512::swiglu_reg128`: 8 explicit ZMMs, **`0` ZMM/YMM spills** (`subq $152, %rsp`), `4× vpsadbw` inline `neg_gsum_x8` — exact W4 counterpart of Wave 32B's `avx512_vnni_swiglu_reg128`, accelerating every W4 MoE expert (`1.02–1.03×` idle, `1.07–1.12×` under load; med up to `1.08×`).
+  - `quant_u7_gsum::avx512::rms_norm_reg<6|8, FILM>` (`d in {96, 128}`): direct-dispatched with exact `sum_sq_zmm` 4-acc + tail order (**0 ULP bit-exact** across all 4 `VnniBackend`s), winning **`1.02–1.08×`** (`d=128`: `2.183 -> 2.036 us`, `8.677 -> 8.025 us`).
+  - **Bug fix caught by Wave 32C tests**: fixed a pre-existing tail-zeroing omission in `quant_u7_gsum::{avx512,avx2}::quantize_row_known_scale_inline` when `d_in % 32 == 0 && k_pad32 > d_in` (padding bytes `d_in..k_pad32` were skipped because `if i < k_pad32` was nested inside `if i < d_in`).
+- **Kept — 24 KiB L1D-Tiled `rms_norm[_film]_batch_fp32_and_u7[_gsum]` (`v4_vnni.rs`, `v4_w4_vnni.rs`)**:
+  - Produces both exact FP32 `norm2` (for the FP32 MoE router) and quantized `(u7, scale, min[, neg_gsum_x8])` in `tile_rows = (6144 / d).max(16)` chunks (`24 KiB`, 100% resident in L1D even under 2-way SMT with zero extra call overhead for small `n`).
+  - **Why L1D-tiled beat single-row register-resident `norm+quant` (`1.3–1.4×` faster!)**: ASM + A/B revealed that fusing `sum_sq -> vsqrtss+vdivss -> norm -> min/max+vdivss -> u7` into a single 200-uop loop body serialized both horizontal reductions per row and triggered LLVM LICM gamma+FiLM stack copies, regressing `0.65–0.90×` vs two short ROB-overlapped loops! L1D-tiling preserves full multi-row ROB overlap while eliminating L2 rereads at `M=256` (`1.03–1.10×`, 0 ULP bit-exact across all 4 `VnniBackend`s).
+- **Kept — `forward_add_residual_prequant` on `CpuV4VnniMoeFfn` & `CpuV4W4MoeFfn` Wired Across All 5 Sites per Net (`v4_moe.rs`)**:
+  - Consumes pre-quantized `(u7, scale, min[, neg_gsum_x8])` + FP32 router input, fuses shared-expert `down` directly into `h_buf` via `gemm_w8u7_add_residual` / `gemm_w4u7_add_residual_gsum`, adds `cnt == 1` zero-copy fast path to `CpuV4VnniMoeFfn` (matching W4), and scatters routed experts directly into `h_buf` in ascending `0..K` order — eliminating `[M, D]` `ffn_out` write + `simd::add_inplace` (`588 KiB/layer` at `M=256, D=192`) across `forward_trunk`, `eval_value_only`, `forward_trunk_batch`, `eval_batch`, and `Layer0DeltaCache` (`forward_trunk_incremental` / `eval_value_incremental`).
+- **Reverted after ASM + Interleaved A/B**:
+  - Single-row register-resident `rms_norm_reg<..., WRITE_FP32=true>` (`0.65–0.90×` due to serial ROB latency chains + LICM spills; replaced by 24 KiB L1D-tiling above).
+  - W4 `rms_norm_reg<12>` (`d=192`): ASM showed `subq $2488, %rsp` with `72` ZMM LICM gamma+FiLM stack spills, regressing `0.95–0.98×` vs L1D `row_buf` (`d=192` now takes `row_buf`).
+- **Verification**:
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` & `cargo test --workspace --all-targets`: 0 warnings, all tests green.
+  - **0 ULP bit-exact** parity across all 4 `VnniBackend`s (`Scalar == AVX2 == AVX-VNNI == AVX512-VNNI`) on all W8/W4 norm/SwiGLU/MoE FFN/net paths, and `<= 1e-5` parity vs old `forward + add_inplace`.
+  - `RUSTFLAGS="-C target-cpu=native -D warnings" cargo test --release -p cortex-nn --test v4_zero_alloc -- --test-threads=1`: **16/16 passed = 0 steady-state heap allocations**.
+
+2-run Zen-5 interleaved release A/B summary (`RUSTFLAGS="-C target-cpu=native"`):
+
+| Benchmark (`min` / `med` µs, R1 & R2) | Baseline (`old` / `b605a4d`) | **Wave 32C** | Speedup / Notes |
+|---|---:|---:|---|
+| **`W4 swiglu_batch_u7_gsum` `d_ff=128` (`n=64 / 256`)** | `2.742 / 10.537` (R2: `2.727 / 11.644`) | **`2.675 / 10.312`** (R2: **`2.644 / 11.582`**) | **`1.02–1.03×`** (`med 1.02–1.07×`; `1.07–1.12×` under load; `0` spills) |
+| **`W4 rms_norm[_film]_batch_u7_gsum` `d=96 / 128` (`n=64`)** | `1.873 / 2.183` (FiLM `d=128`: `2.244`) | **`1.800 / 2.036`** (FiLM `d=128`: **`2.109`**) | **`1.04–1.08×`** (`d=128` `n=256`: `8.677 -> 8.025`, **`1.08×`**) |
+| **`W8 rms_norm[_film]_batch_fp32_and_u7` `d=192` (`n=256`)** | `8.152 / 9.914` (R2: `7.702 / 9.849`) | **`7.848 / 9.444`** (R2: **`7.484 / 9.461`**) | **`1.03–1.05×`** (`d=128` R2: `5.397 -> 5.014`, **`1.08×`**) |
+| **`W4 rms_norm[_film]_batch_fp32_and_u7_gsum` `d=128` (`n=256`)** | `6.499 / 7.693` (R2: `11.803 / 13.542`) | **`5.913 / 7.189`** (R2: **`11.417 / 13.107`**) | **`1.03–1.10×`** (`med 1.06–1.13×`) |
+| **Isolated MoE Layer (`norm2+FiLM + FFN + res`, `T=32 / 64 / 256`)** | W8 `22.23 / 43.42 / 173.58`; W4 `47.04 / 185.62` | **W8 `21.44 / 42.75 / 168.97`; W4 `46.79 / 183.40`** | **`1.01–1.04×`** purely from fusion (on top of `swiglu_reg128`) |
+| **E2E `CpuV4W4MoeNet` 1T `eval_batch` `N=16×B=16` (`M=256`)** | `53.05 µs` (`18.8k s/s`) | **`47.22 µs`** (**`21.2k s/s`**) | **`1.12×`** (`1T VAL0 W4/DenseW8`: `0.78 -> 0.85×` @ `N=16`, `0.80 -> 0.86×` @ `N=64`) |
+| **E2E `CpuV4VnniMoeNet` 16T `eval_batch` `N=16×B=16` (`M=256`)** | `9.82 / 5.70 µs` (`1.00–1.01×` Dense W8) | **`6.30 / 5.60 µs`** (**`178.6k s/s`**) | **`1.11× / 1.19×` faster than unchanged Dense W8** (`6.67 µs` same run) |
