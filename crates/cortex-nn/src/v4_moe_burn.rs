@@ -305,9 +305,9 @@ impl<B: Backend> V4MoeFfn<B> {
         self.apply_routing_bias_update(&counts_u64);
     }
 
-    /// Internal device-resident routing: computes `(weights: [t, k], counts_device: [k])` strictly
-    /// in FP32 (promoting on pure `Cuda<bf16>` so `counts_dev` stays exact > 256 & `1e-20` never
-    /// underflows) with zero host syncs.
+    /// Internal device-resident routing: computes `(weights: [t, k], counts_device: [k])`
+    /// strictly in FP32 (promoting on pure `Cuda<bf16>` so `counts_dev` stays exact > 256 & `1e-20`
+    /// never underflows) with zero host syncs.
     fn compute_routing_device(
         &self,
         x_flat: &Tensor<B, 2>,
@@ -461,6 +461,41 @@ impl<B: Backend> V4MoeFfn<B> {
         use_bf16: bool,
         out_bf16: bool,
     ) -> (Tensor<B, 3>, Tensor<B, 1>) {
+        #[cfg(feature = "gpu-cuda")]
+        {
+            self.forward_device_opts_prepared(x, entity_mask, use_bf16, out_bf16, None)
+        }
+        #[cfg(not(feature = "gpu-cuda"))]
+        {
+            let x = ensure_backend_dtype(x);
+            let [b, n, d] = x.dims();
+            let t = b * n;
+            let k = self.num_routed_experts;
+            let device = x.device();
+
+            if t == 0 {
+                return (
+                    x.zeros_like(),
+                    Tensor::<B, 1>::zeros([k], (&device, DType::F32)).set_require_grad(false),
+                );
+            }
+
+            let x_flat = x.reshape([t, d]);
+            let (weights, counts_dev) = self.compute_routing_device(&x_flat, entity_mask);
+            let y_flat = self.eval_experts_fused(x_flat, weights, use_bf16, out_bf16);
+            (y_flat.reshape([b, n, d]), counts_dev)
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn forward_device_opts_prepared(
+        &self,
+        x: Tensor<B, 3>,
+        entity_mask: Option<&Tensor<B, 2>>,
+        use_bf16: bool,
+        out_bf16: bool,
+        prepared: Option<&V4MoePreparedLayerWeights<B>>,
+    ) -> (Tensor<B, 3>, Tensor<B, 1>) {
         let x = ensure_backend_dtype(x);
         let [b, n, d] = x.dims();
         let t = b * n;
@@ -476,7 +511,7 @@ impl<B: Backend> V4MoeFfn<B> {
 
         let x_flat = x.reshape([t, d]);
         let (weights, counts_dev) = self.compute_routing_device(&x_flat, entity_mask);
-        let y_flat = self.eval_experts_fused(x_flat, weights, use_bf16, out_bf16);
+        let y_flat = self.eval_experts_fused_impl(x_flat, weights, use_bf16, out_bf16, prepared);
         (y_flat.reshape([b, n, d]), counts_dev)
     }
 
@@ -485,12 +520,25 @@ impl<B: Backend> V4MoeFfn<B> {
     /// directly into a single `down` GEMM. When `shared_d_ff == expert_d_ff`, fuses the shared
     /// expert into the same 3 total 2D GEMMs. Runs expert GEMMs + Weighted-SwiGLU in BF16 under
     /// AMP-BF16 or pure `Cuda<bf16>`, keeping FP32 routing weights exact.
+    #[cfg(not(feature = "gpu-cuda"))]
     fn eval_experts_fused(
         &self,
         x_flat: Tensor<B, 2>,
         weights: Tensor<B, 2>,
         use_bf16: bool,
         out_bf16: bool,
+    ) -> Tensor<B, 2> {
+        self.eval_experts_fused_core(x_flat, weights, use_bf16, out_bf16)
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    fn eval_experts_fused_impl(
+        &self,
+        x_flat: Tensor<B, 2>,
+        weights: Tensor<B, 2>,
+        use_bf16: bool,
+        out_bf16: bool,
+        prepared: Option<&V4MoePreparedLayerWeights<B>>,
     ) -> Tensor<B, 2> {
         let [t, d] = x_flat.dims();
         let k = self.num_routed_experts;
@@ -500,15 +548,14 @@ impl<B: Backend> V4MoeFfn<B> {
 
         let in_dt = x_flat.dtype();
         let use_bf16_amp = use_bf16 && in_dt == DType::F32;
-        let run_bf16 = use_bf16_amp || in_dt == DType::BF16;
         let x_in = if use_bf16_amp {
             x_flat.cast(FloatDType::BF16)
         } else {
             x_flat
         };
 
-        // Wave 35D: Zero-Sync GPU Sparse Top-K Grouped BF16 Tensor-Core Routed Experts + Split-K Shared Expert.
-        #[cfg(feature = "gpu-cuda")]
+        // Wave 35D + Wave 36A: Zero-Sync GPU Sparse Top-K Grouped BF16 Tensor-Core Routed Experts
+        // with fused pack+cast (or immutable prepared inference snapshot).
         if crate::v4_moe_cuda::can_fused_moe_sparse_routed_bf16::<B>(
             &device,
             t,
@@ -518,21 +565,26 @@ impl<B: Backend> V4MoeFfn<B> {
             e_ff,
             x_in.dtype(),
         ) {
-            let w_s_gu_raw = self.shared.gate_up.weight.val();
-            let g_sk = if crate::v4_moe_cuda::split_k_moe_enabled() && w_s_gu_raw.is_require_grad() {
-                choose_moe_split_k_groups(t, 16, 512, x_in.dtype() == DType::BF16)
+            let (w_s_gu, w_s_dn, g_sk) = if let Some(prep) = prepared {
+                (prep.w_s_gu_bf16.clone(), prep.w_s_dn_bf16.clone(), 1usize)
             } else {
-                1
-            };
-            let w_s_gu = if use_bf16_amp {
-                w_s_gu_raw.cast(FloatDType::BF16)
-            } else {
-                w_s_gu_raw
-            };
-            let w_s_dn = if use_bf16_amp {
-                self.shared.down.weight.val().cast(FloatDType::BF16)
-            } else {
-                self.shared.down.weight.val()
+                let w_s_gu_raw = self.shared.gate_up.weight.val();
+                let g_sk = if crate::v4_moe_cuda::split_k_moe_enabled() && w_s_gu_raw.is_require_grad() {
+                    choose_moe_split_k_groups(t, 16, 512, x_in.dtype() == DType::BF16)
+                } else {
+                    1
+                };
+                let w_s_gu = if use_bf16_amp {
+                    w_s_gu_raw.cast(FloatDType::BF16)
+                } else {
+                    w_s_gu_raw
+                };
+                let w_s_dn = if use_bf16_amp {
+                    self.shared.down.weight.val().cast(FloatDType::BF16)
+                } else {
+                    self.shared.down.weight.val()
+                };
+                (w_s_gu, w_s_dn, g_sk)
             };
             let gu_s = if g_sk >= 2 {
                 cubek_safe_matmul_3d(
@@ -561,21 +613,38 @@ impl<B: Backend> V4MoeFfn<B> {
                 cubek_safe_matmul_2d(h_s, w_s_dn)
             };
 
-            let mut w_gus = Vec::with_capacity(k);
-            let mut w_dns = Vec::with_capacity(k);
-            for expert in &self.routed {
-                w_gus.push(expert.gate_up.weight.val());
-                w_dns.push(expert.down.weight.val());
-            }
-            let w_gu_stack = if use_bf16_amp {
-                Tensor::stack::<3>(w_gus, 0).cast(FloatDType::BF16)
+            let (w_gu_stack, w_dn_stack) = if let Some(prep) = prepared {
+                (prep.w_gu_bf16.clone(), prep.w_dn_bf16.clone())
             } else {
-                Tensor::stack::<3>(w_gus, 0)
-            };
-            let w_dn_stack = if use_bf16_amp {
-                Tensor::stack::<3>(w_dns, 0).cast(FloatDType::BF16)
-            } else {
-                Tensor::stack::<3>(w_dns, 0)
+                let mut w_gus = Vec::with_capacity(k);
+                let mut w_dns = Vec::with_capacity(k);
+                for expert in &self.routed {
+                    w_gus.push(expert.gate_up.weight.val());
+                    w_dns.push(expert.down.weight.val());
+                }
+                let w_gu_stack = match crate::v4_moe_cuda::try_fused_pack_routed_weights_bf16(w_gus)
+                {
+                    Ok(packed) => packed,
+                    Err(w_gus) => {
+                        if use_bf16_amp {
+                            Tensor::stack::<3>(w_gus, 0).cast(FloatDType::BF16)
+                        } else {
+                            Tensor::stack::<3>(w_gus, 0)
+                        }
+                    }
+                };
+                let w_dn_stack = match crate::v4_moe_cuda::try_fused_pack_routed_weights_bf16(w_dns)
+                {
+                    Ok(packed) => packed,
+                    Err(w_dns) => {
+                        if use_bf16_amp {
+                            Tensor::stack::<3>(w_dns, 0).cast(FloatDType::BF16)
+                        } else {
+                            Tensor::stack::<3>(w_dns, 0)
+                        }
+                    }
+                };
+                (w_gu_stack, w_dn_stack)
             };
             let keep_out_bf16 = !use_bf16_amp || out_bf16;
             return crate::v4_moe_cuda::try_fused_moe_sparse_routed_bf16(
@@ -589,6 +658,40 @@ impl<B: Backend> V4MoeFfn<B> {
             )
             .expect("prevalidated sparse routed bf16 moe");
         }
+        self.eval_experts_fused_core_in(x_in, weights, use_bf16_amp, out_bf16)
+    }
+
+    #[cfg(not(feature = "gpu-cuda"))]
+    fn eval_experts_fused_core(
+        &self,
+        x_flat: Tensor<B, 2>,
+        weights: Tensor<B, 2>,
+        use_bf16: bool,
+        out_bf16: bool,
+    ) -> Tensor<B, 2> {
+        let in_dt = x_flat.dtype();
+        let use_bf16_amp = use_bf16 && in_dt == DType::F32;
+        let x_in = if use_bf16_amp {
+            x_flat.cast(FloatDType::BF16)
+        } else {
+            x_flat
+        };
+        self.eval_experts_fused_core_in(x_in, weights, use_bf16_amp, out_bf16)
+    }
+
+    fn eval_experts_fused_core_in(
+        &self,
+        x_in: Tensor<B, 2>,
+        weights: Tensor<B, 2>,
+        use_bf16_amp: bool,
+        out_bf16: bool,
+    ) -> Tensor<B, 2> {
+        let [t, d] = x_in.dims();
+        let k = self.num_routed_experts;
+        let e_ff = self.expert_d_ff;
+        let s_ff = self.shared_d_ff;
+        let device = x_in.device();
+        let run_bf16 = use_bf16_amp || x_in.dtype() == DType::BF16;
 
         if s_ff == e_ff {
             #[cfg(feature = "gpu-cuda")]
@@ -795,7 +898,12 @@ impl<B: Backend> V4MoeFfn<B> {
                 } else {
                     y_routed
                 };
-                return y_shared + y_routed;
+                let y_sum = y_shared + y_routed;
+                return if use_bf16_amp && out_bf16 {
+                    y_sum.cast(FloatDType::BF16)
+                } else {
+                    y_sum
+                };
             }
             let mut w_gates = Vec::with_capacity(k);
             let mut w_ups = Vec::with_capacity(k);
@@ -857,7 +965,12 @@ impl<B: Backend> V4MoeFfn<B> {
             } else {
                 y_routed
             };
-            y_shared + y_routed
+            let y_sum = y_shared + y_routed;
+            if use_bf16_amp && out_bf16 {
+                y_sum.cast(FloatDType::BF16)
+            } else {
+                y_sum
+            }
         }
     }
 
@@ -1280,6 +1393,7 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
         film_ffn: Option<Tensor<B, 2>>,
         use_bf16: bool,
         ffn_out_bf16: bool,
+        #[cfg(feature = "gpu-cuda")] prepared: Option<&V4MoePreparedLayerWeights<B>>,
     ) -> (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 1>) {
         let [b, n, d] = x.dims();
         let head_dim = d / n_heads;
@@ -1429,6 +1543,15 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
         // 2. Fused ResidualAdd + Pre-RMSNorm (+ optional Goal-FiLM) -> Zero-host-sync Sparse MoE FFN
         // Keep `h2` in FP32 under AMP-BF16 so the MoE router runs strictly in FP32.
         let (x_mid, h2) = apply_res_rmsnorm_film(&self.norm2, x, o_out, film_ffn, false);
+        #[cfg(feature = "gpu-cuda")]
+        let (ffn_out, counts_dev) = self.moe.forward_device_opts_prepared(
+            h2,
+            Some(entity_mask),
+            use_bf16,
+            ffn_out_bf16 && keep_res_bf16,
+            prepared,
+        );
+        #[cfg(not(feature = "gpu-cuda"))]
         let (ffn_out, counts_dev) = self.moe.forward_device_opts(
             h2,
             Some(entity_mask),
@@ -1438,10 +1561,10 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
         (x_mid, ffn_out, counts_dev)
     }
 
-    /// Wave 28 + Wave 31B zero-materialization block forward: fuses static or Smolgen
+    /// Wave 28 + Wave 31B + Wave 36A zero-materialization block forward: fuses static or Smolgen
     /// `w_eff: [1 or B, H, pb]` and `pair_codes: [B, N, N]` directly inside FlashAttention
-    /// (`N <= 64, hd == 32, pb <= 64`), followed by fused Residual+RMSNorm+FiLM and
-    /// zero-host-sync [`V4MoeFfn`].
+    /// (`N <= 64, hd == 32, pb <= 64`) using Wave 35B packed QKV (with split fallback), followed by
+    /// fused Residual+RMSNorm+FiLM and zero-host-sync [`V4MoeFfn`].
     #[cfg(feature = "gpu-cuda")]
     #[allow(clippy::too_many_arguments)]
     fn forward_with_fused_pair_bias(
@@ -1457,35 +1580,53 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
         film_ffn: Option<Tensor<B, 2>>,
         use_bf16: bool,
         ffn_out_bf16: bool,
+        prepared: Option<&V4MoePreparedLayerWeights<B>>,
     ) -> (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 1>) {
         let [b, n, d] = x.dims();
         let head_dim = d / n_heads;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
         let keep_res_bf16 = can_fuse_res_out_bf16::<B>(b, n, d, use_bf16);
 
-        let [q_raw, k_raw, v_raw] =
-            linear_split_3d_impl::<B, 3>(&self.qkv, h, false, use_bf16, use_bf16, d);
-        let ctx = crate::v4_cuda_kernels::try_fused_flash_pair_bias_attn_bnhd(
-            q_raw,
-            k_raw,
-            v_raw,
-            pair_codes.clone(),
-            w_eff,
-            pad_penalty_2d.clone(),
-            scale,
-            n_heads,
-            is_tactical,
-        )
-        .expect("forward_with_fused_pair_bias prevalidated by can_fused_flash_pair_bias");
+        let ctx = if crate::v4_cuda_kernels::wave35b_packed_qkv_enabled()
+            && crate::v4_moe_cuda::w36a_packed_qkv_enabled()
+        {
+            let qkv = linear_forward_3d_impl(&self.qkv, h, false, use_bf16, use_bf16);
+            crate::v4_cuda_kernels::try_fused_flash_pair_bias_attn_packed_qkv(
+                qkv,
+                pair_codes.clone(),
+                w_eff,
+                pad_penalty_2d.clone(),
+                scale,
+                n_heads,
+                is_tactical,
+            )
+            .expect("forward_with_fused_pair_bias prevalidated by can_fused_flash_pair_bias")
+        } else {
+            let [q_raw, k_raw, v_raw] =
+                linear_split_3d_impl::<B, 3>(&self.qkv, h, false, use_bf16, use_bf16, d);
+            crate::v4_cuda_kernels::try_fused_flash_pair_bias_attn_bnhd(
+                q_raw,
+                k_raw,
+                v_raw,
+                pair_codes.clone(),
+                w_eff,
+                pad_penalty_2d.clone(),
+                scale,
+                n_heads,
+                is_tactical,
+            )
+            .expect("forward_with_fused_pair_bias prevalidated by can_fused_flash_pair_bias")
+        };
         let o_out = linear_forward_3d_impl(&self.o_proj, ctx, false, use_bf16, keep_res_bf16);
 
         // Keep `h2` in FP32 under AMP-BF16 so the MoE router runs strictly in FP32.
         let (x_mid, h2) = apply_res_rmsnorm_film(&self.norm2, x, o_out, film_ffn, false);
-        let (ffn_out, counts_dev) = self.moe.forward_device_opts(
+        let (ffn_out, counts_dev) = self.moe.forward_device_opts_prepared(
             h2,
             Some(entity_mask),
             use_bf16,
             ffn_out_bf16 && keep_res_bf16,
+            prepared,
         );
         (x_mid, ffn_out, counts_dev)
     }
@@ -1699,6 +1840,7 @@ impl<B: Backend> V4MoeModel<B> {
         entity_mask: Tensor<B, 2>,
         pair_codes: Tensor<B, 3, Int>,
         goal: Option<Tensor<B, 2>>,
+        prepared_layers: Option<&[V4MoePreparedLayerWeights<B>]>,
     ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>) {
         let [b, _, _] = entities.dims();
         let base = &self.config.base;
@@ -1773,6 +1915,7 @@ impl<B: Backend> V4MoeModel<B> {
                 film_ffn,
                 use_bf16,
                 true,
+                prepared_layers.map(|pl| &pl[l_idx]),
             );
             x = x_mid;
             pending_ffn = Some(ffn_out);
@@ -1798,6 +1941,24 @@ impl<B: Backend> V4MoeModel<B> {
         pair_codes: Tensor<B, 3, Int>,
         goal: Option<Tensor<B, 2>>,
     ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>) {
+        self.forward_trunk_with_counts_impl(
+            entities,
+            entity_mask,
+            pair_codes,
+            goal,
+            #[cfg(feature = "gpu-cuda")]
+            None,
+        )
+    }
+
+    fn forward_trunk_with_counts_impl(
+        &self,
+        entities: Tensor<B, 3>,
+        entity_mask: Tensor<B, 2>,
+        pair_codes: Tensor<B, 3, Int>,
+        goal: Option<Tensor<B, 2>>,
+        #[cfg(feature = "gpu-cuda")] prepared_layers: Option<&[V4MoePreparedLayerWeights<B>]>,
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>) {
         let entities = ensure_backend_dtype(entities);
         let entity_mask = ensure_backend_dtype(entity_mask);
         let goal = goal.map(ensure_backend_dtype);
@@ -1821,6 +1982,7 @@ impl<B: Backend> V4MoeModel<B> {
                     entity_mask,
                     pair_codes,
                     goal,
+                    prepared_layers,
                 );
             }
         }
@@ -1893,6 +2055,8 @@ impl<B: Backend> V4MoeModel<B> {
                     film_ffn,
                     use_bf16,
                     true,
+                    #[cfg(feature = "gpu-cuda")]
+                    prepared_layers.map(|pl| &pl[l_idx]),
                 );
                 x = x_mid;
                 pending_ffn = Some(ffn_out);
@@ -1934,6 +2098,8 @@ impl<B: Backend> V4MoeModel<B> {
                     film_ffn,
                     use_bf16,
                     true,
+                    #[cfg(feature = "gpu-cuda")]
+                    prepared_layers.map(|pl| &pl[l_idx]),
                 );
                 x = x_mid;
                 pending_ffn = Some(ffn_out);
@@ -2329,6 +2495,78 @@ impl<B: Backend> V4MoeModel<B> {
         self.to_backend_model(device)
     }
 
+    /// Builds an opt-in, **immutable** inference-only prepared weight snapshot holding pre-packed
+    /// BF16 routed-expert (`[K, D, 2*e_ff]`, `[K, e_ff, D]`) and shared-expert weights per layer.
+    ///
+    /// **Immutability contract**:
+    /// - Strictly inference-only (panics if called on an `Autodiff` training backend; call
+    ///   `model.valid().prepare_cuda_inference()` or `model.cast_to_bf16_inference(&dev).prepare_cuda_inference()`).
+    /// - Owns an immutable snapshot of the current weights + `routing_bias`; never mutates or
+    ///   caches by `ParamId`. Rebuild after any weight update or device move.
+    #[cfg(feature = "gpu-cuda")]
+    pub fn prepare_cuda_inference(&self) -> V4MoePreparedInfer<B> {
+        assert!(
+            !crate::v4_burn::is_cubek_autodiff_backend::<B>(),
+            "V4MoePreparedInfer is immutable and inference-only; call model.valid().prepare_cuda_inference() instead"
+        );
+        let mut prepared_layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let m = &layer.moe;
+            let w_s_gu_raw = m.shared.gate_up.weight.val().set_require_grad(false);
+            let w_s_dn_raw = m.shared.down.weight.val().set_require_grad(false);
+            let w_s_gu_bf16 = if w_s_gu_raw.dtype() == DType::BF16 {
+                w_s_gu_raw
+            } else {
+                w_s_gu_raw.cast(FloatDType::BF16)
+            };
+            let w_s_dn_bf16 = if w_s_dn_raw.dtype() == DType::BF16 {
+                w_s_dn_raw
+            } else {
+                w_s_dn_raw.cast(FloatDType::BF16)
+            };
+            let mut w_gus = Vec::with_capacity(m.num_routed_experts);
+            let mut w_dns = Vec::with_capacity(m.num_routed_experts);
+            for expert in &m.routed {
+                w_gus.push(expert.gate_up.weight.val().set_require_grad(false));
+                w_dns.push(expert.down.weight.val().set_require_grad(false));
+            }
+            let w_gu_bf16 = match crate::v4_moe_cuda::try_fused_pack_routed_weights_bf16(w_gus) {
+                Ok(p) => p,
+                Err(w_gus) => {
+                    let st = Tensor::stack::<3>(w_gus, 0);
+                    if st.dtype() == DType::BF16 {
+                        st
+                    } else {
+                        st.cast(FloatDType::BF16)
+                    }
+                }
+            }
+            .set_require_grad(false);
+            let w_dn_bf16 = match crate::v4_moe_cuda::try_fused_pack_routed_weights_bf16(w_dns) {
+                Ok(p) => p,
+                Err(w_dns) => {
+                    let st = Tensor::stack::<3>(w_dns, 0);
+                    if st.dtype() == DType::BF16 {
+                        st
+                    } else {
+                        st.cast(FloatDType::BF16)
+                    }
+                }
+            }
+            .set_require_grad(false);
+            prepared_layers.push(V4MoePreparedLayerWeights {
+                w_s_gu_bf16,
+                w_s_dn_bf16,
+                w_gu_bf16,
+                w_dn_bf16,
+            });
+        }
+        V4MoePreparedInfer {
+            model: self.clone(),
+            layers: prepared_layers,
+        }
+    }
+
     /// Constructs a fresh `V4MoeModel<B>` on `device` initialized from a [`CpuV4MoeNet`].
     pub fn from_cpu_moe_net(cpu: &CpuV4MoeNet, device: &B::Device) -> Self {
         Self::new(*cpu.config(), device)
@@ -2435,6 +2673,87 @@ impl<B: Backend> V4MoeModel<B> {
             pol_fc2,
             survival_head: self.survival_head.clone(),
         })
+    }
+}
+
+/// Pre-packed immutable BF16 expert weights for one MoE layer (inference-only).
+#[cfg(feature = "gpu-cuda")]
+#[derive(Clone, Debug)]
+pub(crate) struct V4MoePreparedLayerWeights<B: Backend> {
+    pub(crate) w_s_gu_bf16: Tensor<B, 2>,
+    pub(crate) w_s_dn_bf16: Tensor<B, 2>,
+    pub(crate) w_gu_bf16: Tensor<B, 3>,
+    pub(crate) w_dn_bf16: Tensor<B, 3>,
+}
+
+/// Opt-in **immutable** inference-only prepared snapshot for [`V4MoeModel<B>`].
+///
+/// Pre-packs every layer's routed-expert (`[K, D, 2*e_ff]`, `[K, e_ff, D]`) and shared-expert
+/// BF16 weights once so pure inference skips per-call expert weight packing & casting.
+/// Never caches by `ParamId`; rebuild via [`V4MoeModel::prepare_cuda_inference`] after any weight
+/// change or device move.
+#[cfg(feature = "gpu-cuda")]
+#[derive(Clone, Debug)]
+pub struct V4MoePreparedInfer<B: Backend> {
+    model: V4MoeModel<B>,
+    layers: Vec<V4MoePreparedLayerWeights<B>>,
+}
+
+#[cfg(feature = "gpu-cuda")]
+impl<B: Backend> V4MoePreparedInfer<B> {
+    #[inline]
+    pub fn model(&self) -> &V4MoeModel<B> {
+        &self.model
+    }
+
+    #[inline]
+    pub const fn config(&self) -> &V4MoeConfig {
+        &self.model.config
+    }
+
+    /// Zero-host-sync prepared trunk forward using pre-packed BF16 expert weights.
+    pub fn forward_trunk_with_counts(
+        &self,
+        entities: Tensor<B, 3>,
+        entity_mask: Tensor<B, 2>,
+        pair_codes: Tensor<B, 3, Int>,
+        goal: Option<Tensor<B, 2>>,
+    ) -> (Tensor<B, 3>, Vec<Tensor<B, 1>>) {
+        self.model.forward_trunk_with_counts_impl(
+            entities,
+            entity_mask,
+            pair_codes,
+            goal,
+            Some(&self.layers),
+        )
+    }
+
+    /// Zero-host-sync full prepared forward pass (trunk + value + policy/Q heads).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_counts(
+        &self,
+        entities: Tensor<B, 3>,
+        entity_mask: Tensor<B, 2>,
+        pair_codes: Tensor<B, 3, Int>,
+        goal: Option<Tensor<B, 2>>,
+        actions: Tensor<B, 3>,
+        actor_idx: Tensor<B, 2, Int>,
+        target_idx: Tensor<B, 2, Int>,
+    ) -> (V4Output<B>, Vec<Tensor<B, 1>>) {
+        let (tokens, layer_counts) =
+            self.forward_trunk_with_counts(entities, entity_mask.clone(), pair_codes, goal);
+        let value = self.model.forward_value(&tokens);
+        let policy_q =
+            self.model
+                .forward_policy_q(&tokens, &entity_mask, actions, actor_idx, target_idx);
+        (
+            V4Output {
+                tokens,
+                value,
+                policy_q,
+            },
+            layer_counts,
+        )
     }
 }
 
@@ -2721,15 +3040,19 @@ mod tests {
             "fn compute_routing_device",
             "pub fn forward_device",
             "fn forward_device_opts",
-            "fn eval_experts_fused",
+            "fn forward_device_opts_prepared",
+            "fn eval_experts_fused_impl",
+            "fn eval_experts_fused_core_in",
             "fn smolgen_pair_bias_factorized",
             "fn forward_with_eff_pair_bias",
             "fn forward_with_fused_pair_bias",
             "fn forward_trunk_fused_pair_bias",
             "pub fn forward_trunk_with_counts",
+            "fn forward_trunk_with_counts_impl",
             "pub fn forward_value",
             "pub fn forward_policy_q",
             "pub fn forward_with_counts",
+            "pub fn prepare_cuda_inference",
         ];
         for sig in device_fns {
             let start = src
@@ -5525,6 +5848,7 @@ mod tests {
             crate::v4_cuda_kernels::set_all_kernel_switches(true, true, true, true);
             crate::v4_moe_cuda::set_wave34b_switches(true, true);
             crate::v4_moe_cuda::set_wave35d_switches(true, true, true);
+            crate::v4_moe_cuda::set_wave36a_mode(crate::v4_moe_cuda::W36A_DEFAULT_MODE);
         }
     }
 
@@ -6632,6 +6956,650 @@ mod tests {
                 let mut line_i = format!("[W35D MoE PURE-BF16   {label:7} N={bn:2}]");
                 let mut base_imed = 1.0f64;
                 for (ci, &(name, _, _, _)) in iso_cfgs.iter().enumerate() {
+                    let mut v = inf_ms[ci].clone();
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let med = v[v.len() / 2];
+                    if ci == 0 {
+                        base_imed = med;
+                    }
+                    let _ = write!(line_i, " {name}={:5.2}/{med:5.2}ms({:.2}x)", v[0], base_imed / med);
+                }
+                eprintln!("{line_i}");
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn wave36a_cuda_v4_moe_parity() {
+        use crate::v4_optim_cuda::{V4FusedAdamW, V4FusedAdamWConfig};
+        use burn_autodiff::Autodiff;
+        use burn_core::module::AutodiffModule;
+        use burn_core::tensor::bf16;
+        use burn_cuda::{Cuda, CudaDevice};
+
+        type AdC = Autodiff<Cuda<f32>>;
+        type CudaBf16 = Cuda<bf16, i32>;
+        let _guard = Wave34bSwitchResetGuard;
+        let device = CudaDevice::default();
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| {
+                    assert!(x.is_finite() && y.is_finite(), "non-finite: {x} vs {y}");
+                    (x - y).abs()
+                })
+                .fold(0.0f32, f32::max)
+        };
+
+        // 1. Unequal-width (`s_ff = 128 != e_ff = 64`) `out_bf16 = {true, false}` under AMP-BF16
+        //    across sparse-enabled, sparse-disabled (interleaved), and dense split fallback!
+        {
+            let cfg_uneq = V4Config::tactical_192x3().with_moe(8, 3, 128, 64);
+            let ffn = V4MoeFfn::<AdC>::new(&cfg_uneq, &device)
+                .unwrap()
+                .with_amp_bf16(true);
+            let mut rng = SplitMix64::new(36_050);
+            let b = 2usize;
+            let n = 16usize;
+            let d = cfg_uneq.base.d_model;
+            let x_v: Vec<f32> = (0..b * n * d).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.6).collect();
+            let mask_v: Vec<f32> = (0..b * n).map(|i| if i == 5 { 0.0 } else { 1.0 }).collect();
+            let dy_v: Vec<f32> = (0..b * n * d).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5).collect();
+
+            for &out_bf16 in &[false, true] {
+                let run_ffn = |sparse_on: bool, igu_on: bool| {
+                    crate::v4_cuda_kernels::set_all_kernel_switches(true, true, true, true);
+                    crate::v4_moe_cuda::set_wave34b_switches(true, igu_on);
+                    crate::v4_moe_cuda::set_wave35d_switches(true, true, sparse_on);
+                    crate::v4_moe_cuda::set_wave36a_mode(crate::v4_moe_cuda::W36A_DEFAULT_MODE);
+                    let xt = Tensor::<AdC, 3>::from_data(TensorData::new(x_v.clone(), [b, n, d]), &device)
+                        .require_grad();
+                    let mt = Tensor::<AdC, 2>::from_data(TensorData::new(mask_v.clone(), [b, n]), &device);
+                    let (y, cnt) = ffn.forward_device_opts(xt.clone(), Some(&mt), true, out_bf16);
+                    assert_eq!(
+                        y.dtype(),
+                        if out_bf16 { DType::BF16 } else { DType::F32 },
+                        "unequal-width out_bf16={out_bf16} sparse={sparse_on} igu={igu_on} dtype mismatch"
+                    );
+                    let dyt = Tensor::<AdC, 3>::from_data(
+                        TensorData::new(dy_v.clone(), [b, n, d]),
+                        (&device, if out_bf16 { DType::BF16 } else { DType::F32 }),
+                    );
+                    let g = (y.clone() * dyt).sum().backward();
+                    (
+                        y.into_data().convert::<f32>().to_vec::<f32>().unwrap(),
+                        cnt.into_data().to_vec::<f32>().unwrap(),
+                        xt.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        ffn.router.weight.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    )
+                };
+                let (y_sp, c_sp, dx_sp, dr_sp) = run_ffn(true, true);
+                let (y_igu, c_igu, dx_igu, dr_igu) = run_ffn(false, true);
+                let (y_den, c_den, dx_den, dr_den) = run_ffn(false, false);
+                assert_eq!(c_sp, c_igu);
+                assert_eq!(c_sp, c_den);
+                assert!(max_diff(&y_sp, &y_igu) < 2e-2, "uneq sparse vs igu y mismatch");
+                assert!(max_diff(&y_igu, &y_den) < 2e-2, "uneq igu vs dense y mismatch");
+                assert!(max_diff(&dx_sp, &dx_igu) < 4e-2, "uneq sparse vs igu dx mismatch");
+                assert!(max_diff(&dx_igu, &dx_den) < 4e-2, "uneq igu vs dense dx mismatch");
+                assert!(max_diff(&dr_sp, &dr_igu) < 4e-2, "uneq sparse vs igu router grad mismatch");
+                assert!(max_diff(&dr_igu, &dr_den) < 4e-2, "uneq igu vs dense router grad mismatch");
+            }
+            crate::v4_moe_cuda::set_wave34b_switches(true, true);
+            crate::v4_moe_cuda::set_wave35d_switches(true, true, true);
+        }
+
+        // 2. Full V4MoeModel parity: baseline W36A_MODE=0 vs {1=qkv, 2=pack, 4=active_bits, 7=all}
+        //    across static & smolgen, FP32 / AMP-BF16 / pure Cuda<bf16> / V4MoePreparedInfer,
+        //    plus empty experts, unequal widths, top_k=3, and 5-step V4FusedAdamW!
+        for &(label, smolgen, top_k, e_ff) in &[
+            ("static_128_k2", false, 2usize, 128usize),
+            ("smolgen_128_k2", true, 2usize, 128usize),
+            ("smolgen_64_k3", true, 3usize, 64usize),
+        ] {
+            let base_cfg = V4Config::tactical_192x3().with_smolgen(smolgen);
+            let cfg = base_cfg.with_moe(8, top_k, 128, e_ff);
+            let mut model = V4MoeModel::<AdC>::new(cfg, &device).expect("init V4MoeModel");
+
+            // Prepared snapshot MUST panic on Autodiff backend (cannot misuse during training!).
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = model.prepare_cuda_inference();
+                }))
+                .is_err(),
+                "prepare_cuda_inference must reject Autodiff<Cuda>"
+            );
+
+            let mut rng = SplitMix64::new(36_100 + u64::from(smolgen) * 7 + top_k as u64 * 13);
+            let fill = |rng: &mut SplitMix64, len: usize, sc: f32| -> Vec<f32> {
+                (0..len).map(|_| (rng.next_f32() * 2.0 - 1.0) * sc).collect()
+            };
+            let pt_len = base_cfg.n_layers * base_cfg.n_heads * base_cfg.pair_buckets;
+            model.pair_table = Param::initialized(
+                model.pair_table.id,
+                Tensor::<AdC, 3>::from_data(
+                    TensorData::new(
+                        fill(&mut rng, pt_len, 0.2),
+                        [base_cfg.n_layers, base_cfg.n_heads, base_cfg.pair_buckets],
+                    ),
+                    &device,
+                )
+                .require_grad(),
+            );
+            if let Some(ref ptd) = model.pair_table_dyn {
+                model.pair_table_dyn = Some(Param::initialized(
+                    ptd.id,
+                    Tensor::<AdC, 3>::from_data(
+                        TensorData::new(
+                            fill(&mut rng, pt_len, 0.15),
+                            [base_cfg.n_layers, base_cfg.n_heads, base_cfg.pair_buckets],
+                        ),
+                        &device,
+                    )
+                    .require_grad(),
+                ));
+            }
+            for (li, layer) in model.layers.iter_mut().enumerate() {
+                for (ei, b) in layer.moe.routing_bias_mut().iter_mut().enumerate() {
+                    if li == 1 && (ei == 0 || ei == 7) {
+                        *b = -10.0; // force empty experts 0 & 7 on layer 1
+                    } else {
+                        *b = ((li as f32) * 0.03 - 0.04) + ((ei as f32) - 3.5) * 0.02;
+                    }
+                }
+            }
+
+            let b = 2usize;
+            let a = 8usize;
+            let shapes: &[(bool, usize)] = if top_k == 3 {
+                &[(true, 16), (true, 64)]
+            } else {
+                &[(false, 16), (false, 64), (true, 1), (true, 16), (true, 32), (true, 64), (true, 70)]
+            };
+            for &(amp, n) in shapes {
+                let m = model.clone().with_amp_bf16(amp);
+                let mut irng = SplitMix64::new(36_200 + n as u64 + u64::from(smolgen) * 19);
+                let ent_v = fill(&mut irng, b * n * base_cfg.entity_dim, 0.8);
+                let mut mask_v = vec![1.0f32; b * n];
+                if n >= 4 {
+                    mask_v[n - 1] = 0.0;
+                }
+                let pair_v: Vec<i32> = (0..b * n * n).map(|k| (k % 2304) as i32).collect();
+                let goal_v = fill(&mut irng, b * base_cfg.goal_dim, 0.5);
+                let act_v = fill(&mut irng, b * a * base_cfg.action_dim, 0.8);
+                let actor_v: Vec<i32> = (0..b * a).map(|i| (i % n) as i32).collect();
+                let target_v: Vec<i32> = (0..b * a).map(|i| ((i * 3 + 1) % n) as i32).collect();
+
+                let mk = || {
+                    (
+                        Tensor::<AdC, 3>::from_data(TensorData::new(ent_v.clone(), [b, n, base_cfg.entity_dim]), &device),
+                        Tensor::<AdC, 2>::from_data(TensorData::new(mask_v.clone(), [b, n]), &device),
+                        Tensor::<AdC, 3, Int>::from_data(TensorData::new(pair_v.clone(), [b, n, n]), &device),
+                        Some(Tensor::<AdC, 2>::from_data(TensorData::new(goal_v.clone(), [b, base_cfg.goal_dim]), &device)),
+                        Tensor::<AdC, 3>::from_data(TensorData::new(act_v.clone(), [b, a, base_cfg.action_dim]), &device),
+                        Tensor::<AdC, 2, Int>::from_data(TensorData::new(actor_v.clone(), [b, a]), &device),
+                        Tensor::<AdC, 2, Int>::from_data(TensorData::new(target_v.clone(), [b, a]), &device),
+                    )
+                };
+
+                crate::v4_cuda_kernels::set_all_kernel_switches(true, true, true, true);
+                crate::v4_moe_cuda::set_wave34b_switches(true, true);
+                crate::v4_moe_cuda::set_wave35d_switches(true, true, true);
+                crate::v4_moe_cuda::set_wave36a_mode(0);
+                let (e, mk_t, p, g, ac, ai, ti) = mk();
+                let (o0, c0) = m.forward_with_counts(e, mk_t, p, g, ac, ai, ti);
+                let l0 = o0.value.hl_logits.clone().powf_scalar(2.0).mean()
+                    + o0.policy_q.policy_logits.clone().powf_scalar(2.0).mean()
+                    + o0.policy_q.sibling_q.clone().powf_scalar(2.0).mean();
+                let gr0 = l0.backward();
+                let hl0 = o0.value.hl_logits.into_data().to_vec::<f32>().unwrap();
+                let pol0 = o0.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap();
+                let cnt0: Vec<Vec<f32>> = c0.iter().map(|c| c.clone().into_data().to_vec::<f32>().unwrap()).collect();
+                let qkv0 = m.layers[0].qkv.weight.grad(&gr0).unwrap().into_data().to_vec::<f32>().unwrap();
+                let r0 = m.layers[0].moe.router.weight.grad(&gr0).unwrap().into_data().to_vec::<f32>().unwrap();
+                let e0 = m.layers[0].moe.routed[0].gate_up.weight.grad(&gr0).unwrap().into_data().to_vec::<f32>().unwrap();
+
+                for &mode in &[1u8, 2, 3] {
+                    crate::v4_moe_cuda::set_wave36a_mode(mode);
+                    let (e, mk_t, p, g, ac, ai, ti) = mk();
+                    let (om, cm) = m.forward_with_counts(e, mk_t, p, g, ac, ai, ti);
+                    let lm = om.value.hl_logits.clone().powf_scalar(2.0).mean()
+                        + om.policy_q.policy_logits.clone().powf_scalar(2.0).mean()
+                        + om.policy_q.sibling_q.clone().powf_scalar(2.0).mean();
+                    let grm = lm.backward();
+
+                    let cntm: Vec<Vec<f32>> = cm.iter().map(|c| c.clone().into_data().to_vec::<f32>().unwrap()).collect();
+                    assert_eq!(cntm[1][0], 0.0);
+                    assert_eq!(cntm[1][7], 0.0);
+                    let g_empty0 = m.layers[1].moe.routed[0].gate_up.weight.grad(&grm).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let g_empty7 = m.layers[1].moe.routed[7].down.weight.grad(&grm).unwrap().into_data().to_vec::<f32>().unwrap();
+                    assert!(g_empty0.iter().all(|&v| v == 0.0), "W36A m={mode} empty expert 0 grad non-zero");
+                    assert!(g_empty7.iter().all(|&v| v == 0.0), "W36A m={mode} empty expert 7 grad non-zero");
+
+                    let same_rt = cnt0 == cntm;
+                    let tol = if mode == 2 {
+                        1e-5f32 // pack+cast is bit-identical!
+                    } else if !amp {
+                        1e-3f32
+                    } else if same_rt {
+                        4e-2f32
+                    } else {
+                        1.5e-1f32
+                    };
+                    let e_hl = max_diff(&hl0, &om.value.hl_logits.into_data().to_vec::<f32>().unwrap());
+                    let e_pol = max_diff(&pol0, &om.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap());
+                    assert!(
+                        e_hl < tol && e_pol < tol,
+                        "W36A m={mode} {label} amp={amp} N={n} rt={same_rt}: hl={e_hl:.2e} pol={e_pol:.2e}"
+                    );
+                    if !amp || same_rt {
+                        let e_qkv = max_diff(&qkv0, &m.layers[0].qkv.weight.grad(&grm).unwrap().into_data().to_vec::<f32>().unwrap());
+                        let e_r0 = max_diff(&r0, &m.layers[0].moe.router.weight.grad(&grm).unwrap().into_data().to_vec::<f32>().unwrap());
+                        let e_e0 = max_diff(&e0, &m.layers[0].moe.routed[0].gate_up.weight.grad(&grm).unwrap().into_data().to_vec::<f32>().unwrap());
+                        assert!(
+                            e_qkv < tol && e_r0 < tol && e_e0 < tol,
+                            "W36A m={mode} grads {label} amp={amp} N={n}: qkv={e_qkv:.2e} r0={e_r0:.2e} e0={e_e0:.2e}"
+                        );
+                    }
+                }
+
+                // Pure Cuda<bf16, i32> + V4MoePreparedInfer parity
+                if amp && (n == 16 || n == 64) {
+                    let bf_m = model.valid().cast_to_bf16_inference(&device);
+                    let prep_bf = bf_m.prepare_cuda_inference();
+                    let mk_bf = || {
+                        (
+                            Tensor::<CudaBf16, 3>::from_data(TensorData::new(ent_v.clone(), [b, n, base_cfg.entity_dim]), (&device, DType::BF16)),
+                            Tensor::<CudaBf16, 2>::from_data(TensorData::new(mask_v.clone(), [b, n]), (&device, DType::BF16)),
+                            Tensor::<CudaBf16, 3, Int>::from_data(TensorData::new(pair_v.clone(), [b, n, n]), &device),
+                            Some(Tensor::<CudaBf16, 2>::from_data(TensorData::new(goal_v.clone(), [b, base_cfg.goal_dim]), (&device, DType::BF16))),
+                            Tensor::<CudaBf16, 3>::from_data(TensorData::new(act_v.clone(), [b, a, base_cfg.action_dim]), (&device, DType::BF16)),
+                            Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new(actor_v.clone(), [b, a]), &device),
+                            Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new(target_v.clone(), [b, a]), &device),
+                        )
+                    };
+                    crate::v4_moe_cuda::set_wave36a_mode(0);
+                    let (e, mk_t, p, g, ac, ai, ti) = mk_bf();
+                    let (ob0, _) = bf_m.forward_with_counts(e, mk_t, p, g, ac, ai, ti);
+                    crate::v4_moe_cuda::set_wave36a_mode(3);
+                    let (e, mk_t, p, g, ac, ai, ti) = mk_bf();
+                    let (ob7, cb7) = bf_m.forward_with_counts(e, mk_t, p, g, ac, ai, ti);
+                    let (e, mk_t, p, g, ac, ai, ti) = mk_bf();
+                    let (obp, cbp) = prep_bf.forward_with_counts(e, mk_t, p, g, ac, ai, ti);
+
+                    let p0 = ob0.policy_q.policy_logits.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+                    let p7 = ob7.policy_q.policy_logits.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+                    let pp = obp.policy_q.policy_logits.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+                    assert_eq!(p7, pp, "V4MoePreparedInfer must be bit-identical to pure BF16 W36A");
+                    for (c1, c2) in cb7.iter().zip(cbp.iter()) {
+                        assert_eq!(
+                            c1.clone().into_data().to_vec::<f32>().unwrap(),
+                            c2.clone().into_data().to_vec::<f32>().unwrap()
+                        );
+                    }
+                    let e_bf = max_diff(&p0, &p7);
+                    assert!(e_bf < 1e-1, "W36A pure-BF16 {label} N={n} err={e_bf:.2e}");
+                }
+            }
+
+            // 5-step V4FusedAdamW convergence with AMP-BF16 + W36A mode=3
+            if top_k == 2 {
+                crate::v4_moe_cuda::set_wave36a_mode(3);
+                let mut tr_m = model.clone().with_amp_bf16(true);
+                let mut optim = V4FusedAdamW::<AdC>::new(V4FusedAdamWConfig::default());
+                let n_tr = 32usize;
+                let ent_tr = Tensor::<AdC, 3>::from_data(TensorData::new(fill(&mut rng, b * n_tr * base_cfg.entity_dim, 0.8), [b, n_tr, base_cfg.entity_dim]), &device);
+                let mask_tr = Tensor::<AdC, 2>::ones([b, n_tr], &device);
+                let pair_tr = Tensor::<AdC, 3, Int>::from_data(TensorData::new((0..b * n_tr * n_tr).map(|k| (k % 2304) as i32).collect(), [b, n_tr, n_tr]), &device);
+                let goal_tr = Tensor::<AdC, 2>::from_data(TensorData::new(fill(&mut rng, b * base_cfg.goal_dim, 0.5), [b, base_cfg.goal_dim]), &device);
+                let act_tr = Tensor::<AdC, 3>::from_data(TensorData::new(fill(&mut rng, b * a * base_cfg.action_dim, 0.8), [b, a, base_cfg.action_dim]), &device);
+                let actor_tr = Tensor::<AdC, 2, Int>::from_data(TensorData::new((0..b * a).map(|i| (i % n_tr) as i32).collect(), [b, a]), &device);
+                let target_tr = Tensor::<AdC, 2, Int>::from_data(TensorData::new((0..b * a).map(|i| ((i * 3 + 1) % n_tr) as i32).collect(), [b, a]), &device);
+                let mut losses = Vec::with_capacity(5);
+                for _ in 0..5 {
+                    let (o, lc) = tr_m.forward_with_counts(ent_tr.clone(), mask_tr.clone(), pair_tr.clone(), Some(goal_tr.clone()), act_tr.clone(), actor_tr.clone(), target_tr.clone());
+                    let l = o.value.hl_logits.powf_scalar(2.0).mean() + o.policy_q.policy_logits.powf_scalar(2.0).mean() + o.policy_q.sibling_q.powf_scalar(2.0).mean();
+                    let lv = l.clone().into_data().to_vec::<f32>().unwrap()[0];
+                    assert!(lv.is_finite());
+                    losses.push(lv);
+                    let g = l.backward();
+                    tr_m = optim.step(3e-4, tr_m, g);
+                    tr_m.apply_routing_bias_updates_device(&lc);
+                }
+                assert!(losses[4] < losses[0], "W36A MoE {label} 5-step loss did not decrease: {losses:?}");
+            }
+        }
+        eprintln!("[Wave36A full V4MoeModel parity] ALL PASS (unequal out_bf16 + FP32/AMP-BF16/pure-BF16/PreparedInfer + empty experts + top_k=3 + 5-step AdamW)");
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[ignore = "Wave 36A RTX 5070 Ti A/B benchmark (isolated pack+cast + MoE-FFN + V4MoeModel W36A_MODE={0,1,2,4,7} train + pure BF16 + prepared infer + VRAM)"]
+    #[test]
+    fn wave36a_cuda_v4_moe_ab_benchmark() {
+        use crate::v4_optim_cuda::{V4FusedAdamW, V4FusedAdamWConfig};
+        use burn_autodiff::Autodiff;
+        use burn_core::tensor::bf16;
+        use burn_cuda::{Cuda, CudaDevice};
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        type AdC = Autodiff<Cuda<f32>>;
+        type CudaBf16 = Cuda<bf16, i32>;
+        let _guard = Wave34bSwitchResetGuard;
+        let device = CudaDevice::default();
+        let bs = 512usize;
+        let a = 16usize;
+
+        let query_vram_mib = || -> u64 {
+            std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next()?.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+
+        let make_inputs_ad = |base_cfg: V4Config, bn: usize, seed: u64| {
+            let mut rng = SplitMix64::new(seed);
+            let ent: Vec<f32> = (0..bs * bn * base_cfg.entity_dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let mask: Vec<f32> = (0..bs * bn).map(|i| if i % bn == bn - 1 { 0.0 } else { 1.0 }).collect();
+            let pair: Vec<i32> = (0..bs * bn * bn).map(|k| (k % 2304) as i32).collect();
+            let goal: Vec<f32> = (0..bs * base_cfg.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+            let act: Vec<f32> = (0..bs * a * base_cfg.action_dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let actor: Vec<i32> = (0..bs * a).map(|i| (i % (bn - 1)) as i32).collect();
+            let target: Vec<i32> = (0..bs * a).map(|i| ((i * 3 + 1) % (bn - 1)) as i32).collect();
+            (
+                Tensor::<AdC, 3>::from_data(TensorData::new(ent, [bs, bn, base_cfg.entity_dim]), &device),
+                Tensor::<AdC, 2>::from_data(TensorData::new(mask, [bs, bn]), &device),
+                Tensor::<AdC, 3, Int>::from_data(TensorData::new(pair, [bs, bn, bn]), &device),
+                Tensor::<AdC, 2>::from_data(TensorData::new(goal, [bs, base_cfg.goal_dim]), &device),
+                Tensor::<AdC, 3>::from_data(TensorData::new(act, [bs, a, base_cfg.action_dim]), &device),
+                Tensor::<AdC, 2, Int>::from_data(TensorData::new(actor, [bs, a]), &device),
+                Tensor::<AdC, 2, Int>::from_data(TensorData::new(target, [bs, a]), &device),
+            )
+        };
+
+        // Separate-process VRAM mode: W36A_VRAM_MODE=<train_m0|train_m7|infer_m0|infer_m7|infer_prep>:<static|smolgen>:<n>
+        if let Ok(spec) = std::env::var("W36A_VRAM_MODE") {
+            let parts: Vec<&str> = spec.split(':').collect();
+            assert_eq!(parts.len(), 3);
+            let mode_s = parts[0];
+            let smolgen = parts[1] == "smolgen";
+            let bn: usize = parts[2].parse().unwrap();
+            let cfg = V4Config::tactical_192x3().with_smolgen(smolgen).with_moe(8, 2, 128, 128);
+            let (w36_bits, use_prep) = match mode_s {
+                "train_m0" | "infer_m0" => (0u8, false),
+                "train_m1" | "infer_m1" => (1u8, false),
+                "train_m2" | "infer_m2" => (2u8, false),
+                "train_m3" | "infer_m3" => (3u8, false),
+                "infer_prep" => (3u8, true),
+                other => panic!("unknown W36A_VRAM_MODE `{other}`"),
+            };
+            crate::v4_cuda_kernels::set_all_kernel_switches(true, true, true, true);
+            crate::v4_moe_cuda::set_wave34b_switches(true, true);
+            crate::v4_moe_cuda::set_wave35d_switches(true, true, true);
+            crate::v4_moe_cuda::set_wave36a_mode(w36_bits);
+
+            let v0 = query_vram_mib();
+            let ms = if mode_s.starts_with("train") {
+                let mut model = V4MoeModel::<AdC>::new(cfg, &device).unwrap().with_amp_bf16(true);
+                let mut optim = V4FusedAdamW::<AdC>::new(V4FusedAdamWConfig::default());
+                let (ent_t, mask_t, pair_t, goal_t, act_t, actor_t, target_t) =
+                    make_inputs_ad(cfg.base, bn, 36_960 + bn as u64);
+                for _ in 0..3 {
+                    let (o, lc) = model.forward_with_counts(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), actor_t.clone(), target_t.clone());
+                    let l = o.value.hl_logits.powf_scalar(2.0).mean() + o.policy_q.policy_logits.powf_scalar(2.0).mean() + o.policy_q.sibling_q.powf_scalar(2.0).mean();
+                    let g = l.backward();
+                    model = optim.step(1e-4, model, g);
+                    model.apply_routing_bias_updates_device(&lc);
+                }
+                AdC::sync(&device).expect("pre");
+                let t0 = Instant::now();
+                let iters = 12usize;
+                for _ in 0..iters {
+                    let (o, _lc) = model.forward_with_counts(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), actor_t.clone(), target_t.clone());
+                    let l = o.value.hl_logits.powf_scalar(2.0).mean() + o.policy_q.policy_logits.powf_scalar(2.0).mean() + o.policy_q.sibling_q.powf_scalar(2.0).mean();
+                    let g = l.backward();
+                    model = optim.step(1e-4, model, g);
+                }
+                AdC::sync(&device).expect("post");
+                t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+            } else {
+                let model = V4MoeModel::<CudaBf16>::new(cfg, &device).unwrap();
+                let prep = use_prep.then(|| model.prepare_cuda_inference());
+                let mut rng = SplitMix64::new(36_970 + bn as u64);
+                let ent_t = Tensor::<CudaBf16, 3>::from_data(TensorData::new((0..bs * bn * cfg.base.entity_dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect(), [bs, bn, cfg.base.entity_dim]), (&device, DType::BF16));
+                let mask_t = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), (&device, DType::BF16));
+                let pair_t = Tensor::<CudaBf16, 3, Int>::from_data(TensorData::new((0..bs * bn * bn).map(|k| (k % 2304) as i32).collect(), [bs, bn, bn]), &device);
+                let goal_t = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.base.goal_dim], [bs, cfg.base.goal_dim]), (&device, DType::BF16));
+                let act_t = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * a * cfg.base.action_dim], [bs, a, cfg.base.action_dim]), (&device, DType::BF16));
+                let actor_t = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * a).map(|i| (i % bn) as i32).collect(), [bs, a]), &device);
+                let target_t = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * a).map(|i| ((i * 3 + 1) % bn) as i32).collect(), [bs, a]), &device);
+                for _ in 0..4 {
+                    let (o, _) = if let Some(ref p) = prep {
+                        p.forward_with_counts(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), actor_t.clone(), target_t.clone())
+                    } else {
+                        model.forward_with_counts(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), actor_t.clone(), target_t.clone())
+                    };
+                    let _ = o.value.hl_logits.sum().into_data();
+                }
+                CudaBf16::sync(&device).expect("pre");
+                let t0 = Instant::now();
+                let iters = 20usize;
+                for _ in 0..iters {
+                    let (o, lc) = if let Some(ref p) = prep {
+                        p.forward_with_counts(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), actor_t.clone(), target_t.clone())
+                    } else {
+                        model.forward_with_counts(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), actor_t.clone(), target_t.clone())
+                    };
+                    std::hint::black_box((o.value.hl_logits, o.policy_q.policy_logits, lc));
+                }
+                CudaBf16::sync(&device).expect("post");
+                t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+            };
+            let v1 = query_vram_mib();
+            eprintln!(
+                "W36A_VRAM mode={mode_s} kind={} N={bn} ms={ms:.2} sps={:.0} vram_before={v0}MiB vram_after={v1}MiB delta={}MiB",
+                parts[1],
+                bs as f64 / (ms * 1e-3),
+                v1.saturating_sub(v0),
+            );
+            return;
+        }
+
+        // 1. Isolated 3-layer Pack+Cast microbench (K=8, W_gu=[192,256] + W_dn=[128,192])
+        {
+            let mut rng = SplitMix64::new(36_400);
+            let mk_w = |r: usize, c: usize, rng: &mut SplitMix64| -> Vec<Tensor<AdC, 2>> {
+                (0..8)
+                    .map(|_| {
+                        Tensor::<AdC, 2>::from_data(
+                            TensorData::new((0..r * c).map(|_| rng.next_f32() - 0.5).collect(), [r, c]),
+                            &device,
+                        )
+                        .require_grad()
+                    })
+                    .collect()
+            };
+            let w_gu_s = mk_w(192, 256, &mut rng);
+            let w_dn_s = mk_w(128, 192, &mut rng);
+            let d_gu = Tensor::<AdC, 3>::from_data(
+                TensorData::new(vec![0.1f32; 8 * 192 * 256], [8, 192, 256]),
+                (&device, DType::BF16),
+            );
+            let d_dn = Tensor::<AdC, 3>::from_data(
+                TensorData::new(vec![0.1f32; 8 * 128 * 192], [8, 128, 192]),
+                (&device, DType::BF16),
+            );
+            let run_pack = |fused: bool| {
+                crate::v4_moe_cuda::set_wave36a_mode(if fused { 2 } else { 0 });
+                for _ in 0..3 {
+                    let pgu = if fused {
+                        crate::v4_moe_cuda::try_fused_pack_routed_weights_bf16(w_gu_s.clone()).unwrap()
+                    } else {
+                        Tensor::stack::<3>(w_gu_s.clone(), 0).cast(FloatDType::BF16)
+                    };
+                    let pdn = if fused {
+                        crate::v4_moe_cuda::try_fused_pack_routed_weights_bf16(w_dn_s.clone()).unwrap()
+                    } else {
+                        Tensor::stack::<3>(w_dn_s.clone(), 0).cast(FloatDType::BF16)
+                    };
+                    let g = ((pgu * d_gu.clone()).sum() + (pdn * d_dn.clone()).sum()).backward();
+                    std::hint::black_box(w_gu_s[0].grad(&g));
+                }
+            };
+            for &fused in &[false, true] {
+                for _ in 0..5 {
+                    run_pack(fused);
+                }
+            }
+            let mut ms_pair = [0.0f64; 2];
+            for (ci, &fused) in [false, true].iter().enumerate() {
+                AdC::sync(&device).expect("pre");
+                let t0 = Instant::now();
+                let iters = 30usize;
+                for _ in 0..iters {
+                    run_pack(fused);
+                }
+                AdC::sync(&device).expect("post");
+                ms_pair[ci] = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            }
+            eprintln!(
+                "[W36A ISO PACK+CAST x3L K=8 fwd+bwd] stack+cast={:.3}ms fused={:.3}ms ({:.2}x)",
+                ms_pair[0],
+                ms_pair[1],
+                ms_pair[0] / ms_pair[1]
+            );
+        }
+
+        // 2. Interleaved full V4MoeModel A/B: W36A_MODE in {0=base, 1=qkv, 2=pack, 3=all(qkv+pack)}
+        let tr_cfgs: &[(&str, u8)] = &[
+            ("m0_base", 0),
+            ("m1_qkv", 1),
+            ("m2_pack", 2),
+            ("m3_all", 3),
+        ];
+        let inf_cfgs: &[(&str, u8, bool)] = &[
+            ("m0_base", 0, false),
+            ("m1_qkv", 1, false),
+            ("m2_pack", 2, false),
+            ("m3_all", 3, false),
+            ("prep", 3, true),
+        ];
+
+        for &(label, smolgen) in &[("static", false), ("smolgen", true)] {
+            let cfg = V4Config::tactical_192x3().with_smolgen(smolgen).with_moe(8, 2, 128, 128);
+            for &bn in &[16usize, 32, 64] {
+                let (ent_t, mask_t, pair_t, goal_t, act_t, actor_t, target_t) =
+                    make_inputs_ad(cfg.base, bn, 36_980 + bn as u64 + u64::from(smolgen) * 10);
+                let mut models: Vec<V4MoeModel<AdC>> = tr_cfgs
+                    .iter()
+                    .map(|_| V4MoeModel::<AdC>::new(cfg, &device).unwrap().with_amp_bf16(true))
+                    .collect();
+                let mut optims: Vec<V4FusedAdamW<AdC>> = tr_cfgs
+                    .iter()
+                    .map(|_| V4FusedAdamW::<AdC>::new(V4FusedAdamWConfig::default()))
+                    .collect();
+                let steps = if bn >= 64 { 8usize } else { 12usize };
+                let mut per_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(steps); tr_cfgs.len()];
+
+                let mut run_tr = |ci: usize, bits: u8, update_bias: bool| {
+                    crate::v4_cuda_kernels::set_all_kernel_switches(true, true, true, true);
+                    crate::v4_moe_cuda::set_wave34b_switches(true, true);
+                    crate::v4_moe_cuda::set_wave35d_switches(true, true, true);
+                    crate::v4_moe_cuda::set_wave36a_mode(bits);
+                    let (o, lc) = models[ci].forward_with_counts(
+                        ent_t.clone(),
+                        mask_t.clone(),
+                        pair_t.clone(),
+                        Some(goal_t.clone()),
+                        act_t.clone(),
+                        actor_t.clone(),
+                        target_t.clone(),
+                    );
+                    let l = o.value.hl_logits.powf_scalar(2.0).mean()
+                        + o.policy_q.policy_logits.powf_scalar(2.0).mean()
+                        + o.policy_q.sibling_q.powf_scalar(2.0).mean();
+                    let g = l.backward();
+                    let m = models[ci].clone();
+                    models[ci] = optims[ci].step(1e-4, m, g);
+                    if update_bias {
+                        models[ci].apply_routing_bias_updates_device(&lc);
+                    }
+                };
+
+                for (ci, &(_, bits)) in tr_cfgs.iter().enumerate() {
+                    for _ in 0..2 {
+                        run_tr(ci, bits, true);
+                    }
+                }
+                for _ in 0..steps {
+                    for (ci, &(_, bits)) in tr_cfgs.iter().enumerate() {
+                        AdC::sync(&device).expect("pre");
+                        let t0 = Instant::now();
+                        run_tr(ci, bits, false);
+                        AdC::sync(&device).expect("post");
+                        per_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                let mut line = format!("[W36A MoE TRAIN+ADAMW {label:7} N={bn:2}]");
+                let mut base_med = 1.0f64;
+                for (ci, &(name, _)) in tr_cfgs.iter().enumerate() {
+                    let mut v = per_ms[ci].clone();
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let med = v[v.len() / 2];
+                    if ci == 0 {
+                        base_med = med;
+                    }
+                    let _ = write!(line, " {name}={:5.2}/{med:5.2}ms({:.2}x)", v[0], base_med / med);
+                }
+                eprintln!("{line}");
+
+                // Pure Cuda<bf16> + V4MoePreparedInfer interleaved A/B
+                let bf_m = V4MoeModel::<CudaBf16>::new(cfg, &device).unwrap();
+                crate::v4_moe_cuda::set_wave36a_mode(3);
+                let prep_bf = bf_m.prepare_cuda_inference();
+                let mut rng = SplitMix64::new(36_990 + bn as u64);
+                let ent_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new((0..bs * bn * cfg.base.entity_dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect(), [bs, bn, cfg.base.entity_dim]), (&device, DType::BF16));
+                let mask_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), (&device, DType::BF16));
+                let pair_b = Tensor::<CudaBf16, 3, Int>::from_data(TensorData::new((0..bs * bn * bn).map(|k| (k % 2304) as i32).collect(), [bs, bn, bn]), &device);
+                let goal_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.base.goal_dim], [bs, cfg.base.goal_dim]), (&device, DType::BF16));
+                let act_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * a * cfg.base.action_dim], [bs, a, cfg.base.action_dim]), (&device, DType::BF16));
+                let actor_b = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * a).map(|i| (i % bn) as i32).collect(), [bs, a]), &device);
+                let target_b = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * a).map(|i| ((i * 3 + 1) % bn) as i32).collect(), [bs, a]), &device);
+
+                let mut inf_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(14); inf_cfgs.len()];
+                let run_inf = |bits: u8, use_prep: bool| {
+                    crate::v4_cuda_kernels::set_all_kernel_switches(true, true, true, true);
+                    crate::v4_moe_cuda::set_wave34b_switches(true, true);
+                    crate::v4_moe_cuda::set_wave35d_switches(true, true, true);
+                    crate::v4_moe_cuda::set_wave36a_mode(bits);
+                    let (o, lc) = if use_prep {
+                        prep_bf.forward_with_counts(ent_b.clone(), mask_b.clone(), pair_b.clone(), Some(goal_b.clone()), act_b.clone(), actor_b.clone(), target_b.clone())
+                    } else {
+                        bf_m.forward_with_counts(ent_b.clone(), mask_b.clone(), pair_b.clone(), Some(goal_b.clone()), act_b.clone(), actor_b.clone(), target_b.clone())
+                    };
+                    std::hint::black_box((o.value.hl_logits, o.policy_q.policy_logits, lc));
+                };
+                for &(_, bits, use_prep) in inf_cfgs {
+                    for _ in 0..3 {
+                        run_inf(bits, use_prep);
+                    }
+                }
+                for _ in 0..14 {
+                    for (ci, &(_, bits, use_prep)) in inf_cfgs.iter().enumerate() {
+                        CudaBf16::sync(&device).expect("pre");
+                        let t0 = Instant::now();
+                        run_inf(bits, use_prep);
+                        CudaBf16::sync(&device).expect("post");
+                        inf_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                let mut line_i = format!("[W36A MoE PURE-BF16   {label:7} N={bn:2}]");
+                let mut base_imed = 1.0f64;
+                for (ci, &(name, _, _)) in inf_cfgs.iter().enumerate() {
                     let mut v = inf_ms[ci].clone();
                     v.sort_by(|a, b| a.total_cmp(b));
                     let med = v[v.len() / 2];

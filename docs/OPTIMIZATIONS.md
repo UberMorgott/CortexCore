@@ -1401,3 +1401,39 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs, `B=512, A=16`
 | **CUDA BF16-cast** (`SGD` ×3, `DType::BF16`) | `DenseMlp 768→1344→32` | **0** | `2.37e-3` | `1.26e-5` | `1.37e-4` | `2.83e-5` / `2.39e-4` |
 | **CUDA BF16-cast** (`SGD` ×3, `DType::BF16`) | `SimBaFilmNet 96→64→48` | **0** | `2.17e-2` | `3.43e-4` | `8.15e-4` | `1.10e-4` / `1.05e-3` |
 | **CUDA BF16-cast** (`SGD` ×3, `DType::BF16`) | `EntitySetSoftMoE d=48` | **0** | `6.96e-2` | `4.19e-4` | `2.17e-3` | `8.76e-5` / `1.26e-3` |
+---
+
+## 48. Wave 36A — CUDA MoE Packed QKV + Fused Expert Weight Pack/Cast + `V4MoePreparedInfer` + Top-K Sum-Order & Unequal-Width `out_bf16` Fixes (`v4_moe_burn.rs`, `v4_moe_cuda.rs`)
+
+- **Goal**: Eliminate the remaining per-layer launch/memory bottlenecks around Wave 35D's Sparse Top-K Grouped BF16 Tensor-Core MoE (`qkv` split overhead, per-layer `Tensor::stack` + BF16 weight cast/unstack, pure-inference weight repacking) and close Codex Astra's `6113960` correctness audit items (`3 <= top_k < K` clamp sum-order alignment, `s_ff != e_ff` AMP `out_bf16` contract) while preserving canonical `routed: Vec<V4MoeExpertBurn<B>>` `Record` paths, `ParamId`s, `.cbin` v6, P0 `cubek_safe_matmul_*` guards, and 0 host syncs.
+- **Kept Winners**:
+  - **Part A1 — Packed QKV in `V4MoeTransformerBlock` (`v4_moe_burn.rs`)**: mirrored Wave 35B (`linear_forward_3d_impl(&self.qkv, ...)` → `try_fused_flash_pair_bias_attn_packed_qkv`) inside `V4MoeTransformerBlock::forward_with_fused_pair_bias` with split fallback, leaving materialized attention untouched (**`1.03–1.15×`** standalone on train, **`1.03–1.11×`** on pure BF16 infer).
+  - **Part A2 — Fused Expert Weight Pack+Cast (`v4_moe_cuda.rs`, `v4_moe_burn.rs`) + `V4MoePreparedInfer`**:
+    - `try_fused_pack_routed_weights_bf16` (`moe_pack_weights_bf16_w36a_kernel` + `moe_unpack_weights_bwd_w36a_kernel` via CubeCL `Sequence<Array<Vector<F, N>>>`, 1 coalesced launch per `<= 8` experts, custom `Backward<Cuda, K>` for `1 <= K <= 32` supporting frozen-expert subsets): replaces `K` unsqueezes + `Tensor::cat` + `.cast(BF16)` (and backward cast + `K` slices) with **1 kernel launch** (`K=8`: **`1.29–1.44×`** isolated 3-layer pack+cast, **`1.03–1.17×`** standalone train, **`1.06–1.16×`** standalone pure BF16 infer, **`0 B`** extra backward state).
+    - Opt-in immutable inference-only `V4MoePreparedInfer<B>` (`V4MoeModel::prepare_cuda_inference()`, explicitly panics on `Autodiff` training backends, never caches by `ParamId`): pre-packs `[K, D, 2*e_ff]` & `[K, e_ff, D]` BF16 weights + shared BF16 weights once (**`1.13–1.36×`** pure BF16 infer, **`90,932 s/s`** at `static N=64`).
+  - **Part A3 Correctness Fixes**:
+    - General Top-K (`3 <= top_k < K`) ascending expert-index denominator sum in `moe_routing_fwd_w36a_v2_kernel` matching `moe_routing_bwd_kernel` bit-for-bit across the `1e-20` clamp boundary.
+    - Fixed latent `K == 32` `CUDA_ERROR_ILLEGAL_ADDRESS` in `moe_sparse_prefix_sum_w36a_kernel` (32-lane CTA never reached `lane == 32`; now writes final sentinel `k` from lane `0`).
+    - Unequal-width `s_ff != e_ff` AMP `out_bf16` contract in `V4MoeFfn::eval_experts_fused_core_in`: sums `y_shared + y_routed` in FP32 and casts once to BF16 iff `use_bf16_amp && out_bf16` (preserving FP32 router).
+- **Dropped After A/B**:
+  - **`active_bits` routing metadata reuse (`m4_ab`)**: A/B tested on RTX 5070 Ti (`0.92–1.01×` across all 12 train/infer workloads) — `weights: [T, K]` (`<= 1 MiB`) is already L2-hot after routing, so extra `burn-fusion` handle registration + U32 allocation overhead exceeded the weight-scan savings. Reverted completely so `A1 + A2` (`m3_all`) runs faster without it.
+- **Verification**:
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`, `cargo test -p cortex-nn --features burn-ndarray --lib -- v4_moe` (16/16 pass incl. expanded `v4_moe_forward_device_static_zero_host_sync_audit`), and all 7 release GPU parity/regression tests (`wave36a_isolated_pack_routing_sum_order_parity` [`K=1..32`, unaligned, frozen, `top_k=3,8`, `K=32` bit 31, ties, clamp `±1 ULP`, underflow, all-masked, empty experts], `wave36a_cuda_v4_moe_parity` [unequal `out_bf16`, FP32/AMP-BF16/pure-BF16/`PreparedInfer`, 5-step `V4FusedAdamW`], `wave35d_*`, `wave34b_*`, `wave31b_*`) ALL PASS.
+
+Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-process `nvidia-smi` VRAM deltas, `V4MoeModel 192×3, K=8, top_k=2, 128/128, 2.68M` params, `B=512, A=16`, `AMP-BF16 + V4FusedAdamW` & pure `Cuda<bf16>`):
+
+| Workload (`B=512, A=16`, med ms: R1 / R2) | Baseline `d685f7c` (`m0`) | `m1` (A1 QKV) | `m2` (A2 Pack) | **Wave 36A `m3` (A1+A2)** | **`V4MoePreparedInfer`** | Speedup (R1 / R2) | Separate-Process dVRAM (`N=64`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **ISO Pack+Cast ×3L `K=8` (fwd+bwd)** | `1.715 / 1.785 ms` | — | **`1.193 / 1.379 ms`** | — | — | **`1.44× / 1.29×`** | — |
+| **Train `static N=16`** | `12.84 / 13.91 ms` | `12.34 / 12.87` | `12.63 / 12.49` | **`10.46 / 11.52 ms`** (min `10.00`) | — | **`1.23× / 1.21×`** | — |
+| **Train `static N=32`** | `15.32 / 16.03 ms` | `13.92 / 14.38` | `14.03 / 14.65` | **`13.11 / 13.75 ms`** (min `12.89`) | — | **`1.17× / 1.17×`** | — |
+| **Train `static N=64`** | `24.41 / 25.23 ms` | `23.80 / 23.84` | `23.59 / 24.00` | **`22.65 / 22.97 ms`** (iso `22.63`, `22.6k s/s`) | — | **`1.08× / 1.10×`** | `1,347 → 1,347 MiB` (**`0 MiB`**) |
+| **Train `smolgen N=16`** | `15.38 / 15.20 ms` | `13.35 / 14.34` | `13.18 / 13.07` | **`12.53 / 12.37 ms`** (min `11.10`) | — | **`1.23× / 1.23×`** | — |
+| **Train `smolgen N=32`** | `17.61 / 17.50 ms` | `15.53 / 15.59` | `15.88 / 15.35` | **`14.59 / 14.43 ms`** (min `14.10`) | — | **`1.21× / 1.21×`** | — |
+| **Train `smolgen N=64`** | `26.45 / 26.89 ms` | `25.02 / 24.94` | `24.95 / 24.97` | **`24.75 / 24.42 ms`** (iso `24.94`, `20.5k s/s`) | — | **`1.07× / 1.10×`** | `1,348 → 1,347 MiB` (**`-1 MiB`**) |
+| **Pure `BF16` `static N=16`** | `4.02 / 4.29 ms` | `3.67 / 4.03` | `4.09 / 4.03` | **`3.35 / 3.55 ms`** | **`3.06 / 3.26 ms`** | `1.20/1.21×` \| **`1.32/1.31×`** | — |
+| **Pure `BF16` `static N=32`** | `4.98 / 4.85 ms` | `4.52 / 4.60` | `4.44 / 4.42` | **`4.03 / 4.28 ms`** | **`3.79 / 3.92 ms`** | `1.24/1.13×` \| **`1.31/1.24×`** | — |
+| **Pure `BF16` `static N=64`** | `7.01 / 7.08 ms` | `6.82 / 6.91` | `6.63 / 6.66` | **`6.40 / 6.45 ms`** (iso `5.97`, `85.8k s/s`) | **`6.22 / 6.19 ms`** (iso **`5.63`**, **`90.9k s/s`**) | `1.09/1.10×` \| **`1.13/1.14×`** (`1.23×` iso) | `545 → 538` (`-7 MiB`) / `prep 547 MiB` (`+2 MiB`) |
+| **Pure `BF16` `smolgen N=16`** | `4.71 / 4.73 ms` | `4.41 / 4.26` | `4.07 / 4.12` | **`3.92 / 3.76 ms`** | **`3.73 / 3.48 ms`** | `1.20/1.26×` \| **`1.26/1.36×`** | — |
+| **Pure `BF16` `smolgen N=32`** | `5.31 / 5.22 ms` | `5.33 / 4.94` | `4.80 / 4.71` | **`4.68 / 4.51 ms`** | **`4.36 / 4.32 ms`** | `1.13/1.16×` \| **`1.22/1.21×`** | — |
+| **Pure `BF16` `smolgen N=64`** | `7.47 / 7.61 ms` | `7.14 / 7.40` | `6.99 / 7.10` | **`6.79 / 6.88 ms`** | **`6.60 / 6.61 ms`** | `1.10/1.11×` \| **`1.13/1.15×`** | — |
