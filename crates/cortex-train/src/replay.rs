@@ -187,6 +187,66 @@ impl RingBucket {
     }
 }
 
+/// Minimum retained probability mass after action-cap truncation before suppressing policy loss.
+pub(crate) const POLICY_CAP_MIN_MASS: f64 = 1e-12;
+
+#[inline]
+fn cmp_prob_desc_idx_asc(a: usize, pa: f32, b: usize, pb: f32) -> std::cmp::Ordering {
+    // Normalize NaN payloads/signs to +NaN (so any NaN enters retained set and triggers
+    // fail-closed suppression) and -0.0 to +0.0 (so zero ties break by original index).
+    let pa = if pa.is_nan() {
+        f32::NAN
+    } else if pa == 0.0 {
+        0.0
+    } else {
+        pa
+    };
+    let pb = if pb.is_nan() {
+        f32::NAN
+    } else if pb == 0.0 {
+        0.0
+    } else {
+        pb
+    };
+    pb.total_cmp(&pa).then_with(|| a.cmp(&b))
+}
+
+/// Selects the top-`cap` highest-probability action indices from `probs` (tie-broken by lowest
+/// original index, emitted in ascending original-index order in `scratch[..cap]`) without heap
+/// allocation once `scratch` is warmed.
+///
+/// Returns `Some(sum)` when all retained probabilities are finite, non-negative, and have total
+/// mass `> 1e-12`; otherwise returns `None` so callers suppress policy loss (`policy_mask = 0.0`).
+#[inline]
+pub(crate) fn select_top_k_action_indices(
+    probs: &[f32],
+    cap: usize,
+    scratch: &mut Vec<usize>,
+) -> Option<f64> {
+    debug_assert!(cap > 0 && probs.len() > cap);
+    scratch.clear();
+    scratch.extend(0..probs.len());
+    scratch.select_nth_unstable_by(cap - 1, |&a, &b| {
+        cmp_prob_desc_idx_asc(a, probs[a], b, probs[b])
+    });
+    let kept = &mut scratch[..cap];
+    kept.sort_unstable();
+
+    let mut sum = 0.0f64;
+    for &idx in kept.iter() {
+        let p = probs[idx];
+        if !p.is_finite() || p < 0.0 {
+            return None;
+        }
+        sum += p as f64;
+    }
+    if sum.is_finite() && sum > POLICY_CAP_MIN_MASS {
+        Some(sum)
+    } else {
+        None
+    }
+}
+
 /// Reusable scratch buffers for zero-allocation steady-state `ReplayRing` and `SiblingPairReplay` sampling.
 #[derive(Debug, Clone, Default)]
 pub struct ReplayScratch {
@@ -194,6 +254,8 @@ pub struct ReplayScratch {
     with_prior: Vec<usize>,
     /// `(bucket_idx, item_idx)` where `bucket_idx == usize::MAX` selects the catastrophe bucket.
     picked: Vec<(usize, usize)>,
+    /// Scratch index buffer for top-`max_a` action selection when `num_actions > max_a`.
+    top_act_indices: Vec<usize>,
     sibling_picked: Vec<usize>,
 }
 
@@ -490,9 +552,14 @@ impl ReplayRing {
         raw_max_n
     }
 
-    fn pack_picked(&self, max_n: usize, out: &mut ReplayBatch, scratch: &ReplayScratch) {
+    fn pack_picked(&self, max_n: usize, out: &mut ReplayBatch, scratch: &mut ReplayScratch) {
+        let ReplayScratch {
+            picked,
+            top_act_indices,
+            ..
+        } = scratch;
         let max_a = self.max_recorded_actions;
-        let b = scratch.picked.len();
+        let b = picked.len();
         let ed = self.entity_dim;
         let ad = self.action_dim;
         let gd = self.goal_dim;
@@ -514,7 +581,7 @@ impl ReplayRing {
         let mut active_counts = [0.0f32; 3];
         active_counts[1] = b as f32;
 
-        for (bi, &(b_idx, item_idx)) in scratch.picked.iter().enumerate() {
+        for (bi, &(b_idx, item_idx)) in picked.iter().enumerate() {
             let tr = if b_idx == usize::MAX {
                 &self.catastrophe.items[item_idx]
             } else {
@@ -553,10 +620,10 @@ impl ReplayRing {
                 }
             }
 
-            let n_act = tr.num_actions.min(tr.root_probs.len()).min(max_a);
+            let n_avail = tr.num_actions.min(tr.root_probs.len());
             let act_off = bi * act_row_len;
             let am_off = bi * max_a;
-            if n_act == 0 {
+            let pw = if n_avail == 0 {
                 // Keep slot 0 unmasked so log_softmax remains finite when policy_mask == 0.
                 out.actions[act_off..act_off + act_row_len].fill(0.0);
                 out.action_mask[am_off] = 1.0;
@@ -564,27 +631,69 @@ impl ReplayRing {
                     out.action_mask[am_off + 1..am_off + max_a].fill(0.0);
                 }
                 out.target_probs[am_off..am_off + max_a].fill(0.0);
-            } else {
-                let act_floats = (n_act * ad).min(tr.actions.len());
+                0.0
+            } else if n_avail <= max_a {
+                // Uncapped fast path: exact bitwise parity (no sorting or renormalization).
+                let act_floats = (n_avail * ad).min(tr.actions.len());
                 out.actions[act_off..act_off + act_floats]
                     .copy_from_slice(&tr.actions[..act_floats]);
                 if act_floats < act_row_len {
                     out.actions[act_off + act_floats..act_off + act_row_len].fill(0.0);
                 }
-                out.action_mask[am_off..am_off + n_act].fill(1.0);
-                if n_act < max_a {
-                    out.action_mask[am_off + n_act..am_off + max_a].fill(0.0);
+                out.action_mask[am_off..am_off + n_avail].fill(1.0);
+                if n_avail < max_a {
+                    out.action_mask[am_off + n_avail..am_off + max_a].fill(0.0);
                 }
-                out.target_probs[am_off..am_off + n_act].copy_from_slice(&tr.root_probs[..n_act]);
-                if n_act < max_a {
-                    out.target_probs[am_off + n_act..am_off + max_a].fill(0.0);
+                out.target_probs[am_off..am_off + n_avail]
+                    .copy_from_slice(&tr.root_probs[..n_avail]);
+                if n_avail < max_a {
+                    out.target_probs[am_off + n_avail..am_off + max_a].fill(0.0);
                 }
-            }
-
-            let pw = if n_act > 0 && !tr.is_sibling {
-                tr.prior_weight.max(0.0)
+                if !tr.is_sibling {
+                    tr.prior_weight.max(0.0)
+                } else {
+                    0.0
+                }
             } else {
-                0.0
+                // Truncated path: retain top-`max_a` highest-prob actions (lowest-index tie-break)
+                // and renormalize retained mass; suppress policy_mask if mass <= 1e-12 or invalid.
+                let probs = &tr.root_probs[..n_avail];
+                let sum_opt = select_top_k_action_indices(probs, max_a, top_act_indices);
+                let kept = &top_act_indices[..max_a];
+                if ad > 0 {
+                    for (dst_i, &src_i) in kept.iter().enumerate() {
+                        let dst_start = act_off + dst_i * ad;
+                        let src_start = src_i.saturating_mul(ad);
+                        let avail = tr.actions.len().saturating_sub(src_start).min(ad);
+                        if avail > 0 {
+                            out.actions[dst_start..dst_start + avail]
+                                .copy_from_slice(&tr.actions[src_start..src_start + avail]);
+                        }
+                        if avail < ad {
+                            out.actions[dst_start + avail..dst_start + ad].fill(0.0);
+                        }
+                    }
+                }
+                out.action_mask[am_off..am_off + max_a].fill(1.0);
+                if let Some(sum) = sum_opt {
+                    let inv = 1.0 / sum;
+                    for (dst_i, &src_i) in kept.iter().enumerate() {
+                        let p = probs[src_i];
+                        out.target_probs[am_off + dst_i] = if p == 0.0 {
+                            0.0
+                        } else {
+                            (p as f64 * inv) as f32
+                        };
+                    }
+                    if !tr.is_sibling {
+                        tr.prior_weight.max(0.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    out.target_probs[am_off..am_off + max_a].fill(0.0);
+                    0.0
+                }
             };
             out.policy_mask[bi] = pw;
             active_counts[0] += pw;
@@ -1216,6 +1325,345 @@ mod wave32b_replay_tests {
                     assert_eq!(x.to_bits(), y.to_bits(), "{name}[{k}] bit mismatch");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn wave41b_replay_cap_preserves_mass_alignment_ties_suppression_and_uncapped_parity() {
+        let ed = 4usize;
+        let ad = 4usize; // [action_id, actor_idx, target_idx, q_target]
+        let gd = 2usize;
+        let vb = 11usize;
+        let ah = 0usize;
+        let max_a = 32usize;
+
+        let make_features = |n: usize| -> Vec<f32> {
+            let mut v = Vec::with_capacity(n * ad);
+            for i in 0..n {
+                v.push(i as f32); // action_id
+                v.push((i % 7) as f32 + 10.0); // actor_idx
+                v.push((i / 7) as f32 + 100.0); // target_idx
+                v.push(-0.5 + i as f32 * 0.02); // q_target
+            }
+            v
+        };
+
+        let sample_single = |tr: Transition, cap: usize| -> ReplayBatch {
+            let mut ring = ReplayRing::new(1, 4, ed, ad, gd, vb, ah, cap);
+            ring.push(tr);
+            let mut rng = SplitMix64::new(0x41B0_0001);
+            ring.sample_batch(1, &mut rng)
+        };
+
+        // 1. 64 equal-probability actions capped at 32 -> retained sum == 1.0, indices 0..32.
+        {
+            let n = 64usize;
+            let tr = Transition::new(
+                0,
+                false,
+                vec![1.0; ed],
+                1,
+                vec![0.5; gd],
+                make_features(n),
+                n,
+                vec![1.0 / n as f32; n],
+                1.0,
+                false,
+                0.2,
+                vb,
+                Vec::new(),
+                Vec::new(),
+            );
+            let batch = sample_single(tr, max_a);
+            assert_eq!(batch.policy_mask[0], 1.0);
+            assert_eq!(batch.active_counts[0], 1.0);
+            let sum: f32 = batch.target_probs.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "expected mass 1.0, got {sum}");
+            for slot in 0..max_a {
+                assert_eq!(batch.action_mask[slot], 1.0);
+                assert!((batch.target_probs[slot] - (1.0 / 32.0)).abs() < 1e-6);
+                assert_eq!(batch.actions[slot * ad], slot as f32);
+                assert_eq!(batch.actions[slot * ad + 1], (slot % 7) as f32 + 10.0);
+                assert_eq!(batch.actions[slot * ad + 2], (slot / 7) as f32 + 100.0);
+                assert_eq!(batch.actions[slot * ad + 3], -0.5 + slot as f32 * 0.02);
+            }
+        }
+
+        // 2. Dominant last action at index 63 capped at 32 -> retained & aligned with features.
+        {
+            let n = 64usize;
+            let mut probs = vec![0.1f32 / 63.0; n];
+            probs[63] = 0.9;
+            let tr = Transition::new(
+                0,
+                false,
+                vec![1.0; ed],
+                1,
+                vec![0.5; gd],
+                make_features(n),
+                n,
+                probs.clone(),
+                1.0,
+                false,
+                0.3,
+                vb,
+                Vec::new(),
+                Vec::new(),
+            );
+            let batch = sample_single(tr, max_a);
+            assert_eq!(batch.policy_mask[0], 1.0);
+            let sum: f32 = batch.target_probs.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "expected mass 1.0, got {sum}");
+
+            // Kept indices: 0..31 plus 63 (ascending original-index order -> 63 is at slot 31).
+            let dom_slot = 31usize;
+            assert_eq!(batch.actions[dom_slot * ad], 63.0);
+            assert_eq!(batch.actions[dom_slot * ad + 1], (63 % 7) as f32 + 10.0);
+            assert_eq!(batch.actions[dom_slot * ad + 2], (63 / 7) as f32 + 100.0);
+            assert_eq!(batch.actions[dom_slot * ad + 3], -0.5 + 63.0 * 0.02);
+            let expected_sum = 0.9f64 + 31.0 * ((0.1f32 / 63.0) as f64);
+            let expected_dom_p = (0.9f64 / expected_sum) as f32;
+            assert!((batch.target_probs[dom_slot] - expected_dom_p).abs() < 1e-6);
+            assert!(batch.target_probs[dom_slot] > 0.94);
+        }
+
+        // 3. Deterministic tie-break by lowest original index (including -0.0 vs +0.0).
+        {
+            let probs = vec![0.05, 0.25, 0.25, 0.25, 0.15, 0.05];
+            let tr = Transition::new(
+                0,
+                false,
+                vec![1.0; ed],
+                1,
+                vec![0.5; gd],
+                make_features(probs.len()),
+                probs.len(),
+                probs,
+                1.0,
+                false,
+                0.0,
+                vb,
+                Vec::new(),
+                Vec::new(),
+            );
+            let batch = sample_single(tr, 2);
+            assert_eq!(batch.policy_mask[0], 1.0);
+            assert_eq!(batch.actions[0], 1.0);
+            assert_eq!(batch.actions[ad], 2.0);
+            assert!((batch.target_probs[0] - 0.5).abs() < 1e-6);
+            assert!((batch.target_probs[1] - 0.5).abs() < 1e-6);
+
+            // -0.0 at index 0 ties with +0.0 at index 1 and 2; action 3 has mass 1.0 -> keep [0, 3].
+            let neg_zero_probs = vec![-0.0f32, 0.0, 0.0, 1.0];
+            let tr_z = Transition::new(
+                0,
+                false,
+                vec![1.0; ed],
+                1,
+                vec![0.5; gd],
+                make_features(4),
+                4,
+                neg_zero_probs,
+                1.0,
+                false,
+                0.0,
+                vb,
+                Vec::new(),
+                Vec::new(),
+            );
+            let batch_z = sample_single(tr_z, 2);
+            assert_eq!(batch_z.policy_mask[0], 1.0);
+            assert_eq!(batch_z.actions[0], 0.0);
+            assert_eq!(batch_z.actions[ad], 3.0);
+            assert_eq!(batch_z.target_probs[0].to_bits(), 0.0f32.to_bits());
+            assert_eq!(batch_z.target_probs[1], 1.0);
+        }
+
+        // 4. Zero-mass / subnormal / NaN / -NaN / +Inf / negative retained mass -> suppressed.
+        let bad_cases: [Vec<f32>; 6] = [
+            vec![0.0; 64],
+            vec![1e-40; 64],
+            vec![1e-14; 64],
+            {
+                let mut v = vec![1.0 / 64.0; 64];
+                v[50] = f32::NAN;
+                v
+            },
+            {
+                let mut v = vec![1.0 / 64.0; 64];
+                v[50] = -f32::NAN;
+                v
+            },
+            {
+                let mut v = vec![-0.2; 64];
+                v[0] = 0.5;
+                v
+            },
+        ];
+        for (ci, probs) in bad_cases.into_iter().enumerate() {
+            let tr = Transition::new(
+                0,
+                false,
+                vec![1.0; ed],
+                1,
+                vec![0.5; gd],
+                make_features(64),
+                64,
+                probs,
+                1.0,
+                false,
+                0.0,
+                vb,
+                Vec::new(),
+                Vec::new(),
+            );
+            let batch = sample_single(tr, max_a);
+            assert_eq!(
+                batch.policy_mask[0], 0.0,
+                "bad case {ci} must suppress policy_mask"
+            );
+            assert_eq!(batch.active_counts[0], 0.0, "bad case {ci} active_counts");
+            assert!(
+                batch.target_probs.iter().all(|&p| p == 0.0),
+                "bad case {ci} must zero target_probs"
+            );
+            assert!(
+                batch.action_mask.iter().all(|&m| m == 1.0),
+                "bad case {ci} keeps action_mask finite"
+            );
+        }
+
+        // 5. Empty row & uncapped (`n_actions <= max_a`) bitwise parity (no sorting/renorm).
+        {
+            let empty_tr = Transition::new(
+                0,
+                false,
+                vec![1.0; ed],
+                1,
+                vec![0.5; gd],
+                Vec::new(),
+                0,
+                Vec::new(),
+                1.0,
+                false,
+                0.0,
+                vb,
+                Vec::new(),
+                Vec::new(),
+            );
+            let eb = sample_single(empty_tr, 4);
+            assert_eq!(eb.policy_mask[0], 0.0);
+            assert_eq!(eb.action_mask, vec![1.0, 0.0, 0.0, 0.0]);
+            assert_eq!(eb.target_probs, vec![0.0, 0.0, 0.0, 0.0]);
+
+            // Uncapped with deliberately unnormalized, unsorted probabilities -> bit-exact parity.
+            let raw_probs = vec![0.1234567_f32, 0.4567891_f32, 0.2345678_f32];
+            let uncapped_tr = Transition::new(
+                0,
+                false,
+                vec![1.0; ed],
+                1,
+                vec![0.5; gd],
+                make_features(3),
+                3,
+                raw_probs.clone(),
+                1.0,
+                false,
+                0.0,
+                vb,
+                Vec::new(),
+                Vec::new(),
+            );
+            let ub = sample_single(uncapped_tr, 4);
+            assert_eq!(ub.policy_mask[0], 1.0);
+            assert_eq!(ub.action_mask, vec![1.0, 1.0, 1.0, 0.0]);
+            for i in 0..3 {
+                assert_eq!(ub.target_probs[i].to_bits(), raw_probs[i].to_bits());
+                assert_eq!(ub.actions[i * ad], i as f32);
+            }
+            assert_eq!(ub.target_probs[3].to_bits(), 0.0f32.to_bits());
+        }
+
+        // 6. Dirty-buffer reuse & steady-state zero-reallocation under truncation.
+        {
+            let mut ring = ReplayRing::new(2, 64, ed, ad, gd, vb, ah, max_a);
+            for i in 0..32usize {
+                let n = if i % 3 == 0 {
+                    0
+                } else if i % 3 == 1 {
+                    16
+                } else {
+                    64
+                };
+                let probs = if n == 64 {
+                    let mut p = vec![0.05 / 63.0; 64];
+                    p[63 - (i % 8)] = 0.95;
+                    p
+                } else {
+                    vec![1.0 / n.max(1) as f32; n]
+                };
+                ring.push(Transition::new(
+                    i % 2,
+                    false,
+                    vec![1.0; ed],
+                    1,
+                    vec![0.5; gd],
+                    make_features(n),
+                    n,
+                    probs,
+                    if n > 0 { 1.0 } else { 0.0 },
+                    false,
+                    0.1,
+                    vb,
+                    Vec::new(),
+                    Vec::new(),
+                ));
+            }
+
+            let poison = f32::from_bits(0x7FC0_41B0);
+            let mut out = ReplayBatch {
+                entities: vec![poison; 64 * 16 * ed],
+                entity_mask: vec![poison; 64 * 16],
+                goal: vec![poison; 64 * gd],
+                actions: vec![poison; 64 * max_a * ad],
+                action_mask: vec![poison; 64 * max_a],
+                target_probs: vec![poison; 64 * max_a],
+                policy_mask: vec![poison; 64],
+                hl_targets: vec![poison; 64 * vb],
+                ..ReplayBatch::default()
+            };
+            let mut scratch = ReplayScratch::new();
+
+            // Warm up and verify bitwise parity vs fresh allocation.
+            let mut rng_a = SplitMix64::new(0x41B0_9999);
+            let mut rng_b = SplitMix64::new(0x41B0_9999);
+            let fresh = ring.sample_batch_with_min_n(32, 16, &mut rng_a);
+            ring.sample_batch_with_min_n_into(32, 16, &mut rng_b, &mut out, &mut scratch);
+            assert_eq!(out.actions.len(), fresh.actions.len());
+            for (a, b) in out.actions.iter().zip(&fresh.actions) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            for (a, b) in out.target_probs.iter().zip(&fresh.target_probs) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            for (a, b) in out.policy_mask.iter().zip(&fresh.policy_mask) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+
+            // Record warmed pointers/capacities; 100 consecutive truncated calls must not reallocate.
+            let top_ptr = scratch.top_act_indices.as_ptr();
+            let top_cap = scratch.top_act_indices.capacity();
+            let act_ptr = out.actions.as_ptr();
+            let prob_ptr = out.target_probs.as_ptr();
+            assert!(top_cap >= 64);
+            for _ in 0..100 {
+                ring.sample_batch_with_min_n_into(32, 16, &mut rng_b, &mut out, &mut scratch);
+                ring.sample_batch_monotonic_window_into(32, &mut rng_b, &mut out, &mut scratch);
+            }
+            assert_eq!(scratch.top_act_indices.as_ptr(), top_ptr);
+            assert_eq!(scratch.top_act_indices.capacity(), top_cap);
+            assert_eq!(out.actions.as_ptr(), act_ptr);
+            assert_eq!(out.target_probs.as_ptr(), prob_ptr);
         }
     }
 }

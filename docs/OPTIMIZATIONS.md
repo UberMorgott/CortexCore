@@ -1617,3 +1617,15 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | **`A=4` 1T / 16T** | `453.7 / 451.1` \| `1,034.9 / 1,033.5` | **`148.1 / 143.6`** \| **`292.2 / 292.3`** | **`3.06–3.14×`** \| **`3.54×`** |
 | **`A=16` 1T / 16T** | `1,137.4 / 1,128.3` \| `2,137.4 / 2,113.5` | **`713.3 / 712.0`** \| **`1,362.2 / 1,355.6`** | **`1.58–1.59×`** \| **`1.56–1.57×`** |
 | **`A=64` 1T / 16T** | `4,667.8 / 4,723.6` \| `7,765.4 / 7,751.6` | **`4,068.8 / 4,047.0`** \| **`7,084.3 / 7,027.5`** | **`1.15–1.17×`** \| **`1.10×`** |
+
+
+---
+
+## 57. Wave 41B — Policy Probability Mass Preservation Under Action Caps (`pipeline.rs`, `replay.rs`)
+
+- **Goal**: Fix silent target probability mass loss when wide root searches (`n_actions > cap`) are truncated by `max_recorded_actions` in `pipeline.rs` or `max_actions` in `replay.rs` (e.g. 64 equal-probability actions capped at 32 previously gave target sum `0.5`, and a dominant action past index `cap` left ~`0.0` target mass with `policy_mask = 1.0`).
+- **Changes**:
+  - **Uncapped fast path (`n_actions <= cap`)**: 100% bitwise parity — zero sorting, zero renormalization, zero overhead.
+  - **Truncated path (`n_actions > cap`)**: Shared `select_top_k_action_indices` (`select_nth_unstable_by` + `sort_unstable`, deterministic lowest-index tie-break, reusing per-episode buffers in `pipeline.rs` & `ReplayScratch::top_act_indices` in `replay.rs`) retains the exact top-`cap` actions in ascending original-index order with aligned `action_dim` features and probabilities, renormalizing retained mass in `f64` to sum `1.0`.
+  - **Zero-mass / invalid suppression**: If retained mass `<= 1e-12`, non-finite, negative, or `cap == 0`, zeros retained probabilities and suppresses `prior_weight = 0.0` / `policy_mask = 0.0`.
+- **Verification**: `clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test -p cortex-train --all-targets` (**30/30 PASS** incl. 64→32 mass, dominant index 63 alignment, ties, zero/subnormal/NaN/negative suppression, dirty-buffer NaN-poison reuse, 200-call zero-reallocation under truncation), `replay_zero_alloc` (**3/3 = 0 allocs**).
