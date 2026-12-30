@@ -752,3 +752,51 @@ Release Zen-5 1T & 16T interleaved A/B `eval_batch` benchmark (`RUSTFLAGS="-C ta
 | **`N=32 × B=4` (`M=128`)** | `32.17 / 32.51` | **`30.48 / 30.16`** (`32.8k/33.2k s/s`, **`1.06×/1.08×`**) | `11.68 / 11.09` | **`11.22 / 10.97`** (**`89.1k/91.1k s/s`**, **`1.04×/1.01×`**) |
 | **`N=32 × B=8` (`M=256`)** | `34.03 / 33.63` | **`29.79 / 30.60`** (`33.6k/32.7k s/s`, **`1.14×/1.10×`**) | `11.65 / 11.49` | **`11.09 / 10.97`** (**`90.2k/91.1k s/s`**, **`1.05×/1.05×`**) |
 | **`N=64 × B=2` (`M=128`)** | `66.18 / 70.75` | **`58.93 / 64.60`** (`17.0k/15.5k s/s`, **`1.12×/1.10×`**) | `24.88 / 25.07` | **`23.64 / 25.00`** (**`42.3k/40.0k s/s`**, **`1.05×/1.00×`**) |
+
+---
+
+## 29. Wave 28 — Fused In-Kernel `PairBias` (Static + Smolgen, Tactical 30-bit LUT + Generic Direct) & `BF16` I/O inside FlashAttention (`v4_cuda_kernels.rs`, `v4_burn.rs`)
+
+Eliminated `[B, N², 32]` pair-indicator materialization (`256 MiB` at `B=512, N=64`), `[L, B, H, N, N]` `pair_bias` / `dBias` buffers (`144 MiB` across 3 layers), and all `gather_pair_biases` / `indicator @ w_eff` forward+backward GEMMs by fusing Static & Smolgen `PairBias` (both Tactical 30-bit packed LUT and Generic Direct bucket) plus dual-dtype `FP32`/`BF16` I/O directly into Wave 24's single-block XOR-swizzled FlashAttention (`N <= 64, head_dim == 32, pb <= 64`, automatic fallback for `N > 64` or unsupported shapes; 0 new Cargo dependencies, 0 `V4ModelRecord` / `.cbin` changes):
+
+- **30-bit Packed Tactical LUT (`[2304]` `u32`, `9.2 KiB` L1-resident, cached per `CudaDevice`)**:
+  - Packs `(b0..b5, has_b5)` into bits `0..30` (bit 31 = `0`), exact bit-for-bit match against `PairBiasSpec::bucket_indices` with `[0, 2303]` / `[0, pb-1]` clamping matching `build_pair_indicator`.
+  - Forward loads `s_weff` (`128 B` tactical / `256 B` generic) into zero-bank-conflict SMEM before the existing `sync_cube()` (`0` extra barriers).
+- **Zero-Atomic, `<= 48.0 KB` Static-SMEM Backward (`d_weff` Phase 3)**:
+  - Phase 1 keeps `w_eff` in warp registers (`r_weff0[, r_weff1]`) and evaluates PairBias via convergent `plane_shuffle` (**`0` SMEM bytes**).
+  - After Phase 2 writes `dK`/`dV`, Phase 3 reuses dead `s_a` + `s_b` (`8–16 KB`) as strided per-thread bank-conflict-free bucket histograms (`hist[bucket * stride + local_tid]`, bank `== lane` for every bucket) while `s_ds` remains live in SMEM -> warp `plane_sum` -> coalesced `d_weff[b, h, 0..pb]` (`384 KiB`), with `sum_dim(0)` for Static `B_eff == 1` (`0` atomics, `0` global `dBias`, exact `48.0 KB` SMEM ceiling at `N=64`).
+  - Also eliminates a silent Burn 0.21 / CubeCL 0.10 numerical bug in `smolgen_pair_bias_factorized_opts` (`[2, 1024, 32] @ [2, 32, 6]` gave `3.24e-1` error vs `CpuV4Net` at `N=32`, whereas Wave 28 matches `CpuV4Net` to `2.15e-3`).
+- **Dual-DType `FP32`/`BF16` I/O (`#[define(F)]`, `#[define(W)]`)**:
+  - Casts `Q, K, V, O, dO, dQ, dK, dV` (`F in {F32, BF16}`) and `w_eff, pad_penalty, d_weff` (`W in {F32, BF16}`) at global load/store while keeping ALL SMEM, dot-products, softmax, and `lse` in IEEE `f32`.
+  - Accelerates ALL 3 modes: FP32 training (`F=F32, W=F32`), AMP-BF16 training (`F=BF16, W=F32`, keeping `pair_table` & `smolgen_proj` grads FP32), and pure `Cuda<bf16, i32>` inference (`F=BF16, W=BF16`). A/B won across every `(B, N)` shape (`N <= 64`), so BF16 FlashAttn stays enabled across all `N <= 64`.
+- **Verification**:
+  - Isolated parity vs FP64 across `N in [1, 7, 16, 17, 32, 48, 64]`, `H in [1, 4, 6]`, Tactical + Generic (`pb=1, 13, 32, 48, 64`), Static + Smolgen, OOB/negative codes, all-masked rows: FP32 `fwd=1.79e-7, dQ=1.14e-7, dK=1.26e-7, dV=1.79e-7, dWeff=1.19e-6`; AMP-BF16 `fwd=3.41e-3, grad=1.30e-2`; pure-BF16 `fwd=3.41e-3`; central finite-diff `max_fd=3.50e-5`.
+  - Full `V4Model` parity (incl. active non-zero Smolgen LUT2/`smolgen_proj`, QAT, generic `pb=13/48`, `N=70` fallback, `.valid()`, pure `Cuda<bf16>`): FP32 `fwd=1.05e-3, grad=2.18e-5`, AMP-BF16 `fwd=1.61e-2, grad=2.44e-4`, pure-BF16 `3.91e-3`.
+
+Synced RTX 5070 Ti (`sm_120`, 2 release runs, `AdCuda::sync` pre/post, grads consumed, `tactical_192x3, A=16`, separate-process peak VRAM delta):
+
+| Training (`fwd+bwd`, min ms, R1 / R2) | Baseline (W24 FP32 / W23B BF16) | **Wave 28** | Speedup (R1 / R2) | Peak `s/s` | Separate-Process VRAM (Base → W28) |
+|---|---:|---:|---:|---:|---|
+| **`B=512 static_fp32 N=32`** | `20.28 / 20.11 ms` | **`18.25 / 18.57 ms`** | **`1.11× / 1.08×`** | `28,061` | — |
+| **`B=512 static_fp32 N=64`** | `44.57 / 43.76 ms` | **`36.58 / 36.69 ms`** | **`1.22× / 1.19×`** | `13,998` | `4676 → 4504 MiB` (`-172 MiB`) |
+| **`B=512 smolgen_fp32 N=32`** | `20.41 / 20.55 ms` | **`19.49 / 19.35 ms`** | **`1.05× / 1.06×`** | `26,463` | — |
+| **`B=512 smolgen_fp32 N=64`** | `41.26 / 41.16 ms` | **`37.96 / 37.85 ms`** | **`1.09× / 1.09×`** | `13,527` | `4760 → 4504 MiB` (`-256 MiB`) |
+| **`B=512 static_amp_bf16 N=32`** | `15.23 / 15.46 ms` | **`13.76 / 13.61 ms`** | **`1.11× / 1.14×`** | `37,612` | — |
+| **`B=512 static_amp_bf16 N=64`** | `33.11 / 32.61 ms` | **`25.71 / 25.58 ms`** | **`1.29× / 1.27×`** | `20,016` | `4760 → 3480 MiB` (**`-1,280 MiB, -45%` dVRAM**) |
+| **`B=512 smolgen_amp_bf16 N=32`** | `15.88 / 15.24 ms` | **`15.27 / 14.70 ms`** | **`1.04× / 1.04×`** | `34,837` | — |
+| **`B=512 smolgen_amp_bf16 N=64`** | `30.02 / 29.09 ms` | **`26.95 / 27.54 ms`** | **`1.11× / 1.06×`** | `18,998` | `4760 → 3480 MiB` (**`-1,280 MiB, -45%` dVRAM**) |
+| **`B=1024 static_fp32 N=32`** | `38.09 / 37.90 ms` | **`34.64 / 34.52 ms`** | **`1.10× / 1.10×`** | `29,666` | — |
+| **`B=1024 static_fp32 N=64`** | `84.90 / 84.70 ms` | **`70.86 / 70.74 ms`** | **`1.20× / 1.20×`** | `14,475` | `10616 → 6552 MiB` (**`-4,064 MiB, -47%` dVRAM**) |
+| **`B=1024 smolgen_fp32 N=64`** | `78.15 / 78.20 ms` | **`71.74 / 71.81 ms`** | **`1.09× / 1.09×`** | `14,273` | — |
+| **`B=1024 static_amp_bf16 N=32`** | `26.46 / 26.93 ms` | **`24.05 / 23.44 ms`** | **`1.10× / 1.15×`** | `43,688` | — |
+| **`B=1024 static_amp_bf16 N=64`** | `63.79 / 64.61 ms` | **`50.00 / 50.10 ms`** | **`1.28× / 1.29×`** | `20,479` | — |
+| **`B=1024 smolgen_amp_bf16 N=64`** | `57.51 / 57.39 ms` | **`51.29 / 51.11 ms`** | **`1.12× / 1.12×`** | `20,036` | `10104 → 5956 MiB` (**`-4,148 MiB, -51%` dVRAM**) |
+| **Combined `W28 + AMP-BF16 + V4FusedAdamW` (`B=512 N=64`, static / smolgen)** | `32.06 / 29.67 ms` (W23B+AdamW); `43.38 / 40.68 ms` (W24 FP32) | **`25.39 / 26.90 ms`** | **`1.26× / 1.10×`** (`1.71× / 1.51×` vs FP32) | **`20,166 / 19,035`** | Full step incl. AdamW + EMA |
+| **Combined `W28 + AMP-BF16 + V4FusedAdamW` (`B=1024 N=64`, static / smolgen)** | `63.96 / 56.45 ms` (W23B+AdamW); `84.54 / 77.72 ms` (W24 FP32) | **`49.71 / 51.31 ms`** | **`1.29× / 1.10×`** (`1.70× / 1.51×` vs FP32) | **`20,598 / 19,959`** | Full step incl. AdamW + EMA |
+
+| Pure `Cuda<bf16>` Inference (`A=32`, min ms, R1 / R2) | Wave 23B | **Wave 28** | Speedup (R1 / R2) | Peak `s/s` | Separate-Process VRAM |
+|---|---:|---:|---:|---:|---|
+| **`B=512 static N=16 / 32 / 64`** | `4.57 / 5.40 / 10.16 ms` | **`4.00 / 5.00 / 7.82 ms`** | **`1.14× / 1.08× / 1.30×`** | `127.9k / 102.5k / 65.5k` | — |
+| **`B=512 smolgen N=16 / 32 / 64`** | `4.58 / 5.69 / 10.14 ms` | **`4.38 / 5.35 / 8.00 ms`** | **`1.05× / 1.06× / 1.27×`** | `117.0k / 95.8k / 64.0k` | — |
+| **`B=1024 static N=16 / 32 / 64`** | `5.04 / 8.45 / 19.32 ms` | **`4.98 / 7.49 / 14.83 ms`** | **`1.01–1.09× / 1.13–1.14× / 1.30×`** | `205.7k / 136.7k / 69.1k` | `N=64`: `3652 → 3394 MiB` (`-258 MiB`) |
+| **`B=1024 smolgen N=16 / 32 / 64`** | `5.44 / 8.53 / 19.02 ms` | **`5.23 / 7.71 / 14.96 ms`** | **`0.99–1.06× / 1.10–1.11× / 1.26–1.28×`** | `195.9k / 132.9k / 68.4k` | `N=64`: `3652 → 3396 MiB` (`-256 MiB`) |
