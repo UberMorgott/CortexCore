@@ -1094,3 +1094,36 @@ Synced RTX 5070 Ti (`sm_120`, 2 warm release interleaved A/B runs + separate-pro
 | **Train `smolgen N=64` (R1 / R2 / iso)** | `48.59 / 57.77 / 48.73 ms` | `47.37 / 56.16 / 49.39 ms` | **`39.58 / 45.89 / 40.36 ms`** (min `39.16`) | **`1.23× / 1.26× / 1.21×`** | **`13,075`** | `2,147 → 2,093 MiB` (**`-54 MiB`**) |
 | **Pure `BF16` `static N=16 / 32 / 64(iso)`** | `9.49 / 9.17 / 12.48 ms` | `8.68 / 8.63 / — ms` | **`6.61 / 6.80 / 9.38 ms`** (min `4.82`) | **`1.44× / 1.35× / 1.33×`** | **`106,224` / `54,592`** | `1,558 → 1,596 MiB` (pool parity) |
 | **Pure `BF16` `smolgen N=16 / 32 / 64`** | `7.71 / 9.79 / 13.87 ms` | `8.09 / 9.23 / 13.71 ms` | **`6.17 / 7.09 / 10.87 ms`** (min `5.08`) | **`1.25× / 1.38× / 1.28×`** | **`100,787` / `51,874`** | — |
+
+### Wave 35D — Zero-Sync GPU Sparse Top-K Grouped BF16 Tensor-Core MoE + Split-K + Zero-Weight Backward Skip (2026-12-30)
+
+Eliminated the **66.7% zero-weighted routed expert FLOPs & activation VRAM** (`K=8, top_k=2` -> `3.0×` fewer total MoE FLOPs, `4.0×` fewer routed FLOPs) and backward `dW` SM starvation in `V4MoeFfn` via custom CubeCL `mma.m16n8k16` grouped BF16→F32 Tensor-Core kernels and `cubek`-safe Split-K in `crates/cortex-nn/src/{v4_moe_cuda,v4_moe_burn}.rs` (**0 new deps, 0 `.cbin` v6 / Burn `Record` changes, 0 host syncs**):
+
+- **Part 1 — Zero-Weight Backward Skip + `cubek`-Safe Split-K (`v4_moe_cuda.rs`, `v4_moe_burn.rs`)**:
+  - `moe_weighted_swiglu_interleaved_bwd_kernel` skips `w == 0.0` routed rows cleanly (`skip_zero_w_bwd = true` on routed path; bit-exact `d_logits` & `d_gate_up` verified including `denom < 1e-20` and `score == 0.0`), avoiding `66.7%` of `gate_up`/`dy` reads on the FP32 / dense fallback path.
+  - Leaf-`Param` `is_require_grad()`-gated Split-K (`choose_moe_split_k_groups`, strictly rejecting `K_group % 64 == 32` for BF16 and `K_group % 32 == 16` for F32/TF32 to guard against `cubek-matmul 0.2.0` ghost K-stage OOB NaN boundaries) on `router`, separate `shared` expert (`max_g=16, min_rows=512`), and dense fallback (`max_g=8, min_rows=2048`), with zero 3D overhead on pure inference. Standalone Part 1 speeds up `N=32/64` training by **`1.09–1.16×`**.
+- **Part 2 — Zero-Sync GPU Sparse Top-K Grouped BF16 Tensor-Core MoE (`try_fused_moe_sparse_routed_bf16`)**:
+  - Separates the always-active `shared` expert (Split-K `gate_up` -> fused unweighted interleaved SwiGLU `try_fused_swiglu_interleaved` -> Split-K `down`, staying BF16) from the `K` routed experts.
+  - **Zero-host-sync deterministic index compaction**: atomic-free 3-kernel radix block-count (`S1`) + 1-warp prefix sum (`S2`: `expert_offsets[K+1]`, `tile_offsets[K+1]`, `block_offsets`) + warp `plane_exclusive_sum` scatter (`S3`: `perm_tok`, `perm_w`, `tok_pos`, `tok_k`) runs 100% on GPU (`0` `.into_data()` calls).
+  - **Custom Blackwell `mma.sync.aligned.m16n8k16` (BF16→F32) + `ldmatrix.x4` Grouped GEMMs** (`BM=64, BN=64, BK=32`, 4 warps/CTA, 128-bit `Vector<bf16, 8>` loads, bank-conflict-free padded SMEM strides `40`/`72`):
+    - `grouped_gemm_mn_kernel`: handles all 4 activation GEMMs (`gate_up` fwd with direct `x[perm_tok[p]]` gather, `down` fwd, `d_h` bwd with direct `d_y[perm_tok[p]]` gather, `d_x` bwd) using dynamic `tile_offsets` lookup (naturally skips empty experts `count[k] == 0` with zero wasted CTAs).
+    - `grouped_gemm_dw_kernel` + `moe_splitk_reduce_bf16_kernel`: computes `dW_gu` & `dW_dn` with Split-K (`1..=8` splits, FP32 partial reduction, exact `0.0` grads on empty experts) saturating RTX 5070 Ti SMs.
+    - `moe_sparse_weighted_swiglu_{fwd,bwd}_kernel` + `moe_sparse_scatter_dw_kernel` + `moe_sparse_unpermute_add_kernel`: operates strictly on `active_tot <= T * top_k` pairs with zero-atomic unpermute + fused shared-expert add (`BF16` or `F32` output).
+  - *Note for Wave 36*: `S1`/`S3` currently scan `weights` twice (~10 µs/layer) to keep the sparse op modular from `try_fused_moe_routing`; reusing `sel_bits` directly is a clean follow-up.
+- **Verification**:
+  - `wave35d_isolated_sparse_moe_parity`: PASS (`y=3.91e-3, dx=1.95e-3, dw=0.00e0, dwgu=7.81e-3, dwdn=3.91e-3, dys=0.00e0`, non-mult-64 `48/32` & `80/48`, `T=1`, all-masked `T=19`, empty experts first/middle/last with exact `0.0` grads, Split-K `T=2048`, `out_bf16={true,false}`, pure `Cuda<bf16>`).
+  - `wave35d_cuda_v4_moe_parity`, `wave34b_cuda_v4_moe_parity`, `wave31b_cuda_v4_moe_parity`, `wave34b_isolated_routing_fp64_and_fd_parity`, `burn-ndarray` `v4_moe` (16 passed incl. `v4_moe_forward_device_static_zero_host_sync_audit` = 0 syncs), and `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` ALL PASS.
+
+Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-process `nvidia-smi` VRAM deltas, `V4MoeModel` `192×3, K=8, top_k=2, 128/128, 2.68M` params, `B=512, A=16`, `AMP-BF16 + W28 + W31B + W34B + V4FusedAdamW` & pure `Cuda<bf16>`):
+
+| Benchmark (`B=512, A=16`, med ms: R1 / R2) | Wave 34B (`c15e589`) | Part 1 (`skip0+SplitK`) | **Wave 35D (`all`)** | Speedup (R1 / R2) | Peak `samp/s` | Separate-Process dVRAM (`N=64`) |
+|---|---:|---:|---:|---:|---:|---|
+| **Train `static N=16`** | `22.96 / 18.19 ms` | `21.99 / 17.80 ms` | **`20.73 / 19.56 ms`** (min `14.00`) | `1.11× / 0.93×` (min `1.38× / 1.05×`) | **`36,571`** | — |
+| **Train `static N=32`** | `30.67 / 22.37 ms` | `27.33 / 20.56 ms` | **`22.61 / 16.73 ms`** (min `15.34`) | **`1.36× / 1.34×`** | **`33,377`** | — |
+| **Train `static N=64`** | `37.45 / 37.45 ms` | `34.27 / 33.36 ms` | **`26.39 / 26.28 ms`** (min **`24.81`**) | **`1.42× / 1.43×`** (**`-11.17 ms`**) | **`20,637`** | `2,218 → 1,302 MiB` (**`-916 MiB`**, `-41.3%`) |
+| **Train `smolgen N=16`** | `64.76 / 17.58 ms` | `63.83 / 16.65 ms` | **`56.30 / 16.66 ms`** (min `15.24`) | **`1.15× / 1.06×`** | **`33,596`** | — |
+| **Train `smolgen N=32`** | `30.66 / 22.95 ms` | `28.21 / 20.57 ms` | **`24.20 / 18.89 ms`** (min `16.99`) | **`1.27× / 1.21×`** | **`30,135`** | — |
+| **Train `smolgen N=64`** | `50.48 / 38.44 ms` | `43.36 / 34.97 ms` | **`37.57 / 28.48 ms`** (min **`26.99`**) | **`1.34× / 1.35×`** (**`-9.96 ms`**) | **`18,970`** | `~2,093 → 1,414 MiB` (**`-679 MiB`**, `-32.4%`) |
+| **Pure `BF16` `static N=16 / 32 / 64` (R2)** | `5.82 / 7.05 / 9.82 ms` | `5.65 / 7.47 / 9.86 ms` | **`5.84 / 6.69 / 8.42 ms`** (min `7.27`, iso `8.49`) | `1.00× / 1.05× /` **`1.17×`** | **`60,322`** (`N=64` iso) | `1,564 → 533 MiB` (**`-1,031 MiB`**, `-65.9%`) |
+| **Pure `BF16` `smolgen N=16 / 32 / 64` (R2)** | `6.08 / 7.17 / 10.26 ms` | `6.28 / 7.23 / 10.12 ms` | **`6.08 / 6.67 / 8.87 ms`** (min `8.16`) | `1.00× / 1.07× /` **`1.16×`** | **`62,745`** | — |
+| **ISO MoE-FFN ×3L `T=16k / 32k` (R1)** | `17.62 / 30.49 ms` | `13.21 / 19.89 ms` | **`9.49 / 8.37 ms`** | **`1.86× / 3.64×`** | — | — |
