@@ -624,11 +624,11 @@ mod quant_u7_gsum {
                         sum += q as i32;
                         i += 1;
                     }
-                    if i < k_pad32 {
-                        core::ptr::write_bytes(dp.add(i), 0, k_pad32 - i);
-                    }
                     *gp.add(g) = -(sum << 3);
                     g += 1;
+                }
+                if i < k_pad32 {
+                    core::ptr::write_bytes(dp.add(i), 0, k_pad32 - i);
                 }
                 let n_groups = k_pad32 / 32;
                 if g < n_groups {
@@ -780,6 +780,290 @@ mod quant_u7_gsum {
             }
         }
 
+        /// Single-pass register-resident AVX-512 RMSNorm(±FiLM) -> `u7` + `neg_gsum_x8` for
+        /// `d = N_ZMM * 16` (`N_ZMM in {6, 8}` => `d in {96, 128}`): single H load, exact
+        /// `sum_sq_zmm` 4-acc + tail reduction order, exact gamma/FiLM, NaN/min/max, and direct
+        /// `u7` + inline `vpaddb`/`vpsadbw` `neg_gsum_x8` store with zero `row_buf` L1 round-trip.
+        /// (`d = 192` was A/B-tested and dropped on W4 after LICM gamma+FiLM stack-copy spills
+        /// regressed `0.95–0.98×` vs L1D `row_buf`.)
+        #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+        #[target_feature(enable = "avx512f,fma,avx512bw,avx512vl,avx512vnni")]
+        pub(in super::super) unsafe fn rms_norm_reg<const N_ZMM: usize, const FILM: bool>(
+            n: usize,
+            d_pad32: usize,
+            x: &[f32],
+            gamma: &[f32],
+            film_g: *const f32,
+            film_b: *const f32,
+            eps: f32,
+            out_u7: &mut [u8],
+            out_scales: &mut [f32],
+            out_mins: &mut [f32],
+            out_neg_gsum: &mut [i32],
+        ) {
+            const { assert!(N_ZMM == 6 || N_ZMM == 8) };
+            let d = N_ZMM * 16;
+            let n_groups = d_pad32 / 32;
+            let gp = gamma.as_ptr();
+            let z = _mm512_setzero_ps();
+            let one = _mm512_set1_ps(1.0);
+            let v127 = _mm512_set1_ps(127.0);
+            let z128 = _mm_setzero_si128();
+            unsafe {
+                for i in 0..n {
+                    let xp = x.as_ptr().add(i * d);
+                    let mut r = [z; N_ZMM];
+                    for k in 0..N_ZMM {
+                        r[k] = _mm512_loadu_ps(xp.add(k * 16));
+                    }
+
+                    // Exact `sum_sq_zmm` 4-acc + tail order for 0-ULP bit-exact `inv_rms`.
+                    let mut sq0 = _mm512_mul_ps(r[0], r[0]);
+                    let mut sq1 = _mm512_mul_ps(r[1], r[1]);
+                    let mut sq2 = _mm512_mul_ps(r[2], r[2]);
+                    let mut sq3 = _mm512_mul_ps(r[3], r[3]);
+                    let mut k = 4usize;
+                    while k + 4 <= N_ZMM {
+                        sq0 = _mm512_fmadd_ps(r[k], r[k], sq0);
+                        sq1 = _mm512_fmadd_ps(r[k + 1], r[k + 1], sq1);
+                        sq2 = _mm512_fmadd_ps(r[k + 2], r[k + 2], sq2);
+                        sq3 = _mm512_fmadd_ps(r[k + 3], r[k + 3], sq3);
+                        k += 4;
+                    }
+                    while k < N_ZMM {
+                        sq0 = _mm512_fmadd_ps(r[k], r[k], sq0);
+                        k += 1;
+                    }
+                    let sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(
+                        _mm512_add_ps(sq0, sq1),
+                        _mm512_add_ps(sq2, sq3),
+                    ));
+                    let inv_rms = _mm512_set1_ps(1.0 / (sum_sq / (d as f32) + eps).sqrt());
+
+                    let mut nan_mask: u16 = 0;
+                    for k in 0..N_ZMM {
+                        let off = k * 16;
+                        let nrm =
+                            _mm512_mul_ps(_mm512_mul_ps(r[k], inv_rms), _mm512_loadu_ps(gp.add(off)));
+                        let v = if FILM {
+                            _mm512_fmadd_ps(
+                                _mm512_add_ps(one, _mm512_loadu_ps(film_g.add(off))),
+                                nrm,
+                                _mm512_loadu_ps(film_b.add(off)),
+                            )
+                        } else {
+                            nrm
+                        };
+                        r[k] = v;
+                        nan_mask |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+                    }
+
+                    let (mn, mx) = if nan_mask != 0 {
+                        (f32::NAN, f32::NAN)
+                    } else {
+                        let (mut vmin0, mut vmin1, mut vmin2, mut vmin3) =
+                            (r[0], r[1], r[2], r[3]);
+                        let (mut vmax0, mut vmax1, mut vmax2, mut vmax3) =
+                            (r[0], r[1], r[2], r[3]);
+                        let mut k = 4usize;
+                        while k + 4 <= N_ZMM {
+                            vmin0 = _mm512_min_ps(vmin0, r[k]);
+                            vmax0 = _mm512_max_ps(vmax0, r[k]);
+                            vmin1 = _mm512_min_ps(vmin1, r[k + 1]);
+                            vmax1 = _mm512_max_ps(vmax1, r[k + 1]);
+                            vmin2 = _mm512_min_ps(vmin2, r[k + 2]);
+                            vmax2 = _mm512_max_ps(vmax2, r[k + 2]);
+                            vmin3 = _mm512_min_ps(vmin3, r[k + 3]);
+                            vmax3 = _mm512_max_ps(vmax3, r[k + 3]);
+                            k += 4;
+                        }
+                        while k < N_ZMM {
+                            vmin0 = _mm512_min_ps(vmin0, r[k]);
+                            vmax0 = _mm512_max_ps(vmax0, r[k]);
+                            k += 1;
+                        }
+                        let vmin = _mm512_min_ps(
+                            _mm512_min_ps(vmin0, vmin1),
+                            _mm512_min_ps(vmin2, vmin3),
+                        );
+                        let vmax = _mm512_max_ps(
+                            _mm512_max_ps(vmax0, vmax1),
+                            _mm512_max_ps(vmax2, vmax3),
+                        );
+                        (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
+                    };
+
+                    let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+                    out_scales[i] = scale;
+                    out_mins[i] = x_min;
+                    let dp = out_u7.as_mut_ptr().add(i * d_pad32);
+                    let ngp = out_neg_gsum.as_mut_ptr().add(i * n_groups);
+                    if inv_scale == 0.0 {
+                        core::ptr::write_bytes(dp, 0, d_pad32);
+                        core::ptr::write_bytes(ngp, 0, n_groups);
+                    } else {
+                        let vmin = _mm512_set1_ps(x_min);
+                        let vinv = _mm512_set1_ps(inv_scale);
+                        macro_rules! qstore {
+                            ($rv:expr, $off:expr) => {{
+                                let qf = _mm512_min_ps(
+                                    _mm512_max_ps(
+                                        _mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv),
+                                        z,
+                                    ),
+                                    v127,
+                                );
+                                let qb = _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf));
+                                _mm_storeu_si128(dp.add($off).cast::<__m128i>(), qb);
+                                qb
+                            }};
+                        }
+                        let mut k = 0usize;
+                        let mut g = 0usize;
+                        while k + 4 <= N_ZMM {
+                            let qb0 = qstore!(r[k], k * 16);
+                            let qb1 = qstore!(r[k + 1], (k + 1) * 16);
+                            let qb2 = qstore!(r[k + 2], (k + 2) * 16);
+                            let qb3 = qstore!(r[k + 3], (k + 3) * 16);
+                            gsum2_store_128(qb0, qb1, qb2, qb3, z128, ngp.add(g));
+                            k += 4;
+                            g += 2;
+                        }
+                        while k + 2 <= N_ZMM {
+                            let qb0 = qstore!(r[k], k * 16);
+                            let qb1 = qstore!(r[k + 1], (k + 1) * 16);
+                            gsum1_store_128(qb0, qb1, z128, ngp.add(g));
+                            k += 2;
+                            g += 1;
+                        }
+                        if d_pad32 > d {
+                            core::ptr::write_bytes(dp.add(d), 0, d_pad32 - d);
+                        }
+                        if n_groups > g {
+                            core::ptr::write_bytes(ngp.add(g), 0, n_groups - g);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Register-resident AVX-512 SwiGLU -> `u7` + inline `neg_gsum_x8` for `d_ff == 128`
+        /// (8 ZMMs, 0 loop spills), exact W4 counterpart of Wave 32B's `avx512_vnni_swiglu_reg128`,
+        /// eliminating per-row `row_buf` L1 round-trips across every W4 MoE expert.
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = "avx512f,fma,avx512bw,avx512vl,avx512vnni")]
+        pub(in super::super) unsafe fn swiglu_reg128(
+            n: usize,
+            d_ff_pad32: usize,
+            gate_up: &[f32],
+            out_u7: &mut [u8],
+            out_scales: &mut [f32],
+            out_mins: &mut [f32],
+            out_neg_gsum: &mut [i32],
+        ) {
+            let n_groups = d_ff_pad32 / 32;
+            let z = _mm512_setzero_ps();
+            let v127 = _mm512_set1_ps(127.0);
+            let z128 = _mm_setzero_si128();
+            unsafe {
+                for i in 0..n {
+                    let gp = gate_up.as_ptr().add(i * 256);
+                    let up = gp.add(128);
+                    let (g0, g1) = simd::avx512::silu_zmm_x2(
+                        _mm512_loadu_ps(gp),
+                        _mm512_loadu_ps(gp.add(16)),
+                    );
+                    let r0 = _mm512_mul_ps(g0, _mm512_loadu_ps(up));
+                    let r1 = _mm512_mul_ps(g1, _mm512_loadu_ps(up.add(16)));
+                    let (g2, g3) = simd::avx512::silu_zmm_x2(
+                        _mm512_loadu_ps(gp.add(32)),
+                        _mm512_loadu_ps(gp.add(48)),
+                    );
+                    let r2 = _mm512_mul_ps(g2, _mm512_loadu_ps(up.add(32)));
+                    let r3 = _mm512_mul_ps(g3, _mm512_loadu_ps(up.add(48)));
+                    let (g4, g5) = simd::avx512::silu_zmm_x2(
+                        _mm512_loadu_ps(gp.add(64)),
+                        _mm512_loadu_ps(gp.add(80)),
+                    );
+                    let r4 = _mm512_mul_ps(g4, _mm512_loadu_ps(up.add(64)));
+                    let r5 = _mm512_mul_ps(g5, _mm512_loadu_ps(up.add(80)));
+                    let (g6, g7) = simd::avx512::silu_zmm_x2(
+                        _mm512_loadu_ps(gp.add(96)),
+                        _mm512_loadu_ps(gp.add(112)),
+                    );
+                    let r6 = _mm512_mul_ps(g6, _mm512_loadu_ps(up.add(96)));
+                    let r7 = _mm512_mul_ps(g7, _mm512_loadu_ps(up.add(112)));
+
+                    let nan_mask = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r0, r0)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r1, r1)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r2, r2)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r3, r3)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r4, r4)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r5, r5)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r6, r6)
+                        | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r7, r7);
+                    let (mn, mx) = if nan_mask != 0 {
+                        (f32::NAN, f32::NAN)
+                    } else {
+                        let vmin = _mm512_min_ps(
+                            _mm512_min_ps(_mm512_min_ps(r0, r4), _mm512_min_ps(r1, r5)),
+                            _mm512_min_ps(_mm512_min_ps(r2, r6), _mm512_min_ps(r3, r7)),
+                        );
+                        let vmax = _mm512_max_ps(
+                            _mm512_max_ps(_mm512_max_ps(r0, r4), _mm512_max_ps(r1, r5)),
+                            _mm512_max_ps(_mm512_max_ps(r2, r6), _mm512_max_ps(r3, r7)),
+                        );
+                        (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
+                    };
+
+                    let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+                    out_scales[i] = scale;
+                    out_mins[i] = x_min;
+                    let dp = out_u7.as_mut_ptr().add(i * d_ff_pad32);
+                    let ngp = out_neg_gsum.as_mut_ptr().add(i * n_groups);
+                    if inv_scale == 0.0 {
+                        core::ptr::write_bytes(dp, 0, d_ff_pad32);
+                        core::ptr::write_bytes(ngp, 0, n_groups);
+                    } else {
+                        let vmin = _mm512_set1_ps(x_min);
+                        let vinv = _mm512_set1_ps(inv_scale);
+                        macro_rules! qstore {
+                            ($rv:expr, $off:expr) => {{
+                                let qf = _mm512_min_ps(
+                                    _mm512_max_ps(
+                                        _mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv),
+                                        z,
+                                    ),
+                                    v127,
+                                );
+                                let qb = _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf));
+                                _mm_storeu_si128(dp.add($off).cast::<__m128i>(), qb);
+                                qb
+                            }};
+                        }
+                        let qb0 = qstore!(r0, 0);
+                        let qb1 = qstore!(r1, 16);
+                        let qb2 = qstore!(r2, 32);
+                        let qb3 = qstore!(r3, 48);
+                        gsum2_store_128(qb0, qb1, qb2, qb3, z128, ngp);
+
+                        let qb4 = qstore!(r4, 64);
+                        let qb5 = qstore!(r5, 80);
+                        let qb6 = qstore!(r6, 96);
+                        let qb7 = qstore!(r7, 112);
+                        gsum2_store_128(qb4, qb5, qb6, qb7, z128, ngp.add(2));
+
+                        if d_ff_pad32 > 128 {
+                            core::ptr::write_bytes(dp.add(128), 0, d_ff_pad32 - 128);
+                        }
+                        if n_groups > 4 {
+                            core::ptr::write_bytes(ngp.add(4), 0, n_groups - 4);
+                        }
+                    }
+                }
+            }
+        }
+
         #[allow(clippy::too_many_arguments)]
         #[target_feature(enable = "avx512f,fma,avx512bw,avx512vl,avx512vnni")]
         pub(in super::super) unsafe fn rms_norm_batch(
@@ -796,205 +1080,6 @@ mod quant_u7_gsum {
             out_neg_gsum: &mut [i32],
         ) {
             let n_groups = d_pad32 / 32;
-            if d == 192 && d_pad32 == 192 {
-                let gp = gamma.as_ptr();
-                let z = _mm512_setzero_ps();
-                let v127 = _mm512_set1_ps(127.0);
-                let z128 = _mm_setzero_si128();
-                unsafe {
-                    for i in 0..n {
-                        let xp = x.as_ptr().add(i * 192);
-                        let x0 = _mm512_loadu_ps(xp);
-                        let x1 = _mm512_loadu_ps(xp.add(16));
-                        let x2 = _mm512_loadu_ps(xp.add(32));
-                        let x3 = _mm512_loadu_ps(xp.add(48));
-                        let x4 = _mm512_loadu_ps(xp.add(64));
-                        let x5 = _mm512_loadu_ps(xp.add(80));
-                        let x6 = _mm512_loadu_ps(xp.add(96));
-                        let x7 = _mm512_loadu_ps(xp.add(112));
-                        let x8 = _mm512_loadu_ps(xp.add(128));
-                        let x9 = _mm512_loadu_ps(xp.add(144));
-                        let x10 = _mm512_loadu_ps(xp.add(160));
-                        let x11 = _mm512_loadu_ps(xp.add(176));
-
-                        let sq0 = _mm512_fmadd_ps(x8, x8, _mm512_fmadd_ps(x4, x4, _mm512_fmadd_ps(x0, x0, z)));
-                        let sq1 = _mm512_fmadd_ps(x9, x9, _mm512_fmadd_ps(x5, x5, _mm512_fmadd_ps(x1, x1, z)));
-                        let sq2 = _mm512_fmadd_ps(x10, x10, _mm512_fmadd_ps(x6, x6, _mm512_fmadd_ps(x2, x2, z)));
-                        let sq3 = _mm512_fmadd_ps(x11, x11, _mm512_fmadd_ps(x7, x7, _mm512_fmadd_ps(x3, x3, z)));
-                        let sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(sq0, sq1), _mm512_add_ps(sq2, sq3)));
-                        let inv_rms = _mm512_set1_ps(1.0 / (sum_sq / 192.0f32 + eps).sqrt());
-
-                        let r0 = _mm512_mul_ps(_mm512_mul_ps(x0, inv_rms), _mm512_loadu_ps(gp));
-                        let r1 = _mm512_mul_ps(_mm512_mul_ps(x1, inv_rms), _mm512_loadu_ps(gp.add(16)));
-                        let r2 = _mm512_mul_ps(_mm512_mul_ps(x2, inv_rms), _mm512_loadu_ps(gp.add(32)));
-                        let r3 = _mm512_mul_ps(_mm512_mul_ps(x3, inv_rms), _mm512_loadu_ps(gp.add(48)));
-                        let r4 = _mm512_mul_ps(_mm512_mul_ps(x4, inv_rms), _mm512_loadu_ps(gp.add(64)));
-                        let r5 = _mm512_mul_ps(_mm512_mul_ps(x5, inv_rms), _mm512_loadu_ps(gp.add(80)));
-                        let r6 = _mm512_mul_ps(_mm512_mul_ps(x6, inv_rms), _mm512_loadu_ps(gp.add(96)));
-                        let r7 = _mm512_mul_ps(_mm512_mul_ps(x7, inv_rms), _mm512_loadu_ps(gp.add(112)));
-                        let r8 = _mm512_mul_ps(_mm512_mul_ps(x8, inv_rms), _mm512_loadu_ps(gp.add(128)));
-                        let r9 = _mm512_mul_ps(_mm512_mul_ps(x9, inv_rms), _mm512_loadu_ps(gp.add(144)));
-                        let r10 = _mm512_mul_ps(_mm512_mul_ps(x10, inv_rms), _mm512_loadu_ps(gp.add(160)));
-                        let r11 = _mm512_mul_ps(_mm512_mul_ps(x11, inv_rms), _mm512_loadu_ps(gp.add(176)));
-
-                        let nan_mask = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r0, r0)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r1, r1)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r2, r2)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r3, r3)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r4, r4)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r5, r5)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r6, r6)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r7, r7)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r8, r8)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r9, r9)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r10, r10)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r11, r11);
-                        let (mn, mx) = if nan_mask != 0 {
-                            (f32::NAN, f32::NAN)
-                        } else {
-                            let vmin0 = _mm512_min_ps(_mm512_min_ps(r0, r4), r8);
-                            let vmin1 = _mm512_min_ps(_mm512_min_ps(r1, r5), r9);
-                            let vmin2 = _mm512_min_ps(_mm512_min_ps(r2, r6), r10);
-                            let vmin3 = _mm512_min_ps(_mm512_min_ps(r3, r7), r11);
-                            let vmax0 = _mm512_max_ps(_mm512_max_ps(r0, r4), r8);
-                            let vmax1 = _mm512_max_ps(_mm512_max_ps(r1, r5), r9);
-                            let vmax2 = _mm512_max_ps(_mm512_max_ps(r2, r6), r10);
-                            let vmax3 = _mm512_max_ps(_mm512_max_ps(r3, r7), r11);
-                            let vmin = _mm512_min_ps(_mm512_min_ps(vmin0, vmin1), _mm512_min_ps(vmin2, vmin3));
-                            let vmax = _mm512_max_ps(_mm512_max_ps(vmax0, vmax1), _mm512_max_ps(vmax2, vmax3));
-                            (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
-                        };
-
-                        let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
-                        out_scales[i] = scale;
-                        out_mins[i] = x_min;
-                        let dp = out_u7.as_mut_ptr().add(i * 192);
-                        let ngp = out_neg_gsum.as_mut_ptr().add(i * 6);
-                        if inv_scale == 0.0 {
-                            core::ptr::write_bytes(dp, 0, 192);
-                            core::ptr::write_bytes(ngp, 0, 6);
-                        } else {
-                            let vmin = _mm512_set1_ps(x_min);
-                            let vinv = _mm512_set1_ps(inv_scale);
-                            macro_rules! qstore {
-                                ($rv:expr, $off:expr) => {{
-                                    let qf = _mm512_min_ps(
-                                        _mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv), z),
-                                        v127,
-                                    );
-                                    let qb = _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf));
-                                    _mm_storeu_si128(dp.add($off).cast::<__m128i>(), qb);
-                                    qb
-                                }};
-                            }
-                            let qb0 = qstore!(r0, 0);
-                            let qb1 = qstore!(r1, 16);
-                            let qb2 = qstore!(r2, 32);
-                            let qb3 = qstore!(r3, 48);
-                            gsum2_store_128(qb0, qb1, qb2, qb3, z128, ngp);
-
-                            let qb4 = qstore!(r4, 64);
-                            let qb5 = qstore!(r5, 80);
-                            let qb6 = qstore!(r6, 96);
-                            let qb7 = qstore!(r7, 112);
-                            gsum2_store_128(qb4, qb5, qb6, qb7, z128, ngp.add(2));
-
-                            let qb8 = qstore!(r8, 128);
-                            let qb9 = qstore!(r9, 144);
-                            let qb10 = qstore!(r10, 160);
-                            let qb11 = qstore!(r11, 176);
-                            gsum2_store_128(qb8, qb9, qb10, qb11, z128, ngp.add(4));
-                        }
-                    }
-                }
-                return;
-            }
-            if d == 96 && d_pad32 == 96 {
-                let gp = gamma.as_ptr();
-                let z = _mm512_setzero_ps();
-                let v127 = _mm512_set1_ps(127.0);
-                let z128 = _mm_setzero_si128();
-                unsafe {
-                    for i in 0..n {
-                        let xp = x.as_ptr().add(i * 96);
-                        let x0 = _mm512_loadu_ps(xp);
-                        let x1 = _mm512_loadu_ps(xp.add(16));
-                        let x2 = _mm512_loadu_ps(xp.add(32));
-                        let x3 = _mm512_loadu_ps(xp.add(48));
-                        let x4 = _mm512_loadu_ps(xp.add(64));
-                        let x5 = _mm512_loadu_ps(xp.add(80));
-
-                        // Exact sum_sq_zmm order for D == 96.
-                        let sq0 = _mm512_fmadd_ps(x5, x5, _mm512_fmadd_ps(x4, x4, _mm512_fmadd_ps(x0, x0, z)));
-                        let sq1 = _mm512_fmadd_ps(x1, x1, z);
-                        let sq2 = _mm512_fmadd_ps(x2, x2, z);
-                        let sq3 = _mm512_fmadd_ps(x3, x3, z);
-                        let sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(sq0, sq1), _mm512_add_ps(sq2, sq3)));
-                        let inv_rms = _mm512_set1_ps(1.0 / (sum_sq / 96.0f32 + eps).sqrt());
-
-                        let r0 = _mm512_mul_ps(_mm512_mul_ps(x0, inv_rms), _mm512_loadu_ps(gp));
-                        let r1 = _mm512_mul_ps(_mm512_mul_ps(x1, inv_rms), _mm512_loadu_ps(gp.add(16)));
-                        let r2 = _mm512_mul_ps(_mm512_mul_ps(x2, inv_rms), _mm512_loadu_ps(gp.add(32)));
-                        let r3 = _mm512_mul_ps(_mm512_mul_ps(x3, inv_rms), _mm512_loadu_ps(gp.add(48)));
-                        let r4 = _mm512_mul_ps(_mm512_mul_ps(x4, inv_rms), _mm512_loadu_ps(gp.add(64)));
-                        let r5 = _mm512_mul_ps(_mm512_mul_ps(x5, inv_rms), _mm512_loadu_ps(gp.add(80)));
-
-                        let nan_mask = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r0, r0)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r1, r1)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r2, r2)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r3, r3)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r4, r4)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r5, r5);
-                        let (mn, mx) = if nan_mask != 0 {
-                            (f32::NAN, f32::NAN)
-                        } else {
-                            let vmin = _mm512_min_ps(
-                                _mm512_min_ps(_mm512_min_ps(r0, r4), _mm512_min_ps(r1, r5)),
-                                _mm512_min_ps(r2, r3),
-                            );
-                            let vmax = _mm512_max_ps(
-                                _mm512_max_ps(_mm512_max_ps(r0, r4), _mm512_max_ps(r1, r5)),
-                                _mm512_max_ps(r2, r3),
-                            );
-                            (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
-                        };
-
-                        let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
-                        out_scales[i] = scale;
-                        out_mins[i] = x_min;
-                        let dp = out_u7.as_mut_ptr().add(i * 96);
-                        let ngp = out_neg_gsum.as_mut_ptr().add(i * 3);
-                        if inv_scale == 0.0 {
-                            core::ptr::write_bytes(dp, 0, 96);
-                            core::ptr::write_bytes(ngp, 0, 3);
-                        } else {
-                            let vmin = _mm512_set1_ps(x_min);
-                            let vinv = _mm512_set1_ps(inv_scale);
-                            macro_rules! qstore {
-                                ($rv:expr, $off:expr) => {{
-                                    let qf = _mm512_min_ps(
-                                        _mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv), z),
-                                        v127,
-                                    );
-                                    let qb = _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf));
-                                    _mm_storeu_si128(dp.add($off).cast::<__m128i>(), qb);
-                                    qb
-                                }};
-                            }
-                            let qb0 = qstore!(r0, 0);
-                            let qb1 = qstore!(r1, 16);
-                            let qb2 = qstore!(r2, 32);
-                            let qb3 = qstore!(r3, 48);
-                            gsum2_store_128(qb0, qb1, qb2, qb3, z128, ngp);
-
-                            let qb4 = qstore!(r4, 64);
-                            let qb5 = qstore!(r5, 80);
-                            gsum1_store_128(qb4, qb5, z128, ngp.add(2));
-                        }
-                    }
-                }
-                return;
-            }
             let row_buf = &mut row_buf[..d];
             for i in 0..n {
                 let (mn, mx) = unsafe {
@@ -1047,236 +1132,6 @@ mod quant_u7_gsum {
             out_neg_gsum: &mut [i32],
         ) {
             let n_groups = d_pad32 / 32;
-            if d == 192 && d_pad32 == 192 {
-                let gp = gamma.as_ptr();
-                let fgp = film_g.as_ptr();
-                let fbp = film_b.as_ptr();
-                let z = _mm512_setzero_ps();
-                let one = _mm512_set1_ps(1.0);
-                let v127 = _mm512_set1_ps(127.0);
-                let z128 = _mm_setzero_si128();
-                unsafe {
-                    for i in 0..n {
-                        let xp = x.as_ptr().add(i * 192);
-                        let x0 = _mm512_loadu_ps(xp);
-                        let x1 = _mm512_loadu_ps(xp.add(16));
-                        let x2 = _mm512_loadu_ps(xp.add(32));
-                        let x3 = _mm512_loadu_ps(xp.add(48));
-                        let x4 = _mm512_loadu_ps(xp.add(64));
-                        let x5 = _mm512_loadu_ps(xp.add(80));
-                        let x6 = _mm512_loadu_ps(xp.add(96));
-                        let x7 = _mm512_loadu_ps(xp.add(112));
-                        let x8 = _mm512_loadu_ps(xp.add(128));
-                        let x9 = _mm512_loadu_ps(xp.add(144));
-                        let x10 = _mm512_loadu_ps(xp.add(160));
-                        let x11 = _mm512_loadu_ps(xp.add(176));
-
-                        let sq0 = _mm512_fmadd_ps(x8, x8, _mm512_fmadd_ps(x4, x4, _mm512_fmadd_ps(x0, x0, z)));
-                        let sq1 = _mm512_fmadd_ps(x9, x9, _mm512_fmadd_ps(x5, x5, _mm512_fmadd_ps(x1, x1, z)));
-                        let sq2 = _mm512_fmadd_ps(x10, x10, _mm512_fmadd_ps(x6, x6, _mm512_fmadd_ps(x2, x2, z)));
-                        let sq3 = _mm512_fmadd_ps(x11, x11, _mm512_fmadd_ps(x7, x7, _mm512_fmadd_ps(x3, x3, z)));
-                        let sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(sq0, sq1), _mm512_add_ps(sq2, sq3)));
-                        let inv_rms = _mm512_set1_ps(1.0 / (sum_sq / 192.0f32 + eps).sqrt());
-
-                        macro_rules! norm_film {
-                            ($xv:expr, $off:expr) => {{
-                                let nrm = _mm512_mul_ps(
-                                    _mm512_mul_ps($xv, inv_rms),
-                                    _mm512_loadu_ps(gp.add($off)),
-                                );
-                                _mm512_fmadd_ps(
-                                    _mm512_add_ps(one, _mm512_loadu_ps(fgp.add($off))),
-                                    nrm,
-                                    _mm512_loadu_ps(fbp.add($off)),
-                                )
-                            }};
-                        }
-                        let r0 = norm_film!(x0, 0);
-                        let r1 = norm_film!(x1, 16);
-                        let r2 = norm_film!(x2, 32);
-                        let r3 = norm_film!(x3, 48);
-                        let r4 = norm_film!(x4, 64);
-                        let r5 = norm_film!(x5, 80);
-                        let r6 = norm_film!(x6, 96);
-                        let r7 = norm_film!(x7, 112);
-                        let r8 = norm_film!(x8, 128);
-                        let r9 = norm_film!(x9, 144);
-                        let r10 = norm_film!(x10, 160);
-                        let r11 = norm_film!(x11, 176);
-
-                        let nan_mask = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r0, r0)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r1, r1)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r2, r2)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r3, r3)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r4, r4)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r5, r5)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r6, r6)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r7, r7)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r8, r8)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r9, r9)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r10, r10)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r11, r11);
-                        let (mn, mx) = if nan_mask != 0 {
-                            (f32::NAN, f32::NAN)
-                        } else {
-                            let vmin0 = _mm512_min_ps(_mm512_min_ps(r0, r4), r8);
-                            let vmin1 = _mm512_min_ps(_mm512_min_ps(r1, r5), r9);
-                            let vmin2 = _mm512_min_ps(_mm512_min_ps(r2, r6), r10);
-                            let vmin3 = _mm512_min_ps(_mm512_min_ps(r3, r7), r11);
-                            let vmax0 = _mm512_max_ps(_mm512_max_ps(r0, r4), r8);
-                            let vmax1 = _mm512_max_ps(_mm512_max_ps(r1, r5), r9);
-                            let vmax2 = _mm512_max_ps(_mm512_max_ps(r2, r6), r10);
-                            let vmax3 = _mm512_max_ps(_mm512_max_ps(r3, r7), r11);
-                            let vmin = _mm512_min_ps(_mm512_min_ps(vmin0, vmin1), _mm512_min_ps(vmin2, vmin3));
-                            let vmax = _mm512_max_ps(_mm512_max_ps(vmax0, vmax1), _mm512_max_ps(vmax2, vmax3));
-                            (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
-                        };
-
-                        let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
-                        out_scales[i] = scale;
-                        out_mins[i] = x_min;
-                        let dp = out_u7.as_mut_ptr().add(i * 192);
-                        let ngp = out_neg_gsum.as_mut_ptr().add(i * 6);
-                        if inv_scale == 0.0 {
-                            core::ptr::write_bytes(dp, 0, 192);
-                            core::ptr::write_bytes(ngp, 0, 6);
-                        } else {
-                            let vmin = _mm512_set1_ps(x_min);
-                            let vinv = _mm512_set1_ps(inv_scale);
-                            macro_rules! qstore {
-                                ($rv:expr, $off:expr) => {{
-                                    let qf = _mm512_min_ps(
-                                        _mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv), z),
-                                        v127,
-                                    );
-                                    let qb = _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf));
-                                    _mm_storeu_si128(dp.add($off).cast::<__m128i>(), qb);
-                                    qb
-                                }};
-                            }
-                            let qb0 = qstore!(r0, 0);
-                            let qb1 = qstore!(r1, 16);
-                            let qb2 = qstore!(r2, 32);
-                            let qb3 = qstore!(r3, 48);
-                            gsum2_store_128(qb0, qb1, qb2, qb3, z128, ngp);
-
-                            let qb4 = qstore!(r4, 64);
-                            let qb5 = qstore!(r5, 80);
-                            let qb6 = qstore!(r6, 96);
-                            let qb7 = qstore!(r7, 112);
-                            gsum2_store_128(qb4, qb5, qb6, qb7, z128, ngp.add(2));
-
-                            let qb8 = qstore!(r8, 128);
-                            let qb9 = qstore!(r9, 144);
-                            let qb10 = qstore!(r10, 160);
-                            let qb11 = qstore!(r11, 176);
-                            gsum2_store_128(qb8, qb9, qb10, qb11, z128, ngp.add(4));
-                        }
-                    }
-                }
-                return;
-            }
-            if d == 96 && d_pad32 == 96 {
-                let gp = gamma.as_ptr();
-                let fgp = film_g.as_ptr();
-                let fbp = film_b.as_ptr();
-                let z = _mm512_setzero_ps();
-                let one = _mm512_set1_ps(1.0);
-                let v127 = _mm512_set1_ps(127.0);
-                let z128 = _mm_setzero_si128();
-                unsafe {
-                    for i in 0..n {
-                        let xp = x.as_ptr().add(i * 96);
-                        let x0 = _mm512_loadu_ps(xp);
-                        let x1 = _mm512_loadu_ps(xp.add(16));
-                        let x2 = _mm512_loadu_ps(xp.add(32));
-                        let x3 = _mm512_loadu_ps(xp.add(48));
-                        let x4 = _mm512_loadu_ps(xp.add(64));
-                        let x5 = _mm512_loadu_ps(xp.add(80));
-
-                        let sq0 = _mm512_fmadd_ps(x5, x5, _mm512_fmadd_ps(x4, x4, _mm512_fmadd_ps(x0, x0, z)));
-                        let sq1 = _mm512_fmadd_ps(x1, x1, z);
-                        let sq2 = _mm512_fmadd_ps(x2, x2, z);
-                        let sq3 = _mm512_fmadd_ps(x3, x3, z);
-                        let sum_sq = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(sq0, sq1), _mm512_add_ps(sq2, sq3)));
-                        let inv_rms = _mm512_set1_ps(1.0 / (sum_sq / 96.0f32 + eps).sqrt());
-
-                        macro_rules! norm_film {
-                            ($xv:expr, $off:expr) => {{
-                                let nrm = _mm512_mul_ps(
-                                    _mm512_mul_ps($xv, inv_rms),
-                                    _mm512_loadu_ps(gp.add($off)),
-                                );
-                                _mm512_fmadd_ps(
-                                    _mm512_add_ps(one, _mm512_loadu_ps(fgp.add($off))),
-                                    nrm,
-                                    _mm512_loadu_ps(fbp.add($off)),
-                                )
-                            }};
-                        }
-                        let r0 = norm_film!(x0, 0);
-                        let r1 = norm_film!(x1, 16);
-                        let r2 = norm_film!(x2, 32);
-                        let r3 = norm_film!(x3, 48);
-                        let r4 = norm_film!(x4, 64);
-                        let r5 = norm_film!(x5, 80);
-
-                        let nan_mask = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r0, r0)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r1, r1)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r2, r2)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r3, r3)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r4, r4)
-                            | _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(r5, r5);
-                        let (mn, mx) = if nan_mask != 0 {
-                            (f32::NAN, f32::NAN)
-                        } else {
-                            let vmin = _mm512_min_ps(
-                                _mm512_min_ps(_mm512_min_ps(r0, r4), _mm512_min_ps(r1, r5)),
-                                _mm512_min_ps(r2, r3),
-                            );
-                            let vmax = _mm512_max_ps(
-                                _mm512_max_ps(_mm512_max_ps(r0, r4), _mm512_max_ps(r1, r5)),
-                                _mm512_max_ps(r2, r3),
-                            );
-                            (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
-                        };
-
-                        let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
-                        out_scales[i] = scale;
-                        out_mins[i] = x_min;
-                        let dp = out_u7.as_mut_ptr().add(i * 96);
-                        let ngp = out_neg_gsum.as_mut_ptr().add(i * 3);
-                        if inv_scale == 0.0 {
-                            core::ptr::write_bytes(dp, 0, 96);
-                            core::ptr::write_bytes(ngp, 0, 3);
-                        } else {
-                            let vmin = _mm512_set1_ps(x_min);
-                            let vinv = _mm512_set1_ps(inv_scale);
-                            macro_rules! qstore {
-                                ($rv:expr, $off:expr) => {{
-                                    let qf = _mm512_min_ps(
-                                        _mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv), z),
-                                        v127,
-                                    );
-                                    let qb = _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf));
-                                    _mm_storeu_si128(dp.add($off).cast::<__m128i>(), qb);
-                                    qb
-                                }};
-                            }
-                            let qb0 = qstore!(r0, 0);
-                            let qb1 = qstore!(r1, 16);
-                            let qb2 = qstore!(r2, 32);
-                            let qb3 = qstore!(r3, 48);
-                            gsum2_store_128(qb0, qb1, qb2, qb3, z128, ngp);
-
-                            let qb4 = qstore!(r4, 64);
-                            let qb5 = qstore!(r5, 80);
-                            gsum1_store_128(qb4, qb5, z128, ngp.add(2));
-                        }
-                    }
-                }
-                return;
-            }
             let row_buf = &mut row_buf[..d];
             for i in 0..n {
                 let (mn, mx) = unsafe {
@@ -1481,11 +1336,11 @@ mod quant_u7_gsum {
                         sum += q as i32;
                         i += 1;
                     }
-                    if i < k_pad32 {
-                        core::ptr::write_bytes(dp.add(i), 0, k_pad32 - i);
-                    }
                     *gp.add(g) = -(sum << 3);
                     g += 1;
+                }
+                if i < k_pad32 {
+                    core::ptr::write_bytes(dp.add(i), 0, k_pad32 - i);
                 }
                 let n_groups = k_pad32 / 32;
                 if g < n_groups {
@@ -2045,19 +1900,48 @@ pub(crate) fn rms_norm_batch_u7_gsum(
     #[cfg(target_arch = "x86_64")]
     match (tier, backend) {
         (SimdTier::Avx512, VnniBackend::Avx512Vnni) => unsafe {
-            quant_u7_gsum::avx512::rms_norm_batch(
-                n,
-                d,
-                d_pad32,
-                x,
-                gamma,
-                eps,
-                row_buf,
-                out_u7,
-                out_scales,
-                out_mins,
-                out_neg_gsum,
-            )
+            let null = core::ptr::null();
+            match d {
+                96 => quant_u7_gsum::avx512::rms_norm_reg::<6, false>(
+                    n,
+                    d_pad32,
+                    x,
+                    gamma,
+                    null,
+                    null,
+                    eps,
+                    out_u7,
+                    out_scales,
+                    out_mins,
+                    out_neg_gsum,
+                ),
+                128 => quant_u7_gsum::avx512::rms_norm_reg::<8, false>(
+                    n,
+                    d_pad32,
+                    x,
+                    gamma,
+                    null,
+                    null,
+                    eps,
+                    out_u7,
+                    out_scales,
+                    out_mins,
+                    out_neg_gsum,
+                ),
+                _ => quant_u7_gsum::avx512::rms_norm_batch(
+                    n,
+                    d,
+                    d_pad32,
+                    x,
+                    gamma,
+                    eps,
+                    row_buf,
+                    out_u7,
+                    out_scales,
+                    out_mins,
+                    out_neg_gsum,
+                ),
+            }
         },
         (SimdTier::Avx512, VnniBackend::AvxVnni | VnniBackend::Avx2) => unsafe {
             quant_u7_gsum::avx2::avx512_avx2_rms_norm_batch(
@@ -2180,21 +2064,51 @@ pub(crate) fn rms_norm_film_batch_u7_gsum(
     #[cfg(target_arch = "x86_64")]
     match (tier, backend) {
         (SimdTier::Avx512, VnniBackend::Avx512Vnni) => unsafe {
-            quant_u7_gsum::avx512::rms_norm_film_batch(
-                n,
-                d,
-                d_pad32,
-                x,
-                gamma,
-                film_g,
-                film_b,
-                eps,
-                row_buf,
-                out_u7,
-                out_scales,
-                out_mins,
-                out_neg_gsum,
-            )
+            let fgp = film_g.as_ptr();
+            let fbp = film_b.as_ptr();
+            match d {
+                96 => quant_u7_gsum::avx512::rms_norm_reg::<6, true>(
+                    n,
+                    d_pad32,
+                    x,
+                    gamma,
+                    fgp,
+                    fbp,
+                    eps,
+                    out_u7,
+                    out_scales,
+                    out_mins,
+                    out_neg_gsum,
+                ),
+                128 => quant_u7_gsum::avx512::rms_norm_reg::<8, true>(
+                    n,
+                    d_pad32,
+                    x,
+                    gamma,
+                    fgp,
+                    fbp,
+                    eps,
+                    out_u7,
+                    out_scales,
+                    out_mins,
+                    out_neg_gsum,
+                ),
+                _ => quant_u7_gsum::avx512::rms_norm_film_batch(
+                    n,
+                    d,
+                    d_pad32,
+                    x,
+                    gamma,
+                    film_g,
+                    film_b,
+                    eps,
+                    row_buf,
+                    out_u7,
+                    out_scales,
+                    out_mins,
+                    out_neg_gsum,
+                ),
+            }
         },
         (SimdTier::Avx512, VnniBackend::AvxVnni | VnniBackend::Avx2) => unsafe {
             quant_u7_gsum::avx2::avx512_avx2_rms_norm_film_batch(
@@ -2284,6 +2198,193 @@ pub(crate) fn rms_norm_film_batch_u7_gsum(
     }
 }
 
+/// L1D-tiled (`16` rows = `12 KiB` @ `d=192`, 100% resident even under 2-way SMT) batched RMSNorm
+/// producing BOTH exact FP32 `out_fp32[n, d]` (for FP32 MoE routers) AND quantized
+/// `(out_u7[n, d_pad32], out_scales[n], out_mins[n], out_neg_gsum[n, d_pad32/32])` (for W4Group32
+/// MoE experts). **0 ULP bit-exact** across all 4 `VnniBackend`s and vs
+/// `simd::rms_norm_batch_into` + `quantize_activations_u7_gsum`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn rms_norm_batch_fp32_and_u7_gsum(
+    tier: SimdTier,
+    backend: VnniBackend,
+    n: usize,
+    d: usize,
+    d_pad32: usize,
+    x: &[f32],
+    gamma: &[f32],
+    eps: f32,
+    out_fp32: &mut [f32],
+    out_u7: &mut [u8],
+    out_scales: &mut [f32],
+    out_mins: &mut [f32],
+    out_neg_gsum: &mut [i32],
+) {
+    let n_groups = d_pad32 / 32;
+    debug_assert_eq!(d % 16, 0);
+    debug_assert!(x.len() >= n * d && gamma.len() >= d && out_fp32.len() >= n * d);
+    debug_assert!(
+        out_u7.len() >= n * d_pad32
+            && out_scales.len() >= n
+            && out_mins.len() >= n
+            && out_neg_gsum.len() >= n * n_groups
+    );
+    if n == 0 {
+        return;
+    }
+    if d_pad32 == d.div_ceil(32) * 32 {
+        // 24 KiB L1D tile (fits 100% even under 2-way SMT while avoiding extra calls for small n).
+        let tile_rows = (6144 / d).max(16);
+        let mut off = 0usize;
+        while off < n {
+            let take = (n - off).min(tile_rows);
+            let fp = &mut out_fp32[off * d..(off + take) * d];
+            simd::rms_norm_batch_into(
+                tier,
+                take,
+                d,
+                &x[off * d..(off + take) * d],
+                gamma,
+                eps,
+                fp,
+            );
+            quantize_activations_u7_gsum(
+                backend,
+                take,
+                d,
+                fp,
+                &mut out_u7[off * d_pad32..(off + take) * d_pad32],
+                &mut out_scales[off..off + take],
+                &mut out_mins[off..off + take],
+                &mut out_neg_gsum[off * n_groups..(off + take) * n_groups],
+            );
+            off += take;
+        }
+        return;
+    }
+    for i in 0..n {
+        let row_dst = &mut out_fp32[i * d..(i + 1) * d];
+        let (mn, mx) = simd::rms_norm_row_with_minmax(
+            tier,
+            &x[i * d..(i + 1) * d],
+            gamma,
+            eps,
+            row_dst,
+        );
+        quantize_row_u7_gsum_with_extrema(
+            backend,
+            d,
+            d_pad32,
+            row_dst,
+            mn,
+            mx,
+            &mut out_u7[i * d_pad32..(i + 1) * d_pad32],
+            &mut out_scales[i],
+            &mut out_mins[i],
+            &mut out_neg_gsum[i * n_groups..(i + 1) * n_groups],
+        );
+    }
+}
+
+/// L1D-tiled (`16` rows = `12 KiB` @ `d=192`) batched RMSNorm + FiLM producing BOTH exact FP32
+/// `out_fp32[n, d]` (for FP32 MoE routers) AND quantized `(out_u7[n, d_pad32], out_scales[n],
+/// out_mins[n], out_neg_gsum[n, d_pad32/32])`. **0 ULP bit-exact** across all 4 `VnniBackend`s and
+/// vs `simd::rms_norm_film_batch_into` + `quantize_activations_u7_gsum`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn rms_norm_film_batch_fp32_and_u7_gsum(
+    tier: SimdTier,
+    backend: VnniBackend,
+    n: usize,
+    d: usize,
+    d_pad32: usize,
+    x: &[f32],
+    gamma: &[f32],
+    film_g: &[f32],
+    film_b: &[f32],
+    eps: f32,
+    out_fp32: &mut [f32],
+    out_u7: &mut [u8],
+    out_scales: &mut [f32],
+    out_mins: &mut [f32],
+    out_neg_gsum: &mut [i32],
+) {
+    let n_groups = d_pad32 / 32;
+    debug_assert_eq!(d % 16, 0);
+    debug_assert!(
+        x.len() >= n * d
+            && gamma.len() >= d
+            && film_g.len() >= d
+            && film_b.len() >= d
+            && out_fp32.len() >= n * d
+    );
+    debug_assert!(
+        out_u7.len() >= n * d_pad32
+            && out_scales.len() >= n
+            && out_mins.len() >= n
+            && out_neg_gsum.len() >= n * n_groups
+    );
+    if n == 0 {
+        return;
+    }
+    if d_pad32 == d.div_ceil(32) * 32 {
+        // 24 KiB L1D tile (fits 100% even under 2-way SMT while avoiding extra calls for small n).
+        let tile_rows = (6144 / d).max(16);
+        let mut off = 0usize;
+        while off < n {
+            let take = (n - off).min(tile_rows);
+            let fp = &mut out_fp32[off * d..(off + take) * d];
+            simd::rms_norm_film_batch_into(
+                tier,
+                take,
+                d,
+                &x[off * d..(off + take) * d],
+                gamma,
+                film_g,
+                film_b,
+                eps,
+                fp,
+            );
+            quantize_activations_u7_gsum(
+                backend,
+                take,
+                d,
+                fp,
+                &mut out_u7[off * d_pad32..(off + take) * d_pad32],
+                &mut out_scales[off..off + take],
+                &mut out_mins[off..off + take],
+                &mut out_neg_gsum[off * n_groups..(off + take) * n_groups],
+            );
+            off += take;
+        }
+        return;
+    }
+    for i in 0..n {
+        let row_dst = &mut out_fp32[i * d..(i + 1) * d];
+        let (mn, mx) = simd::rms_norm_film_row_with_minmax(
+            tier,
+            &x[i * d..(i + 1) * d],
+            gamma,
+            film_g,
+            film_b,
+            eps,
+            row_dst,
+        );
+        quantize_row_u7_gsum_with_extrema(
+            backend,
+            d,
+            d_pad32,
+            row_dst,
+            mn,
+            mx,
+            &mut out_u7[i * d_pad32..(i + 1) * d_pad32],
+            &mut out_scales[i],
+            &mut out_mins[i],
+            &mut out_neg_gsum[i * n_groups..(i + 1) * n_groups],
+        );
+    }
+}
+
 /// Batched L1-fused SwiGLU -> `u7` + inline `neg_gsum_x8` over `n` rows.
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -2315,17 +2416,29 @@ pub(crate) fn swiglu_batch_u7_gsum(
     #[cfg(target_arch = "x86_64")]
     match (tier, backend) {
         (SimdTier::Avx512, VnniBackend::Avx512Vnni) => unsafe {
-            quant_u7_gsum::avx512::swiglu_batch(
-                n,
-                d_ff,
-                d_ff_pad32,
-                gate_up,
-                row_buf,
-                out_u7,
-                out_scales,
-                out_mins,
-                out_neg_gsum,
-            )
+            if d_ff == 128 {
+                quant_u7_gsum::avx512::swiglu_reg128(
+                    n,
+                    d_ff_pad32,
+                    gate_up,
+                    out_u7,
+                    out_scales,
+                    out_mins,
+                    out_neg_gsum,
+                )
+            } else {
+                quant_u7_gsum::avx512::swiglu_batch(
+                    n,
+                    d_ff,
+                    d_ff_pad32,
+                    gate_up,
+                    row_buf,
+                    out_u7,
+                    out_scales,
+                    out_mins,
+                    out_neg_gsum,
+                )
+            }
         },
         (SimdTier::Avx512, VnniBackend::AvxVnni | VnniBackend::Avx2) => unsafe {
             quant_u7_gsum::avx2::avx512_avx2_swiglu_batch(
@@ -7718,4 +7831,557 @@ pub fn load_cbin_v5_w4_native(
         backend: active_vnni_backend(),
         fp32_tier: simd::active_tier(),
     })
+}
+
+#[cfg(test)]
+mod wave32c_w4_tests {
+    use super::*;
+    use cortex_env::SplitMix64;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn avail_backends() -> Vec<VnniBackend> {
+        let mut out = vec![VnniBackend::Scalar];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                out.push(VnniBackend::Avx2);
+            }
+            if is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma")
+                && is_x86_feature_detected!("avxvnni")
+            {
+                out.push(VnniBackend::AvxVnni);
+            }
+            if is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("avx512vnni")
+                && is_x86_feature_detected!("fma")
+            {
+                out.push(VnniBackend::Avx512Vnni);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn wave32c_w4_norm_and_swiglu_bit_exact_all_backends() {
+        let tier = simd::active_tier();
+        let backends = avail_backends();
+        let mut rng = SplitMix64::new(0x32C0_0004);
+
+        // 1. rms_norm[_film]_batch_u7_gsum and rms_norm[_film]_batch_fp32_and_u7_gsum
+        for &d in &[64usize, 96, 128, 160, 192, 256] {
+            for &extra_pad in &[0usize, 32] {
+                let d_pad32 = d.div_ceil(32) * 32 + extra_pad;
+                let n_groups = d_pad32 / 32;
+                let n = 10usize;
+                let mut x: Vec<f32> = (0..n * d).map(|_| rng.next_f32() * 6.0 - 3.0).collect();
+                x[d..2 * d].fill(0.0);
+                x[2 * d..3 * d].fill(2.5);
+                x[3 * d + d / 2] = f32::NAN;
+                let gamma: Vec<f32> = (0..d).map(|_| rng.next_f32() * 1.5 + 0.25).collect();
+                let film_g: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+                let film_b: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+
+                let mut row_buf = vec![0.0f32; d];
+                let mut ref_u7 = vec![0xAAu8; n * d_pad32];
+                let mut ref_sc = vec![0.0f32; n];
+                let mut ref_mn = vec![0.0f32; n];
+                let mut ref_gs = vec![0x5555_5555i32; n * n_groups];
+                rms_norm_batch_u7_gsum(
+                    tier,
+                    VnniBackend::Scalar,
+                    n,
+                    d,
+                    d_pad32,
+                    &x,
+                    &gamma,
+                    RMS_NORM_EPS,
+                    &mut row_buf,
+                    &mut ref_u7,
+                    &mut ref_sc,
+                    &mut ref_mn,
+                    &mut ref_gs,
+                );
+
+                let mut unfused_fp = vec![0.0f32; n * d];
+                simd::rms_norm_batch_into(tier, n, d, &x, &gamma, RMS_NORM_EPS, &mut unfused_fp);
+                if extra_pad == 0 {
+                    let mut u_u7 = vec![0xCCu8; n * d_pad32];
+                    let mut u_sc = vec![0.0f32; n];
+                    let mut u_mn = vec![0.0f32; n];
+                    let mut u_gs = vec![-1i32; n * n_groups];
+                    quantize_activations_u7_gsum(
+                        VnniBackend::Scalar,
+                        n,
+                        d,
+                        &unfused_fp,
+                        &mut u_u7,
+                        &mut u_sc,
+                        &mut u_mn,
+                        &mut u_gs,
+                    );
+                    assert_eq!(ref_u7, u_u7, "w4 rms_norm u7 vs unfused d={d}");
+                    assert_eq!(ref_gs, u_gs, "w4 rms_norm gsum vs unfused d={d}");
+                }
+
+                for &bk in &backends {
+                    let mut g_u7 = vec![0x55u8; n * d_pad32];
+                    let mut g_sc = vec![0.0f32; n];
+                    let mut g_mn = vec![0.0f32; n];
+                    let mut g_gs = vec![-7i32; n * n_groups];
+                    rms_norm_batch_u7_gsum(
+                        tier,
+                        bk,
+                        n,
+                        d,
+                        d_pad32,
+                        &x,
+                        &gamma,
+                        RMS_NORM_EPS,
+                        &mut row_buf,
+                        &mut g_u7,
+                        &mut g_sc,
+                        &mut g_mn,
+                        &mut g_gs,
+                    );
+                    assert_eq!(g_u7, ref_u7, "w4 rms_norm u7 d={d} pad={extra_pad} bk={bk:?}");
+                    assert_eq!(g_gs, ref_gs, "w4 rms_norm gs d={d} pad={extra_pad} bk={bk:?}");
+                    for i in 0..n {
+                        assert_eq!(g_sc[i].to_bits(), ref_sc[i].to_bits());
+                        assert_eq!(g_mn[i].to_bits(), ref_mn[i].to_bits());
+                    }
+
+                    let mut g_fp = vec![-1.0f32; n * d];
+                    g_u7.fill(0x55);
+                    g_gs.fill(-9);
+                    rms_norm_batch_fp32_and_u7_gsum(
+                        tier,
+                        bk,
+                        n,
+                        d,
+                        d_pad32,
+                        &x,
+                        &gamma,
+                        RMS_NORM_EPS,
+                        &mut g_fp,
+                        &mut g_u7,
+                        &mut g_sc,
+                        &mut g_mn,
+                        &mut g_gs,
+                    );
+                    for i in 0..n * d {
+                        if unfused_fp[i].is_nan() {
+                            assert!(g_fp[i].is_nan());
+                        } else {
+                            assert_eq!(
+                                g_fp[i].to_bits(),
+                                unfused_fp[i].to_bits(),
+                                "w4 rms_norm fp32 d={d} pad={extra_pad} bk={bk:?} i={i}"
+                            );
+                        }
+                    }
+                    assert_eq!(g_u7, ref_u7, "w4 fp32+u7 u7 d={d} pad={extra_pad} bk={bk:?}");
+                    assert_eq!(g_gs, ref_gs, "w4 fp32+u7 gs d={d} pad={extra_pad} bk={bk:?}");
+                    for i in 0..n {
+                        assert_eq!(g_sc[i].to_bits(), ref_sc[i].to_bits());
+                        assert_eq!(g_mn[i].to_bits(), ref_mn[i].to_bits());
+                    }
+                }
+
+                // With FiLM
+                let mut ref_fu7 = vec![0xAAu8; n * d_pad32];
+                let mut ref_fsc = vec![0.0f32; n];
+                let mut ref_fmn = vec![0.0f32; n];
+                let mut ref_fgs = vec![0x5555_5555i32; n * n_groups];
+                rms_norm_film_batch_u7_gsum(
+                    tier,
+                    VnniBackend::Scalar,
+                    n,
+                    d,
+                    d_pad32,
+                    &x,
+                    &gamma,
+                    &film_g,
+                    &film_b,
+                    RMS_NORM_EPS,
+                    &mut row_buf,
+                    &mut ref_fu7,
+                    &mut ref_fsc,
+                    &mut ref_fmn,
+                    &mut ref_fgs,
+                );
+                let mut unfused_ffp = vec![0.0f32; n * d];
+                simd::rms_norm_film_batch_into(
+                    tier,
+                    n,
+                    d,
+                    &x,
+                    &gamma,
+                    &film_g,
+                    &film_b,
+                    RMS_NORM_EPS,
+                    &mut unfused_ffp,
+                );
+                for &bk in &backends {
+                    let mut g_u7 = vec![0x55u8; n * d_pad32];
+                    let mut g_sc = vec![0.0f32; n];
+                    let mut g_mn = vec![0.0f32; n];
+                    let mut g_gs = vec![-7i32; n * n_groups];
+                    rms_norm_film_batch_u7_gsum(
+                        tier,
+                        bk,
+                        n,
+                        d,
+                        d_pad32,
+                        &x,
+                        &gamma,
+                        &film_g,
+                        &film_b,
+                        RMS_NORM_EPS,
+                        &mut row_buf,
+                        &mut g_u7,
+                        &mut g_sc,
+                        &mut g_mn,
+                        &mut g_gs,
+                    );
+                    assert_eq!(g_u7, ref_fu7, "w4 rms_norm_film u7 d={d} pad={extra_pad} bk={bk:?}");
+                    assert_eq!(g_gs, ref_fgs, "w4 rms_norm_film gs d={d} pad={extra_pad} bk={bk:?}");
+                    for i in 0..n {
+                        assert_eq!(g_sc[i].to_bits(), ref_fsc[i].to_bits());
+                        assert_eq!(g_mn[i].to_bits(), ref_fmn[i].to_bits());
+                    }
+
+                    let mut g_fp = vec![-1.0f32; n * d];
+                    g_u7.fill(0x55);
+                    g_gs.fill(-9);
+                    rms_norm_film_batch_fp32_and_u7_gsum(
+                        tier,
+                        bk,
+                        n,
+                        d,
+                        d_pad32,
+                        &x,
+                        &gamma,
+                        &film_g,
+                        &film_b,
+                        RMS_NORM_EPS,
+                        &mut g_fp,
+                        &mut g_u7,
+                        &mut g_sc,
+                        &mut g_mn,
+                        &mut g_gs,
+                    );
+                    for i in 0..n * d {
+                        if unfused_ffp[i].is_nan() {
+                            assert!(g_fp[i].is_nan());
+                        } else {
+                            assert_eq!(
+                                g_fp[i].to_bits(),
+                                unfused_ffp[i].to_bits(),
+                                "w4 rms_norm_film fp32 d={d} pad={extra_pad} bk={bk:?} i={i}"
+                            );
+                        }
+                    }
+                    assert_eq!(g_u7, ref_fu7, "w4 film fp32+u7 u7 d={d} pad={extra_pad} bk={bk:?}");
+                    assert_eq!(g_gs, ref_fgs, "w4 film fp32+u7 gs d={d} pad={extra_pad} bk={bk:?}");
+                    for i in 0..n {
+                        assert_eq!(g_sc[i].to_bits(), ref_fsc[i].to_bits());
+                        assert_eq!(g_mn[i].to_bits(), ref_fmn[i].to_bits());
+                    }
+                }
+            }
+        }
+
+        // 2. swiglu_batch_u7_gsum across reg d_ff=128 + fallbacks {64, 256, 512}
+        for &d_ff in &[64usize, 128, 256, 512] {
+            for &extra_pad in &[0usize, 32] {
+                let d_ff_pad32 = d_ff.div_ceil(32) * 32 + extra_pad;
+                let n_groups = d_ff_pad32 / 32;
+                let n = 10usize;
+                let mut gu: Vec<f32> = (0..n * 2 * d_ff)
+                    .map(|_| (rng.next_f32() - 0.5) * 16.0)
+                    .collect();
+                gu[2 * d_ff..4 * d_ff].fill(0.0);
+                gu[4 * d_ff..6 * d_ff].fill(-120.0);
+                gu[6 * d_ff..8 * d_ff].fill(3.0);
+                gu[8 * d_ff + d_ff / 3] = f32::NAN;
+
+                let mut row_buf = vec![0.0f32; d_ff];
+                let mut ref_u7 = vec![0xAAu8; n * d_ff_pad32];
+                let mut ref_sc = vec![0.0f32; n];
+                let mut ref_mn = vec![0.0f32; n];
+                let mut ref_gs = vec![0x5555_5555i32; n * n_groups];
+                swiglu_batch_u7_gsum(
+                    tier,
+                    VnniBackend::Scalar,
+                    n,
+                    d_ff,
+                    d_ff_pad32,
+                    &gu,
+                    &mut row_buf,
+                    &mut ref_u7,
+                    &mut ref_sc,
+                    &mut ref_mn,
+                    &mut ref_gs,
+                );
+
+                for &bk in &backends {
+                    let mut g_u7 = vec![0x55u8; n * d_ff_pad32];
+                    let mut g_sc = vec![0.0f32; n];
+                    let mut g_mn = vec![0.0f32; n];
+                    let mut g_gs = vec![-7i32; n * n_groups];
+                    swiglu_batch_u7_gsum(
+                        tier,
+                        bk,
+                        n,
+                        d_ff,
+                        d_ff_pad32,
+                        &gu,
+                        &mut row_buf,
+                        &mut g_u7,
+                        &mut g_sc,
+                        &mut g_mn,
+                        &mut g_gs,
+                    );
+                    assert_eq!(g_u7, ref_u7, "w4 swiglu u7 d_ff={d_ff} pad={extra_pad} bk={bk:?}");
+                    assert_eq!(g_gs, ref_gs, "w4 swiglu gs d_ff={d_ff} pad={extra_pad} bk={bk:?}");
+                    for i in 0..n {
+                        assert_eq!(g_sc[i].to_bits(), ref_sc[i].to_bits());
+                        assert_eq!(g_mn[i].to_bits(), ref_mn[i].to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "Wave 32C isolated interleaved A/B microbench (W4 swiglu_batch_u7_gsum d_ff=128 & rms_norm[_film]_batch_fp32_and_u7_gsum): RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn wave32c_w4_fusion_ab_bench -- --ignored --nocapture"]
+    fn wave32c_w4_fusion_ab_bench() {
+        if simd::active_tier() != SimdTier::Avx512
+            || !(is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("avx512vnni")
+                && is_x86_feature_detected!("fma"))
+        {
+            eprintln!("skip: requires AVX-512 VNNI");
+            return;
+        }
+        let mut rng = SplitMix64::new(0x32C0_B001);
+        let rounds = 15usize;
+
+        for &(n, iters) in &[(64usize, 3000usize), (256usize, 800usize)] {
+            eprintln!("\n=== Wave 32C Interleaved A/B: W4 swiglu_batch_u7_gsum d_ff=128 (n={n}) ===");
+            let d_ff = 128usize;
+            let gu: Vec<f32> = (0..n * 2 * d_ff)
+                .map(|_| (rng.next_f32() - 0.5) * 6.0)
+                .collect();
+            let mut rb = vec![0.0f32; d_ff];
+            let mut u7 = vec![0u8; n * d_ff];
+            let mut sc = vec![0.0f32; n];
+            let mut mn = vec![0.0f32; n];
+            let mut gs = vec![0i32; n * (d_ff / 32)];
+            let (mut t_old, mut t_new) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+            for _ in 0..rounds {
+                let ta = Instant::now();
+                for _ in 0..iters {
+                    unsafe {
+                        quant_u7_gsum::avx512::swiglu_batch(
+                            n,
+                            d_ff,
+                            d_ff,
+                            black_box(&gu),
+                            &mut rb,
+                            &mut u7,
+                            &mut sc,
+                            &mut mn,
+                            &mut gs,
+                        );
+                    }
+                    black_box((u7[0], gs[0]));
+                }
+                t_old.push(ta.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                let tb = Instant::now();
+                for _ in 0..iters {
+                    swiglu_batch_u7_gsum(
+                        SimdTier::Avx512,
+                        VnniBackend::Avx512Vnni,
+                        n,
+                        d_ff,
+                        d_ff,
+                        black_box(&gu),
+                        &mut rb,
+                        &mut u7,
+                        &mut sc,
+                        &mut mn,
+                        &mut gs,
+                    );
+                    black_box((u7[0], gs[0]));
+                }
+                t_new.push(tb.elapsed().as_secs_f64() * 1e6 / iters as f64);
+            }
+            t_old.sort_by(|a, b| a.total_cmp(b));
+            t_new.sort_by(|a, b| a.total_cmp(b));
+            eprintln!(
+                "  d_ff=128 swiglu_gsum: row_buf={:5.3} (med {:5.3}) -> reg128={:5.3} (med {:5.3}) us | {:.2}x (med {:.2}x)",
+                t_old[0],
+                t_old[rounds / 2],
+                t_new[0],
+                t_new[rounds / 2],
+                t_old[0] / t_new[0],
+                t_old[rounds / 2] / t_new[rounds / 2],
+            );
+
+            eprintln!(
+                "\n=== Wave 32C Interleaved A/B: W4 rms_norm[_film]_batch_u7_gsum & fp32_and_u7_gsum (n={n}) ==="
+            );
+            for &d in &[96usize, 128, 192] {
+                let x: Vec<f32> = (0..n * d).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let g: Vec<f32> = (0..d).map(|_| rng.next_f32() + 0.5).collect();
+                let fg: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+                let fb: Vec<f32> = (0..d).map(|_| rng.next_f32() - 0.5).collect();
+                let mut rb = vec![0.0f32; d];
+                let mut fp = vec![0.0f32; n * d];
+                let mut u7 = vec![0u8; n * d];
+                let mut sc = vec![0.0f32; n];
+                let mut mn = vec![0.0f32; n];
+                let mut gs = vec![0i32; n * (d / 32)];
+
+                let (mut r_old, mut r_new) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+                let (mut rf_old, mut rf_new) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+                let (mut p_old, mut p_new) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+                let (mut pf_old, mut pf_new) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+
+                for _ in 0..rounds {
+                    // u7_gsum only: row_buf vs direct reg
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        unsafe {
+                            quant_u7_gsum::avx512::rms_norm_batch(
+                                n, d, d, black_box(&x), &g, RMS_NORM_EPS, &mut rb, &mut u7,
+                                &mut sc, &mut mn, &mut gs,
+                            );
+                        }
+                        black_box((u7[0], gs[0]));
+                    }
+                    r_old.push(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let t1 = Instant::now();
+                    for _ in 0..iters {
+                        rms_norm_batch_u7_gsum(
+                            SimdTier::Avx512, VnniBackend::Avx512Vnni, n, d, d, black_box(&x), &g,
+                            RMS_NORM_EPS, &mut rb, &mut u7, &mut sc, &mut mn, &mut gs,
+                        );
+                        black_box((u7[0], gs[0]));
+                    }
+                    r_new.push(t1.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let t2 = Instant::now();
+                    for _ in 0..iters {
+                        unsafe {
+                            quant_u7_gsum::avx512::rms_norm_film_batch(
+                                n, d, d, black_box(&x), &g, &fg, &fb, RMS_NORM_EPS, &mut rb,
+                                &mut u7, &mut sc, &mut mn, &mut gs,
+                            );
+                        }
+                        black_box((u7[0], gs[0]));
+                    }
+                    rf_old.push(t2.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let t3 = Instant::now();
+                    for _ in 0..iters {
+                        rms_norm_film_batch_u7_gsum(
+                            SimdTier::Avx512, VnniBackend::Avx512Vnni, n, d, d, black_box(&x), &g,
+                            &fg, &fb, RMS_NORM_EPS, &mut rb, &mut u7, &mut sc, &mut mn, &mut gs,
+                        );
+                        black_box((u7[0], gs[0]));
+                    }
+                    rf_new.push(t3.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    // fp32 + u7_gsum: unfused (norm + quantize_activations_u7_gsum) vs fused 1-pass
+                    let t4 = Instant::now();
+                    for _ in 0..iters {
+                        simd::rms_norm_batch_into(
+                            SimdTier::Avx512, n, d, black_box(&x), &g, RMS_NORM_EPS, &mut fp,
+                        );
+                        quantize_activations_u7_gsum(
+                            VnniBackend::Avx512Vnni, n, d, &fp, &mut u7, &mut sc, &mut mn, &mut gs,
+                        );
+                        black_box((fp[0], u7[0], gs[0]));
+                    }
+                    p_old.push(t4.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let t5 = Instant::now();
+                    for _ in 0..iters {
+                        rms_norm_batch_fp32_and_u7_gsum(
+                            SimdTier::Avx512, VnniBackend::Avx512Vnni, n, d, d, black_box(&x), &g,
+                            RMS_NORM_EPS, &mut fp, &mut u7, &mut sc, &mut mn, &mut gs,
+                        );
+                        black_box((fp[0], u7[0], gs[0]));
+                    }
+                    p_new.push(t5.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let t6 = Instant::now();
+                    for _ in 0..iters {
+                        simd::rms_norm_film_batch_into(
+                            SimdTier::Avx512, n, d, black_box(&x), &g, &fg, &fb, RMS_NORM_EPS, &mut fp,
+                        );
+                        quantize_activations_u7_gsum(
+                            VnniBackend::Avx512Vnni, n, d, &fp, &mut u7, &mut sc, &mut mn, &mut gs,
+                        );
+                        black_box((fp[0], u7[0], gs[0]));
+                    }
+                    pf_old.push(t6.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let t7 = Instant::now();
+                    for _ in 0..iters {
+                        rms_norm_film_batch_fp32_and_u7_gsum(
+                            SimdTier::Avx512, VnniBackend::Avx512Vnni, n, d, d, black_box(&x), &g,
+                            &fg, &fb, RMS_NORM_EPS, &mut fp, &mut u7, &mut sc, &mut mn, &mut gs,
+                        );
+                        black_box((fp[0], u7[0], gs[0]));
+                    }
+                    pf_new.push(t7.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                }
+
+                for v in [
+                    &mut r_old,
+                    &mut r_new,
+                    &mut rf_old,
+                    &mut rf_new,
+                    &mut p_old,
+                    &mut p_new,
+                    &mut pf_old,
+                    &mut pf_new,
+                ] {
+                    v.sort_by(|a, b| a.total_cmp(b));
+                }
+                eprintln!(
+                    "  d={d:3} u7_gsum      : row_buf={:5.3} (med {:5.3}) -> reg={:5.3} (med {:5.3}) us | {:.2}x (med {:.2}x)",
+                    r_old[0], r_old[rounds / 2], r_new[0], r_new[rounds / 2],
+                    r_old[0] / r_new[0], r_old[rounds / 2] / r_new[rounds / 2],
+                );
+                eprintln!(
+                    "  d={d:3} film_u7_gsum : row_buf={:5.3} (med {:5.3}) -> reg={:5.3} (med {:5.3}) us | {:.2}x (med {:.2}x)",
+                    rf_old[0], rf_old[rounds / 2], rf_new[0], rf_new[rounds / 2],
+                    rf_old[0] / rf_new[0], rf_old[rounds / 2] / rf_new[rounds / 2],
+                );
+                eprintln!(
+                    "  d={d:3} fp32+u7_gsum : unfused={:5.3} (med {:5.3}) -> fused={:5.3} (med {:5.3}) us | {:.2}x (med {:.2}x)",
+                    p_old[0], p_old[rounds / 2], p_new[0], p_new[rounds / 2],
+                    p_old[0] / p_new[0], p_old[rounds / 2] / p_new[rounds / 2],
+                );
+                eprintln!(
+                    "  d={d:3} film_fp+gsum : unfused={:5.3} (med {:5.3}) -> fused={:5.3} (med {:5.3}) us | {:.2}x (med {:.2}x)",
+                    pf_old[0], pf_old[rounds / 2], pf_new[0], pf_new[rounds / 2],
+                    pf_old[0] / pf_new[0], pf_old[rounds / 2] / pf_new[rounds / 2],
+                );
+            }
+        }
+    }
 }
