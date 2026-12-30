@@ -1591,6 +1591,16 @@ impl<B: Backend> V4Model<B> {
         }
     }
 
+    #[inline]
+    fn extract_row0(x: &Tensor<B, 3>) -> Tensor<B, 2> {
+        #[cfg(feature = "gpu-cuda")]
+        if let Ok(h0) = crate::v4_policy_cuda::try_fused_extract_row0(x.clone()) {
+            return h0;
+        }
+        let [b, _, d] = x.dims();
+        x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d])
+    }
+
     pub fn forward_trunk(
         &self,
         entities: Tensor<B, 3>,
@@ -1598,8 +1608,19 @@ impl<B: Backend> V4Model<B> {
         pair_codes: Tensor<B, 3, Int>,
         goal: Option<Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
-        let entities = ensure_backend_dtype(entities);
         let entity_mask = ensure_backend_dtype(entity_mask);
+        let pad_penalty_2d = (entity_mask.neg() + 1.0) * (-1e9f32);
+        self.forward_trunk_with_pad_penalty(entities, pad_penalty_2d, pair_codes, goal)
+    }
+
+    fn forward_trunk_with_pad_penalty(
+        &self,
+        entities: Tensor<B, 3>,
+        pad_penalty_2d: Tensor<B, 2>,
+        pair_codes: Tensor<B, 3, Int>,
+        goal: Option<Tensor<B, 2>>,
+    ) -> Tensor<B, 3> {
+        let entities = ensure_backend_dtype(entities);
         let goal = goal.map(ensure_backend_dtype);
 
         #[cfg(feature = "gpu-cuda")]
@@ -1617,7 +1638,7 @@ impl<B: Backend> V4Model<B> {
             ) {
                 return self.forward_trunk_fused_pair_bias(
                     entities,
-                    entity_mask,
+                    pad_penalty_2d,
                     pair_codes,
                     goal,
                 );
@@ -1627,16 +1648,16 @@ impl<B: Backend> V4Model<B> {
         if let Some(ref pt_dyn) = self.pair_table_dyn {
             return self.forward_trunk_smolgen_factorized(
                 entities,
-                entity_mask,
+                pad_penalty_2d,
                 pair_codes,
                 pt_dyn,
                 goal,
             );
         }
         let (all_pair_bias, all_pair_bias_dyn) = self.gather_pair_biases(pair_codes);
-        self.forward_trunk_with_pair_biases(
+        self.forward_trunk_with_pair_biases_pad(
             entities,
-            entity_mask,
+            pad_penalty_2d,
             all_pair_bias,
             all_pair_bias_dyn,
             goal,
@@ -1650,7 +1671,7 @@ impl<B: Backend> V4Model<B> {
     fn forward_trunk_fused_pair_bias(
         &self,
         entities: Tensor<B, 3>,
-        entity_mask: Tensor<B, 2>,
+        pad_penalty_2d: Tensor<B, 2>,
         pair_codes: Tensor<B, 3, Int>,
         goal: Option<Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
@@ -1666,7 +1687,6 @@ impl<B: Backend> V4Model<B> {
         let pt2 = self.pair_table_dyn.as_ref().map(|p| p.val());
 
         let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
-        let pad_penalty_2d = (entity_mask.neg() + 1.0) * (-1e9f32);
 
         let all_film = match (&self.film_proj, goal) {
             (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
@@ -1699,18 +1719,28 @@ impl<B: Backend> V4Model<B> {
             let w_eff = match (&layer.smolgen_proj, &pt2) {
                 (Some(sg), Some(pt2_t)) => {
                     let w2_l = pt2_t.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
-                    let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
+                    let h0 = Self::extract_row0(&x);
                     let ab = sg.forward(h0);
-                    let alpha = ab
-                        .clone()
-                        .slice([0..b, 0..n_heads])
-                        .reshape([b, n_heads, 1]);
-                    let beta = ab
-                        .slice([0..b, n_heads..2 * n_heads])
-                        .reshape([b, n_heads, 1]);
-                    let g1 = alpha.tanh() * 0.5 + 1.0;
-                    let g2 = beta.tanh() * 0.5;
-                    w1_l * g1 + w2_l * g2
+                    let blended = if use_bf16 || ab.dtype() == DType::BF16 {
+                        crate::v4_policy_cuda::try_fused_smolgen_blend(ab, w1_l, w2_l)
+                    } else {
+                        Err((ab, w1_l, w2_l))
+                    };
+                    match blended {
+                        Ok(we) => we,
+                        Err((ab, w1_l, w2_l)) => {
+                            let alpha = ab
+                                .clone()
+                                .slice([0..b, 0..n_heads])
+                                .reshape([b, n_heads, 1]);
+                            let beta = ab
+                                .slice([0..b, n_heads..2 * n_heads])
+                                .reshape([b, n_heads, 1]);
+                            let g1 = alpha.tanh() * 0.5 + 1.0;
+                            let g2 = beta.tanh() * 0.5;
+                            w1_l * g1 + w2_l * g2
+                        }
+                    }
                 }
                 _ => w1_l,
             };
@@ -1744,7 +1774,7 @@ impl<B: Backend> V4Model<B> {
     fn forward_trunk_smolgen_factorized(
         &self,
         entities: Tensor<B, 3>,
-        entity_mask: Tensor<B, 2>,
+        pad_penalty_2d: Tensor<B, 2>,
         pair_codes: Tensor<B, 3, Int>,
         pair_table_dyn: &Param<Tensor<B, 3>>,
         goal: Option<Tensor<B, 2>>,
@@ -1769,7 +1799,7 @@ impl<B: Backend> V4Model<B> {
         let pt2 = pair_table_dyn.val();
 
         let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
-        let pad_penalty = ((entity_mask.neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
+        let pad_penalty = pad_penalty_2d.reshape([b, 1, 1, n]);
 
         let all_film = match (&self.film_proj, goal) {
             (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
@@ -1800,7 +1830,7 @@ impl<B: Backend> V4Model<B> {
 
             let w1_l = pt1.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
             let w2_l = pt2.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
-            let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
+            let h0 = Self::extract_row0(&x);
             let eff_pair_bias = layer.smolgen_pair_bias_factorized_opts(
                 h0,
                 n,
@@ -1832,10 +1862,29 @@ impl<B: Backend> V4Model<B> {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn forward_trunk_with_pair_biases(
         &self,
         entities: Tensor<B, 3>,
         entity_mask: Tensor<B, 2>,
+        all_pair_bias: Tensor<B, 5>,
+        all_pair_bias_dyn: Option<Tensor<B, 5>>,
+        goal: Option<Tensor<B, 2>>,
+    ) -> Tensor<B, 3> {
+        let pad_penalty_2d = (ensure_backend_dtype(entity_mask).neg() + 1.0) * (-1e9f32);
+        self.forward_trunk_with_pair_biases_pad(
+            entities,
+            pad_penalty_2d,
+            all_pair_bias,
+            all_pair_bias_dyn,
+            goal,
+        )
+    }
+
+    fn forward_trunk_with_pair_biases_pad(
+        &self,
+        entities: Tensor<B, 3>,
+        pad_penalty_2d: Tensor<B, 2>,
         all_pair_bias: Tensor<B, 5>,
         all_pair_bias_dyn: Option<Tensor<B, 5>>,
         goal: Option<Tensor<B, 2>>,
@@ -1847,7 +1896,7 @@ impl<B: Backend> V4Model<B> {
         let use_bf16 = self.amp_bf16_active();
 
         let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
-        let pad_penalty = ((entity_mask.neg() + 1.0) * (-1e9f32)).reshape([b, 1, 1, n]);
+        let pad_penalty = pad_penalty_2d.reshape([b, 1, 1, n]);
 
         let all_film = match (&self.film_proj, goal) {
             (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
@@ -1887,7 +1936,7 @@ impl<B: Backend> V4Model<B> {
             });
             let eff_pair_bias = match (&layer.smolgen_proj, pb_dyn_l) {
                 (Some(sg), Some(pb_dyn)) => {
-                    let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
+                    let h0 = Self::extract_row0(&x);
                     let ab = sg.forward(h0);
                     let alpha = ab
                         .clone()
@@ -1933,8 +1982,8 @@ impl<B: Backend> V4Model<B> {
 
     /// Evaluates Value + Multi-Task head from GlobalSummary token `H[:, 0, :]`.
     pub fn forward_value(&self, tokens: &Tensor<B, 3>) -> V4ValueOutput<B> {
-        let [b, _, d] = tokens.dims();
-        let h0 = tokens.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
+        let [b, _, _] = tokens.dims();
+        let h0 = Self::extract_row0(tokens);
         let h = silu(linear_forward_2d(
             &self.val_fc1,
             h0,
@@ -1976,24 +2025,46 @@ impl<B: Backend> V4Model<B> {
         actor_idx: Tensor<B, 2, Int>,
         target_idx: Tensor<B, 2, Int>,
     ) -> V4PolicyQOutput<B> {
+        let entity_mask_b = ensure_backend_dtype(entity_mask.clone());
+        let pad_penalty_2d = (entity_mask_b.neg() + 1.0) * (-1e9f32);
+        self.forward_policy_q_with_pad_penalty(
+            tokens,
+            pad_penalty_2d,
+            actions,
+            actor_idx,
+            target_idx,
+        )
+    }
+
+    fn forward_policy_q_with_pad_penalty(
+        &self,
+        tokens: &Tensor<B, 3>,
+        pad_penalty_2d: Tensor<B, 2>,
+        actions: Tensor<B, 3>,
+        actor_idx: Tensor<B, 2, Int>,
+        target_idx: Tensor<B, 2, Int>,
+    ) -> V4PolicyQOutput<B> {
         let [b, n, _] = tokens.dims();
         let [_, a, _] = actions.dims();
+        assert_eq!(
+            actor_idx.dims(),
+            [b, a],
+            "forward_policy_q: actor_idx dims {:?} != [B={b}, A={a}]",
+            actor_idx.dims()
+        );
+        assert_eq!(
+            target_idx.dims(),
+            [b, a],
+            "forward_policy_q: target_idx dims {:?} != [B={b}, A={a}]",
+            target_idx.dims()
+        );
         let d_pol = self.config.d_pol;
         let n_pol_heads = self.config.n_pol_heads;
         let pol_head_dim = self.config.pol_head_dim();
         let device = tokens.device();
 
         let use_bf16 = self.amp_bf16_active();
-
-        // Untracked [B, A, N] 0/1 masks map both `< 0` and `>= N` to zero (matching CpuV4Net)
-        // and replace CubeCL's slow `select_assign` backward with batched GEMM.
         let actions = ensure_backend_dtype(actions);
-        let entity_mask_b = ensure_backend_dtype(entity_mask.clone());
-        let n_range = Tensor::<B, 1, Int>::arange(0..n as i64, &device).reshape([1, 1, n]);
-        let actor_oh = ensure_backend_dtype(
-            actor_idx.reshape([b, a, 1]).equal(n_range.clone()).float(),
-        );
-        let target_oh = ensure_backend_dtype(target_idx.reshape([b, a, 1]).equal(n_range).float());
 
         let [actor_e, target_e, pol_k_raw, pol_v_raw] = linear_multi_3d_impl(
             [&self.actor_proj, &self.target_proj, &self.pol_k, &self.pol_v],
@@ -2002,103 +2073,187 @@ impl<B: Backend> V4Model<B> {
             use_bf16,
             use_bf16,
         );
-        let (g_actor, g_target) = if use_bf16 {
-            (
-                actor_oh.cast(FloatDType::BF16).matmul(actor_e).cast(FloatDType::F32),
-                target_oh.cast(FloatDType::BF16).matmul(target_e).cast(FloatDType::F32),
-            )
-        } else {
-            (actor_oh.matmul(actor_e), target_oh.matmul(target_e))
+        let act_e = linear_forward_3d(&self.act_proj, actions, self.qat, use_bf16);
+
+        #[cfg(feature = "gpu-cuda")]
+        let q_a = match crate::v4_policy_cuda::try_fused_gather_pair_add(
+            act_e, actor_e, target_e, actor_idx, target_idx,
+        ) {
+            Ok(q) => q,
+            Err((act_e, actor_e, target_e, actor_idx, target_idx)) => {
+                let n_range = Tensor::<B, 1, Int>::arange(0..n as i64, &device).reshape([1, 1, n]);
+                let actor_oh = ensure_backend_dtype(
+                    actor_idx.reshape([b, a, 1]).equal(n_range.clone()).float(),
+                );
+                let target_oh =
+                    ensure_backend_dtype(target_idx.reshape([b, a, 1]).equal(n_range).float());
+                let (g_actor, g_target) = if use_bf16 {
+                    (
+                        actor_oh.cast(FloatDType::BF16).matmul(actor_e).cast(FloatDType::F32),
+                        target_oh.cast(FloatDType::BF16).matmul(target_e).cast(FloatDType::F32),
+                    )
+                } else {
+                    (actor_oh.matmul(actor_e), target_oh.matmul(target_e))
+                };
+                act_e + g_actor + g_target
+            }
+        };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let q_a = {
+            let n_range = Tensor::<B, 1, Int>::arange(0..n as i64, &device).reshape([1, 1, n]);
+            let actor_oh = ensure_backend_dtype(
+                actor_idx.reshape([b, a, 1]).equal(n_range.clone()).float(),
+            );
+            let target_oh =
+                ensure_backend_dtype(target_idx.reshape([b, a, 1]).equal(n_range).float());
+            let (g_actor, g_target) = if use_bf16 {
+                (
+                    actor_oh.cast(FloatDType::BF16).matmul(actor_e).cast(FloatDType::F32),
+                    target_oh.cast(FloatDType::BF16).matmul(target_e).cast(FloatDType::F32),
+                )
+            } else {
+                (actor_oh.matmul(actor_e), target_oh.matmul(target_e))
+            };
+            act_e + g_actor + g_target
         };
 
-        let q_a = linear_forward_3d(&self.act_proj, actions, self.qat, use_bf16) + g_actor + g_target;
-
-        // Contiguous [B*H, seq, head_dim] cross-attention avoids HighlyPermuted layouts in CubeCL.
-        let bh = b * n_pol_heads;
-        let k_t = pol_k_raw
-            .reshape([b, n, n_pol_heads, pol_head_dim])
-            .swap_dims(1, 2)
-            .reshape([bh, n, pol_head_dim])
-            .swap_dims(1, 2);
-        let v = pol_v_raw
-            .reshape([b, n, n_pol_heads, pol_head_dim])
-            .swap_dims(1, 2)
-            .reshape([bh, n, pol_head_dim]);
-
         let scale = 1.0f32 / (pol_head_dim as f32).sqrt();
-        let pad_penalty_2d = (entity_mask_b.neg() + 1.0) * (-1e9f32);
 
-        let ctx = if use_bf16 {
-            let q_h = q_a
-                .clone()
-                .cast(FloatDType::BF16)
-                .reshape([b, a, n_pol_heads, pol_head_dim])
-                .swap_dims(1, 2)
-                .reshape([bh, a, pol_head_dim]);
-            let qk_f32 = q_h.matmul(k_t).cast(FloatDType::F32);
+        #[cfg(feature = "gpu-cuda")]
+        let fused_ctx = crate::v4_policy_cuda::try_fused_policy_cross_attn(
+            q_a.clone(),
+            pol_k_raw,
+            pol_v_raw,
+            pad_penalty_2d,
+            scale,
+            n_pol_heads,
+        );
+
+        let ctx = {
             #[cfg(feature = "gpu-cuda")]
-            let attn_f32 = match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
-                qk_f32,
-                pad_penalty_2d,
-                scale,
-                n_pol_heads * a,
-            ) {
-                Ok(p) => p,
-                Err((qk, pad)) => {
-                    let scores =
-                        qk.reshape([b, n_pol_heads, a, n]) * scale + pad.reshape([b, 1, 1, n]);
-                    softmax(scores, 3).reshape([bh, a, n])
+            let fallback_inputs = match fused_ctx {
+                Ok(c) => Some(c),
+                Err((_, pol_k_raw, pol_v_raw, pad_penalty_2d)) => {
+                    let bh = b * n_pol_heads;
+                    let k_t = pol_k_raw
+                        .reshape([b, n, n_pol_heads, pol_head_dim])
+                        .swap_dims(1, 2)
+                        .reshape([bh, n, pol_head_dim])
+                        .swap_dims(1, 2);
+                    let v = pol_v_raw
+                        .reshape([b, n, n_pol_heads, pol_head_dim])
+                        .swap_dims(1, 2)
+                        .reshape([bh, n, pol_head_dim]);
+                    let c = if use_bf16 {
+                        let q_h = q_a
+                            .clone()
+                            .cast(FloatDType::BF16)
+                            .reshape([b, a, n_pol_heads, pol_head_dim])
+                            .swap_dims(1, 2)
+                            .reshape([bh, a, pol_head_dim]);
+                        let qk_f32 = q_h.matmul(k_t).cast(FloatDType::F32);
+                        let attn_f32 = match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
+                            qk_f32,
+                            pad_penalty_2d,
+                            scale,
+                            n_pol_heads * a,
+                        ) {
+                            Ok(p) => p,
+                            Err((qk, pad)) => {
+                                let scores = qk.reshape([b, n_pol_heads, a, n]) * scale
+                                    + pad.reshape([b, 1, 1, n]);
+                                softmax(scores, 3).reshape([bh, a, n])
+                            }
+                        };
+                        attn_f32
+                            .cast(FloatDType::BF16)
+                            .matmul(v)
+                            .reshape([b, n_pol_heads, a, pol_head_dim])
+                            .swap_dims(1, 2)
+                            .reshape([b, a, d_pol])
+                    } else {
+                        let q_h = q_a
+                            .clone()
+                            .reshape([b, a, n_pol_heads, pol_head_dim])
+                            .swap_dims(1, 2)
+                            .reshape([bh, a, pol_head_dim]);
+                        let qk = q_h.matmul(k_t);
+                        let attn = if qk.dtype() == DType::F32 {
+                            match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
+                                qk,
+                                pad_penalty_2d,
+                                scale,
+                                n_pol_heads * a,
+                            ) {
+                                Ok(p) => p,
+                                Err((qk, pad)) => {
+                                    let scores = qk.reshape([b, n_pol_heads, a, n]) * scale
+                                        + pad.reshape([b, 1, 1, n]);
+                                    softmax_f32(scores, 3).reshape([bh, a, n])
+                                }
+                            }
+                        } else {
+                            let scores = qk.reshape([b, n_pol_heads, a, n]) * scale
+                                + pad_penalty_2d.reshape([b, 1, 1, n]);
+                            softmax_f32(scores, 3).reshape([bh, a, n])
+                        };
+                        attn.matmul(v)
+                            .reshape([b, n_pol_heads, a, pol_head_dim])
+                            .swap_dims(1, 2)
+                            .reshape([b, a, d_pol])
+                    };
+                    Some(c)
                 }
             };
-            #[cfg(not(feature = "gpu-cuda"))]
-            let attn_f32 = {
-                let scores = qk_f32.reshape([b, n_pol_heads, a, n]) * scale
-                    + pad_penalty_2d.reshape([b, 1, 1, n]);
-                softmax(scores, 3).reshape([bh, a, n])
-            };
-            attn_f32
-                .cast(FloatDType::BF16)
-                .matmul(v)
-                .reshape([b, n_pol_heads, a, pol_head_dim])
-                .swap_dims(1, 2)
-                .reshape([b, a, d_pol])
-        } else {
-            let q_h = q_a
-                .clone()
-                .reshape([b, a, n_pol_heads, pol_head_dim])
-                .swap_dims(1, 2)
-                .reshape([bh, a, pol_head_dim]);
-            let qk = q_h.matmul(k_t);
             #[cfg(feature = "gpu-cuda")]
-            let attn = if qk.dtype() == DType::F32 {
-                match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
-                    qk,
-                    pad_penalty_2d,
-                    scale,
-                    n_pol_heads * a,
-                ) {
-                    Ok(p) => p,
-                    Err((qk, pad)) => {
-                        let scores =
-                            qk.reshape([b, n_pol_heads, a, n]) * scale + pad.reshape([b, 1, 1, n]);
-                        softmax_f32(scores, 3).reshape([bh, a, n])
-                    }
-                }
-            } else {
-                let scores = qk.reshape([b, n_pol_heads, a, n]) * scale
-                    + pad_penalty_2d.reshape([b, 1, 1, n]);
-                softmax_f32(scores, 3).reshape([bh, a, n])
-            };
+            {
+                fallback_inputs.unwrap()
+            }
             #[cfg(not(feature = "gpu-cuda"))]
-            let attn = {
-                let scores = qk.reshape([b, n_pol_heads, a, n]) * scale
-                    + pad_penalty_2d.reshape([b, 1, 1, n]);
-                softmax_f32(scores, 3).reshape([bh, a, n])
-            };
-            attn.matmul(v)
-                .reshape([b, n_pol_heads, a, pol_head_dim])
-                .swap_dims(1, 2)
-                .reshape([b, a, d_pol])
+            {
+                let bh = b * n_pol_heads;
+                let k_t = pol_k_raw
+                    .reshape([b, n, n_pol_heads, pol_head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([bh, n, pol_head_dim])
+                    .swap_dims(1, 2);
+                let v = pol_v_raw
+                    .reshape([b, n, n_pol_heads, pol_head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([bh, n, pol_head_dim]);
+                if use_bf16 {
+                    let q_h = q_a
+                        .clone()
+                        .cast(FloatDType::BF16)
+                        .reshape([b, a, n_pol_heads, pol_head_dim])
+                        .swap_dims(1, 2)
+                        .reshape([bh, a, pol_head_dim]);
+                    let qk_f32 = q_h.matmul(k_t).cast(FloatDType::F32);
+                    let scores = qk_f32.reshape([b, n_pol_heads, a, n]) * scale
+                        + pad_penalty_2d.reshape([b, 1, 1, n]);
+                    let attn_f32 = softmax(scores, 3).reshape([bh, a, n]);
+                    attn_f32
+                        .cast(FloatDType::BF16)
+                        .matmul(v)
+                        .reshape([b, n_pol_heads, a, pol_head_dim])
+                        .swap_dims(1, 2)
+                        .reshape([b, a, d_pol])
+                } else {
+                    let q_h = q_a
+                        .clone()
+                        .reshape([b, a, n_pol_heads, pol_head_dim])
+                        .swap_dims(1, 2)
+                        .reshape([bh, a, pol_head_dim]);
+                    let qk = q_h.matmul(k_t);
+                    let scores = qk.reshape([b, n_pol_heads, a, n]) * scale
+                        + pad_penalty_2d.reshape([b, 1, 1, n]);
+                    let attn = softmax_f32(scores, 3).reshape([bh, a, n]);
+                    attn.matmul(v)
+                        .reshape([b, n_pol_heads, a, pol_head_dim])
+                        .swap_dims(1, 2)
+                        .reshape([b, a, d_pol])
+                }
+            }
         };
 
         let res = q_a + linear_forward_3d(&self.pol_o, ctx, self.qat, use_bf16);
@@ -2125,9 +2280,22 @@ impl<B: Backend> V4Model<B> {
         actor_idx: Tensor<B, 2, Int>,
         target_idx: Tensor<B, 2, Int>,
     ) -> V4Output<B> {
-        let tokens = self.forward_trunk(entities, entity_mask.clone(), pair_codes, goal);
+        let entity_mask_b = ensure_backend_dtype(entity_mask);
+        let pad_penalty_2d = (entity_mask_b.neg() + 1.0) * (-1e9f32);
+        let tokens = self.forward_trunk_with_pad_penalty(
+            entities,
+            pad_penalty_2d.clone(),
+            pair_codes,
+            goal,
+        );
         let value = self.forward_value(&tokens);
-        let policy_q = self.forward_policy_q(&tokens, &entity_mask, actions, actor_idx, target_idx);
+        let policy_q = self.forward_policy_q_with_pad_penalty(
+            &tokens,
+            pad_penalty_2d,
+            actions,
+            actor_idx,
+            target_idx,
+        );
         V4Output {
             tokens,
             value,

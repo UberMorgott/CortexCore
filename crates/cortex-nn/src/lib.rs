@@ -27,6 +27,9 @@ pub mod v4_burn;
 #[cfg(feature = "gpu-cuda")]
 pub(crate) mod v4_cuda_kernels;
 
+#[cfg(feature = "gpu-cuda")]
+pub(crate) mod v4_policy_cuda;
+
 #[cfg(feature = "burn-backend")]
 pub mod v4_moe_burn;
 
