@@ -17,10 +17,10 @@ use burn_nn::{Linear, LinearConfig};
 use crate::v4_burn::{
     V4Output, V4PolicyQOutput, V4RmsNorm, V4ValueOutput, apply_res_rmsnorm_film,
     apply_res_rmsnorm_only, apply_rmsnorm_film, backend_float_dtype, bf16_amp_supported,
-    build_tactical_pair_lut, can_fuse_res_out_bf16, choose_split_k_groups, dtype_to_float_dtype,
-    ensure_backend_dtype, init_linear, linear_forward_2d, linear_forward_3d,
-    linear_forward_3d_impl, linear_multi_3d_impl, linear_split_3d_impl, softmax_f32,
-    zero_init_linear,
+    build_tactical_pair_lut, can_fuse_res_out_bf16, choose_split_k_groups, cubek_safe_matmul_2d,
+    cubek_safe_matmul_3d, cubek_safe_matmul_3d_unfused, dtype_to_float_dtype, ensure_backend_dtype,
+    init_linear, linear_forward_2d, linear_forward_3d, linear_forward_3d_impl,
+    linear_multi_3d_impl, linear_split_3d_impl, softmax_f32, zero_init_linear,
 };
 use crate::v4_config::{PAIR_BUCKETS_TACTICAL, PairBiasSpec};
 use crate::v4_moe::{
@@ -137,8 +137,8 @@ impl<B: Backend> V4MoeExpertBurn<B> {
         };
         let w_gate = w_gu.clone().slice([0..d_in, 0..d_ff]);
         let w_up = w_gu.slice([0..d_in, d_ff..2 * d_ff]);
-        let gate = x_in.clone().matmul(w_gate);
-        let up = x_in.matmul(w_up);
+        let gate = cubek_safe_matmul_2d(x_in.clone(), w_gate);
+        let up = cubek_safe_matmul_2d(x_in, w_up);
         #[cfg(feature = "gpu-cuda")]
         let swiglu = {
             let [m, _] = gate.dims();
@@ -152,7 +152,7 @@ impl<B: Backend> V4MoeExpertBurn<B> {
         };
         #[cfg(not(feature = "gpu-cuda"))]
         let swiglu = silu(gate) * up;
-        let out = swiglu.matmul(w_dn);
+        let out = cubek_safe_matmul_2d(swiglu, w_dn);
         if use_bf16_amp {
             out.cast(FloatDType::F32)
         } else {
@@ -287,7 +287,7 @@ impl<B: Backend> V4MoeFfn<B> {
         // Differentiable FP32 router scores: sigmoid(x @ W_r + b_r) in [T, K].
         let router_w = self.router.weight.val();
         let router_logits = if x_flat.dtype() == DType::F32 && router_w.dtype() == DType::F32 {
-            self.router.forward(x_flat.clone())
+            linear_forward_2d(&self.router, x_flat.clone(), false, false)
         } else {
             let x_f32 = if x_flat.dtype() == DType::F32 {
                 x_flat.clone()
@@ -299,7 +299,7 @@ impl<B: Backend> V4MoeFfn<B> {
             } else {
                 router_w.cast(FloatDType::F32)
             };
-            let out = x_f32.matmul(w_f32);
+            let out = cubek_safe_matmul_2d(x_f32, w_f32);
             match &self.router.bias {
                 Some(b) => {
                     let bv = b.val();
@@ -481,12 +481,12 @@ impl<B: Backend> V4MoeFfn<B> {
                 } else {
                     Tensor::cat(w_dns, 0)
                 };
-                let gu_out = x_in.matmul(w_gu_cat).reshape([t, k + 1, 2 * e_ff]);
+                let gu_out = cubek_safe_matmul_2d(x_in, w_gu_cat).reshape([t, k + 1, 2 * e_ff]);
                 let h = crate::v4_moe_cuda::try_fused_moe_weighted_swiglu_interleaved(
                     gu_out, weights, true,
                 )
                 .expect("prevalidated interleaved moe weighted swiglu");
-                let out = h.reshape([t, (k + 1) * e_ff]).matmul(w_d_cat);
+                let out = cubek_safe_matmul_2d(h.reshape([t, (k + 1) * e_ff]), w_d_cat);
                 return if use_bf16_amp && !out_bf16 {
                     out.cast(FloatDType::F32)
                 } else {
@@ -526,8 +526,8 @@ impl<B: Backend> V4MoeFfn<B> {
                 Tensor::cat(w_dns, 0)
             };
 
-            let gate = x_in.clone().matmul(w_g_cat).reshape([t, k + 1, e_ff]);
-            let up = x_in.matmul(w_u_cat).reshape([t, k + 1, e_ff]);
+            let gate = cubek_safe_matmul_2d(x_in.clone(), w_g_cat).reshape([t, k + 1, e_ff]);
+            let up = cubek_safe_matmul_2d(x_in, w_u_cat).reshape([t, k + 1, e_ff]);
             #[cfg(feature = "gpu-cuda")]
             let h = match crate::v4_cuda_kernels::try_fused_moe_weighted_swiglu(
                 gate, up, weights, true,
@@ -562,7 +562,7 @@ impl<B: Backend> V4MoeFfn<B> {
                 };
                 swiglu * weights_all.unsqueeze_dim::<3>(2)
             };
-            let out = h.reshape([t, (k + 1) * e_ff]).matmul(w_d_cat);
+            let out = cubek_safe_matmul_2d(h.reshape([t, (k + 1) * e_ff]), w_d_cat);
             if use_bf16_amp && !out_bf16 {
                 out.cast(FloatDType::F32)
             } else {
@@ -595,12 +595,12 @@ impl<B: Backend> V4MoeFfn<B> {
                 } else {
                     Tensor::cat(w_dns, 0)
                 };
-                let gu_out = x_in.matmul(w_gu_cat).reshape([t, k, 2 * e_ff]);
+                let gu_out = cubek_safe_matmul_2d(x_in, w_gu_cat).reshape([t, k, 2 * e_ff]);
                 let h = crate::v4_moe_cuda::try_fused_moe_weighted_swiglu_interleaved(
                     gu_out, weights, false,
                 )
                 .expect("prevalidated interleaved moe weighted swiglu");
-                let y_routed = h.reshape([t, k * e_ff]).matmul(w_d_cat);
+                let y_routed = cubek_safe_matmul_2d(h.reshape([t, k * e_ff]), w_d_cat);
                 let y_routed = if use_bf16_amp {
                     y_routed.cast(FloatDType::F32)
                 } else {
@@ -632,8 +632,8 @@ impl<B: Backend> V4MoeFfn<B> {
             } else {
                 Tensor::cat(w_dns, 0)
             };
-            let gate = x_in.clone().matmul(w_g_cat).reshape([t, k, e_ff]);
-            let up = x_in.matmul(w_u_cat).reshape([t, k, e_ff]);
+            let gate = cubek_safe_matmul_2d(x_in.clone(), w_g_cat).reshape([t, k, e_ff]);
+            let up = cubek_safe_matmul_2d(x_in, w_u_cat).reshape([t, k, e_ff]);
             #[cfg(feature = "gpu-cuda")]
             let h = match crate::v4_cuda_kernels::try_fused_moe_weighted_swiglu(
                 gate, up, weights, false,
@@ -662,7 +662,7 @@ impl<B: Backend> V4MoeFfn<B> {
                 };
                 swiglu * w_routed.unsqueeze_dim::<3>(2)
             };
-            let y_routed = h.reshape([t, k * e_ff]).matmul(w_d_cat);
+            let y_routed = cubek_safe_matmul_2d(h.reshape([t, k * e_ff]), w_d_cat);
             let y_routed = if use_bf16_amp {
                 y_routed.cast(FloatDType::F32)
             } else {
@@ -992,7 +992,7 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
             .smolgen_proj
             .as_ref()
             .expect("smolgen_proj must exist for factorized Smolgen forward");
-        let ab = sg.forward(h0);
+        let ab = linear_forward_2d(sg, h0, false, false);
         let alpha = ab
             .clone()
             .slice([0..b, 0..n_heads])
@@ -1047,7 +1047,7 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
             } else {
                 w_t.cast(FloatDType::BF16)
             };
-            let mut out = ind_bf.matmul(w_bf);
+            let mut out = cubek_safe_matmul_3d(ind_bf, w_bf);
             if pad_h > n_heads {
                 out = out.slice([0..b, 0..(n * n), 0..n_heads]);
             }
@@ -1068,9 +1068,9 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
             let mut out = if pad_h > n_heads {
                 let zeros =
                     Tensor::<B, 3>::zeros([b, pb, pad_h - n_heads], (&device, w_t.dtype()));
-                ind.matmul(Tensor::cat(vec![w_t, zeros], 2))
+                cubek_safe_matmul_3d(ind, Tensor::cat(vec![w_t, zeros], 2))
             } else {
-                ind.matmul(w_t)
+                cubek_safe_matmul_3d(ind, w_t)
             };
             if pad_h > n_heads {
                 out = out.slice([0..b, 0..(n * n), 0..n_heads]);
@@ -1115,7 +1115,7 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
                 .reshape([b, n, n_heads, head_dim])
                 .swap_dims(1, 2)
                 .reshape([bh, n, head_dim]);
-            let qk_f32 = q.matmul(k_t).cast(FloatDType::F32);
+            let qk_f32 = cubek_safe_matmul_3d_unfused(q, k_t).cast(FloatDType::F32);
             #[cfg(feature = "gpu-cuda")]
             let attn_f32 = match crate::v4_cuda_kernels::try_fused_scale_bias_mask_softmax(
                 qk_f32,
@@ -1137,9 +1137,7 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
                 let scores = qk_f32.reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
                 softmax(scores, 3).reshape([bh, n, n])
             };
-            attn_f32
-                .cast(FloatDType::BF16)
-                .matmul(v)
+            cubek_safe_matmul_3d_unfused(attn_f32.cast(FloatDType::BF16), v)
                 .reshape([b, n_heads, n, head_dim])
                 .swap_dims(1, 2)
                 .reshape([b, n, d])
@@ -1181,7 +1179,7 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
                         .reshape([b, n, n_heads, head_dim])
                         .swap_dims(1, 2)
                         .reshape([bh, n, head_dim]);
-                    let qk = q.matmul(k_t);
+                    let qk = cubek_safe_matmul_3d_unfused(q, k_t);
                     let pb = pb_opt.unwrap();
                     let attn = if qk.dtype() == DType::F32 {
                         match crate::v4_cuda_kernels::try_fused_scale_bias_mask_softmax(
@@ -1205,7 +1203,7 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
                             + pad_2d.reshape([b, 1, 1, n]);
                         softmax_f32(scores, 3).reshape([bh, n, n])
                     };
-                    attn.matmul(v)
+                    cubek_safe_matmul_3d_unfused(attn, v)
                         .reshape([b, n_heads, n, head_dim])
                         .swap_dims(1, 2)
                         .reshape([b, n, d])
@@ -1226,10 +1224,10 @@ impl<B: Backend> V4MoeTransformerBlock<B> {
                     .reshape([b, n, n_heads, head_dim])
                     .swap_dims(1, 2)
                     .reshape([bh, n, head_dim]);
-                let qk = q.matmul(k_t);
+                let qk = cubek_safe_matmul_3d(q, k_t);
                 let scores = qk.reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
                 let attn = softmax_f32(scores, 3).reshape([bh, n, n]);
-                attn.matmul(v)
+                cubek_safe_matmul_3d(attn, v)
                     .reshape([b, n_heads, n, head_dim])
                     .swap_dims(1, 2)
                     .reshape([b, n, d])
@@ -1473,20 +1471,17 @@ impl<B: Backend> V4MoeModel<B> {
                 let ind_bf = ind.cast(FloatDType::BF16);
                 let w_bf = w.cast(FloatDType::BF16);
                 if g >= 2 {
-                    ind_bf
-                        .reshape([g, bnn / g, pb])
-                        .matmul(w_bf.unsqueeze::<3>())
+                    cubek_safe_matmul_3d(ind_bf.reshape([g, bnn / g, pb]), w_bf.unsqueeze::<3>())
                         .cast(FloatDType::F32)
                         .reshape([bnn, cols])
                 } else {
-                    ind_bf.matmul(w_bf).cast(FloatDType::F32)
+                    cubek_safe_matmul_2d(ind_bf, w_bf).cast(FloatDType::F32)
                 }
             } else if g >= 2 {
-                ind.reshape([g, bnn / g, pb])
-                    .matmul(w.unsqueeze::<3>())
+                cubek_safe_matmul_3d(ind.reshape([g, bnn / g, pb]), w.unsqueeze::<3>())
                     .reshape([bnn, cols])
             } else {
-                ind.matmul(w)
+                cubek_safe_matmul_2d(ind, w)
             }
         };
 
@@ -1563,7 +1558,7 @@ impl<B: Backend> V4MoeModel<B> {
                 (Some(sg), Some(pt2_t)) => {
                     let w2_l = pt2_t.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
                     let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
-                    let ab = sg.forward(h0);
+                    let ab = linear_forward_2d(sg, h0, false, false);
                     let alpha = ab
                         .clone()
                         .slice([0..b, 0..n_heads])
@@ -1778,7 +1773,7 @@ impl<B: Backend> V4MoeModel<B> {
             false,
             self.amp_bf16_active(),
         ));
-        let raw = self.val_fc2.forward(h);
+        let raw = linear_forward_2d(&self.val_fc2, h, false, false);
 
         let hl_bins = base.hl_bins;
         let aux_p = base.aux_probs;
@@ -1837,11 +1832,16 @@ impl<B: Backend> V4MoeModel<B> {
         );
         let (g_actor, g_target) = if use_bf16 {
             (
-                actor_oh.cast(FloatDType::BF16).matmul(actor_e).cast(FloatDType::F32),
-                target_oh.cast(FloatDType::BF16).matmul(target_e).cast(FloatDType::F32),
+                cubek_safe_matmul_3d_unfused(actor_oh.cast(FloatDType::BF16), actor_e)
+                    .cast(FloatDType::F32),
+                cubek_safe_matmul_3d_unfused(target_oh.cast(FloatDType::BF16), target_e)
+                    .cast(FloatDType::F32),
             )
         } else {
-            (actor_oh.matmul(actor_e), target_oh.matmul(target_e))
+            (
+                cubek_safe_matmul_3d_unfused(actor_oh, actor_e),
+                cubek_safe_matmul_3d_unfused(target_oh, target_e),
+            )
         };
 
         let q_a = linear_forward_3d(&self.act_proj, actions, false, use_bf16) + g_actor + g_target;
@@ -1867,7 +1867,7 @@ impl<B: Backend> V4MoeModel<B> {
                 .reshape([b, a, n_pol_heads, pol_head_dim])
                 .swap_dims(1, 2)
                 .reshape([bh, a, pol_head_dim]);
-            let qk_f32 = q_h.matmul(k_t).cast(FloatDType::F32);
+            let qk_f32 = cubek_safe_matmul_3d_unfused(q_h, k_t).cast(FloatDType::F32);
             #[cfg(feature = "gpu-cuda")]
             let attn_f32 = match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
                 qk_f32,
@@ -1888,9 +1888,7 @@ impl<B: Backend> V4MoeModel<B> {
                     + pad_penalty_2d.reshape([b, 1, 1, n]);
                 softmax(scores, 3).reshape([bh, a, n])
             };
-            attn_f32
-                .cast(FloatDType::BF16)
-                .matmul(v)
+            cubek_safe_matmul_3d_unfused(attn_f32.cast(FloatDType::BF16), v)
                 .reshape([b, n_pol_heads, a, pol_head_dim])
                 .swap_dims(1, 2)
                 .reshape([b, a, d_pol])
@@ -1900,7 +1898,7 @@ impl<B: Backend> V4MoeModel<B> {
                 .reshape([b, a, n_pol_heads, pol_head_dim])
                 .swap_dims(1, 2)
                 .reshape([bh, a, pol_head_dim]);
-            let qk = q_h.matmul(k_t);
+            let qk = cubek_safe_matmul_3d_unfused(q_h, k_t);
             #[cfg(feature = "gpu-cuda")]
             let attn = if qk.dtype() == DType::F32 {
                 match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
@@ -1927,7 +1925,7 @@ impl<B: Backend> V4MoeModel<B> {
                     + pad_penalty_2d.reshape([b, 1, 1, n]);
                 softmax_f32(scores, 3).reshape([bh, a, n])
             };
-            attn.matmul(v)
+            cubek_safe_matmul_3d_unfused(attn, v)
                 .reshape([b, n_pol_heads, a, pol_head_dim])
                 .swap_dims(1, 2)
                 .reshape([b, a, d_pol])

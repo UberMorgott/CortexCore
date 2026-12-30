@@ -190,16 +190,41 @@ impl PackedW4Group32Matrix {
     }
 
     /// Quantizes row-major `[d_in, d_out]` FP32 weights directly into native `W4Group32` panels,
-    /// matching `.cbin` v5 `W4Group32` (`f16` per-32-group scales, symmetric `q in [-7..+7]`) bit-for-bit.
-    pub fn from_f32(src: &[f32], d_in: usize, d_out: usize) -> Self {
+    /// returning `Err` if lengths mismatch or any weight is `NaN` or `Inf`.
+    pub fn try_from_f32(src: &[f32], d_in: usize, d_out: usize) -> Result<Self, &'static str> {
+        if src.len() != d_in.saturating_mul(d_out) {
+            return Err("PackedW4Group32Matrix: weight slice length mismatch");
+        }
         let mut mat = Self::alloc(d_in, d_out);
-        mat.update_from_f32(src);
-        mat
+        mat.try_update_from_f32(src)?;
+        Ok(mat)
     }
 
-    /// Re-quantizes `[d_in, d_out]` FP32 weights in-place with **0 heap allocations**.
-    pub fn update_from_f32(&mut self, src: &[f32]) {
-        debug_assert_eq!(src.len(), self.d_in * self.d_out);
+    /// Quantizes row-major `[d_in, d_out]` FP32 weights directly into native `W4Group32` panels,
+    /// matching `.cbin` v5 `W4Group32` (`f16` per-32-group scales, symmetric `q in [-7..+7]`) bit-for-bit.
+    /// Panics with a diagnostic if any weight is `NaN` or `Inf`.
+    pub fn from_f32(src: &[f32], d_in: usize, d_out: usize) -> Self {
+        Self::try_from_f32(src, d_in, d_out).unwrap_or_else(|err| {
+            panic!("PackedW4Group32Matrix::from_f32 (d_in={d_in}, d_out={d_out}): {err}")
+        })
+    }
+
+    /// Re-quantizes `[d_in, d_out]` FP32 weights in-place with **0 heap allocations**,
+    /// returning `Err` without mutating `self` if any weight is `NaN`, `Inf`, or overflows
+    /// the FP16 per-32-group scale (`max_abs / 7.0 > 65504.0`).
+    pub fn try_update_from_f32(&mut self, src: &[f32]) -> Result<(), &'static str> {
+        if src.len() != self.d_in * self.d_out {
+            return Err("PackedW4Group32Matrix: weight slice length mismatch");
+        }
+        if src.iter().any(|&v| !v.is_finite()) {
+            return Err("PackedW4Group32Matrix: non-finite weight (NaN or Inf)");
+        }
+        if src
+            .iter()
+            .any(|&v| !f16_to_f32(f32_to_f16(v.abs() / 7.0)).is_finite())
+        {
+            return Err("PackedW4Group32Matrix: weight overflows FP16 group scale");
+        }
         let d_in = self.d_in;
         let d_out = self.d_out;
         let n_groups = self.n_groups;
@@ -263,6 +288,18 @@ impl PackedW4Group32Matrix {
             }
             dst_sum[o] = total_sum;
         }
+        Ok(())
+    }
+
+    /// Re-quantizes `[d_in, d_out]` FP32 weights in-place with **0 heap allocations**.
+    /// Panics with a diagnostic if any weight is `NaN` or `Inf`.
+    pub fn update_from_f32(&mut self, src: &[f32]) {
+        self.try_update_from_f32(src).unwrap_or_else(|err| {
+            panic!(
+                "PackedW4Group32Matrix::update_from_f32 (d_in={}, d_out={}): {err}",
+                self.d_in, self.d_out
+            )
+        });
     }
 
     pub(crate) fn from_concat4_f32(
@@ -333,6 +370,14 @@ impl PackedW4Group32Matrix {
                     raw_scales[s_off + g * 2 + 1],
                 ]);
                 let eff_scale = f16_to_f32(sh);
+                if !eff_scale.is_finite() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "non-finite W4Group32 f16 scale (bits=0x{sh:04x}) at out={o}, group={g}"
+                        ),
+                    ));
+                }
                 let ob_g = ob * n_groups + g;
                 dst_sc[ob_g * 16 + lane] = sh;
 
@@ -8383,5 +8428,67 @@ mod wave32c_w4_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn packed_w4_group32_matrix_rejects_non_finite_weights() {
+        let valid = vec![0.25f32; 32 * 16];
+        let mut mat = PackedW4Group32Matrix::from_f32(&valid, 32, 16);
+        let orig_scales = mat.group_scales_f16.as_slice().to_vec();
+
+        let all_nan = vec![f32::NAN; 32 * 16];
+        let mut single_nan = valid.clone();
+        single_nan[19] = f32::NAN;
+        let mut pos_inf = valid.clone();
+        pos_inf[0] = f32::INFINITY;
+        let mut neg_inf = valid.clone();
+        neg_inf[32 * 16 - 1] = f32::NEG_INFINITY;
+        // Finite weight whose FP16 scale (`1e6 / 7.0 > 65504`) overflows to +Inf.
+        let mut f16_overflow = valid.clone();
+        f16_overflow[11] = 1e6f32;
+
+        for bad in [&all_nan, &single_nan, &pos_inf, &neg_inf, &f16_overflow] {
+            assert!(PackedW4Group32Matrix::try_from_f32(bad, 32, 16).is_err());
+            assert!(mat.try_update_from_f32(bad).is_err());
+            assert_eq!(mat.group_scales_f16.as_slice(), orig_scales.as_slice());
+        }
+
+        // Corrupt `.cbin` W4Group32 stream containing non-finite f16 scales (+Inf / NaN).
+        for bad_bits in [0x7C00u16, 0x7E00u16, 0xFC00u16] {
+            let mut buf = Vec::new();
+            for g in 0..16 {
+                let bits = if g == 3 { bad_bits } else { 0x3C00u16 };
+                buf.extend_from_slice(&bits.to_le_bytes());
+            }
+            buf.extend_from_slice(&vec![0x77u8; 16 * 16]);
+            let mut cursor = std::io::Cursor::new(buf);
+            let err = PackedW4Group32Matrix::read_cbin_v5_w4_group32(&mut cursor, 32, 16)
+                .expect_err("read_cbin_v5_w4_group32 must reject non-finite f16 scale");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows FP16 group scale")]
+    fn packed_w4_group32_matrix_from_f32_panics_on_f16_scale_overflow() {
+        let mut w = vec![0.1f32; 32 * 16];
+        w[4] = 1e6f32;
+        let _ = PackedW4Group32Matrix::from_f32(&w, 32, 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite weight")]
+    fn packed_w4_group32_matrix_from_f32_panics_on_nan() {
+        let mut w = vec![0.1f32; 32 * 16];
+        w[7] = f32::NAN;
+        let _ = PackedW4Group32Matrix::from_f32(&w, 32, 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite weight")]
+    fn packed_w4_group32_matrix_from_f32_panics_on_inf() {
+        let mut w = vec![0.1f32; 32 * 16];
+        w[7] = f32::NEG_INFINITY;
+        let _ = PackedW4Group32Matrix::from_f32(&w, 32, 16);
     }
 }

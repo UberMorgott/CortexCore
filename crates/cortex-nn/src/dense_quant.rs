@@ -54,10 +54,16 @@ fn validate_matrix_args(
     if weights.len() != expected {
         return Err("weights length must equal in_dim * out_dim");
     }
-    if let Some(b) = bias
-        && b.len() != out_dim
-    {
-        return Err("bias length must equal out_dim");
+    if weights.iter().any(|v| !v.is_finite()) {
+        return Err("weights contain non-finite value (NaN or Inf)");
+    }
+    if let Some(b) = bias {
+        if b.len() != out_dim {
+            return Err("bias length must equal out_dim");
+        }
+        if b.iter().any(|v| !v.is_finite()) {
+            return Err("bias contains non-finite value (NaN or Inf)");
+        }
     }
     Ok(())
 }
@@ -277,7 +283,7 @@ impl QuantLinearW8 {
     ) -> Result<Self, &'static str> {
         validate_matrix_args(weights, bias, in_dim, out_dim)?;
         Ok(Self {
-            weights: PackedI8Matrix::from_f32(weights, in_dim, out_dim),
+            weights: PackedI8Matrix::try_from_f32(weights, in_dim, out_dim)?,
             bias: bias.map(Box::<[f32]>::from),
             backend: active_vnni_backend(),
         })
@@ -526,7 +532,7 @@ impl QuantLinearW4 {
     ) -> Result<Self, &'static str> {
         validate_matrix_args(weights, bias, in_dim, out_dim)?;
         Ok(Self {
-            weights: PackedW4Group32Matrix::from_f32(weights, in_dim, out_dim),
+            weights: PackedW4Group32Matrix::try_from_f32(weights, in_dim, out_dim)?,
             bias: bias.map(Box::<[f32]>::from),
             backend: active_vnni_backend(),
         })
@@ -838,6 +844,25 @@ mod tests {
         assert!(QuantLinearW4::try_from_f32_row_major(&[], None, 8, 0).is_err());
         assert!(QuantLinearW4::try_from_f32_row_major(&[0.0; 17], None, 4, 4).is_err());
         assert!(QuantLinearW4::try_from_f32_row_major(&[0.0; 16], Some(&[0.0; 5]), 4, 4).is_err());
+
+        // Non-finite weights / bias must be rejected cleanly with Err instead of silently zeroing.
+        for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_w = [0.25f32; 16];
+            bad_w[5] = bad_val;
+            let all_bad = [bad_val; 16];
+            let mut bad_b = [0.0f32; 4];
+            bad_b[2] = bad_val;
+            assert!(QuantLinearW8::try_from_f32_row_major(&bad_w, None, 4, 4).is_err());
+            assert!(QuantLinearW8::try_from_f32_row_major(&all_bad, None, 4, 4).is_err());
+            assert!(QuantLinearW8::try_from_f32_row_major(&[0.25; 16], Some(&bad_b), 4, 4).is_err());
+            assert!(QuantLinearW4::try_from_f32_row_major(&bad_w, None, 4, 4).is_err());
+            assert!(QuantLinearW4::try_from_f32_row_major(&all_bad, None, 4, 4).is_err());
+            assert!(QuantLinearW4::try_from_f32_row_major(&[0.25; 16], Some(&bad_b), 4, 4).is_err());
+        }
+        // Finite weight overflowing FP16 group scale (`1e6 / 7 > 65504`) must fail QuantLinearW4 cleanly.
+        let mut f16_overflow = [0.25f32; 16];
+        f16_overflow[3] = 1e6f32;
+        assert!(QuantLinearW4::try_from_f32_row_major(&f16_overflow, None, 4, 4).is_err());
 
         let w8 = QuantLinearW8::from_f32_row_major(&[0.25; 16], Some(&[1.0; 4]), 4, 4);
         let w4 = QuantLinearW4::from_f32_row_major(&[0.25; 16], Some(&[1.0; 4]), 4, 4);

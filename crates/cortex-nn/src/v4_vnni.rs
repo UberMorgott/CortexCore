@@ -222,15 +222,34 @@ impl PackedI8Matrix {
         }
     }
 
-    pub(crate) fn from_f32(src: &[f32], d_in: usize, d_out: usize) -> Self {
+    pub(crate) fn try_from_f32(
+        src: &[f32],
+        d_in: usize,
+        d_out: usize,
+    ) -> Result<Self, &'static str> {
+        if src.len() != d_in.saturating_mul(d_out) {
+            return Err("PackedI8Matrix: weight slice length mismatch");
+        }
         let mut mat = Self::alloc(d_in, d_out);
-        mat.update_from_f32(src);
-        mat
+        mat.try_update_from_f32(src)?;
+        Ok(mat)
     }
 
-    /// Re-quantizes and repacks `[d_in, d_out]` FP32 weights in-place with **0 heap allocations**.
-    pub(crate) fn update_from_f32(&mut self, src: &[f32]) {
-        debug_assert_eq!(src.len(), self.d_in * self.d_out);
+    pub(crate) fn from_f32(src: &[f32], d_in: usize, d_out: usize) -> Self {
+        Self::try_from_f32(src, d_in, d_out).unwrap_or_else(|err| {
+            panic!("PackedI8Matrix::from_f32 (d_in={d_in}, d_out={d_out}): {err}")
+        })
+    }
+
+    /// Re-quantizes and repacks `[d_in, d_out]` FP32 weights in-place with **0 heap allocations**,
+    /// returning `Err` without mutating `self` if any weight is `NaN` or `Inf`.
+    pub(crate) fn try_update_from_f32(&mut self, src: &[f32]) -> Result<(), &'static str> {
+        if src.len() != self.d_in * self.d_out {
+            return Err("PackedI8Matrix: weight slice length mismatch");
+        }
+        if src.iter().any(|v| !v.is_finite()) {
+            return Err("PackedI8Matrix: non-finite weight (NaN or Inf)");
+        }
         let d_in = self.d_in;
         let d_out = self.d_out;
         let k_groups = self.k_pad4 / 4;
@@ -273,6 +292,18 @@ impl PackedI8Matrix {
             }
             sums_scaled[o] = (col_sum as f32) * scale;
         }
+        Ok(())
+    }
+
+    /// Re-quantizes and repacks `[d_in, d_out]` FP32 weights in-place with **0 heap allocations**.
+    /// Panics with a diagnostic if any weight is `NaN` or `Inf`.
+    pub(crate) fn update_from_f32(&mut self, src: &[f32]) {
+        self.try_update_from_f32(src).unwrap_or_else(|err| {
+            panic!(
+                "PackedI8Matrix::update_from_f32 (d_in={}, d_out={}): {err}",
+                self.d_in, self.d_out
+            )
+        });
     }
 
     pub(crate) fn from_concat4_f32(
@@ -299,6 +330,13 @@ impl PackedI8Matrix {
         debug_assert_eq!(d_out_part % 16, 0);
         debug_assert_eq!(self.d_out, 4 * d_out_part);
         let d_in = self.d_in;
+        for (part_idx, src) in [s0, s1, s2, s3].iter().enumerate() {
+            assert_eq!(src.len(), d_in * d_out_part);
+            assert!(
+                src.iter().all(|v| v.is_finite()),
+                "PackedI8Matrix::update_concat4_from_f32: non-finite weight (NaN or Inf) in part {part_idx} (d_in={d_in}, d_out_part={d_out_part})"
+            );
+        }
         let k_groups = self.k_pad4 / 4;
         let dst_w = self.weights.as_mut_slice();
         dst_w.fill(0);
@@ -404,7 +442,14 @@ impl PackedI8Matrix {
         r.read_exact(&mut raw_scales)?;
         let scales = mat.w_scale.as_mut_slice();
         for (o, &chunk) in raw_scales.as_chunks::<4>().0.iter().enumerate() {
-            scales[o] = f32::from_le_bytes(chunk);
+            let s = f32::from_le_bytes(chunk);
+            if !s.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("non-finite W8 scale at channel {o}"),
+                ));
+            }
+            scales[o] = s;
         }
 
         let k_groups = mat.k_pad4 / 4;
@@ -437,6 +482,21 @@ impl PackedI8Matrix {
         w: &mut W,
     ) -> io::Result<()> {
         debug_assert_eq!(src.len(), d_in * d_out);
+        if src.iter().any(|&v| !v.is_finite()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("write_w4_group32_from_f32: non-finite weight (NaN or Inf) in [{d_in}x{d_out}]"),
+            ));
+        }
+        if src
+            .iter()
+            .any(|&v| !f16_to_f32(f32_to_f16(v.abs() / 7.0)).is_finite())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("write_w4_group32_from_f32: weight overflows FP16 group scale in [{d_in}x{d_out}]"),
+            ));
+        }
         let n_groups = d_in.div_ceil(32);
         let packed_col_bytes = d_in.div_ceil(2);
         let mut scales_h = vec![0u16; d_out * n_groups];
@@ -587,7 +647,17 @@ impl PackedI8Matrix {
             for g in 0..n_groups {
                 let lo = raw_scales[s_off + g * 2];
                 let hi = raw_scales[s_off + g * 2 + 1];
-                g_scales[g] = f16_to_f32(u16::from_le_bytes([lo, hi]));
+                let sh = u16::from_le_bytes([lo, hi]);
+                let sc = f16_to_f32(sh);
+                if !sc.is_finite() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "non-finite W4Group32 f16 scale (bits=0x{sh:04x}) at out={o}, group={g}"
+                        ),
+                    ));
+                }
+                g_scales[g] = sc;
             }
 
             let p_row = &raw_packed[o * packed_col_bytes..(o + 1) * packed_col_bytes];
@@ -7475,7 +7545,9 @@ pub fn save_cbin_v5_compressed(
     let write_mat = |w: &mut BufWriter<File>, off: usize, d_in: usize, d_out: usize| -> io::Result<()> {
         let src = &weights[off..off + d_in * d_out];
         match format {
-            CbinFormat::W8 => PackedI8Matrix::from_f32(src, d_in, d_out).write_w8(w),
+            CbinFormat::W8 => PackedI8Matrix::try_from_f32(src, d_in, d_out)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                .write_w8(w),
             CbinFormat::W4Group32 => PackedI8Matrix::write_w4_group32_from_f32(src, d_in, d_out, w),
         }
     };
@@ -8679,5 +8751,66 @@ mod wave32b_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn packed_i8_matrix_rejects_non_finite_weights() {
+        let valid = vec![0.25f32; 8 * 16];
+        let mut mat = PackedI8Matrix::from_f32(&valid, 8, 16);
+        let orig_scales = mat.w_scale.as_slice().to_vec();
+
+        // All-NaN, single-NaN, +Inf, -Inf must all fail `try_from_f32` / `try_update_from_f32`
+        // without mutating an existing matrix.
+        let all_nan = vec![f32::NAN; 8 * 16];
+        let mut single_nan = valid.clone();
+        single_nan[17] = f32::NAN;
+        let mut pos_inf = valid.clone();
+        pos_inf[0] = f32::INFINITY;
+        let mut neg_inf = valid.clone();
+        neg_inf[8 * 16 - 1] = f32::NEG_INFINITY;
+
+        for bad in [&all_nan, &single_nan, &pos_inf, &neg_inf] {
+            assert!(PackedI8Matrix::try_from_f32(bad, 8, 16).is_err());
+            assert!(mat.try_update_from_f32(bad).is_err());
+            assert_eq!(mat.w_scale.as_slice(), orig_scales.as_slice());
+
+            let mut sink = Vec::new();
+            let err = PackedI8Matrix::write_w4_group32_from_f32(bad, 8, 16, &mut sink)
+                .expect_err("write_w4_group32_from_f32 must reject non-finite weights");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // Finite weight overflowing FP16 scale (`1e6 / 7.0 > 65504`) must also be rejected.
+        let mut f16_overflow = valid;
+        f16_overflow[4] = 1e6f32;
+        let mut sink = Vec::new();
+        let err = PackedI8Matrix::write_w4_group32_from_f32(&f16_overflow, 8, 16, &mut sink)
+            .expect_err("write_w4_group32_from_f32 must reject FP16 scale overflow");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite weight")]
+    fn packed_i8_matrix_from_f32_panics_on_nan() {
+        let mut w = vec![0.1f32; 8 * 16];
+        w[3] = f32::NAN;
+        let _ = PackedI8Matrix::from_f32(&w, 8, 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite weight")]
+    fn packed_i8_matrix_from_f32_panics_on_inf() {
+        let mut w = vec![0.1f32; 8 * 16];
+        w[3] = f32::INFINITY;
+        let _ = PackedI8Matrix::from_f32(&w, 8, 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite weight")]
+    fn packed_i8_matrix_from_concat4_panics_on_nan() {
+        let ok = vec![0.1f32; 8 * 16];
+        let mut bad = ok.clone();
+        bad[5] = f32::NAN;
+        let _ = PackedI8Matrix::from_concat4_f32(&ok, &bad, &ok, &ok, 8, 16);
     }
 }

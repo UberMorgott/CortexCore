@@ -54,16 +54,315 @@ fn fake_quant_weight_i8<B: Backend>(w: Tensor<B, 2>) -> Tensor<B, 2> {
     w + (w_fq - w_off)
 }
 
+/// Returns `true` if `B` is a CubeCL GPU backend (CUDA or WGPU, with or without `Autodiff`)
+/// subject to `cubek-matmul 0.2.0`'s odd-stage-K double-buffering OOB read bug.
+/// Compiles to a constant `bool` per monomorphized `B` (0 ns overhead).
+#[inline]
+pub(crate) fn is_cubek_gpu_backend<B: Backend>() -> bool {
+    #[cfg(not(feature = "gpu-cubecl"))]
+    {
+        false
+    }
+    #[cfg(feature = "gpu-cubecl")]
+    {
+        use core::any::TypeId;
+        let tid = TypeId::of::<B>();
+        #[cfg(feature = "gpu-cuda")]
+        {
+            use burn_autodiff::Autodiff;
+            use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+            use burn_core::tensor::bf16;
+            use burn_cuda::Cuda;
+            if tid == TypeId::of::<Cuda>()
+                || tid == TypeId::of::<Autodiff<Cuda, NoCheckpointing>>()
+                || tid == TypeId::of::<Cuda<bf16, i32>>()
+                || tid == TypeId::of::<Autodiff<Cuda<bf16, i32>, NoCheckpointing>>()
+            {
+                return true;
+            }
+        }
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            use burn_autodiff::Autodiff;
+            use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+            use burn_wgpu::Wgpu;
+            if tid == TypeId::of::<Wgpu<f32, i32, u32>>()
+                || tid == TypeId::of::<Autodiff<Wgpu<f32, i32, u32>, NoCheckpointing>>()
+                || tid == TypeId::of::<Wgpu<f32, i32, u8>>()
+                || tid == TypeId::of::<Autodiff<Wgpu<f32, i32, u8>, NoCheckpointing>>()
+            {
+                return true;
+            }
+        }
+        let _ = tid;
+        false
+    }
+}
+
+/// Returns `true` if `B` is a CUDA CubeCL backend (`plane_dim = 32`, Tensor Cores always present
+/// for `BF16`/`F16`). Compiles to a constant `bool` per monomorphized `B`.
+#[inline]
+pub(crate) fn is_cubek_cuda_backend<B: Backend>() -> bool {
+    #[cfg(not(feature = "gpu-cuda"))]
+    {
+        false
+    }
+    #[cfg(feature = "gpu-cuda")]
+    {
+        use burn_autodiff::Autodiff;
+        use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+        use burn_core::tensor::bf16;
+        use burn_cuda::Cuda;
+        use core::any::TypeId;
+        let tid = TypeId::of::<B>();
+        tid == TypeId::of::<Cuda>()
+            || tid == TypeId::of::<Autodiff<Cuda, NoCheckpointing>>()
+            || tid == TypeId::of::<Cuda<bf16, i32>>()
+            || tid == TypeId::of::<Autodiff<Cuda<bf16, i32>, NoCheckpointing>>()
+    }
+}
+
+/// Returns a safe padded contraction dimension (`>= k`) immune to `cubek-matmul 0.2.0`'s
+/// unchecked ghost K-stage OOB read (`blueprint.rs:128` sets `check_k_bounds = !(k % stage_k == 0)`
+/// while `double_buffering`/`ordered`/`specialized` force `needed + (needed % 2)` stages).
+///
+/// - On CUDA (NVIDIA Warp-32, `plane_dim = 32`): max `stage_k` is `32` (BF16/F16) / `16..32`
+///   (TF32/F32), so multiples of `64` have even stage counts across every `stage_k <= 32`
+///   (0.00 ms overhead on safe shapes). Medium/Large CUDA `BF16`/`F16` (`max(m, n, k) >= 512`)
+///   strictly prefers `accelerated` over `unit`, so only `k % 64 == 32` can trigger.
+/// - On non-CUDA CubeCL (WGPU, which may execute on AMD Wave-64 where `plane_dim = 64` allows
+///   `stage_k = 64` -> `k % 128 == 64`): aligns hazardous dims to `next_multiple_of(128)` so
+///   both Wave-32 and Wave-64 backends are covered.
+/// - `is_col_major_lhs` is `true` for the `M` dim (which becomes `K` in `bwd dW = A^T @ dC`,
+///   where `ColMajor @ RowMajor` `DoubleUnit` can select `stage_k = 2` or `4`).
+#[inline]
+pub(crate) fn cubek_k_pad_dim<B: Backend>(
+    k: usize,
+    other_a: usize,
+    other_b: usize,
+    dt: DType,
+    is_col_major_lhs: bool,
+) -> usize {
+    let is_cuda = is_cubek_cuda_backend::<B>();
+    let safe_align = if is_cuda { 64usize } else { 128usize };
+    if k == 0 || (k & 1) == 1 || k.is_multiple_of(safe_align) {
+        return k;
+    }
+    let is_small_scale = k < 512 && other_a < 512 && other_b < 512;
+    let is_low_prec = matches!(dt, DType::BF16 | DType::F16);
+    let hazardous = if is_cuda && is_low_prec && !is_small_scale {
+        // Medium/Large CUDA BF16/F16: Tensor-Core `stage_k = 32` only (`accelerated` beats `unit`).
+        k % 64 == 32
+    } else if is_col_major_lhs && (is_small_scale || !is_cuda) {
+        // `DoubleUnit` `(ColMajor, RowMajor, MinTileSize)` can use `stage_k in {2, 4, 8, 16, 32}`.
+        true
+    } else {
+        // `RowMajor @ *` (or CUDA Medium/Large `bwd dW`): `stage_k in {8, 16, 32[, 64]}` -> `k % 8 == 0`.
+        k.is_multiple_of(8)
+    };
+    if hazardous {
+        k.next_multiple_of(safe_align)
+    } else {
+        k
+    }
+}
+
+/// Returns `true` if `B` is an `Autodiff` CubeCL GPU backend (training mode where backward GEMMs
+/// `dA = dC @ B^T` and `dB = A^T @ dC` execute). Needed instead of `Tensor::is_require_grad()`
+/// because Burn 0.21 sets `Requirement::GradInBackward` on intermediate ops (like `.cast(BF16)`),
+/// for which `is_require_grad()` returns `false` even though backward GEMMs still run.
+/// Compiles to a constant `bool` per monomorphized `B` (0 ns overhead).
+#[inline]
+pub(crate) fn is_cubek_autodiff_backend<B: Backend>() -> bool {
+    #[cfg(not(feature = "gpu-cubecl"))]
+    {
+        false
+    }
+    #[cfg(feature = "gpu-cubecl")]
+    {
+        use core::any::TypeId;
+        let tid = TypeId::of::<B>();
+        #[cfg(feature = "gpu-cuda")]
+        {
+            use burn_autodiff::Autodiff;
+            use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+            use burn_core::tensor::bf16;
+            use burn_cuda::Cuda;
+            if tid == TypeId::of::<Autodiff<Cuda, NoCheckpointing>>()
+                || tid == TypeId::of::<Autodiff<Cuda<bf16, i32>, NoCheckpointing>>()
+            {
+                return true;
+            }
+        }
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            use burn_autodiff::Autodiff;
+            use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+            use burn_wgpu::Wgpu;
+            if tid == TypeId::of::<Autodiff<Wgpu<f32, i32, u32>, NoCheckpointing>>()
+                || tid == TypeId::of::<Autodiff<Wgpu<f32, i32, u8>, NoCheckpointing>>()
+            {
+                return true;
+            }
+        }
+        let _ = tid;
+        false
+    }
+}
+
+/// Zero-overhead CUDA/WGPU-safe 2D matmul guarding `fwd` (`K`), `bwd dA` (`N`), and `bwd dB` (`M`)
+/// against `cubek-matmul 0.2.0`'s odd-stage-K OOB NaN bug.
+/// On non-CubeCL backends or already-safe shapes, compiles/runs straight into `a.matmul(b)`.
+#[inline]
+pub(crate) fn cubek_safe_matmul_2d<B: Backend>(a: Tensor<B, 2>, b: Tensor<B, 2>) -> Tensor<B, 2> {
+    if !is_cubek_gpu_backend::<B>() {
+        return a.matmul(b);
+    }
+    let [m, k] = a.dims();
+    let [_, n] = b.dims();
+    let dt = a.dtype();
+    let is_ad = is_cubek_autodiff_backend::<B>();
+    let pad_k = cubek_k_pad_dim::<B>(k, m, n, dt, false);
+    let pad_n = if is_ad {
+        cubek_k_pad_dim::<B>(n, m, k, dt, false)
+    } else {
+        n
+    };
+    let pad_m = if is_ad {
+        cubek_k_pad_dim::<B>(m, k, n, dt, true)
+    } else {
+        m
+    };
+    if pad_k == k && pad_n == n && pad_m == m {
+        return a.matmul(b);
+    }
+    let device = a.device();
+    let mut a = a;
+    let mut b = b;
+    if pad_k > k {
+        let za = Tensor::<B, 2>::zeros([m, pad_k - k], (&device, dt)).set_require_grad(false);
+        let zb = Tensor::<B, 2>::zeros([pad_k - k, n], (&device, dt)).set_require_grad(false);
+        a = Tensor::cat(vec![a, za], 1);
+        b = Tensor::cat(vec![b, zb], 0);
+    }
+    if pad_m > m {
+        let za = Tensor::<B, 2>::zeros([pad_m - m, pad_k], (&device, dt)).set_require_grad(false);
+        a = Tensor::cat(vec![a, za], 0);
+    }
+    if pad_n > n {
+        let zb = Tensor::<B, 2>::zeros([pad_k, pad_n - n], (&device, dt)).set_require_grad(false);
+        b = Tensor::cat(vec![b, zb], 1);
+    }
+    let out = a.matmul(b);
+    if pad_m > m || pad_n > n {
+        out.slice([0..m, 0..n])
+    } else {
+        out
+    }
+}
+
+/// Zero-overhead CUDA/WGPU-safe 3D batched/broadcast matmul guarding `fwd` (`K`), `bwd dA` (`N`),
+/// and `bwd dB` (`M`) against `cubek-matmul 0.2.0`'s odd-stage-K OOB NaN bug.
+#[inline]
+pub(crate) fn cubek_safe_matmul_3d<B: Backend>(a: Tensor<B, 3>, b: Tensor<B, 3>) -> Tensor<B, 3> {
+    if !is_cubek_gpu_backend::<B>() {
+        return a.matmul(b);
+    }
+    let [ab, m, k] = a.dims();
+    let [bb, _, n] = b.dims();
+    let dt = a.dtype();
+    let is_ad = is_cubek_autodiff_backend::<B>();
+    let pad_k = cubek_k_pad_dim::<B>(k, m, n, dt, false);
+    let pad_n = if is_ad {
+        cubek_k_pad_dim::<B>(n, m, k, dt, false)
+    } else {
+        n
+    };
+    let pad_m = if is_ad {
+        cubek_k_pad_dim::<B>(m, k, n, dt, true)
+    } else {
+        m
+    };
+    if pad_k == k && pad_n == n && pad_m == m {
+        return a.matmul(b);
+    }
+    let device = a.device();
+    let mut a = a;
+    let mut b = b;
+    if pad_k > k {
+        let za = Tensor::<B, 3>::zeros([ab, m, pad_k - k], (&device, dt)).set_require_grad(false);
+        let zb = Tensor::<B, 3>::zeros([bb, pad_k - k, n], (&device, dt)).set_require_grad(false);
+        a = Tensor::cat(vec![a, za], 2);
+        b = Tensor::cat(vec![b, zb], 1);
+    }
+    if pad_m > m {
+        let za =
+            Tensor::<B, 3>::zeros([ab, pad_m - m, pad_k], (&device, dt)).set_require_grad(false);
+        a = Tensor::cat(vec![a, za], 1);
+    }
+    if pad_n > n {
+        let zb =
+            Tensor::<B, 3>::zeros([bb, pad_k, pad_n - n], (&device, dt)).set_require_grad(false);
+        b = Tensor::cat(vec![b, zb], 2);
+    }
+    let out = a.matmul(b);
+    if pad_m > m || pad_n > n {
+        let ob = ab.max(bb);
+        out.slice([0..ob, 0..m, 0..n])
+    } else {
+        out
+    }
+}
+
+/// Variant of [`cubek_safe_matmul_3d`] for matmuls that never fuse with multi-output post-ops
+/// (`num_out_buffers == 1`, e.g., attention `Q@K^T` into custom fused softmax, `attn@V` into
+/// linear, or one-hot gathers into linear addition): on CUDA when `max(M, K, N) < 512`,
+/// `burn-cubecl`'s autotuner strictly stays on single-buffered `Simple*` kernels (0.00 ms).
+#[inline]
+pub(crate) fn cubek_safe_matmul_3d_unfused<B: Backend>(
+    a: Tensor<B, 3>,
+    b: Tensor<B, 3>,
+) -> Tensor<B, 3> {
+    if !is_cubek_gpu_backend::<B>() {
+        return a.matmul(b);
+    }
+    let [_, m, k] = a.dims();
+    let [_, _, n] = b.dims();
+    if is_cubek_cuda_backend::<B>() && m < 512 && k < 512 && n < 512 {
+        return a.matmul(b);
+    }
+    cubek_safe_matmul_3d(a, b)
+}
+
 /// Picks the largest Split-K group count `g <= 32` dividing `m = B * seq` with at least 256
 /// rows per group (or `1` for pure 2D matmul on small batches). Avoids both Burn's `[B, D_in, D_out]`
 /// 3D `dW` explosion (`2.53 GiB/step` at `B = 512`) and huge-K 2D backward SM starvation (`G = 1`
 /// at `N = 64`), cutting `dW` intermediates 16x while saturating all SMs.
+/// Prefers `g` yielding `(m / g) % 64 == 0` (or odd) so `bwd dW` (`K = m / g`) avoids
+/// `cubek-matmul 0.2.0` odd-stage-K OOB reads with zero padding overhead.
 #[inline]
 fn choose_linear_groups(m: usize) -> usize {
     const MAX_G: usize = 32;
     const MIN_ROWS_PER_GROUP: usize = 256;
     let max_g = (m / MIN_ROWS_PER_GROUP).min(MAX_G);
     if max_g < 2 {
+        return 1;
+    }
+    let mut g = max_g;
+    while g >= 2 {
+        if m.is_multiple_of(g) && (m / g).is_multiple_of(64) {
+            return g;
+        }
+        g -= 1;
+    }
+    let mut g = max_g;
+    while g >= 2 {
+        if m.is_multiple_of(g) && ((m / g) & 1) == 1 {
+            return g;
+        }
+        g -= 1;
+    }
+    if m.is_multiple_of(64) || (m & 1) == 1 {
         return 1;
     }
     let mut g = max_g;
@@ -187,18 +486,23 @@ pub(crate) fn linear_forward_3d_impl<B: Backend>(
                 xg.cast(FloatDType::BF16)
             };
             let w_bf = lin.weight.val().cast(FloatDType::BF16).unsqueeze::<3>();
-            let o = x_bf.matmul(w_bf);
+            let o = cubek_safe_matmul_3d(x_bf, w_bf);
             let o = if keep_bf16 { o } else { o.cast(FloatDType::F32) };
             match &lin.bias {
                 Some(bias) => o + bias.val().unsqueeze::<2>().unsqueeze::<3>(),
                 None => o,
             }
         } else if !qat {
-            lin.forward(xg)
+            let w = lin.weight.val();
+            let o = cubek_safe_matmul_3d(xg, w.unsqueeze::<3>());
+            match &lin.bias {
+                Some(bias) => o + bias.val().unsqueeze::<2>().unsqueeze::<3>(),
+                None => o,
+            }
         } else {
             let x_q = fake_quant_act_u7(xg);
             let w_q = fake_quant_weight_i8(lin.weight.val());
-            let o = x_q.matmul(w_q.unsqueeze());
+            let o = cubek_safe_matmul_3d(x_q, w_q.unsqueeze());
             match &lin.bias {
                 Some(bias) => o + bias.val().unsqueeze::<2>().unsqueeze::<3>(),
                 None => o,
@@ -267,7 +571,7 @@ pub(crate) fn linear_split_3d_impl<B: Backend, const K: usize>(
                 .clone()
                 .slice([0..d_in, start..(start + part_dim)])
                 .unsqueeze::<3>();
-            let o = xq.clone().matmul(wp);
+            let o = cubek_safe_matmul_3d(xq.clone(), wp);
             let o = if use_bf16 && !keep_bf16 {
                 o.cast(FloatDType::F32)
             } else {
@@ -300,7 +604,7 @@ pub(crate) fn linear_split_3d_impl<B: Backend, const K: usize>(
         core::array::from_fn(|p| {
             let start = p * part_dim;
             let wp = w.clone().slice([0..d_in, start..(start + part_dim)]);
-            let o = xq.clone().matmul(wp);
+            let o = cubek_safe_matmul_2d(xq.clone(), wp);
             let o = if use_bf16 && !keep_bf16 {
                 o.cast(FloatDType::F32)
             } else {
@@ -363,7 +667,7 @@ pub(crate) fn linear_multi_3d_impl<B: Backend, const K: usize>(
                 lin.weight.val()
             };
             let [_, d_out] = w.dims();
-            let o = xq.clone().matmul(w.unsqueeze::<3>());
+            let o = cubek_safe_matmul_3d(xq.clone(), w.unsqueeze::<3>());
             let keep_bf16 = use_bf16 && out_bf16_if_biasless && lin.bias.is_none();
             let o = if use_bf16 && !keep_bf16 {
                 o.cast(FloatDType::F32)
@@ -399,7 +703,7 @@ pub(crate) fn linear_multi_3d_impl<B: Backend, const K: usize>(
                 lin.weight.val()
             };
             let [_, d_out] = w.dims();
-            let o = xq.clone().matmul(w);
+            let o = cubek_safe_matmul_2d(xq.clone(), w);
             let keep_bf16 = use_bf16 && out_bf16_if_biasless && lin.bias.is_none();
             let o = if use_bf16 && !keep_bf16 {
                 o.cast(FloatDType::F32)
@@ -460,7 +764,7 @@ pub(crate) fn linear_forward_2d_impl<B: Backend>(
             x.cast(FloatDType::BF16)
         };
         let w_bf = lin.weight.val().cast(FloatDType::BF16);
-        let out = x_bf.matmul(w_bf);
+        let out = cubek_safe_matmul_2d(x_bf, w_bf);
         let out = if keep_bf16 {
             out
         } else {
@@ -472,11 +776,15 @@ pub(crate) fn linear_forward_2d_impl<B: Backend>(
         };
     }
     if !qat {
-        return lin.forward(x);
+        let out = cubek_safe_matmul_2d(x, lin.weight.val());
+        return match &lin.bias {
+            Some(b) => out + b.val().unsqueeze(),
+            None => out,
+        };
     }
     let x_q = fake_quant_act_u7(x);
     let w_q = fake_quant_weight_i8(lin.weight.val());
-    let out = x_q.matmul(w_q);
+    let out = cubek_safe_matmul_2d(x_q, w_q);
     match &lin.bias {
         Some(b) => out + b.val().unsqueeze(),
         None => out,
@@ -747,7 +1055,7 @@ impl<B: Backend> V4TransformerBlock<B> {
         let eff_pair_bias = match (&self.smolgen_proj, pair_bias_dyn) {
             (Some(sg), Some(pb_dyn)) => {
                 let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
-                let ab = sg.forward(h0);
+                let ab = linear_forward_2d(sg, h0, false, false);
                 let alpha = ab
                     .clone()
                     .slice([0..b, 0..n_heads])
@@ -809,7 +1117,7 @@ impl<B: Backend> V4TransformerBlock<B> {
 
         // Algebraic identity: g1 * (I @ W1_l) + g2 * (I @ W2_l) == I @ (g1 * W1_l + g2 * W2_l).
         // smolgen_proj & gate math stay FP32.
-        let ab = sg.forward(h0);
+        let ab = linear_forward_2d(sg, h0, false, false);
         let alpha = ab
             .clone()
             .slice([0..b, 0..n_heads])
@@ -866,7 +1174,7 @@ impl<B: Backend> V4TransformerBlock<B> {
             } else {
                 w_t.cast(FloatDType::BF16)
             };
-            let mut out = ind_bf.matmul(w_bf);
+            let mut out = cubek_safe_matmul_3d(ind_bf, w_bf);
             if pad_h > n_heads {
                 out = out.slice([0..b, 0..(n * n), 0..n_heads]);
             }
@@ -887,9 +1195,9 @@ impl<B: Backend> V4TransformerBlock<B> {
             let mut out = if pad_h > n_heads {
                 let zeros =
                     Tensor::<B, 3>::zeros([b, pb, pad_h - n_heads], (&device, w_t.dtype()));
-                ind.matmul(Tensor::cat(vec![w_t, zeros], 2))
+                cubek_safe_matmul_3d(ind, Tensor::cat(vec![w_t, zeros], 2))
             } else {
-                ind.matmul(w_t)
+                cubek_safe_matmul_3d(ind, w_t)
             };
             if pad_h > n_heads {
                 out = out.slice([0..b, 0..(n * n), 0..n_heads]);
@@ -1016,7 +1324,7 @@ impl<B: Backend> V4TransformerBlock<B> {
                 .reshape([b, n, n_heads, head_dim])
                 .swap_dims(1, 2)
                 .reshape([bh, n, head_dim]);
-            let qk_f32 = q.matmul(k_t).cast(FloatDType::F32);
+            let qk_f32 = cubek_safe_matmul_3d_unfused(q, k_t).cast(FloatDType::F32);
             #[cfg(feature = "gpu-cuda")]
             let attn_f32 = match crate::v4_cuda_kernels::try_fused_scale_bias_mask_softmax(
                 qk_f32,
@@ -1038,9 +1346,7 @@ impl<B: Backend> V4TransformerBlock<B> {
                 let scores = qk_f32.reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
                 softmax(scores, 3).reshape([bh, n, n])
             };
-            attn_f32
-                .cast(FloatDType::BF16)
-                .matmul(v)
+            cubek_safe_matmul_3d_unfused(attn_f32.cast(FloatDType::BF16), v)
                 .reshape([b, n_heads, n, head_dim])
                 .swap_dims(1, 2)
                 .reshape([b, n, d])
@@ -1082,7 +1388,7 @@ impl<B: Backend> V4TransformerBlock<B> {
                         .reshape([b, n, n_heads, head_dim])
                         .swap_dims(1, 2)
                         .reshape([bh, n, head_dim]);
-                    let qk = q.matmul(k_t);
+                    let qk = cubek_safe_matmul_3d_unfused(q, k_t);
                     let pb = pb_opt.unwrap();
                     let attn = if qk.dtype() == DType::F32 {
                         match crate::v4_cuda_kernels::try_fused_scale_bias_mask_softmax(
@@ -1106,7 +1412,7 @@ impl<B: Backend> V4TransformerBlock<B> {
                             + pad_2d.reshape([b, 1, 1, n]);
                         softmax_f32(scores, 3).reshape([bh, n, n])
                     };
-                    attn.matmul(v)
+                    cubek_safe_matmul_3d_unfused(attn, v)
                         .reshape([b, n_heads, n, head_dim])
                         .swap_dims(1, 2)
                         .reshape([b, n, d])
@@ -1127,10 +1433,10 @@ impl<B: Backend> V4TransformerBlock<B> {
                     .reshape([b, n, n_heads, head_dim])
                     .swap_dims(1, 2)
                     .reshape([bh, n, head_dim]);
-                let qk = q.matmul(k_t);
+                let qk = cubek_safe_matmul_3d(q, k_t);
                 let scores = qk.reshape([b, n_heads, n, n]) * scale + eff_pair_bias + pad_penalty;
                 let attn = softmax_f32(scores, 3).reshape([bh, n, n]);
-                attn.matmul(v)
+                cubek_safe_matmul_3d(attn, v)
                     .reshape([b, n_heads, n, head_dim])
                     .swap_dims(1, 2)
                     .reshape([b, n, d])
@@ -1527,20 +1833,17 @@ impl<B: Backend> V4Model<B> {
                 let ind_bf = ind.cast(FloatDType::BF16);
                 let w_bf = w_pad.cast(FloatDType::BF16);
                 if g >= 2 {
-                    ind_bf
-                        .reshape([g, bnn / g, pb])
-                        .matmul(w_bf.unsqueeze::<3>())
+                    cubek_safe_matmul_3d(ind_bf.reshape([g, bnn / g, pb]), w_bf.unsqueeze::<3>())
                         .cast(FloatDType::F32)
                         .reshape([bnn, pad_cols])
                 } else {
-                    ind_bf.matmul(w_bf).cast(FloatDType::F32)
+                    cubek_safe_matmul_2d(ind_bf, w_bf).cast(FloatDType::F32)
                 }
             } else if g >= 2 {
-                ind.reshape([g, bnn / g, pb])
-                    .matmul(w_pad.unsqueeze::<3>())
+                cubek_safe_matmul_3d(ind.reshape([g, bnn / g, pb]), w_pad.unsqueeze::<3>())
                     .reshape([bnn, pad_cols])
             } else {
-                ind.matmul(w_pad)
+                cubek_safe_matmul_2d(ind, w_pad)
             }
         };
 
@@ -1700,7 +2003,7 @@ impl<B: Backend> V4Model<B> {
                 (Some(sg), Some(pt2_t)) => {
                     let w2_l = pt2_t.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
                     let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
-                    let ab = sg.forward(h0);
+                    let ab = linear_forward_2d(sg, h0, false, false);
                     let alpha = ab
                         .clone()
                         .slice([0..b, 0..n_heads])
@@ -1888,7 +2191,7 @@ impl<B: Backend> V4Model<B> {
             let eff_pair_bias = match (&layer.smolgen_proj, pb_dyn_l) {
                 (Some(sg), Some(pb_dyn)) => {
                     let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
-                    let ab = sg.forward(h0);
+                    let ab = linear_forward_2d(sg, h0, false, false);
                     let alpha = ab
                         .clone()
                         .slice([0..b, 0..n_heads])
@@ -1941,7 +2244,7 @@ impl<B: Backend> V4Model<B> {
             self.qat,
             self.amp_bf16_active(),
         ));
-        let raw = self.val_fc2.forward(h);
+        let raw = linear_forward_2d(&self.val_fc2, h, false, false);
 
         let hl_bins = self.config.hl_bins;
         let aux_p = self.config.aux_probs;
@@ -2004,11 +2307,16 @@ impl<B: Backend> V4Model<B> {
         );
         let (g_actor, g_target) = if use_bf16 {
             (
-                actor_oh.cast(FloatDType::BF16).matmul(actor_e).cast(FloatDType::F32),
-                target_oh.cast(FloatDType::BF16).matmul(target_e).cast(FloatDType::F32),
+                cubek_safe_matmul_3d_unfused(actor_oh.cast(FloatDType::BF16), actor_e)
+                    .cast(FloatDType::F32),
+                cubek_safe_matmul_3d_unfused(target_oh.cast(FloatDType::BF16), target_e)
+                    .cast(FloatDType::F32),
             )
         } else {
-            (actor_oh.matmul(actor_e), target_oh.matmul(target_e))
+            (
+                cubek_safe_matmul_3d_unfused(actor_oh, actor_e),
+                cubek_safe_matmul_3d_unfused(target_oh, target_e),
+            )
         };
 
         let q_a = linear_forward_3d(&self.act_proj, actions, self.qat, use_bf16) + g_actor + g_target;
@@ -2035,7 +2343,7 @@ impl<B: Backend> V4Model<B> {
                 .reshape([b, a, n_pol_heads, pol_head_dim])
                 .swap_dims(1, 2)
                 .reshape([bh, a, pol_head_dim]);
-            let qk_f32 = q_h.matmul(k_t).cast(FloatDType::F32);
+            let qk_f32 = cubek_safe_matmul_3d_unfused(q_h, k_t).cast(FloatDType::F32);
             #[cfg(feature = "gpu-cuda")]
             let attn_f32 = match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
                 qk_f32,
@@ -2056,9 +2364,7 @@ impl<B: Backend> V4Model<B> {
                     + pad_penalty_2d.reshape([b, 1, 1, n]);
                 softmax(scores, 3).reshape([bh, a, n])
             };
-            attn_f32
-                .cast(FloatDType::BF16)
-                .matmul(v)
+            cubek_safe_matmul_3d_unfused(attn_f32.cast(FloatDType::BF16), v)
                 .reshape([b, n_pol_heads, a, pol_head_dim])
                 .swap_dims(1, 2)
                 .reshape([b, a, d_pol])
@@ -2068,7 +2374,7 @@ impl<B: Backend> V4Model<B> {
                 .reshape([b, a, n_pol_heads, pol_head_dim])
                 .swap_dims(1, 2)
                 .reshape([bh, a, pol_head_dim]);
-            let qk = q_h.matmul(k_t);
+            let qk = cubek_safe_matmul_3d_unfused(q_h, k_t);
             #[cfg(feature = "gpu-cuda")]
             let attn = if qk.dtype() == DType::F32 {
                 match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
@@ -2095,7 +2401,7 @@ impl<B: Backend> V4Model<B> {
                     + pad_penalty_2d.reshape([b, 1, 1, n]);
                 softmax_f32(scores, 3).reshape([bh, a, n])
             };
-            attn.matmul(v)
+            cubek_safe_matmul_3d_unfused(attn, v)
                 .reshape([b, n_pol_heads, a, pol_head_dim])
                 .swap_dims(1, 2)
                 .reshape([b, a, d_pol])
@@ -2710,6 +3016,24 @@ pub(crate) fn choose_split_k_groups(b: usize, bnn: usize) -> usize {
     if b < 2 || bnn / b < 2 || !bnn.is_multiple_of(b) {
         return 1;
     }
+    let max_g = b.min(MAX_G);
+    let mut g = max_g;
+    while g >= 2 {
+        if b.is_multiple_of(g) && bnn / g >= 2 && (bnn / g).is_multiple_of(64) {
+            return g;
+        }
+        g -= 1;
+    }
+    let mut g = max_g;
+    while g >= 2 {
+        if b.is_multiple_of(g) && bnn / g >= 2 && ((bnn / g) & 1) == 1 {
+            return g;
+        }
+        g -= 1;
+    }
+    if bnn.is_multiple_of(64) || (bnn & 1) == 1 {
+        return 1;
+    }
     if b <= MAX_G {
         return b;
     }
@@ -2842,4 +3166,607 @@ fn load_rmsnorm<B: Backend>(
     let mut out = rn.clone();
     out.gamma = load_param(&rn.gamma, flat, cursor, device);
     out
+}
+
+#[cfg(test)]
+mod cubek_oob_guard_tests {
+    use super::*;
+
+    #[test]
+    fn choose_linear_groups_avoids_hazardous_m_group() {
+        // Safe tactical_192x3 shapes keep exact existing group counts (0% change).
+        assert_eq!(choose_linear_groups(512 * 16), 32);
+        assert_eq!(choose_linear_groups(512 * 32), 32);
+        assert_eq!(choose_linear_groups(512 * 64), 32);
+        assert_eq!(choose_linear_groups(256 * 16), 16);
+        assert_eq!(choose_linear_groups(256 * 32), 32);
+        // 4800 = 15 * 320 (320 % 64 == 0) instead of 16 * 300 (300 % 64 == 44).
+        let g = choose_linear_groups(4800);
+        assert_eq!(g, 15);
+        assert!((4800 / g).is_multiple_of(64));
+        // 576 = 9 * 64 stays g = 1 instead of splitting to 2 * 288 (288 % 64 == 32).
+        assert_eq!(choose_linear_groups(576), 1);
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[test]
+    fn cubek_k_pad_dim_zero_overhead_on_safe_and_guards_poe2() {
+        use burn_autodiff::Autodiff;
+        use burn_cuda::Cuda;
+        type AdCuda = Autodiff<Cuda>;
+
+        // Safe tactical_192x3 dims: 0 padding.
+        for &d in &[64usize, 128, 192, 256, 384, 512, 640, 1024] {
+            assert_eq!(cubek_k_pad_dim::<AdCuda>(d, 512, 512, DType::BF16, false), d);
+            assert_eq!(cubek_k_pad_dim::<AdCuda>(d, 512, 512, DType::F32, false), d);
+            assert_eq!(cubek_k_pad_dim::<AdCuda>(d, 256, 192, DType::BF16, false), d);
+            assert_eq!(cubek_k_pad_dim::<AdCuda>(d, 256, 192, DType::F32, true), d);
+        }
+        // Small non-multiple-of-8 row-major dims (pol_fc2=2, survival=3, smolgen=12, val_fc2=21/28): 0 padding.
+        for &d in &[1usize, 2, 3, 12, 21, 28, 36] {
+            assert_eq!(cubek_k_pad_dim::<AdCuda>(d, 512, 192, DType::F32, false), d);
+            assert_eq!(cubek_k_pad_dim::<AdCuda>(d, 256, 128, DType::BF16, false), d);
+        }
+        // Medium/Large CUDA BF16: K=80 (`80 % 32 == 16 != 0`) is safe for stage_k=32 -> 0 padding.
+        assert_eq!(cubek_k_pad_dim::<AdCuda>(80, 1024, 192, DType::BF16, false), 80);
+        // Medium/Large CUDA FP32/TF32: K=16, 48, 80, 96, 112, 160, 416 ALL pad to next_multiple_of(64).
+        for &(k, exp) in &[
+            (16usize, 64usize),
+            (32, 64),
+            (48, 64),
+            (80, 128),
+            (96, 128),
+            (112, 128),
+            (160, 192),
+            (224, 256),
+            (416, 448),
+        ] {
+            assert_eq!(cubek_k_pad_dim::<AdCuda>(k, 512, 192, DType::F32, false), exp, "FP32 k={k}");
+        }
+        // BF16 odd multiples of 32 (PoE2 d_model=160, d_pol=96, d_ff=416): ALWAYS pad to next_multiple_of(64).
+        for &(k, exp) in &[(32usize, 64usize), (96, 128), (160, 192), (224, 256), (416, 448)] {
+            assert_eq!(cubek_k_pad_dim::<AdCuda>(k, 512, 192, DType::BF16, false), exp, "BF16 med k={k}");
+            assert_eq!(cubek_k_pad_dim::<AdCuda>(k, 256, 160, DType::BF16, false), exp, "BF16 small k={k}");
+        }
+    }
+
+    #[cfg(all(feature = "gpu-cuda", feature = "burn-ndarray"))]
+    mod cuda_p0_regression {
+        use super::*;
+        use burn_autodiff::Autodiff;
+        use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+        use burn_core::module::AutodiffModule;
+        use burn_core::tensor::backend::AutodiffBackend;
+        use burn_cuda::{Cuda, CudaDevice};
+        use burn_ndarray::NdArray;
+        use cortex_env::SplitMix64;
+
+        use crate::v4_config::{PAIR_JOINT_COUNT_TACTICAL, V4Config};
+        use crate::v4_moe_burn::V4MoeModel;
+        use crate::v4_optim_cuda::V4FusedAdamWConfig;
+
+        type AdCuda = Autodiff<Cuda, NoCheckpointing>;
+        type AdCpu = Autodiff<NdArray<f32>>;
+
+        fn rand_vec(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+            let mut rng = SplitMix64::new(seed);
+            (0..n).map(|_| (rng.next_f32() * 2.0 - 1.0) * scale).collect()
+        }
+
+        /// Contaminates CubeCL's CUDA VRAM allocator pool with NaN & huge floats so any unchecked
+        /// OOB read in `cubek-matmul` immediately surfaces as NaN/Inf.
+        fn poison_cuda_vram(device: &CudaDevice) {
+            let mut bufs = Vec::new();
+            for &elems in &[65_536usize, 262_144, 1_048_576, 4_194_304] {
+                let nan_t = Tensor::<AdCuda, 1>::from_data(
+                    TensorData::new(vec![f32::NAN; elems], [elems]),
+                    device,
+                );
+                let big_t = Tensor::<AdCuda, 1>::from_data(
+                    TensorData::new(vec![1e30f32; elems], [elems]),
+                    device,
+                );
+                bufs.push(nan_t);
+                bufs.push(big_t);
+            }
+            AdCuda::sync(device).unwrap();
+            drop(bufs);
+            AdCuda::sync(device).unwrap();
+        }
+
+        fn assert_all_finite(vals: &[f32], label: &str) {
+            if let Some((idx, v)) = vals.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+                panic!("{label}: non-finite value {v} at index {idx} (len={})", vals.len());
+            }
+        }
+
+        fn max_abs_diff_finite(a: &[f32], b: &[f32], label: &str) -> f32 {
+            assert_eq!(a.len(), b.len(), "{label}: len mismatch");
+            assert_all_finite(a, label);
+            assert_all_finite(b, label);
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        }
+
+        fn check_all_v4_grads_finite(
+            model: &V4Model<AdCuda>,
+            grads: &<AdCuda as AutodiffBackend>::Gradients,
+            label: &str,
+        ) {
+            let check_2d = |name: &str, p: &Param<Tensor<AdCuda, 2>>| {
+                if let Some(g) = p.grad(grads) {
+                    let v: Vec<f32> = g.into_data().convert::<f32>().to_vec().unwrap();
+                    assert_all_finite(&v, &format!("{label}.grad({name})"));
+                }
+            };
+            let check_1d = |name: &str, p: &Param<Tensor<AdCuda, 1>>| {
+                if let Some(g) = p.grad(grads) {
+                    let v: Vec<f32> = g.into_data().convert::<f32>().to_vec().unwrap();
+                    assert_all_finite(&v, &format!("{label}.grad({name})"));
+                }
+            };
+            check_2d("enc_linear.w", &model.enc_linear.weight);
+            if let Some(ref fp) = model.film_proj {
+                check_2d("film_proj.w", &fp.weight);
+            }
+            for (li, l) in model.layers.iter().enumerate() {
+                check_2d(&format!("l{li}.qkv.w"), &l.qkv.weight);
+                check_2d(&format!("l{li}.o_proj.w"), &l.o_proj.weight);
+                check_2d(&format!("l{li}.gate_up.w"), &l.gate_up.weight);
+                check_2d(&format!("l{li}.down.w"), &l.down.weight);
+                if let Some(ref sg) = l.smolgen_proj {
+                    check_2d(&format!("l{li}.smolgen.w"), &sg.weight);
+                }
+                check_1d(&format!("l{li}.norm1.g"), &l.norm1.gamma);
+                check_1d(&format!("l{li}.norm2.g"), &l.norm2.gamma);
+            }
+            check_1d("final_norm.g", &model.final_norm.gamma);
+            check_2d("val_fc1.w", &model.val_fc1.weight);
+            check_2d("val_fc2.w", &model.val_fc2.weight);
+            check_2d("act_proj.w", &model.act_proj.weight);
+            check_2d("actor_proj.w", &model.actor_proj.weight);
+            check_2d("target_proj.w", &model.target_proj.weight);
+            check_2d("pol_k.w", &model.pol_k.weight);
+            check_2d("pol_v.w", &model.pol_v.weight);
+            check_2d("pol_o.w", &model.pol_o.weight);
+            check_2d("pol_fc1.w", &model.pol_fc1.weight);
+            check_2d("pol_fc2.w", &model.pol_fc2.weight);
+        }
+
+        fn check_all_moe_grads_finite(
+            model: &V4MoeModel<AdCuda>,
+            grads: &<AdCuda as AutodiffBackend>::Gradients,
+            label: &str,
+        ) {
+            let check_2d = |name: &str, p: &Param<Tensor<AdCuda, 2>>| {
+                if let Some(g) = p.grad(grads) {
+                    let v: Vec<f32> = g.into_data().convert::<f32>().to_vec().unwrap();
+                    assert_all_finite(&v, &format!("{label}.grad({name})"));
+                }
+            };
+            check_2d("enc_linear.w", &model.enc_linear.weight);
+            for (li, l) in model.layers.iter().enumerate() {
+                check_2d(&format!("l{li}.qkv.w"), &l.qkv.weight);
+                check_2d(&format!("l{li}.o_proj.w"), &l.o_proj.weight);
+                check_2d(&format!("l{li}.moe.router.w"), &l.moe.router.weight);
+                check_2d(&format!("l{li}.moe.shared.gu"), &l.moe.shared.gate_up.weight);
+                check_2d(&format!("l{li}.moe.shared.dn"), &l.moe.shared.down.weight);
+                for (ei, e) in l.moe.routed.iter().enumerate() {
+                    check_2d(&format!("l{li}.moe.e{ei}.gu"), &e.gate_up.weight);
+                    check_2d(&format!("l{li}.moe.e{ei}.dn"), &e.down.weight);
+                }
+            }
+            check_2d("val_fc1.w", &model.val_fc1.weight);
+            check_2d("val_fc2.w", &model.val_fc2.weight);
+            check_2d("pol_fc1.w", &model.pol_fc1.weight);
+            check_2d("pol_fc2.w", &model.pol_fc2.weight);
+        }
+
+        #[test]
+        fn p0_cubek_matmul_odd_stage_k_oob_nan_regression() {
+            let cuda_dev = CudaDevice::default();
+            let cpu_dev = Default::default();
+            poison_cuda_vram(&cuda_dev);
+
+            // 1. Direct cubek_safe_matmul_2d & 3d across hazardous K/M/N (AMP-BF16 and FP32/TF32)
+            //    verifying fwd, bwd dA, bwd dB are 100% finite and match NdArray CPU reference.
+            for &use_bf16 in &[true, false] {
+                let tol = if use_bf16 { 6e-2f32 } else { 2e-3f32 };
+                for &(m, k, n) in &[
+                    (512usize, 160usize, 160usize),
+                    (256, 160, 160),
+                    (512, 96, 96),
+                    (512, 48, 160),
+                    (512, 80, 192),
+                    (256, 160, 416),
+                    (160, 96, 160),
+                    (512, 16, 384),
+                ] {
+                    let a_raw = rand_vec(m * k, 11 + (m * 7 + k * 3 + n) as u64, 0.25);
+                    let b_raw = rand_vec(k * n, 29 + (m * 5 + k * 11 + n) as u64, 0.25);
+                    let g_raw = rand_vec(m * n, 47 + (m + k + n) as u64, 0.1);
+
+                    let a_cpu = Tensor::<AdCpu, 2>::from_data(TensorData::new(a_raw.clone(), [m, k]), &cpu_dev)
+                        .require_grad();
+                    let b_cpu = Tensor::<AdCpu, 2>::from_data(TensorData::new(b_raw.clone(), [k, n]), &cpu_dev)
+                        .require_grad();
+                    let g_cpu = Tensor::<AdCpu, 2>::from_data(TensorData::new(g_raw.clone(), [m, n]), &cpu_dev);
+                    let y_cpu = a_cpu.clone().matmul(b_cpu.clone());
+                    let gr_cpu = (y_cpu.clone() * g_cpu).sum().backward();
+                    let y_ref: Vec<f32> = y_cpu.into_data().convert::<f32>().to_vec().unwrap();
+                    let da_ref: Vec<f32> = a_cpu.grad(&gr_cpu).unwrap().into_data().convert::<f32>().to_vec().unwrap();
+                    let db_ref: Vec<f32> = b_cpu.grad(&gr_cpu).unwrap().into_data().convert::<f32>().to_vec().unwrap();
+
+                    let a_gpu = Tensor::<AdCuda, 2>::from_data(TensorData::new(a_raw, [m, k]), &cuda_dev)
+                        .require_grad();
+                    let b_gpu = Tensor::<AdCuda, 2>::from_data(TensorData::new(b_raw, [k, n]), &cuda_dev)
+                        .require_grad();
+                    let g_gpu = Tensor::<AdCuda, 2>::from_data(TensorData::new(g_raw, [m, n]), &cuda_dev);
+                    let y_gpu = if use_bf16 {
+                        cubek_safe_matmul_2d(
+                            a_gpu.clone().cast(FloatDType::BF16),
+                            b_gpu.clone().cast(FloatDType::BF16),
+                        )
+                        .cast(FloatDType::F32)
+                    } else {
+                        cubek_safe_matmul_2d(a_gpu.clone(), b_gpu.clone())
+                    };
+                    let gr_gpu = (y_gpu.clone() * g_gpu).sum().backward();
+                    let y_got: Vec<f32> = y_gpu.into_data().convert::<f32>().to_vec().unwrap();
+                    let da_got: Vec<f32> = a_gpu.grad(&gr_gpu).unwrap().into_data().convert::<f32>().to_vec().unwrap();
+                    let db_got: Vec<f32> = b_gpu.grad(&gr_gpu).unwrap().into_data().convert::<f32>().to_vec().unwrap();
+
+                    let tag = format!("2d bf16={use_bf16} ({m}x{k}x{n})");
+                    let dy = max_abs_diff_finite(&y_got, &y_ref, &format!("{tag}.y"));
+                    let da = max_abs_diff_finite(&da_got, &da_ref, &format!("{tag}.dA"));
+                    let db = max_abs_diff_finite(&db_got, &db_ref, &format!("{tag}.dB"));
+                    assert!(dy < tol, "{tag} y diff={dy:.3e} >= {tol:.3e}");
+                    assert!(da < tol * 2.0, "{tag} dA diff={da:.3e}");
+                    assert!(db < tol * 4.0, "{tag} dB diff={db:.3e}");
+                }
+            }
+
+            // 2. Isolated val_fc1 (silu(linear_forward_2d), fused multi-output!) and pol_fc1
+            //    (silu(linear_forward_3d)) at exact PoE2 shapes (B=256/512, d=160, d_pol=96).
+            for &use_bf16 in &[true, false] {
+                for &bs in &[256usize, 512usize] {
+                    // val_fc1: [B, 160] -> [B, 160] + silu
+                    let lin_val = init_linear::<AdCuda>(LinearConfig::new(160, 160), &cuda_dev);
+                    let x_val = Tensor::<AdCuda, 2>::from_data(
+                        TensorData::new(rand_vec(bs * 160, 101 + bs as u64, 0.3), [bs, 160]),
+                        &cuda_dev,
+                    )
+                    .require_grad();
+                    let h_val = silu(linear_forward_2d(&lin_val, x_val.clone(), false, use_bf16));
+                    let h_vec: Vec<f32> = h_val.clone().into_data().convert::<f32>().to_vec().unwrap();
+                    assert_all_finite(&h_vec, &format!("val_fc1 bf16={use_bf16} B={bs}"));
+                    let gr = h_val.powf_scalar(2.0).mean().backward();
+                    let gx: Vec<f32> = x_val.grad(&gr).unwrap().into_data().convert::<f32>().to_vec().unwrap();
+                    let gw: Vec<f32> = lin_val.weight.grad(&gr).unwrap().into_data().convert::<f32>().to_vec().unwrap();
+                    assert_all_finite(&gx, &format!("val_fc1.dX bf16={use_bf16} B={bs}"));
+                    assert_all_finite(&gw, &format!("val_fc1.dW bf16={use_bf16} B={bs}"));
+
+                    // pol_fc1: [B, 16, 96] -> [B, 16, 96] + silu
+                    let lin_pol = init_linear::<AdCuda>(LinearConfig::new(96, 96), &cuda_dev);
+                    let x_pol = Tensor::<AdCuda, 3>::from_data(
+                        TensorData::new(rand_vec(bs * 16 * 96, 202 + bs as u64, 0.3), [bs, 16, 96]),
+                        &cuda_dev,
+                    )
+                    .require_grad();
+                    let h_pol = silu(linear_forward_3d(&lin_pol, x_pol.clone(), false, use_bf16));
+                    let hp_vec: Vec<f32> = h_pol.clone().into_data().convert::<f32>().to_vec().unwrap();
+                    assert_all_finite(&hp_vec, &format!("pol_fc1 bf16={use_bf16} B={bs}"));
+                    let grp = h_pol.powf_scalar(2.0).mean().backward();
+                    let gxp: Vec<f32> = x_pol.grad(&grp).unwrap().into_data().convert::<f32>().to_vec().unwrap();
+                    let gwp: Vec<f32> = lin_pol.weight.grad(&grp).unwrap().into_data().convert::<f32>().to_vec().unwrap();
+                    assert_all_finite(&gxp, &format!("pol_fc1.dX bf16={use_bf16} B={bs}"));
+                    assert_all_finite(&gwp, &format!("pol_fc1.dW bf16={use_bf16} B={bs}"));
+                }
+            }
+
+            // 3. Full V4Model on PoE2 shapes (d_model=160, n_heads=5, d_pol=96, n_pol_heads=3,
+            //    d_ff=416 & d_ff=384, B=256/512, N=16, A=16, AMP-BF16 AND FP32):
+            //    fwd+bwd 0 NaN/Inf + CPU NdArray parity + 10-step V4FusedAdamW.
+            for &(use_bf16, bs, d_ff) in &[(true, 256usize, 416usize), (false, 256, 384), (true, 512, 384)] {
+                let mut cfg = V4Config::tactical_192x3().with_smolgen(true);
+                cfg.entity_dim = 48; // hazardous for FP32 stage_k=16!
+                cfg.action_dim = 80; // hazardous for FP32 stage_k=16!
+                cfg.goal_dim = 16;   // hazardous for FP32 stage_k=16!
+                cfg.d_model = 160;   // hazardous for BF16 & FP32 stage_k=32!
+                cfg.n_heads = 5;     // head_dim = 32
+                cfg.n_layers = 2;
+                cfg.d_ff = d_ff;     // 416 (hazardous!) or 384 (safe)
+                cfg.d_pol = 96;      // hazardous for BF16 & FP32 stage_k=32!
+                cfg.n_pol_heads = 3; // pol_head_dim = 32
+
+                let bn = 16usize;
+                let ba = 16usize;
+                let mut model_gpu = V4Model::<AdCuda>::new(cfg, &cuda_dev).with_amp_bf16(use_bf16);
+                let flat_w = model_gpu.valid().flatten_weights();
+
+                // CPU parity check on a 4-sample slice with identical weights.
+                let b_par = 4usize;
+                let ent_par = rand_vec(b_par * bn * cfg.entity_dim, 301, 0.3);
+                let mask_par = vec![1.0f32; b_par * bn];
+                let pairs_par: Vec<i32> = (0..b_par * bn * bn)
+                    .map(|k| (k % PAIR_JOINT_COUNT_TACTICAL) as i32)
+                    .collect();
+                let goal_par = rand_vec(b_par * cfg.goal_dim, 302, 0.3);
+                let act_par = rand_vec(b_par * ba * cfg.action_dim, 303, 0.3);
+                let ai_par: Vec<i32> = (0..b_par * ba).map(|k| (k % bn) as i32).collect();
+                let ti_par: Vec<i32> = (0..b_par * ba).map(|k| ((k + 3) % bn) as i32).collect();
+
+                let model_cpu = V4Model::<AdCpu>::new(cfg, &cpu_dev)
+                    .load_weights_from_flat(&flat_w, &cpu_dev)
+                    .expect("load_weights_from_flat");
+                let out_cpu = model_cpu.forward(
+                    Tensor::from_data(TensorData::new(ent_par.clone(), [b_par, bn, cfg.entity_dim]), &cpu_dev),
+                    Tensor::from_data(TensorData::new(mask_par.clone(), [b_par, bn]), &cpu_dev),
+                    Tensor::from_data(TensorData::new(pairs_par.clone(), [b_par, bn, bn]), &cpu_dev),
+                    Some(Tensor::from_data(TensorData::new(goal_par.clone(), [b_par, cfg.goal_dim]), &cpu_dev)),
+                    Tensor::from_data(TensorData::new(act_par.clone(), [b_par, ba, cfg.action_dim]), &cpu_dev),
+                    Tensor::from_data(TensorData::new(ai_par.clone(), [b_par, ba]), &cpu_dev),
+                    Tensor::from_data(TensorData::new(ti_par.clone(), [b_par, ba]), &cpu_dev),
+                );
+                let out_gpu_par = model_gpu.forward(
+                    Tensor::from_data(TensorData::new(ent_par, [b_par, bn, cfg.entity_dim]), &cuda_dev),
+                    Tensor::from_data(TensorData::new(mask_par, [b_par, bn]), &cuda_dev),
+                    Tensor::from_data(TensorData::new(pairs_par, [b_par, bn, bn]), &cuda_dev),
+                    Some(Tensor::from_data(TensorData::new(goal_par, [b_par, cfg.goal_dim]), &cuda_dev)),
+                    Tensor::from_data(TensorData::new(act_par, [b_par, ba, cfg.action_dim]), &cuda_dev),
+                    Tensor::from_data(TensorData::new(ai_par, [b_par, ba]), &cuda_dev),
+                    Tensor::from_data(TensorData::new(ti_par, [b_par, ba]), &cuda_dev),
+                );
+                let par_tol = if use_bf16 { 0.15f32 } else { 1e-2f32 };
+                let val_diff = max_abs_diff_finite(
+                    &out_gpu_par.value.hl_logits.into_data().convert::<f32>().to_vec().unwrap(),
+                    &out_cpu.value.hl_logits.into_data().convert::<f32>().to_vec().unwrap(),
+                    &format!("V4Model parity val bf16={use_bf16} d_ff={d_ff}"),
+                );
+                let pol_diff = max_abs_diff_finite(
+                    &out_gpu_par.policy_q.policy_logits.into_data().convert::<f32>().to_vec().unwrap(),
+                    &out_cpu.policy_q.policy_logits.into_data().convert::<f32>().to_vec().unwrap(),
+                    &format!("V4Model parity pol bf16={use_bf16} d_ff={d_ff}"),
+                );
+                assert!(val_diff < par_tol, "V4Model val_diff={val_diff:.3e} >= {par_tol:.3e}");
+                assert!(pol_diff < par_tol, "V4Model pol_diff={pol_diff:.3e} >= {par_tol:.3e}");
+
+                // Full B=256/512 10-step V4FusedAdamW training loop with poisoned VRAM!
+                let ent_t = Tensor::<AdCuda, 3>::from_data(
+                    TensorData::new(rand_vec(bs * bn * cfg.entity_dim, 401, 0.3), [bs, bn, cfg.entity_dim]),
+                    &cuda_dev,
+                );
+                let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &cuda_dev);
+                let pairs_t = Tensor::<AdCuda, 3, Int>::from_data(
+                    TensorData::new((0..bs * bn * bn).map(|k| (k % PAIR_JOINT_COUNT_TACTICAL) as i32).collect::<Vec<_>>(), [bs, bn, bn]),
+                    &cuda_dev,
+                );
+                let goal_t = Tensor::<AdCuda, 2>::from_data(
+                    TensorData::new(rand_vec(bs * cfg.goal_dim, 402, 0.3), [bs, cfg.goal_dim]),
+                    &cuda_dev,
+                );
+                let act_t = Tensor::<AdCuda, 3>::from_data(
+                    TensorData::new(rand_vec(bs * ba * cfg.action_dim, 403, 0.3), [bs, ba, cfg.action_dim]),
+                    &cuda_dev,
+                );
+                let ai_t = Tensor::<AdCuda, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    &cuda_dev,
+                );
+                let ti_t = Tensor::<AdCuda, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    &cuda_dev,
+                );
+                let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0 / ba as f32; bs * ba], [bs, ba]), &cuda_dev);
+                let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &cuda_dev);
+
+                let mut optim = V4FusedAdamWConfig::new()
+                    .with_weight_decay(1e-4)
+                    .with_max_grad_norm(Some(1.0))
+                    .with_ema_decay(Some(0.99))
+                    .init::<AdCuda>();
+
+                for step in 0..10 {
+                    let out = model_gpu.forward(
+                        ent_t.clone(),
+                        mask_t.clone(),
+                        pairs_t.clone(),
+                        Some(goal_t.clone()),
+                        act_t.clone(),
+                        ai_t.clone(),
+                        ti_t.clone(),
+                    );
+                    let hl: Vec<f32> = out.value.hl_logits.clone().into_data().convert::<f32>().to_vec().unwrap();
+                    let pl: Vec<f32> = out.policy_q.policy_logits.clone().into_data().convert::<f32>().to_vec().unwrap();
+                    let sq: Vec<f32> = out.policy_q.sibling_q.clone().into_data().convert::<f32>().to_vec().unwrap();
+                    let tag = format!("V4Model bf16={use_bf16} B={bs} d_ff={d_ff} step={step}");
+                    assert_all_finite(&hl, &format!("{tag}.hl"));
+                    assert_all_finite(&pl, &format!("{tag}.pl"));
+                    assert_all_finite(&sq, &format!("{tag}.sq"));
+
+                    let loss = masked_t2_kl_loss(out.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                        + out.value.hl_logits.powf_scalar(2.0).mean()
+                        + out.policy_q.sibling_q.powf_scalar(2.0).mean();
+                    let grads = loss.backward();
+                    if step == 0 || step == 9 {
+                        check_all_v4_grads_finite(&model_gpu, &grads, &tag);
+                    }
+                    model_gpu = optim.step(3e-4, model_gpu, grads);
+                }
+                let final_w = model_gpu.valid().flatten_weights();
+                assert_all_finite(&final_w, &format!("V4Model final_w bf16={use_bf16} B={bs} d_ff={d_ff}"));
+                let ema_w = optim.ema_weights_flat(&model_gpu);
+                assert_all_finite(&ema_w, &format!("V4Model ema_w bf16={use_bf16} B={bs} d_ff={d_ff}"));
+            }
+
+            // 4. Full V4MoeModel on PoE2 MoE shapes (d_model=160, d_pol=96, shared_d_ff=160,
+            //    expert_d_ff=96, K=4, top_k=2, B=256, N=16, A=16, AMP-BF16 AND FP32).
+            for &use_bf16 in &[true, false] {
+                let mut base = V4Config::tactical_192x3().with_smolgen(true);
+                base.entity_dim = 48;
+                base.action_dim = 80;
+                base.goal_dim = 16;
+                base.d_model = 160;
+                base.n_heads = 5;
+                base.n_layers = 2;
+                base.d_ff = 384;
+                base.d_pol = 96;
+                base.n_pol_heads = 3;
+                let moe_cfg = base.with_moe(4, 2, 160, 96);
+
+                let bs = 256usize;
+                let bn = 16usize;
+                let ba = 16usize;
+                let mut moe_gpu = V4MoeModel::<AdCuda>::new(moe_cfg, &cuda_dev)
+                    .expect("moe init")
+                    .with_amp_bf16(use_bf16);
+
+                // CPU parity check on 4 samples.
+                let moe_cpu = moe_gpu.valid().to_backend_model::<AdCpu>(&cpu_dev);
+                let b_par = 4usize;
+                let ent_par = rand_vec(b_par * bn * base.entity_dim, 501, 0.3);
+                let mask_par = vec![1.0f32; b_par * bn];
+                let pairs_par: Vec<i32> = (0..b_par * bn * bn)
+                    .map(|k| (k % PAIR_JOINT_COUNT_TACTICAL) as i32)
+                    .collect();
+                let goal_par = rand_vec(b_par * base.goal_dim, 502, 0.3);
+                let act_par = rand_vec(b_par * ba * base.action_dim, 503, 0.3);
+                let ai_par: Vec<i32> = (0..b_par * ba).map(|k| (k % bn) as i32).collect();
+                let ti_par: Vec<i32> = (0..b_par * ba).map(|k| ((k + 3) % bn) as i32).collect();
+
+                let (out_cpu, _) = moe_cpu.forward_with_counts(
+                    Tensor::from_data(TensorData::new(ent_par.clone(), [b_par, bn, base.entity_dim]), &cpu_dev),
+                    Tensor::from_data(TensorData::new(mask_par.clone(), [b_par, bn]), &cpu_dev),
+                    Tensor::from_data(TensorData::new(pairs_par.clone(), [b_par, bn, bn]), &cpu_dev),
+                    Some(Tensor::from_data(TensorData::new(goal_par.clone(), [b_par, base.goal_dim]), &cpu_dev)),
+                    Tensor::from_data(TensorData::new(act_par.clone(), [b_par, ba, base.action_dim]), &cpu_dev),
+                    Tensor::from_data(TensorData::new(ai_par.clone(), [b_par, ba]), &cpu_dev),
+                    Tensor::from_data(TensorData::new(ti_par.clone(), [b_par, ba]), &cpu_dev),
+                );
+                let (out_gpu_par, _) = moe_gpu.forward_with_counts(
+                    Tensor::from_data(TensorData::new(ent_par, [b_par, bn, base.entity_dim]), &cuda_dev),
+                    Tensor::from_data(TensorData::new(mask_par, [b_par, bn]), &cuda_dev),
+                    Tensor::from_data(TensorData::new(pairs_par, [b_par, bn, bn]), &cuda_dev),
+                    Some(Tensor::from_data(TensorData::new(goal_par, [b_par, base.goal_dim]), &cuda_dev)),
+                    Tensor::from_data(TensorData::new(act_par, [b_par, ba, base.action_dim]), &cuda_dev),
+                    Tensor::from_data(TensorData::new(ai_par, [b_par, ba]), &cuda_dev),
+                    Tensor::from_data(TensorData::new(ti_par, [b_par, ba]), &cuda_dev),
+                );
+                let par_tol = if use_bf16 { 0.2f32 } else { 1e-2f32 };
+                let vdiff = max_abs_diff_finite(
+                    &out_gpu_par.value.hl_logits.into_data().convert::<f32>().to_vec().unwrap(),
+                    &out_cpu.value.hl_logits.into_data().convert::<f32>().to_vec().unwrap(),
+                    &format!("V4MoeModel parity val bf16={use_bf16}"),
+                );
+                assert!(vdiff < par_tol, "V4MoeModel val diff={vdiff:.3e} >= {par_tol:.3e}");
+
+                // 10-step B=256 training loop.
+                let ent_t = Tensor::<AdCuda, 3>::from_data(
+                    TensorData::new(rand_vec(bs * bn * base.entity_dim, 601, 0.3), [bs, bn, base.entity_dim]),
+                    &cuda_dev,
+                );
+                let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &cuda_dev);
+                let pairs_t = Tensor::<AdCuda, 3, Int>::from_data(
+                    TensorData::new((0..bs * bn * bn).map(|k| (k % PAIR_JOINT_COUNT_TACTICAL) as i32).collect::<Vec<_>>(), [bs, bn, bn]),
+                    &cuda_dev,
+                );
+                let goal_t = Tensor::<AdCuda, 2>::from_data(
+                    TensorData::new(rand_vec(bs * base.goal_dim, 602, 0.3), [bs, base.goal_dim]),
+                    &cuda_dev,
+                );
+                let act_t = Tensor::<AdCuda, 3>::from_data(
+                    TensorData::new(rand_vec(bs * ba * base.action_dim, 603, 0.3), [bs, ba, base.action_dim]),
+                    &cuda_dev,
+                );
+                let ai_t = Tensor::<AdCuda, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    &cuda_dev,
+                );
+                let ti_t = Tensor::<AdCuda, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    &cuda_dev,
+                );
+                let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0 / ba as f32; bs * ba], [bs, ba]), &cuda_dev);
+                let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &cuda_dev);
+
+                let mut optim = V4FusedAdamWConfig::new()
+                    .with_weight_decay(1e-4)
+                    .with_max_grad_norm(Some(1.0))
+                    .with_ema_decay(Some(0.99))
+                    .init::<AdCuda>();
+
+                for step in 0..10 {
+                    let (out, counts) = moe_gpu.forward_with_counts(
+                        ent_t.clone(),
+                        mask_t.clone(),
+                        pairs_t.clone(),
+                        Some(goal_t.clone()),
+                        act_t.clone(),
+                        ai_t.clone(),
+                        ti_t.clone(),
+                    );
+                    let hl: Vec<f32> = out.value.hl_logits.clone().into_data().convert::<f32>().to_vec().unwrap();
+                    let pl: Vec<f32> = out.policy_q.policy_logits.clone().into_data().convert::<f32>().to_vec().unwrap();
+                    let tag = format!("V4MoeModel bf16={use_bf16} step={step}");
+                    assert_all_finite(&hl, &format!("{tag}.hl"));
+                    assert_all_finite(&pl, &format!("{tag}.pl"));
+
+                    let loss = masked_t2_kl_loss(out.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                        + out.value.hl_logits.powf_scalar(2.0).mean()
+                        + out.policy_q.sibling_q.powf_scalar(2.0).mean();
+                    let grads = loss.backward();
+                    if step == 0 || step == 9 {
+                        check_all_moe_grads_finite(&moe_gpu, &grads, &tag);
+                    }
+                    moe_gpu = optim.step(3e-4, moe_gpu, grads);
+                    moe_gpu.apply_routing_bias_updates_device(&counts);
+                }
+                let final_cpu = moe_gpu.valid().to_cpu_moe_net();
+                assert_all_finite(
+                    final_cpu.trunk_weights(),
+                    &format!("V4MoeModel final_w bf16={use_bf16}"),
+                );
+            }
+        }
+
+        #[ignore = "Repro probe demonstrating upstream cubek-matmul 0.2.0 raw OOB NaN before guard"]
+        #[test]
+        fn p0_cubek_raw_unpatched_repro_probe() {
+            let cuda_dev = CudaDevice::default();
+            poison_cuda_vram(&cuda_dev);
+            for &(label, use_bf16, m, k, n) in &[
+                ("BF16 512x160x160", true, 512usize, 160usize, 160usize),
+                ("BF16 512x96x96", true, 512, 96, 96),
+                ("FP32 512x48x160", false, 512, 48, 160),
+                ("FP32 512x80x192", false, 512, 80, 192),
+            ] {
+                let a = Tensor::<AdCuda, 2>::from_data(
+                    TensorData::new(rand_vec(m * k, 11, 0.25), [m, k]),
+                    &cuda_dev,
+                );
+                let b = Tensor::<AdCuda, 2>::from_data(
+                    TensorData::new(rand_vec(k * n, 29, 0.25), [k, n]),
+                    &cuda_dev,
+                );
+                let raw = if use_bf16 {
+                    a.clone().cast(FloatDType::BF16).matmul(b.clone().cast(FloatDType::BF16)).cast(FloatDType::F32)
+                } else {
+                    a.clone().matmul(b.clone())
+                };
+                let safe = if use_bf16 {
+                    cubek_safe_matmul_2d(a.cast(FloatDType::BF16), b.cast(FloatDType::BF16)).cast(FloatDType::F32)
+                } else {
+                    cubek_safe_matmul_2d(a, b)
+                };
+                let raw_v: Vec<f32> = raw.into_data().convert::<f32>().to_vec().unwrap();
+                let safe_v: Vec<f32> = safe.into_data().convert::<f32>().to_vec().unwrap();
+                let raw_nans = raw_v.iter().filter(|v| !v.is_finite()).count();
+                let safe_nans = safe_v.iter().filter(|v| !v.is_finite()).count();
+                eprintln!("[P0 Repro {label:16}] raw_nonfinite={raw_nans}/{len} | guarded_nonfinite={safe_nans}/{len}", len = raw_v.len());
+                assert_eq!(safe_nans, 0, "{label}: guarded must have 0 non-finite");
+            }
+        }
+    }
 }
