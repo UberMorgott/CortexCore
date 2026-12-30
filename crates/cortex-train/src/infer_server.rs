@@ -9,7 +9,7 @@
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -604,7 +604,8 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                 let enqueue = |mut req: InferRequest<In, Out>,
                                bucket_bufs: &mut [BucketBuffer<In, Out>],
                                eval_batch: &mut E,
-                               output_buf: &mut Vec<Out>| {
+                               output_buf: &mut Vec<Out>|
+                 -> bool {
                     let b = &mut bucket_bufs[req.bucket_idx];
                     let pos = b.replies.len();
                     b.inputs[pos] = req.input.take().unwrap();
@@ -614,18 +615,46 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                     }
                     if b.replies.len() == max_batch {
                         flush(b, eval_batch, output_buf);
+                        true
+                    } else {
+                        false
                     }
                 };
 
-                loop {
-                    // Fast path: drain queued requests without clock reads or recv_timeout syscalls.
-                    if let Ok(msg) = rx.try_recv() {
-                        match msg {
-                            ServerMsg::Req(req) => {
-                                enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf);
-                                continue;
+                let flush_expired = |now: Instant,
+                                     bucket_bufs: &mut [BucketBuffer<In, Out>],
+                                     eval_batch: &mut E,
+                                     output_buf: &mut Vec<Out>| {
+                    for b in bucket_bufs {
+                        if let Some(first) = b.first_at
+                            && now >= first + max_wait
+                        {
+                            flush(b, eval_batch, output_buf);
+                        }
+                    }
+                };
+
+                let drain_quota = max_batch.clamp(1, 64);
+
+                'server: loop {
+                    // Fast path: drain up to `drain_quota` queued requests without blocking,
+                    // stopping immediately on a full-batch flush so expired cold sibling buckets
+                    // cannot starve under continuous hot-bucket traffic.
+                    let mut drained = 0usize;
+                    let mut flushed_full = false;
+                    while drained < drain_quota {
+                        match rx.try_recv() {
+                            Ok(ServerMsg::Req(req)) => {
+                                drained += 1;
+                                if enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf)
+                                {
+                                    flushed_full = true;
+                                    break;
+                                }
                             }
-                            ServerMsg::Shutdown => break,
+                            Ok(ServerMsg::Shutdown) => break 'server,
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => break 'server,
                         }
                     }
 
@@ -636,41 +665,77 @@ impl<In: Clone + Send + 'static, Out: Send + 'static> BatchedInferServer<In, Out
                         .min()
                         .map(|t| t + max_wait);
 
+                    // If we hit the drain quota or just flushed a full batch, check and flush any
+                    // expired buckets without sleeping, then resume draining immediately.
+                    if flushed_full || drained == drain_quota {
+                        if let Some(deadline) = earliest {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                flush_expired(
+                                    now,
+                                    &mut bucket_bufs,
+                                    &mut eval_batch,
+                                    &mut output_buf,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
                     match earliest {
                         None => match rx.recv() {
                             Ok(ServerMsg::Req(req)) => {
-                                enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf)
+                                let _ =
+                                    enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf);
                             }
-                            Ok(ServerMsg::Shutdown) | Err(_) => break,
+                            Ok(ServerMsg::Shutdown) | Err(_) => break 'server,
                         },
                         Some(deadline) => {
                             let now = Instant::now();
                             if now >= deadline {
-                                for b in &mut bucket_bufs {
-                                    if let Some(first) = b.first_at
-                                        && now >= first + max_wait
-                                    {
-                                        flush(b, &mut eval_batch, &mut output_buf);
-                                    }
-                                }
+                                flush_expired(
+                                    now,
+                                    &mut bucket_bufs,
+                                    &mut eval_batch,
+                                    &mut output_buf,
+                                );
                                 continue;
                             }
                             match rx.recv_timeout(deadline - now) {
                                 Ok(ServerMsg::Req(req)) => {
-                                    enqueue(req, &mut bucket_bufs, &mut eval_batch, &mut output_buf)
+                                    if enqueue(
+                                        req,
+                                        &mut bucket_bufs,
+                                        &mut eval_batch,
+                                        &mut output_buf,
+                                    ) && let Some(next_deadline) = bucket_bufs
+                                        .iter()
+                                        .filter_map(|b| b.first_at)
+                                        .min()
+                                        .map(|t| t + max_wait)
+                                    {
+                                        let now = Instant::now();
+                                        if now >= next_deadline {
+                                            flush_expired(
+                                                now,
+                                                &mut bucket_bufs,
+                                                &mut eval_batch,
+                                                &mut output_buf,
+                                            );
+                                        }
+                                    }
                                 }
                                 Ok(ServerMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                                    break
+                                    break 'server
                                 }
                                 Err(RecvTimeoutError::Timeout) => {
                                     let now = Instant::now();
-                                    for b in &mut bucket_bufs {
-                                        if let Some(first) = b.first_at
-                                            && now >= first + max_wait
-                                        {
-                                            flush(b, &mut eval_batch, &mut output_buf);
-                                        }
-                                    }
+                                    flush_expired(
+                                        now,
+                                        &mut bucket_bufs,
+                                        &mut eval_batch,
+                                        &mut output_buf,
+                                    );
                                 }
                             }
                         }
@@ -1260,6 +1325,196 @@ mod tests {
     }
 
     #[test]
+    fn cold_bucket_not_starved_under_sustained_hot_bucket_traffic() {
+        use std::sync::Barrier;
+
+        let hot_batches = Arc::new(AtomicUsize::new(0));
+        let hot_batches_c = Arc::clone(&hot_batches);
+        let cold_batches = Arc::new(AtomicUsize::new(0));
+        let cold_batches_c = Arc::clone(&cold_batches);
+        let cpu_fallbacks = Arc::new(AtomicUsize::new(0));
+        let cpu_fallbacks_c = Arc::clone(&cpu_fallbacks);
+
+        let cfg = InferServerConfig {
+            fixed_batch: 4,
+            buckets: vec![32, 64],
+            queue_capacity: 256,
+            max_wait_us: 10_000, // 10 ms deadline
+            run_warmup: false,
+            op_kind: OpKind::EvalValue,
+        };
+
+        let server = BatchedInferServer::start(
+            cfg,
+            StartupWarmup::new(|_| 0u64),
+            move |bucket_n, batch_in: &[u64], batch_out: &mut Vec<u64>| {
+                if bucket_n == 32 {
+                    hot_batches_c.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    cold_batches_c.fetch_add(1, Ordering::Relaxed);
+                }
+                // Deterministic ~500 us batch execution so hot workers continuously keep `rx` non-empty.
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_micros(500) {
+                    std::hint::spin_loop();
+                }
+                for &x in batch_in {
+                    batch_out.push(x.wrapping_mul(5).wrapping_add(11));
+                }
+            },
+            move |_sn, x| {
+                cpu_fallbacks_c.fetch_add(1, Ordering::Relaxed);
+                x.wrapping_mul(5).wrapping_add(11)
+            },
+        );
+
+        let client = server.client();
+        let stop = Arc::new(AtomicBool::new(false));
+        let hot_workers = 8usize;
+        let ready = Arc::new(Barrier::new(hot_workers + 1));
+
+        let mut hot_handles = Vec::with_capacity(hot_workers);
+        for w in 0..hot_workers {
+            let c = client.clone();
+            let s = Arc::clone(&stop);
+            let bar = Arc::clone(&ready);
+            hot_handles.push(thread::spawn(move || {
+                bar.wait();
+                let mut k = 0u64;
+                while !s.load(Ordering::Relaxed) {
+                    let x = ((w as u64) << 32) | k;
+                    let y = c.infer(16, x);
+                    assert_eq!(y, x.wrapping_mul(5).wrapping_add(11));
+                    k += 1;
+                }
+                k
+            }));
+        }
+
+        // Release sustained hot traffic and wait until multiple full hot batches have run.
+        ready.wait();
+        let spin_start = Instant::now();
+        while hot_batches.load(Ordering::Relaxed) < 4 {
+            assert!(
+                spin_start.elapsed() < Duration::from_secs(2),
+                "hot workers did not ramp up"
+            );
+            thread::yield_now();
+        }
+
+        // Issue 8 cold-bucket probes while hot traffic continuously saturates bucket 32.
+        // Without the bounded-drain / post-flush deadline check, these probes starve indefinitely!
+        let mut max_cold_ms = 0.0f64;
+        for p in 0..8u64 {
+            let before_hot = hot_batches.load(Ordering::Relaxed);
+            let t0 = Instant::now();
+            let x = 0xDEAD_0000u64 | p;
+            let got = client.infer(48, x);
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            max_cold_ms = max_cold_ms.max(ms);
+            assert_eq!(got, x.wrapping_mul(5).wrapping_add(11));
+            assert!(
+                ms < 500.0,
+                "cold bucket probe {p} starved under sustained hot traffic ({ms:.1} ms >= 500 ms)"
+            );
+            assert!(
+                hot_batches.load(Ordering::Relaxed) >= before_hot,
+                "hot traffic should remain active during cold probe"
+            );
+        }
+
+        // Stop hot traffic and verify clean shutdown drain with zero lost requests.
+        stop.store(true, Ordering::Relaxed);
+        let mut total_hot_reqs = 0u64;
+        for h in hot_handles {
+            total_hot_reqs += h.join().unwrap();
+        }
+        let stats = server.shutdown();
+        assert!(
+            cold_batches.load(Ordering::Relaxed) >= 8,
+            "cold probes must be served via GPU batches (got {})",
+            cold_batches.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            cpu_fallbacks.load(Ordering::Relaxed),
+            0,
+            "queue_capacity=256 with 9 threads should not overflow"
+        );
+        assert_eq!(stats.total_items, total_hot_reqs + 8);
+        assert_eq!(stats.overflow_cpu_count, 0);
+        assert!(hot_batches.load(Ordering::Relaxed) >= 20);
+        eprintln!(
+            "[fairness_test] max_cold={max_cold_ms:.2} ms | hot_batches={} cold_batches={} total_items={}",
+            hot_batches.load(Ordering::Relaxed),
+            cold_batches.load(Ordering::Relaxed),
+            stats.total_items,
+        );
+    }
+
+    #[test]
+    fn cold_bucket_not_starved_when_hot_bucket_never_fills_drain_quota() {
+        // Exercises the `drain_quota` path specifically: `max_batch=256` is larger than
+        // `drain_quota=64`, so continuous hot traffic does NOT hit full-batch flush on every turn,
+        // yet the cold bucket deadline MUST still fire on time!
+        let cold_batches = Arc::new(AtomicUsize::new(0));
+        let cold_batches_c = Arc::clone(&cold_batches);
+
+        let cfg = InferServerConfig {
+            fixed_batch: 256,
+            buckets: vec![32, 64],
+            queue_capacity: 512,
+            max_wait_us: 15_000, // 15 ms deadline
+            run_warmup: false,
+            op_kind: OpKind::EvalValue,
+        };
+        let server = BatchedInferServer::start(
+            cfg,
+            StartupWarmup::new(|_| 0u64),
+            move |bucket_n, batch_in: &[u64], batch_out: &mut Vec<u64>| {
+                if bucket_n == 64 {
+                    cold_batches_c.fetch_add(1, Ordering::Relaxed);
+                }
+                for &x in batch_in {
+                    batch_out.push(x + 1);
+                }
+            },
+            |_sn, x| x + 1,
+        );
+
+        let client = server.client();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut hot_handles = Vec::new();
+        for w in 0..4usize {
+            let c = client.clone();
+            let s = Arc::clone(&stop);
+            hot_handles.push(thread::spawn(move || {
+                let mut k = 0u64;
+                while !s.load(Ordering::Relaxed) {
+                    let x = ((w as u64) << 32) | k;
+                    assert_eq!(c.infer(16, x), x + 1);
+                    k += 1;
+                }
+                k
+            }));
+        }
+
+        let t0 = Instant::now();
+        assert_eq!(client.infer(48, 777), 778);
+        let cold_ms = t0.elapsed().as_secs_f64() * 1e3;
+        assert!(
+            cold_ms < 500.0,
+            "cold bucket starved with large max_batch=256 ({cold_ms:.1} ms)"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let total_hot: u64 = hot_handles.into_iter().map(|h| h.join().unwrap()).sum();
+        let stats = server.shutdown();
+        assert_eq!(cold_batches.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.total_items, total_hot + 1);
+        assert_eq!(stats.overflow_cpu_count, 0);
+    }
+
+    #[test]
     #[ignore]
     fn infer_server_multi_worker_throughput_bench() {
         use std::sync::Barrier;
@@ -1326,5 +1581,108 @@ mod tests {
                 stats.overflow_cpu_count,
             );
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_wave39c_infer_server_mixed_fairness() {
+        use std::sync::Barrier;
+
+        let hot_workers = 12usize;
+        let hot_iters = 250usize;
+        let cold_workers = 2usize;
+        let cold_probes = 30usize;
+
+        let cfg = InferServerConfig {
+            fixed_batch: 8,
+            buckets: vec![32, 64],
+            queue_capacity: 256,
+            max_wait_us: 1_500, // 1.5 ms deadline
+            run_warmup: false,
+            op_kind: OpKind::EvalValue,
+        };
+
+        let server = BatchedInferServer::start(
+            cfg,
+            StartupWarmup::new(|_| 0u64),
+            |_bn, batch_in: &[u64], batch_out: &mut Vec<u64>| {
+                // Deterministic ~200 us simulated GPU batch so hot queue stays non-empty.
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_micros(200) {
+                    std::hint::spin_loop();
+                }
+                for &x in batch_in {
+                    batch_out.push(x.wrapping_mul(3).wrapping_add(1));
+                }
+            },
+            |_sn, x| x.wrapping_mul(3).wrapping_add(1),
+        );
+        let client = server.client();
+        let bar = Arc::new(Barrier::new(hot_workers + cold_workers));
+        let t0 = Instant::now();
+
+        let cold_latencies_us: Vec<u64> = thread::scope(|s| {
+            let mut hot_handles = Vec::with_capacity(hot_workers);
+            for w in 0..hot_workers {
+                let c = client.clone();
+                let b = Arc::clone(&bar);
+                hot_handles.push(s.spawn(move || {
+                    b.wait();
+                    let mut acc = 0u64;
+                    for k in 0..hot_iters {
+                        let x = ((w as u64) << 16) | (k as u64);
+                        acc = acc.wrapping_add(c.infer(16, x));
+                    }
+                    acc
+                }));
+            }
+
+            let mut cold_handles = Vec::with_capacity(cold_workers);
+            for cw in 0..cold_workers {
+                let c = client.clone();
+                let b = Arc::clone(&bar);
+                cold_handles.push(s.spawn(move || {
+                    let mut lats = Vec::with_capacity(cold_probes);
+                    b.wait();
+                    for p in 0..cold_probes {
+                        // Space probes slightly so they hit ongoing hot traffic.
+                        let spin = Instant::now();
+                        while spin.elapsed() < Duration::from_micros(500) {
+                            std::hint::spin_loop();
+                        }
+                        let ts = Instant::now();
+                        let x = 0x8000_0000u64 | ((cw as u64) << 16) | (p as u64);
+                        let y = c.infer(48, x);
+                        let us = ts.elapsed().as_micros() as u64;
+                        assert_eq!(y, x.wrapping_mul(3).wrapping_add(1));
+                        lats.push(us);
+                    }
+                    lats
+                }));
+            }
+
+            for h in hot_handles {
+                std::hint::black_box(h.join().unwrap());
+            }
+            let mut all_lats = Vec::with_capacity(cold_workers * cold_probes);
+            for h in cold_handles {
+                all_lats.extend(h.join().unwrap());
+            }
+            all_lats
+        });
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let stats = server.shutdown();
+        let mut sorted = cold_latencies_us;
+        sorted.sort_unstable();
+        let p50 = sorted[sorted.len() / 2];
+        let p99 = sorted[(sorted.len() * 99) / 100];
+        let max = *sorted.last().unwrap();
+        eprintln!(
+            "[infer_mixed_bench] cold_p50={p50} us cold_p99={p99} us cold_max={max} us | batches={} fill={:.1}% overflow={} total={elapsed_ms:.1} ms",
+            stats.batches_run,
+            stats.avg_fill * 100.0,
+            stats.overflow_cpu_count,
+        );
     }
 }

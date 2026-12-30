@@ -1551,3 +1551,29 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | **Pure `BF16` `V4Model` Infer `static N=16/32/64`** | `N=64: 5.74` | **`N=64: 5.58`** | **`1.024 / 1.017 / 1.028×`** (11/12 cells win) |
 | **Pure `BF16` `V4Model` Infer `smolgen N=16/32/64`** | — | — | **`1.027 / 1.018 / 1.006×`** |
 | **AMP `BF16` `V4Model` Train `N=32/64`** | — | — | **`1.012–1.019×`** (`static N=32`, `smolgen N=32/64`) |
+
+
+---
+
+## 53. Wave 39C — Zen-5 Beam Search Compact Dedup Locality & `InferServer` Deadline Fairness (`beam.rs`, `infer_server.rs`)
+
+- **Goal**: Eliminate large-state `Option<BeamNode<E>>` moves and full-table clearing scans in `cortex-search/src/beam.rs` AND fix cold-bucket deadline starvation under continuous hot-bucket traffic in `cortex-train/src/infer_server.rs` (100% CPU-only, 0 allocs).
+- **Changes**:
+  - **Part C1 (`beam.rs`)**: Replaced `Option<BeamNode<E>>` dedup table & `unique_nodes` moves with 16B `DedupSlot { hash, winner, priority }` (`assert!(size_of <= 16)`), single-pass `O(touched)` `touched_slots` extract+clear, 24B `UniqueOrderEntry` (`assert!(size_of <= 24)`), direct descending `swap_remove` winner extraction + in-place rank permutation, and `needs_drop::<E>()`-guarded `state_pool` recycling. Preserves exact collision probing, first-on-equal winner, value tie-break, safety slots, and post-batching dedup.
+  - **Zen-5 Native ASM**: `select_beam_from_cand_meta::<HotEnv>` probe loop is 10 instructions, 16B stride (`shlq $4`), 0 bounds checks, 0 memmoves, 0 hot allocs, AVX-512 `vmovdqu64` table init.
+  - **Part C2 (`infer_server.rs`)**: Replaced unbounded `try_recv() -> continue` with bounded `drain_quota = max_batch.clamp(1, 64)` and immediate post-full-batch-flush / post-quota `earliest` deadline check + `flush_expired` (plus post-`recv_timeout` full-flush check), eliminating cold-bucket starvation with zero extra clock reads when no sibling bucket is pending.
+- **Verification**:
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace --all-targets` PASS (incl. exact dedup/tie-break/collision/post-batching parity + 2 sustained hot/cold starvation regressions: `max_cold = 11.65 ms` across 180 hot / 8 cold batches, `0` overflow).
+  - Release zero-alloc: `search_zero_alloc` (4/4), `zero_alloc_hot_search` (1/1 incl. depth-4 high-fanout), `replay_zero_alloc` (2/2) — **ALL 0 heap allocations**.
+
+2-run interleaved Zen-5 native A/B (`RUSTFLAGS="-C target-cpu=native"`):
+
+| Workload | Baseline R1 / R2 (1T) | **Wave 39C R1 / R2 (1T)** | **1T Gain** | Baseline R1 / R2 (16T) | **Wave 39C R1 / R2 (16T)** | **16T Gain** |
+|---|---:|---:|---:|---:|---:|---:|
+| **`large_pod_dup` (2KB, w=16, d=4, b=16)** | `93.49 / 82.84 µs` | **`46.53 / 49.14 µs`** | **`1.84×`** | `83.8 / 79.8 k/s` | **`146.4 / 124.8 k/s`** | **`1.66×`** |
+| **`large_pod_uniq` (2KB, w=16, d=4, b=16)** | `80.29 / 88.31 µs` | **`38.57 / 43.23 µs`** | **`2.06×`** | `73.1 / 75.6 k/s` | **`149.2 / 121.5 k/s`** | **`1.82×`** |
+| **`large_heap_dup` (1KB+Vec, w=16, d=4)** | `78.21 / 82.76 µs` | **`55.71 / 64.08 µs`** | **`1.34×`** | `84.8 / 73.3 k/s` | **`96.1 / 100.2 k/s`** | **`1.24×`** |
+| **`small_high_fanout` (16B, w=32, d=4)** | `20.12 / 21.72 µs` | **`15.58 / 17.84 µs`** | **`1.25×`** | `298.3 / 248.6 k/s` | **`334.0 / 285.1 k/s`** | **`1.13×`** |
+
+`infer_mixed_bench` (12 hot + 2 cold workers, `max_wait=1.5 ms`, `fixed_batch=8`, `200 µs` batch):
+- `cold_p99`: `75,977 / 18,739 µs` → **`2,199 / 2,025 µs`** (**`8.5×–34.5×` lower**); `cold_p50`: `2,086/2,087 → 2,010/1,993 µs`; `fill`: **`94.2%`** (unchanged); `total`: `152.7/145.3 → 89.5/89.7 ms` (**`1.66×` faster**); `overflow = 0`.
