@@ -1437,3 +1437,29 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | **Pure `BF16` `smolgen N=16`** | `4.71 / 4.73 ms` | `4.41 / 4.26` | `4.07 / 4.12` | **`3.92 / 3.76 ms`** | **`3.73 / 3.48 ms`** | `1.20/1.26×` \| **`1.26/1.36×`** | — |
 | **Pure `BF16` `smolgen N=32`** | `5.31 / 5.22 ms` | `5.33 / 4.94` | `4.80 / 4.71` | **`4.68 / 4.51 ms`** | **`4.36 / 4.32 ms`** | `1.13/1.16×` \| **`1.22/1.21×`** | — |
 | **Pure `BF16` `smolgen N=64`** | `7.47 / 7.61 ms` | `7.14 / 7.40` | `6.99 / 7.10` | **`6.79 / 6.88 ms`** | **`6.60 / 6.61 ms`** | `1.10/1.11×` \| **`1.13/1.15×`** | — |
+
+
+---
+
+## 49. Wave 38D — Zen-5 `SimBaFilm` Out-of-Place `LayerNorm` + `u7` Fusion & 2-Wide AVX-512 GELU (`dense_net.rs`, `dense_quant.rs`, `simd.rs`, `v4_vnni.rs`, `v4_w4_vnni.rs`)
+
+- **Goal**: Eliminate the residual `copy_from_slice` + extra extrema rescan inside `SimBaFilm` blocks (`dense_net.rs`) on CPU inference while preserving zero `unsafe` in `dense_net.rs`/`dense_quant.rs`, zero-alloc (`18/18 v4_zero_alloc`), `default=[]` (0 Burn/CubeCL), and 0-ULP parity across all SIMD tiers & `VnniBackend`s.
+- **Kept (Part D1)**:
+  - **FP32 `SimBaFilm`**: `simd::layer_norm_batch_out` (`layer_norm_batch_out_reg::<4/6/8/12>` for `d ∈ {64, 96, 128, 192}`) normalizes directly from immutable residual `buf_a` with zero `copy_from_slice`.
+  - **W8 / W4Group32 `SimBaFilm`**: single-pass register-resident `layer_norm_reg::<4/6/8>` for `B=1` on Zen-5 (`Avx512` + `Avx512Vnni`), and 2-stage ROB-optimal `layer_norm_batch_out_with_minmax` → Pass-2-only `quantize_batch_u7[_gsum]_known_extrema` → `forward_prequant` for `B>=2` and general widths (preserving W4 `neg_gsum_x8`, zero extra scratch RAM).
+  - **2-wide AVX-512 GELU**: `simd::avx512::gelu_zmm_x2` in `gelu_inplace` (0-ULP bit-exact with `gelu_zmm`, `0` register spills).
+- **Reverted (Part D2 — Fused `GELU + extrema + u7`)**:
+  - Both register-resident `gelu_reg::<4/8>` (spilled 3 ZMMs + re-broadcast 18 constants/row) and 2-stage `gelu_inplace_batch_with_minmax` + `quantize_known_extrema` regressed `-2%..-11.5%` on `B=1,4` `SimBa 96×64` vs flat `gelu_zmm_x2` + 4-wide L1D `quantize_activations_u7`. Reverted cleanly per no-gain rule.
+- **ASM & Verification**:
+  - Native Zen-5 release ASM (`RUSTFLAGS="-C target-cpu=native" --emit=asm`): **0 register spills**, **0 `memset` / `panic_bounds_check` calls** inside hot loops.
+  - `wave38d_old_vs_new_bitwise_parity_all_tiers_backends_and_edges`: **0-ULP** old vs new & `Scalar == Avx2 == AvxVnni == Avx512Vnni` across `Scalar/Avx2/Avx512`, `SimBaFilm`/`MlpGelu`, odd dims, constant rows, `-0.0`, `1e-12`, `NaN`/`±Inf`, CDNS v1 roundtrip; `18/18 v4_zero_alloc = 0`.
+
+2-run Zen-5 interleaved A/B (`old` unfused vs `new` Wave 38D, `Avx512`+`Avx512Vnni`, `p50` µs):
+
+| Workload | Mode | Run 1 (`old → new`, speedup) | Run 2 (`old → new`, speedup) |
+|---|---|---|---|
+| **`SimBa 96×64×48 b2` 1T `B=1`** | FP32 / **W8** / **W4G32** | `1.064→1.051` (`1.012×`) / **`0.547→0.486`** (**`1.124×`**) / `0.464→0.440` (`1.056×`) | `1.020→1.048` (`0.973×`) / **`0.541→0.512`** (**`1.058×`**) / `0.456→0.467` (`0.978×`) |
+| **`SimBa 96×64×48 b2` 1T `B=4`** | FP32 / **W8** / **W4G32** | `2.255→2.214` (`1.019×`) / **`1.302→1.259`** (**`1.034×`**) / `1.096→1.079` (`1.016×`) | `1.614→1.583` (`1.020×`) / **`1.065→1.015`** (**`1.049×`**) / `1.083→1.064` (`1.018×`) |
+| **`SimBa 96×64×48 b2` 1T `B=64`** | FP32 / W8 / W4G32 | `23.66→23.37` (`1.013×`) / `15.23→15.32` (`0.994×`) / `16.66→16.48` (`1.011×`) | `22.88→22.53` (`1.015×`) / `14.83→14.86` (`0.998×`) / `16.15→16.25` (`0.993×`) |
+| **`SimBa 96×128×48 b3` 1T `B=1`** | FP32 / **W8** / **W4G32** | `4.448→4.566` (`0.974×`) / **`1.798→1.728`** (**`1.041×`**) / `1.418→1.381` (`1.027×`) | `3.923→3.998` (`0.981×`) / **`1.753→1.704`** (**`1.029×`**) / `1.408→1.396` (`1.009×`) |
+| **`SimBa 96×128×48 b3` 1T `B=64`** | FP32 / W8 / W4G32 | `104.3→103.5` (`1.008×`) / `47.17→47.65` (`0.990×`) / `51.69→51.03` (`1.013×`) | `102.9→101.8` (`1.011×`) / `47.31→47.87` (`0.988×`) / `50.15→50.73` (`0.988×`) |
