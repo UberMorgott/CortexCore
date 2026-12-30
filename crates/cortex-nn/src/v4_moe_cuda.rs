@@ -79,6 +79,19 @@ pub(crate) const W38B_POLICY_MASK: u8 = W38B_GATHER_BIT | W38B_XATTN_BIT;
 pub(crate) const W38B_DEFAULT_MASK: u8 = W38B_ROW0_SMOLGEN_MASK | W38B_POLICY_MASK;
 #[cfg(test)]
 static WAVE38B_MASK: AtomicU8 = AtomicU8::new(W38B_DEFAULT_MASK);
+#[cfg(test)]
+static ENABLE_W39D_UNPERM_VEC: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+pub(crate) fn set_wave39d_unperm_vec(enabled: bool) {
+    ENABLE_W39D_UNPERM_VEC.store(enabled, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+#[inline]
+fn w39d_unperm_vec_enabled() -> bool {
+    ENABLE_W39D_UNPERM_VEC.load(Ordering::Relaxed)
+}
 
 #[cfg(test)]
 pub(crate) fn set_wave36a_mode(mode: u8) {
@@ -2945,6 +2958,7 @@ fn moe_sparse_scatter_dw_kernel(
     }
 }
 
+#[cfg(test)]
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn moe_sparse_unpermute_add_kernel<O: Float, V: Size>(
@@ -2999,6 +3013,190 @@ fn moe_sparse_unpermute_add_kernel<O: Float, V: Size>(
             out[out_base + j] = O::cast_from(acc[j]);
         }
         c += 32usize;
+    }
+}
+
+/// Wave 39D: Vectorized BF16 (`Vector<bf16, Const<8>>`, 128-bit coalesced store) MoE unpermute+add.
+/// Preserves exact FP32 accumulation, ascending slot order `0..top_k`, missing-slot sentinel
+/// (`0xFFFF_FFFF`), and final BF16 cast.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_sparse_unpermute_add_bf16_w39d_kernel(
+    y_perm: &Array<Vector<bf16, Const<8>>>,
+    y_shared: &Array<Vector<bf16, Const<8>>>,
+    tok_pos: &Array<u32>,
+    out: &mut Array<Vector<bf16, Const<8>>>,
+    t_len: usize,
+    d_vec: usize,
+    top_k: usize,
+    #[comptime] add_shared: bool,
+) {
+    let lane = UNIT_POS_X as usize;
+    let t_idx = (CUBE_POS_X as usize) * (CUBE_DIM_Y as usize) + (UNIT_POS_Y as usize);
+    if t_idx >= t_len {
+        terminate!();
+    }
+    let slot_base = t_idx * top_k;
+    let zero_v4 = Vector::<f32, Const<4>>::new(f32::new(0.0_f32));
+    let mut c = lane;
+    while c < d_vec {
+        let mut acc0 = zero_v4;
+        let mut acc1 = zero_v4;
+        if comptime!(add_shared) {
+            let sv = y_shared[t_idx * d_vec + c];
+            #[unroll]
+            for j in 0usize..4usize {
+                acc0[j] = f32::cast_from(sv[j]);
+                acc1[j] = f32::cast_from(sv[j + 4usize]);
+            }
+        }
+        let mut s = 0usize;
+        while s < top_k {
+            let pos = tok_pos[slot_base + s];
+            if pos != 0xFFFF_FFFFu32 {
+                let pv = y_perm[(pos as usize) * d_vec + c];
+                #[unroll]
+                for j in 0usize..4usize {
+                    acc0[j] += f32::cast_from(pv[j]);
+                    acc1[j] += f32::cast_from(pv[j + 4usize]);
+                }
+            }
+            s += 1usize;
+        }
+        let mut ov = Vector::<bf16, Const<8>>::empty();
+        #[unroll]
+        for j in 0usize..4usize {
+            ov[j] = bf16::cast_from(acc0[j]);
+            ov[j + 4usize] = bf16::cast_from(acc1[j]);
+        }
+        out[t_idx * d_vec + c] = ov;
+        c += 32usize;
+    }
+}
+
+/// Wave 39D: Vectorized F32 (`2 x Vector<f32, Const<4>>`, 128-bit stores) MoE unpermute+add.
+/// Preserves exact FP32 accumulation, ascending slot order `0..top_k`, and missing-slot sentinel.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_sparse_unpermute_add_f32_w39d_kernel(
+    y_perm: &Array<Vector<bf16, Const<8>>>,
+    y_shared: &Array<Vector<bf16, Const<8>>>,
+    tok_pos: &Array<u32>,
+    out: &mut Array<Vector<f32, Const<4>>>,
+    t_len: usize,
+    d_vec: usize,
+    top_k: usize,
+    #[comptime] add_shared: bool,
+) {
+    let lane = UNIT_POS_X as usize;
+    let t_idx = (CUBE_POS_X as usize) * (CUBE_DIM_Y as usize) + (UNIT_POS_Y as usize);
+    if t_idx >= t_len {
+        terminate!();
+    }
+    let slot_base = t_idx * top_k;
+    let zero_v4 = Vector::<f32, Const<4>>::new(f32::new(0.0_f32));
+    let mut c = lane;
+    while c < d_vec {
+        let mut acc0 = zero_v4;
+        let mut acc1 = zero_v4;
+        if comptime!(add_shared) {
+            let sv = y_shared[t_idx * d_vec + c];
+            #[unroll]
+            for j in 0usize..4usize {
+                acc0[j] = f32::cast_from(sv[j]);
+                acc1[j] = f32::cast_from(sv[j + 4usize]);
+            }
+        }
+        let mut s = 0usize;
+        while s < top_k {
+            let pos = tok_pos[slot_base + s];
+            if pos != 0xFFFF_FFFFu32 {
+                let pv = y_perm[(pos as usize) * d_vec + c];
+                #[unroll]
+                for j in 0usize..4usize {
+                    acc0[j] += f32::cast_from(pv[j]);
+                    acc1[j] += f32::cast_from(pv[j + 4usize]);
+                }
+            }
+            s += 1usize;
+        }
+        let out_v4 = (t_idx * d_vec + c) << 1usize;
+        out[out_v4] = acc0;
+        out[out_v4 + 1usize] = acc1;
+        c += 32usize;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn launch_moe_sparse_unpermute_add(
+    client: &ComputeClient<CudaRuntime>,
+    y_perm: CubeTensor<CudaRuntime>,
+    y_shared: CubeTensor<CudaRuntime>,
+    tok_pos: CubeTensor<CudaRuntime>,
+    out: CubeTensor<CudaRuntime>,
+    t_len: usize,
+    d_model: usize,
+    top_k: usize,
+    add_shared: bool,
+    out_bf16: bool,
+) {
+    let cube_count = CubeCount::Static(t_len.div_ceil(4) as u32, 1, 1);
+    let cube_dim = CubeDim::new_2d(32, 4);
+    let d_vec = d_model / 8;
+    #[cfg(test)]
+    if !w39d_unperm_vec_enabled() {
+        let out_dt = if out_bf16 { DType::BF16 } else { DType::F32 };
+        unsafe {
+            moe_sparse_unpermute_add_kernel::launch_unchecked(
+                client,
+                cube_count,
+                cube_dim,
+                8usize,
+                y_perm.into_array_arg(),
+                y_shared.into_array_arg(),
+                tok_pos.into_array_arg(),
+                out.into_array_arg(),
+                t_len,
+                d_vec,
+                top_k,
+                add_shared,
+                out_dt.into(),
+            );
+        }
+        return;
+    }
+    if out_bf16 {
+        unsafe {
+            moe_sparse_unpermute_add_bf16_w39d_kernel::launch_unchecked(
+                client,
+                cube_count,
+                cube_dim,
+                y_perm.into_array_arg(),
+                y_shared.into_array_arg(),
+                tok_pos.into_array_arg(),
+                out.into_array_arg(),
+                t_len,
+                d_vec,
+                top_k,
+                add_shared,
+            );
+        }
+    } else {
+        unsafe {
+            moe_sparse_unpermute_add_f32_w39d_kernel::launch_unchecked(
+                client,
+                cube_count,
+                cube_dim,
+                y_perm.into_array_arg(),
+                y_shared.into_array_arg(),
+                tok_pos.into_array_arg(),
+                out.into_array_arg(),
+                t_len,
+                d_vec,
+                top_k,
+                add_shared,
+            );
+        }
     }
 }
 
@@ -3219,21 +3417,18 @@ impl Operation<CudaRt> for MoeSparseRoutedFwdOp {
                     false,
                     false,
                 );
-                // Unpermute + add shared expert (fused BF16 or F32 output)
-                moe_sparse_unpermute_add_kernel::launch_unchecked(
+                // Unpermute + add shared expert (fused vectorized BF16 or F32 output)
+                launch_moe_sparse_unpermute_add(
                     &client,
-                    CubeCount::Static(t_len.div_ceil(4) as u32, 1, 1),
-                    CubeDim::new_2d(32, 4),
-                    8usize,
-                    y_perm.into_array_arg(),
-                    y_shared.into_array_arg(),
-                    tok_pos.clone().into_array_arg(),
-                    out.clone().into_array_arg(),
+                    y_perm,
+                    y_shared,
+                    tok_pos.clone(),
+                    out.clone(),
                     t_len,
-                    d_model / 8,
+                    d_model,
                     self.top_k,
                     true,
-                    out_dt.into(),
+                    self.out_bf16,
                 );
             }
         }
@@ -3679,20 +3874,17 @@ impl Operation<CudaRt> for MoeSparseRoutedBwdOp {
                             false,
                             true,
                         );
-                        moe_sparse_unpermute_add_kernel::launch_unchecked(
+                        launch_moe_sparse_unpermute_add(
                             &client,
-                            CubeCount::Static(t_len.div_ceil(4) as u32, 1, 1),
-                            CubeDim::new_2d(32, 4),
-                            8usize,
-                            dx_perm.into_array_arg(),
-                            dummy_shared.into_array_arg(),
-                            tok_pos.into_array_arg(),
-                            dx_t.clone().into_array_arg(),
+                            dx_perm,
+                            dummy_shared,
+                            tok_pos,
+                            dx_t.clone(),
                             t_len,
-                            d_model / 8,
+                            d_model,
                             self.top_k,
                             false,
-                            DType::BF16.into(),
+                            true,
                         );
                     }
                 }
@@ -4615,6 +4807,7 @@ mod tests {
             set_wave34b_switches(true, true);
             set_wave35d_switches(true, true, true);
             set_wave36a_mode(W36A_DEFAULT_MODE);
+            set_wave39d_unperm_vec(true);
         }
     }
 
@@ -5617,5 +5810,417 @@ mod tests {
         }
 
         eprintln!("[Wave36A isolated pack + routing sum-order + K=32 sparse parity] ALL PASS");
+    }
+
+    #[test]
+    fn wave39d_sparse_moe_unpermute_vec_parity() {
+        let _guard = Wave34bResetGuard;
+        set_wave34b_switches(true, true);
+        set_wave35d_switches(true, true, true);
+        set_wave36a_mode(W36A_DEFAULT_MODE);
+        let device = CudaDevice::default();
+        let client = CudaRuntime::client(&device);
+        let mut rng = SplitMix64::new(39_501);
+
+        // 1. Direct kernel-level bit-exact parity across dims (incl. d_vec > 32 loop wrap),
+        //    top_k in {1, 2, 3, 8}, add_shared in {false, true}, BF16 & F32 outputs,
+        //    missing-slot sentinel 0xFFFF_FFFF in every position, and non-commutative ascending-order values.
+        let configs: &[(usize, usize, usize)] = &[
+            (1, 16, 1),
+            (7, 48, 2),
+            (19, 80, 3),
+            (65, 192, 2),
+            (37, 256, 3),
+            (29, 384, 8), // d_vec = 48 > 32 (2 loop iterations)
+        ];
+
+        for &(t_len, d_model, top_k) in configs {
+            let m_rows = (t_len * top_k).max(1);
+            let mut y_perm_f32: Vec<f32> = (0..m_rows * d_model)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 1.5)
+                .collect();
+            let y_shared_f32: Vec<f32> = (0..t_len * d_model)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.8)
+                .collect();
+
+            // Build tok_pos with sentinels in first/middle/last/all slots + non-commutative sum order on row 0
+            let mut tok_pos_u32 = vec![0xFFFF_FFFFu32; t_len * top_k];
+            let mut next_p = 0u32;
+            for r in 0..t_len {
+                for s in 0..top_k {
+                    let is_missing = (r % 5 == 1 && s == 0)
+                        || (r % 5 == 2 && s + 1 == top_k)
+                        || (r % 5 == 3) // all slots missing!
+                        || (r % 7 == 4 && top_k >= 3 && s == 1);
+                    if !is_missing && (next_p as usize) < m_rows {
+                        tok_pos_u32[r * top_k + s] = next_p;
+                        next_p += 1;
+                    }
+                }
+            }
+            // Inject non-commutative ascending-order magnitudes on row 0 if top_k >= 3
+            if top_k >= 3 && tok_pos_u32[0] != 0xFFFF_FFFF && tok_pos_u32[1] != 0xFFFF_FFFF && tok_pos_u32[2] != 0xFFFF_FFFF {
+                let p0 = tok_pos_u32[0] as usize;
+                let p1 = tok_pos_u32[1] as usize;
+                let p2 = tok_pos_u32[2] as usize;
+                for c in 0..d_model {
+                    y_perm_f32[p0 * d_model + c] = 1024.0;
+                    y_perm_f32[p1 * d_model + c] = 0.0625;
+                    y_perm_f32[p2 * d_model + c] = -1024.0;
+                }
+            }
+
+            let y_perm_t = Tensor::<InnerCuda, 2>::from_data(
+                TensorData::new(y_perm_f32, [m_rows, d_model]),
+                (&device, DType::BF16),
+            )
+            .into_primitive()
+            .tensor();
+            let y_shared_t = Tensor::<InnerCuda, 2>::from_data(
+                TensorData::new(y_shared_f32, [t_len, d_model]),
+                (&device, DType::BF16),
+            )
+            .into_primitive()
+            .tensor();
+            let tok_pos_i32: Vec<i32> = tok_pos_u32.iter().map(|&v| v as i32).collect();
+            let tok_pos_t = Tensor::<InnerCuda, 1, burn_core::tensor::Int>::from_data(
+                TensorData::new(tok_pos_i32, [t_len * top_k]),
+                &device,
+            )
+            .into_primitive();
+
+            for &add_shared in &[false, true] {
+                for &out_bf16 in &[false, true] {
+                    let out_dt = if out_bf16 { DType::BF16 } else { DType::F32 };
+                    let out_scalar = empty_device_contiguous_dtype(
+                        client.clone(),
+                        device.clone(),
+                        Shape::from([t_len, d_model]),
+                        out_dt,
+                    );
+                    let out_vec = empty_device_contiguous_dtype(
+                        client.clone(),
+                        device.clone(),
+                        Shape::from([t_len, d_model]),
+                        out_dt,
+                    );
+                    unsafe {
+                        moe_sparse_unpermute_add_kernel::launch_unchecked(
+                            &client,
+                            CubeCount::Static(t_len.div_ceil(4) as u32, 1, 1),
+                            CubeDim::new_2d(32, 4),
+                            8usize,
+                            y_perm_t.clone().into_array_arg(),
+                            y_shared_t.clone().into_array_arg(),
+                            tok_pos_t.clone().into_array_arg(),
+                            out_scalar.clone().into_array_arg(),
+                            t_len,
+                            d_model / 8,
+                            top_k,
+                            add_shared,
+                            out_dt.into(),
+                        );
+                        if out_bf16 {
+                            moe_sparse_unpermute_add_bf16_w39d_kernel::launch_unchecked(
+                                &client,
+                                CubeCount::Static(t_len.div_ceil(4) as u32, 1, 1),
+                                CubeDim::new_2d(32, 4),
+                                y_perm_t.clone().into_array_arg(),
+                                y_shared_t.clone().into_array_arg(),
+                                tok_pos_t.clone().into_array_arg(),
+                                out_vec.clone().into_array_arg(),
+                                t_len,
+                                d_model / 8,
+                                top_k,
+                                add_shared,
+                            );
+                        } else {
+                            moe_sparse_unpermute_add_f32_w39d_kernel::launch_unchecked(
+                                &client,
+                                CubeCount::Static(t_len.div_ceil(4) as u32, 1, 1),
+                                CubeDim::new_2d(32, 4),
+                                y_perm_t.clone().into_array_arg(),
+                                y_shared_t.clone().into_array_arg(),
+                                tok_pos_t.clone().into_array_arg(),
+                                out_vec.clone().into_array_arg(),
+                                t_len,
+                                d_model / 8,
+                                top_k,
+                                add_shared,
+                            );
+                        }
+                    }
+                    let got_s = Tensor::<InnerCuda, 2>::from_primitive(TensorPrimitive::Float(out_scalar))
+                        .into_data()
+                        .convert::<f32>()
+                        .to_vec::<f32>()
+                        .unwrap();
+                    let got_v = Tensor::<InnerCuda, 2>::from_primitive(TensorPrimitive::Float(out_vec))
+                        .into_data()
+                        .convert::<f32>()
+                        .to_vec::<f32>()
+                        .unwrap();
+                    assert_eq!(
+                        got_s, got_v,
+                        "W39D unpermute bit mismatch T={t_len} D={d_model} tk={top_k} add_shared={add_shared} bf16={out_bf16}"
+                    );
+                }
+            }
+        }
+
+        // 2. End-to-end try_fused_moe_sparse_routed_bf16 fwd+bwd bit-exact parity (vec=false vs vec=true)
+        for &out_bf16 in &[false, true] {
+            let (t, d, k, top_k, e_ff) = (67usize, 192usize, 8usize, 2usize, 128usize);
+            let x_v: Vec<f32> = (0..t * d).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5).collect();
+            let ys_v: Vec<f32> = (0..t * d).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.4).collect();
+            let wgu_v: Vec<f32> = (0..k * d * 2 * e_ff).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.12).collect();
+            let wdn_v: Vec<f32> = (0..k * e_ff * d).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.12).collect();
+            let dy_v: Vec<f32> = (0..t * d).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.5).collect();
+            let mut w_v = vec![0.0f32; t * k];
+            for r in 0..t {
+                if r % 9 == 2 { continue; }
+                w_v[r * k + (r % k)] = 0.6;
+                w_v[r * k + ((r + 3) % k)] = 0.4;
+            }
+            let run = |vec_on: bool| {
+                set_wave39d_unperm_vec(vec_on);
+                let x = Tensor::<AdCuda, 2>::from_data(TensorData::new(x_v.clone(), [t, d]), (&device, DType::BF16)).require_grad();
+                let w = Tensor::<AdCuda, 2>::from_data(TensorData::new(w_v.clone(), [t, k]), (&device, DType::F32)).require_grad();
+                let wgu = Tensor::<AdCuda, 3>::from_data(TensorData::new(wgu_v.clone(), [k, d, 2 * e_ff]), (&device, DType::BF16)).require_grad();
+                let wdn = Tensor::<AdCuda, 3>::from_data(TensorData::new(wdn_v.clone(), [k, e_ff, d]), (&device, DType::BF16)).require_grad();
+                let ys = Tensor::<AdCuda, 2>::from_data(TensorData::new(ys_v.clone(), [t, d]), (&device, DType::BF16)).require_grad();
+                let dy = Tensor::<AdCuda, 2>::from_data(TensorData::new(dy_v.clone(), [t, d]), (&device, if out_bf16 { DType::BF16 } else { DType::F32 }));
+                let y = try_fused_moe_sparse_routed_bf16(x.clone(), w.clone(), wgu.clone(), wdn.clone(), ys.clone(), top_k, out_bf16).unwrap();
+                let g = (y.clone() * dy).sum().backward();
+                (
+                    y.into_data().convert::<f32>().to_vec::<f32>().unwrap(),
+                    x.grad(&g).unwrap().into_data().convert::<f32>().to_vec::<f32>().unwrap(),
+                    w.grad(&g).unwrap().into_data().convert::<f32>().to_vec::<f32>().unwrap(),
+                )
+            };
+            let (y0, dx0, dw0) = run(false);
+            let (y1, dx1, dw1) = run(true);
+            assert_eq!(y0, y1, "W39D sparse_routed fwd bit mismatch out_bf16={out_bf16}");
+            assert_eq!(dx0, dx1, "W39D sparse_routed dX bit mismatch out_bf16={out_bf16}");
+            assert_eq!(dw0, dw1, "W39D sparse_routed dW bit mismatch out_bf16={out_bf16}");
+        }
+        eprintln!("[Wave39D sparse MoE unpermute vectorized writeback parity] ALL BIT-EXACT PASS");
+    }
+
+    #[ignore = "Wave 39D RTX 5070 Ti 2-run synced interleaved A/B: isolated MoE unpermute + full V4MoeModel"]
+    #[test]
+    fn wave39d_rtx5070ti_moe_unperm_ab_benchmark() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+        use burn_core::tensor::Int as BurnInt;
+        use crate::v4_config::{PAIR_JOINT_COUNT_TACTICAL, V4Config};
+        use crate::v4_moe_burn::V4MoeModel;
+        use crate::v4_optim_cuda::{V4FusedAdamW, V4FusedAdamWConfig};
+
+        let _guard = Wave34bResetGuard;
+        set_wave34b_switches(true, true);
+        set_wave35d_switches(true, true, true);
+        set_wave36a_mode(W36A_DEFAULT_MODE);
+        set_wave38b_mask(W38B_DEFAULT_MASK);
+
+        let device = CudaDevice::default();
+        let client = CudaRuntime::client(&device);
+        let bs = 512usize;
+        let ba = 16usize;
+        let d_model = 192usize;
+        let top_k = 2usize;
+
+        for run in 1..=2usize {
+            eprintln!("=== Wave 39D D2 MoE Unpermute A/B Run {run}/2 (B={bs}, A={ba}, D={d_model}) ===");
+
+            // 1. Isolated unpermute kernel A/B (scalar vs vec) for BF16+shared, BF16 bwd, and F32+shared
+            for &bn in &[16usize, 32, 64] {
+                let t_len = bs * bn;
+                let m_rows = t_len * top_k;
+                let y_perm_t = empty_device_contiguous_dtype(client.clone(), device.clone(), Shape::from([m_rows, d_model]), DType::BF16);
+                let y_shared_t = empty_device_contiguous_dtype(client.clone(), device.clone(), Shape::from([t_len, d_model]), DType::BF16);
+                let mut rng = SplitMix64::new(39_600 + bn as u64);
+                let tok_pos_i32: Vec<i32> = (0..t_len * top_k)
+                    .map(|i| ((i * 7 + (rng.next_u64() as usize % 5)) % m_rows) as i32)
+                    .collect();
+                let tok_pos_t = Tensor::<InnerCuda, 1, BurnInt>::from_data(
+                    TensorData::new(tok_pos_i32, [t_len * top_k]),
+                    &device,
+                )
+                .into_primitive();
+
+                for &(tag, out_bf16, add_shared) in &[
+                    ("bf16+sh", true, true),
+                    ("bf16_dx", true, false),
+                    ("f32+sh ", false, true),
+                ] {
+                    let out_dt = if out_bf16 { DType::BF16 } else { DType::F32 };
+                    let out_t = empty_device_contiguous_dtype(client.clone(), device.clone(), Shape::from([t_len, d_model]), out_dt);
+                    let mut us_s = Vec::with_capacity(20);
+                    let mut us_v = Vec::with_capacity(20);
+                    let rep = 16usize;
+                    let launch_one = |vec_on: bool| unsafe {
+                        if vec_on {
+                            if out_bf16 {
+                                moe_sparse_unpermute_add_bf16_w39d_kernel::launch_unchecked(
+                                    &client,
+                                    CubeCount::Static(t_len.div_ceil(4) as u32, 1, 1),
+                                    CubeDim::new_2d(32, 4),
+                                    y_perm_t.clone().into_array_arg(),
+                                    y_shared_t.clone().into_array_arg(),
+                                    tok_pos_t.clone().into_array_arg(),
+                                    out_t.clone().into_array_arg(),
+                                    t_len,
+                                    d_model / 8,
+                                    top_k,
+                                    add_shared,
+                                );
+                            } else {
+                                moe_sparse_unpermute_add_f32_w39d_kernel::launch_unchecked(
+                                    &client,
+                                    CubeCount::Static(t_len.div_ceil(4) as u32, 1, 1),
+                                    CubeDim::new_2d(32, 4),
+                                    y_perm_t.clone().into_array_arg(),
+                                    y_shared_t.clone().into_array_arg(),
+                                    tok_pos_t.clone().into_array_arg(),
+                                    out_t.clone().into_array_arg(),
+                                    t_len,
+                                    d_model / 8,
+                                    top_k,
+                                    add_shared,
+                                );
+                            }
+                        } else {
+                            moe_sparse_unpermute_add_kernel::launch_unchecked(
+                                &client,
+                                CubeCount::Static(t_len.div_ceil(4) as u32, 1, 1),
+                                CubeDim::new_2d(32, 4),
+                                8usize,
+                                y_perm_t.clone().into_array_arg(),
+                                y_shared_t.clone().into_array_arg(),
+                                tok_pos_t.clone().into_array_arg(),
+                                out_t.clone().into_array_arg(),
+                                t_len,
+                                d_model / 8,
+                                top_k,
+                                add_shared,
+                                out_dt.into(),
+                            );
+                        }
+                    };
+                    for &vec_on in &[false, true] {
+                        for _ in 0..4 { launch_one(vec_on); }
+                        InnerCuda::sync(&device).expect("warm");
+                    }
+                    for _ in 0..20 {
+                        for &vec_on in &[false, true] {
+                            InnerCuda::sync(&device).expect("pre");
+                            let t0 = Instant::now();
+                            for _ in 0..rep { launch_one(vec_on); }
+                            InnerCuda::sync(&device).expect("post");
+                            let u = t0.elapsed().as_secs_f64() * 1e6 / rep as f64;
+                            if vec_on { us_v.push(u); } else { us_s.push(u); }
+                        }
+                    }
+                    us_s.sort_by(|a, b| a.total_cmp(b));
+                    us_v.sort_by(|a, b| a.total_cmp(b));
+                    let ms = us_s[us_s.len() / 2];
+                    let mv = us_v[us_v.len() / 2];
+                    eprintln!(
+                        "[W39D ISO-UNPERM {tag} R{run} T={t_len:5} N={bn:2}] scalar={:6.1}/{ms:6.1}us vec={:6.1}/{mv:6.1}us ({:.2}x)",
+                        us_s[0], us_v[0], ms / mv
+                    );
+                }
+            }
+
+            // 2. Full V4MoeModel (B=512, A=16, N in {16, 32, 64}): AMP-BF16 train+AdamW & pure-BF16 infer
+            let cfg = V4Config::tactical_192x3().with_moe(8, 2, 128, 128);
+            for &bn in &[16usize, 32, 64] {
+                let mut rng = SplitMix64::new(39_700 + bn as u64);
+                let codes: Vec<i32> = (0..bs * bn * bn)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let pair_t = Tensor::<AdCuda, 3, BurnInt>::from_data(TensorData::new(codes.clone(), [bs, bn, bn]), &device);
+                let ent_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.base.entity_dim], [bs, bn, cfg.base.entity_dim]), &device);
+                let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+                let goal_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.base.goal_dim], [bs, cfg.base.goal_dim]), &device);
+                let act_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.base.action_dim], [bs, ba, cfg.base.action_dim]), &device);
+                let ai_t = Tensor::<AdCuda, 2, BurnInt>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let ti_t = Tensor::<AdCuda, 2, BurnInt>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+
+                let m0 = V4MoeModel::<AdCuda>::new(cfg, &device).unwrap().with_amp_bf16(true);
+                let mut models = [m0.clone(), m0];
+                let mut optims = [
+                    V4FusedAdamW::<AdCuda>::new(V4FusedAdamWConfig::default()),
+                    V4FusedAdamW::<AdCuda>::new(V4FusedAdamWConfig::default()),
+                ];
+                let steps = 8usize;
+                let mut tr_ms = [Vec::with_capacity(steps), Vec::with_capacity(steps)];
+                for (ci, &vec_on) in [false, true].iter().enumerate() {
+                    set_wave39d_unperm_vec(vec_on);
+                    for _ in 0..2 {
+                        let (o, _) = models[ci].forward_with_counts(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                        let l = o.value.hl_logits.powf_scalar(2.0).mean() + o.policy_q.policy_logits.powf_scalar(2.0).mean() + o.policy_q.sibling_q.powf_scalar(2.0).mean();
+                        let g = l.backward();
+                        let m = models[ci].clone();
+                        models[ci] = optims[ci].step(1e-4, m, g);
+                    }
+                }
+                for _ in 0..steps {
+                    for (ci, &vec_on) in [false, true].iter().enumerate() {
+                        set_wave39d_unperm_vec(vec_on);
+                        AdCuda::sync(&device).expect("pre");
+                        let t0 = Instant::now();
+                        let (o, _) = models[ci].forward_with_counts(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                        let l = o.value.hl_logits.powf_scalar(2.0).mean() + o.policy_q.policy_logits.powf_scalar(2.0).mean() + o.policy_q.sibling_q.powf_scalar(2.0).mean();
+                        let g = l.backward();
+                        let m = models[ci].clone();
+                        models[ci] = optims[ci].step(1e-4, m, g);
+                        AdCuda::sync(&device).expect("post");
+                        tr_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                for v in &mut tr_ms { v.sort_by(|a, b| a.total_cmp(b)); }
+                let (m0, m1) = (tr_ms[0][steps / 2], tr_ms[1][steps / 2]);
+                let mut line_tr = format!("[W39D V4Moe TRAIN     R{run} A={ba:2} N={bn:2}]");
+                let _ = write!(line_tr, " scalar={:5.2}/{m0:5.2}ms vec={:5.2}/{m1:5.2}ms ({:.3}x)", tr_ms[0][0], tr_ms[1][0], m0 / m1);
+                eprintln!("{line_tr}");
+
+                let bf_model = V4MoeModel::<CudaBf16>::new(cfg, &device).unwrap();
+                let pair_b = Tensor::<CudaBf16, 3, BurnInt>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+                let ent_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.base.entity_dim], [bs, bn, cfg.base.entity_dim]), (&device, DType::BF16));
+                let mask_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), (&device, DType::BF16));
+                let goal_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.base.goal_dim], [bs, cfg.base.goal_dim]), (&device, DType::BF16));
+                let act_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.base.action_dim], [bs, ba, cfg.base.action_dim]), (&device, DType::BF16));
+                let ai_b = Tensor::<CudaBf16, 2, BurnInt>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let ti_b = Tensor::<CudaBf16, 2, BurnInt>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let mut inf_ms = [Vec::with_capacity(12), Vec::with_capacity(12)];
+                for &vec_on in &[false, true] {
+                    set_wave39d_unperm_vec(vec_on);
+                    for _ in 0..3 {
+                        let (o, _) = bf_model.forward_with_counts(ent_b.clone(), mask_b.clone(), pair_b.clone(), Some(goal_b.clone()), act_b.clone(), ai_b.clone(), ti_b.clone());
+                        std::hint::black_box((o.value.hl_logits, o.policy_q.policy_logits));
+                    }
+                    CudaBf16::sync(&device).expect("warm");
+                }
+                for _ in 0..12 {
+                    for (ci, &vec_on) in [false, true].iter().enumerate() {
+                        set_wave39d_unperm_vec(vec_on);
+                        CudaBf16::sync(&device).expect("pre");
+                        let t0 = Instant::now();
+                        let (o, _) = bf_model.forward_with_counts(ent_b.clone(), mask_b.clone(), pair_b.clone(), Some(goal_b.clone()), act_b.clone(), ai_b.clone(), ti_b.clone());
+                        std::hint::black_box((o.value.hl_logits, o.policy_q.policy_logits));
+                        CudaBf16::sync(&device).expect("post");
+                        inf_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                for v in &mut inf_ms { v.sort_by(|a, b| a.total_cmp(b)); }
+                let (i0, i1) = (inf_ms[0][6], inf_ms[1][6]);
+                eprintln!(
+                    "[W39D V4Moe INFER     R{run} A={ba:2} N={bn:2}] scalar={:5.2}/{i0:5.2}ms vec={:5.2}/{i1:5.2}ms ({:.3}x)",
+                    inf_ms[0][0], inf_ms[1][0], i0 / i1
+                );
+            }
+        }
     }
 }

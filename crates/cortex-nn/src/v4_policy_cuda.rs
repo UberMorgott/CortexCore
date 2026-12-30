@@ -64,6 +64,26 @@ static WAVE35C_SMOLGEN_BLEND: LazyLock<AtomicBool> = LazyLock::new(|| {
 static WAVE35C_GATHER_ON: AtomicBool = AtomicBool::new(true);
 #[cfg(test)]
 static WAVE35C_XATTN_ON: AtomicBool = AtomicBool::new(true);
+/// Test-only Wave 39D A/B toggle for 1-warp `bf16x8` rectangular Policy Cross-Attention (`A <= 16`).
+#[cfg(test)]
+static ENABLE_W39D_POLICY_1W_V8: AtomicBool = AtomicBool::new(true);
+
+#[cfg(test)]
+pub(crate) fn set_wave39d_policy_1w_v8(enabled: bool) {
+    ENABLE_W39D_POLICY_1W_V8.store(enabled, Ordering::Relaxed);
+}
+
+#[inline]
+fn wave39d_policy_1w_v8_enabled() -> bool {
+    #[cfg(test)]
+    {
+        ENABLE_W39D_POLICY_1W_V8.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
 
 #[allow(dead_code)]
 #[inline]
@@ -2175,6 +2195,414 @@ fn policy_cross_attn_mma_fwd_kernel<Q: Float, W: Float>(
     store_row_4tiles(out, q_base, qkv_row_stride, r1, a_u32, c0, 1usize, one, &o0, &o1, &o2, &o3);
 }
 
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn load_bf16x2_frag_a_generic<Q: Float>(
+    src: &Array<Vector<Q, Const<2>>>,
+    base_v2: usize,
+    row_stride_v2: usize,
+    r0: u32,
+    r1: u32,
+    rows_u32: u32,
+    t: u32,
+    d_off_v2: usize,
+) -> Array<Vector<bf16, Const<2>>> {
+    let z = Vector::<bf16, Const<2>>::new(bf16::cast_from(f32::new(0.0_f32)));
+    let mut v0 = z;
+    let mut v1 = z;
+    let mut v2 = z;
+    let mut v3 = z;
+    let tu = t as usize;
+    if r0 < rows_u32 {
+        let row0 = base_v2 + (r0 as usize) * row_stride_v2 + d_off_v2;
+        let p0 = src[row0 + tu];
+        let p2 = src[row0 + tu + 4usize];
+        v0[0] = bf16::cast_from(p0[0]);
+        v0[1] = bf16::cast_from(p0[1]);
+        v2[0] = bf16::cast_from(p2[0]);
+        v2[1] = bf16::cast_from(p2[1]);
+    }
+    if r1 < rows_u32 {
+        let row1 = base_v2 + (r1 as usize) * row_stride_v2 + d_off_v2;
+        let p1 = src[row1 + tu];
+        let p3 = src[row1 + tu + 4usize];
+        v1[0] = bf16::cast_from(p1[0]);
+        v1[1] = bf16::cast_from(p1[1]);
+        v3[0] = bf16::cast_from(p3[0]);
+        v3[1] = bf16::cast_from(p3[1]);
+    }
+    let mut frag = Array::<Vector<bf16, Const<2>>>::new(4usize);
+    frag[0] = v0;
+    frag[1] = v1;
+    frag[2] = v2;
+    frag[3] = v3;
+    frag
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn store_bf16x2_row_4tiles(
+    dst: &mut Array<Vector<bf16, Const<2>>>,
+    base_v2: usize,
+    row_stride_v2: usize,
+    r: u32,
+    rows_u32: u32,
+    t: u32,
+    reg_idx: usize,
+    t0: &Array<Vector<f32, Const<2>>>,
+    t1: &Array<Vector<f32, Const<2>>>,
+    t2: &Array<Vector<f32, Const<2>>>,
+    t3: &Array<Vector<f32, Const<2>>>,
+) {
+    if r < rows_u32 {
+        let row = base_v2 + (r as usize) * row_stride_v2;
+        let tu = t as usize;
+        let v0 = t0[reg_idx];
+        let v1 = t1[reg_idx];
+        let v2 = t2[reg_idx];
+        let v3 = t3[reg_idx];
+        let mut o0 = Vector::<bf16, Const<2>>::empty();
+        o0[0] = bf16::cast_from(v0[0]);
+        o0[1] = bf16::cast_from(v0[1]);
+        let mut o1 = Vector::<bf16, Const<2>>::empty();
+        o1[0] = bf16::cast_from(v1[0]);
+        o1[1] = bf16::cast_from(v1[1]);
+        let mut o2 = Vector::<bf16, Const<2>>::empty();
+        o2[0] = bf16::cast_from(v2[0]);
+        o2[1] = bf16::cast_from(v2[1]);
+        let mut o3 = Vector::<bf16, Const<2>>::empty();
+        o3[0] = bf16::cast_from(v3[0]);
+        o3[1] = bf16::cast_from(v3[1]);
+        dst[row + tu] = o0;
+        dst[row + tu + 4usize] = o1;
+        dst[row + tu + 8usize] = o2;
+        dst[row + tu + 12usize] = o3;
+    }
+}
+
+/// Wave 39D: 1-warp streaming rectangular Policy Cross-Attention MMA forward (`A <= 16`).
+/// Streams K/V tiles through a single stride-40 `16x40` SMEM tile (1.28 KiB, zero dead warps,
+/// `sync_plane()` only) using 128-bit `bf16x8` (`Vector<bf16, Const<8>>`) K/V loads,
+/// `Vector<Q, Const<2>>` Q loads, and `bf16x2` O stores.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn policy_cross_attn_mma_fwd_1w_v8_w39d_kernel<Q: Float, W: Float>(
+    q: &Array<Vector<Q, Const<2>>>,
+    k: &Array<Vector<bf16, Const<8>>>,
+    v: &Array<Vector<bf16, Const<8>>>,
+    pad_penalty: &Array<W>,
+    out: &mut Array<Vector<bf16, Const<2>>>,
+    lse_out: &mut Array<f32>,
+    scale: f32,
+    a_u32: u32,
+    n_u32: u32,
+    n_heads_u32: u32,
+    #[comptime] save_lse: bool,
+    #[comptime] num_k_tiles: u32,
+    #[define(Q)] _q_dt: StorageType,
+    #[define(W)] _w_dt: StorageType,
+) {
+    let lane = UNIT_POS_X;
+    let head_idx = CUBE_POS_X;
+    let batch_idx = CUBE_POS_Y;
+    let bh_idx = batch_idx * n_heads_u32 + head_idx;
+
+    let mut s_kv = SharedMemory::<bf16>::new_aligned(16usize * 40usize, 16usize);
+
+    let a = a_u32 as usize;
+    let n = n_u32 as usize;
+    let qkv_row_stride_v2 = (n_heads_u32 as usize) * 16usize;
+    let qkv_row_stride_v8 = (n_heads_u32 as usize) * 4usize;
+    let q_base_v2 = (batch_idx as usize) * a * qkv_row_stride_v2 + (head_idx as usize) * 16usize;
+    let kv_base_v8 = (batch_idx as usize) * n * qkv_row_stride_v8 + (head_idx as usize) * 4usize;
+    let pad_base = (batch_idx as usize) * n;
+    let lse_base = (bh_idx as usize) * a * 2usize;
+
+    let zero = f32::new(0.0_f32);
+    let zero_bf16 = bf16::cast_from(zero);
+    let neg_inf = f32::new(-3.4028234e38_f32);
+
+    let g = lane >> 2u32;
+    let t = lane & 3u32;
+    let c0 = t * 2u32;
+    let r0 = g;
+    let r1 = g + 8u32;
+    let has_r0 = r0 < a_u32;
+    let has_r1 = r1 < a_u32;
+
+    let qa0 = load_bf16x2_frag_a_generic(q, q_base_v2, qkv_row_stride_v2, r0, r1, a_u32, t, 0usize);
+    let qa1 = load_bf16x2_frag_a_generic(q, q_base_v2, qkv_row_stride_v2, r0, r1, a_u32, t, 8usize);
+
+    let def = cmma::MmaDefinition::<bf16, bf16, f32>::new(16usize, 8usize, 16usize);
+    let sub_lane = lane & 7u32;
+    let nth = lane >> 3u32;
+    let ld_k_r_off = (nth >> 1u32) * 8u32 + sub_lane;
+    let ld_k_c_off = (nth & 1u32) * 8u32;
+    let ld_v_r_off = (nth & 1u32) * 8u32 + sub_lane;
+    let ld_v_c_off = (nth >> 1u32) * 8u32;
+    let k_off0 = (ld_k_r_off * 40u32 + ld_k_c_off) as usize;
+    let k_off1 = k_off0 + 16usize;
+    let v_off0 = (ld_v_r_off * 40u32 + ld_v_c_off) as usize;
+    let v_off1 = v_off0 + 16usize;
+
+    let col_v8 = t;
+    let col_bf16 = col_v8 << 3u32;
+
+    let zf2 = Vector::<f32, Const<2>>::new(zero);
+    let mut zero_acc = Array::<Vector<f32, Const<2>>>::new(2usize);
+    zero_acc[0] = zf2;
+    zero_acc[1] = zf2;
+
+    let mut b_lo = Array::<Vector<bf16, Const<2>>>::new(2usize);
+    let mut b_hi = Array::<Vector<bf16, Const<2>>>::new(2usize);
+
+    let mut s_r0 = Array::<f32>::new(comptime!((num_k_tiles * 4u32) as usize));
+    let mut s_r1 = Array::<f32>::new(comptime!((num_k_tiles * 4u32) as usize));
+
+    #[unroll]
+    for kt in 0u32..num_k_tiles {
+        let k_base = kt * 16u32;
+        #[unroll]
+        for bi in 0u32..2u32 {
+            let r_local = (bi << 3u32) + g;
+            let r = k_base + r_local;
+            let sm_idx = (r_local * 40u32 + col_bf16) as usize;
+            if r < n_u32 {
+                let kv = k[kv_base_v8 + (r as usize) * qkv_row_stride_v8 + (col_v8 as usize)];
+                #[unroll]
+                for j in 0usize..8usize {
+                    s_kv[sm_idx + j] = kv[j];
+                }
+            } else {
+                #[unroll]
+                for j in 0usize..8usize {
+                    s_kv[sm_idx + j] = zero_bf16;
+                }
+            }
+        }
+        sync_plane();
+
+        let kb0 = def.load_matrix::<bf16, Const<2>>(
+            &s_kv.slice(k_off0, k_off0 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            false,
+        );
+        b_lo[0] = kb0[0];
+        b_lo[1] = kb0[1];
+        b_hi[0] = kb0[2];
+        b_hi[1] = kb0[3];
+        let mut acc_lo = def.execute(&qa0, &b_lo, &zero_acc);
+        let mut acc_hi = def.execute(&qa0, &b_hi, &zero_acc);
+
+        let kb1 = def.load_matrix::<bf16, Const<2>>(
+            &s_kv.slice(k_off1, k_off1 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            false,
+        );
+        b_lo[0] = kb1[0];
+        b_lo[1] = kb1[1];
+        b_hi[0] = kb1[2];
+        b_hi[1] = kb1[3];
+        mma_acc_inplace(&def, &qa1, &b_lo, &mut acc_lo);
+        mma_acc_inplace(&def, &qa1, &b_hi, &mut acc_hi);
+        sync_plane();
+
+        let base_s = (kt * 4u32) as usize;
+        let col0 = k_base + c0;
+        let col1 = col0 + 1u32;
+        let col2 = col0 + 8u32;
+        let col3 = col0 + 9u32;
+
+        if col0 < n_u32 {
+            let pad_v = f32::cast_from(pad_penalty[pad_base + (col0 as usize)]);
+            s_r0[base_s] = if has_r0 { acc_lo[0][0] * scale + pad_v } else { neg_inf };
+            s_r1[base_s] = if has_r1 { acc_lo[1][0] * scale + pad_v } else { neg_inf };
+        } else {
+            s_r0[base_s] = neg_inf;
+            s_r1[base_s] = neg_inf;
+        }
+        if col1 < n_u32 {
+            let pad_v = f32::cast_from(pad_penalty[pad_base + (col1 as usize)]);
+            s_r0[base_s + 1usize] = if has_r0 { acc_lo[0][1] * scale + pad_v } else { neg_inf };
+            s_r1[base_s + 1usize] = if has_r1 { acc_lo[1][1] * scale + pad_v } else { neg_inf };
+        } else {
+            s_r0[base_s + 1usize] = neg_inf;
+            s_r1[base_s + 1usize] = neg_inf;
+        }
+        if col2 < n_u32 {
+            let pad_v = f32::cast_from(pad_penalty[pad_base + (col2 as usize)]);
+            s_r0[base_s + 2usize] = if has_r0 { acc_hi[0][0] * scale + pad_v } else { neg_inf };
+            s_r1[base_s + 2usize] = if has_r1 { acc_hi[1][0] * scale + pad_v } else { neg_inf };
+        } else {
+            s_r0[base_s + 2usize] = neg_inf;
+            s_r1[base_s + 2usize] = neg_inf;
+        }
+        if col3 < n_u32 {
+            let pad_v = f32::cast_from(pad_penalty[pad_base + (col3 as usize)]);
+            s_r0[base_s + 3usize] = if has_r0 { acc_hi[0][1] * scale + pad_v } else { neg_inf };
+            s_r1[base_s + 3usize] = if has_r1 { acc_hi[1][1] * scale + pad_v } else { neg_inf };
+        } else {
+            s_r0[base_s + 3usize] = neg_inf;
+            s_r1[base_s + 3usize] = neg_inf;
+        }
+    }
+
+    let mut m0 = neg_inf;
+    let mut m1 = neg_inf;
+    #[unroll]
+    for idx in 0usize..comptime!((num_k_tiles * 4u32) as usize) {
+        m0 = m0.max(s_r0[idx]);
+        m1 = m1.max(s_r1[idx]);
+    }
+    m0 = m0.max(plane_shuffle_xor(m0, 2u32));
+    m0 = m0.max(plane_shuffle_xor(m0, 1u32));
+    m1 = m1.max(plane_shuffle_xor(m1, 2u32));
+    m1 = m1.max(plane_shuffle_xor(m1, 1u32));
+
+    let mut l0 = zero;
+    let mut l1 = zero;
+    #[unroll]
+    for kt in 0u32..num_k_tiles {
+        let k_base = kt * 16u32;
+        let base_s = (kt * 4u32) as usize;
+        let col0 = k_base + c0;
+        let col1 = col0 + 1u32;
+        let col2 = col0 + 8u32;
+        let col3 = col0 + 9u32;
+
+        let e0_0 = if has_r0 && col0 < n_u32 { (s_r0[base_s] - m0).exp() } else { zero };
+        let e0_1 = if has_r0 && col1 < n_u32 { (s_r0[base_s + 1usize] - m0).exp() } else { zero };
+        let e0_2 = if has_r0 && col2 < n_u32 { (s_r0[base_s + 2usize] - m0).exp() } else { zero };
+        let e0_3 = if has_r0 && col3 < n_u32 { (s_r0[base_s + 3usize] - m0).exp() } else { zero };
+        s_r0[base_s] = e0_0;
+        s_r0[base_s + 1usize] = e0_1;
+        s_r0[base_s + 2usize] = e0_2;
+        s_r0[base_s + 3usize] = e0_3;
+        l0 += e0_0 + e0_1 + e0_2 + e0_3;
+
+        let e1_0 = if has_r1 && col0 < n_u32 { (s_r1[base_s] - m1).exp() } else { zero };
+        let e1_1 = if has_r1 && col1 < n_u32 { (s_r1[base_s + 1usize] - m1).exp() } else { zero };
+        let e1_2 = if has_r1 && col2 < n_u32 { (s_r1[base_s + 2usize] - m1).exp() } else { zero };
+        let e1_3 = if has_r1 && col3 < n_u32 { (s_r1[base_s + 3usize] - m1).exp() } else { zero };
+        s_r1[base_s] = e1_0;
+        s_r1[base_s + 1usize] = e1_1;
+        s_r1[base_s + 2usize] = e1_2;
+        s_r1[base_s + 3usize] = e1_3;
+        l1 += e1_0 + e1_1 + e1_2 + e1_3;
+    }
+    l0 += plane_shuffle_xor(l0, 2u32);
+    l0 += plane_shuffle_xor(l0, 1u32);
+    l1 += plane_shuffle_xor(l1, 2u32);
+    l1 += plane_shuffle_xor(l1, 1u32);
+
+    let inv_l0 = if l0 > zero { f32::new(1.0_f32) / l0 } else { zero };
+    let inv_l1 = if l1 > zero { f32::new(1.0_f32) / l1 } else { zero };
+
+    if comptime!(save_lse) {
+        if t == 0u32 {
+            if has_r0 {
+                let lse_idx = lse_base + (r0 as usize) * 2usize;
+                lse_out[lse_idx] = m0;
+                lse_out[lse_idx + 1usize] = inv_l0;
+            }
+            if has_r1 {
+                let lse_idx = lse_base + (r1 as usize) * 2usize;
+                lse_out[lse_idx] = m1;
+                lse_out[lse_idx + 1usize] = inv_l1;
+            }
+        }
+    }
+
+    let mut o0 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    let mut o1 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    let mut o2 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    let mut o3 = Array::<Vector<f32, Const<2>>>::new(2usize);
+    o0[0] = zf2;
+    o0[1] = zf2;
+    o1[0] = zf2;
+    o1[1] = zf2;
+    o2[0] = zf2;
+    o2[1] = zf2;
+    o3[0] = zf2;
+    o3[1] = zf2;
+
+    let mut pa = Array::<Vector<bf16, Const<2>>>::new(4usize);
+    #[unroll]
+    for kt in 0u32..num_k_tiles {
+        let k_base = kt * 16u32;
+        #[unroll]
+        for bi in 0u32..2u32 {
+            let r_local = (bi << 3u32) + g;
+            let r = k_base + r_local;
+            let sm_idx = (r_local * 40u32 + col_bf16) as usize;
+            if r < n_u32 {
+                let vv = v[kv_base_v8 + (r as usize) * qkv_row_stride_v8 + (col_v8 as usize)];
+                #[unroll]
+                for j in 0usize..8usize {
+                    s_kv[sm_idx + j] = vv[j];
+                }
+            } else {
+                #[unroll]
+                for j in 0usize..8usize {
+                    s_kv[sm_idx + j] = zero_bf16;
+                }
+            }
+        }
+
+        let base_s = (kt * 4u32) as usize;
+        let mut p0 = Vector::<bf16, Const<2>>::empty();
+        p0[0] = bf16::cast_from(s_r0[base_s] * inv_l0);
+        p0[1] = bf16::cast_from(s_r0[base_s + 1usize] * inv_l0);
+        let mut p1 = Vector::<bf16, Const<2>>::empty();
+        p1[0] = bf16::cast_from(s_r1[base_s] * inv_l1);
+        p1[1] = bf16::cast_from(s_r1[base_s + 1usize] * inv_l1);
+        let mut p2 = Vector::<bf16, Const<2>>::empty();
+        p2[0] = bf16::cast_from(s_r0[base_s + 2usize] * inv_l0);
+        p2[1] = bf16::cast_from(s_r0[base_s + 3usize] * inv_l0);
+        let mut p3 = Vector::<bf16, Const<2>>::empty();
+        p3[0] = bf16::cast_from(s_r1[base_s + 2usize] * inv_l1);
+        p3[1] = bf16::cast_from(s_r1[base_s + 3usize] * inv_l1);
+        pa[0] = p0;
+        pa[1] = p1;
+        pa[2] = p2;
+        pa[3] = p3;
+
+        sync_plane();
+
+        let vb0 = def.load_matrix::<bf16, Const<2>>(
+            &s_kv.slice(v_off0, v_off0 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            true,
+        );
+        b_lo[0] = vb0[0];
+        b_lo[1] = vb0[1];
+        b_hi[0] = vb0[2];
+        b_hi[1] = vb0[3];
+        mma_acc_inplace(&def, &pa, &b_lo, &mut o0);
+        mma_acc_inplace(&def, &pa, &b_hi, &mut o1);
+
+        let vb1 = def.load_matrix::<bf16, Const<2>>(
+            &s_kv.slice(v_off1, v_off1 + 8usize),
+            cmma::MatrixIdent::B,
+            4usize,
+            true,
+        );
+        b_lo[0] = vb1[0];
+        b_lo[1] = vb1[1];
+        b_hi[0] = vb1[2];
+        b_hi[1] = vb1[3];
+        mma_acc_inplace(&def, &pa, &b_lo, &mut o2);
+        mma_acc_inplace(&def, &pa, &b_hi, &mut o3);
+        sync_plane();
+    }
+
+    store_bf16x2_row_4tiles(out, q_base_v2, qkv_row_stride_v2, r0, a_u32, t, 0usize, &o0, &o1, &o2, &o3);
+    store_bf16x2_row_4tiles(out, q_base_v2, qkv_row_stride_v2, r1, a_u32, t, 1usize, &o0, &o1, &o2, &o3);
+}
+
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn policy_cross_attn_mma_bwd_kernel<Q: Float, W: Float>(
@@ -3297,29 +3725,54 @@ impl Operation<CudaRt> for PolicyCrossAttnFwdOp {
             if kv_dt == DType::BF16 && client_supports_bf16_mma(&out.client) {
                 let num_q_tiles = a.div_ceil(16) as u32;
                 let num_k_tiles = n.div_ceil(16) as u32;
-                let num_warps = num_q_tiles.max(num_k_tiles);
-                let cube_dim = CubeDim::new_2d(32, num_warps);
-                unsafe {
-                    policy_cross_attn_mma_fwd_kernel::launch_unchecked(
-                        &out.client,
-                        cube_count,
-                        cube_dim,
-                        q.into_array_arg(),
-                        k.into_array_arg(),
-                        v.into_array_arg(),
-                        pad.into_array_arg(),
-                        out.clone().into_array_arg(),
-                        lse_arg,
-                        self.scale,
-                        a as u32,
-                        n as u32,
-                        self.n_heads as u32,
-                        save_lse,
-                        num_q_tiles,
-                        num_k_tiles,
-                        q_dt.into(),
-                        w_dt.into(),
-                    );
+                if num_q_tiles == 1 && wave39d_policy_1w_v8_enabled() {
+                    let cube_dim = CubeDim::new_2d(32, 1);
+                    unsafe {
+                        policy_cross_attn_mma_fwd_1w_v8_w39d_kernel::launch_unchecked(
+                            &out.client,
+                            cube_count,
+                            cube_dim,
+                            q.into_array_arg(),
+                            k.into_array_arg(),
+                            v.into_array_arg(),
+                            pad.into_array_arg(),
+                            out.clone().into_array_arg(),
+                            lse_arg,
+                            self.scale,
+                            a as u32,
+                            n as u32,
+                            self.n_heads as u32,
+                            save_lse,
+                            num_k_tiles,
+                            q_dt.into(),
+                            w_dt.into(),
+                        );
+                    }
+                } else {
+                    let num_warps = num_q_tiles.max(num_k_tiles);
+                    let cube_dim = CubeDim::new_2d(32, num_warps);
+                    unsafe {
+                        policy_cross_attn_mma_fwd_kernel::launch_unchecked(
+                            &out.client,
+                            cube_count,
+                            cube_dim,
+                            q.into_array_arg(),
+                            k.into_array_arg(),
+                            v.into_array_arg(),
+                            pad.into_array_arg(),
+                            out.clone().into_array_arg(),
+                            lse_arg,
+                            self.scale,
+                            a as u32,
+                            n as u32,
+                            self.n_heads as u32,
+                            save_lse,
+                            num_q_tiles,
+                            num_k_tiles,
+                            q_dt.into(),
+                            w_dt.into(),
+                        );
+                    }
                 }
             } else {
                 let n_tile: u32 = if n <= 16 {
@@ -3864,6 +4317,7 @@ mod tests {
     struct ModeGuard {
         prev_mode: u8,
         prev_blend: bool,
+        prev_w39d: bool,
     }
 
     impl ModeGuard {
@@ -3871,6 +4325,7 @@ mod tests {
             Self {
                 prev_mode: wave35c_mode(),
                 prev_blend: WAVE35C_SMOLGEN_BLEND.load(Ordering::Relaxed),
+                prev_w39d: wave39d_policy_1w_v8_enabled(),
             }
         }
     }
@@ -3880,6 +4335,7 @@ mod tests {
             set_wave35c_mode(self.prev_mode);
             set_wave35c_smolgen_blend(self.prev_blend);
             set_wave35c_policy_parts(true, true);
+            set_wave39d_policy_1w_v8(self.prev_w39d);
         }
     }
 
@@ -4909,6 +5365,313 @@ mod tests {
                     }
                     eprintln!("{line_i}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn wave39d_rectangular_policy_cross_attn_parity() {
+        let _guard = ModeGuard::new();
+        set_wave35c_mode(3);
+        set_wave35c_policy_parts(true, true);
+        let device = CudaDevice::default();
+        let h = 4usize;
+        let hd = 32usize;
+        let d_pol = h * hd;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+
+        let a_vals: &[usize] = &[1, 7, 15, 16, 17, 32];
+        let n_vals: &[usize] = &[15, 16, 31, 32, 63, 64];
+
+        let mut worst_amp_o = 0.0f32;
+        let mut worst_amp_g = 0.0f32;
+        let mut worst_pure_o = 0.0f32;
+
+        for &a in a_vals {
+            for &n in n_vals {
+                let b = 3usize;
+                let seed = 39_400 + (a * 131 + n * 17) as u64;
+                let q_d = rand_vec(b * a * d_pol, seed + 1, 0.9);
+                let k_d = rand_vec(b * n * d_pol, seed + 2, 0.9);
+                let v_d = rand_vec(b * n * d_pol, seed + 3, 0.9);
+                let dy_d = rand_vec(b * a * d_pol, seed + 4, 0.7);
+                let mut pad_d = vec![0.0f32; b * n];
+                pad_d[n - 1] = -1e9;
+                for j in (n / 2)..n {
+                    pad_d[n + j] = -1e9;
+                }
+                for j in 0..n {
+                    pad_d[2 * n + j] = -1e9; // all-masked row
+                }
+
+                let (o_ref, dq_ref, dk_ref, dv_ref) =
+                    cpu_cross_attn_fp64_ref(b, a, n, h, &q_d, &k_d, &v_d, &pad_d, &dy_d, scale);
+
+                let run_amp = |w39d_on: bool| {
+                    set_wave39d_policy_1w_v8(w39d_on);
+                    let q_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(q_d.clone(), [b, a, d_pol]), &device).require_grad();
+                    let k_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(k_d.clone(), [b, n, d_pol]), &device).require_grad();
+                    let v_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(v_d.clone(), [b, n, d_pol]), &device).require_grad();
+                    let p_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), &device);
+                    let dy_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(dy_d.clone(), [b, a, d_pol]), &device);
+                    let o = try_fused_policy_cross_attn(
+                        q_t.clone(),
+                        k_t.clone().cast(FloatDType::BF16),
+                        v_t.clone().cast(FloatDType::BF16),
+                        p_t,
+                        scale,
+                        h,
+                    )
+                    .expect("policy_cross_attn amp");
+                    assert_eq!(o.dtype(), DType::BF16);
+                    let g = (o.clone().cast(FloatDType::F32) * dy_t).sum().backward();
+                    (
+                        o.cast(FloatDType::F32).into_data().to_vec::<f32>().unwrap(),
+                        q_t.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        k_t.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        v_t.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    )
+                };
+
+                let run_pure = |w39d_on: bool| {
+                    set_wave39d_policy_1w_v8(w39d_on);
+                    let q_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(q_d.clone(), [b, a, d_pol]), (&device, DType::BF16));
+                    let k_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(k_d.clone(), [b, n, d_pol]), (&device, DType::BF16));
+                    let v_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(v_d.clone(), [b, n, d_pol]), (&device, DType::BF16));
+                    let p_p = Tensor::<CudaBf16, 2>::from_data(TensorData::new(pad_d.clone(), [b, n]), (&device, DType::BF16));
+                    let o_p = try_fused_policy_cross_attn(q_p, k_p, v_p, p_p, scale, h)
+                        .expect("policy_cross_attn pure bf16");
+                    assert_eq!(o_p.dtype(), DType::BF16);
+                    o_p.into_data().convert::<f32>().to_vec::<f32>().unwrap()
+                };
+
+                let (o0, dq0, dk0, dv0) = run_amp(false);
+                let p0 = run_pure(false);
+                let (om, dqm, dkm, dvm) = run_amp(true);
+                assert_eq!(o0, om, "W39D 1w_v8 AMP fwd bit mismatch A={a} N={n}");
+                assert_eq!(dq0, dqm, "W39D 1w_v8 AMP dQ bit mismatch A={a} N={n}");
+                assert_eq!(dk0, dkm, "W39D 1w_v8 AMP dK bit mismatch A={a} N={n}");
+                assert_eq!(dv0, dvm, "W39D 1w_v8 AMP dV bit mismatch A={a} N={n}");
+
+                let pm = run_pure(true);
+                assert_eq!(p0, pm, "W39D 1w_v8 pure-BF16 fwd bit mismatch A={a} N={n}");
+
+                let eo = max_abs_diff(&o_ref, &om);
+                let eg = max_abs_diff(&dq_ref, &dqm)
+                    .max(max_abs_diff(&dk_ref, &dkm))
+                    .max(max_abs_diff(&dv_ref, &dvm));
+                let ep = max_abs_diff(&o_ref, &pm);
+                worst_amp_o = worst_amp_o.max(eo);
+                worst_amp_g = worst_amp_g.max(eg);
+                worst_pure_o = worst_pure_o.max(ep);
+                assert!(
+                    eo < 2e-2 && eg < 4e-2 && ep < 2e-2,
+                    "W39D 1w_v8 FP64 parity A={a} N={n}: eo={eo:.2e} eg={eg:.2e} ep={ep:.2e}"
+                );
+            }
+        }
+        eprintln!(
+            "[Wave39D rectangular policy_cross_attn parity] 36 shapes BIT-EXACT vs baseline | FP64 amp={worst_amp_o:.2e}/{worst_amp_g:.2e} pure={worst_pure_o:.2e} PASS"
+        );
+    }
+
+    #[ignore = "Wave 39D RTX 5070 Ti 2-run synced interleaved A/B: isolated policy_cross_attn + full V4Model"]
+    #[test]
+    fn wave39d_rtx5070ti_policy_ab_benchmark() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        let _guard = ModeGuard::new();
+        set_wave35c_mode(3);
+        set_wave35c_smolgen_blend(true);
+        set_wave35c_policy_parts(true, true);
+
+        let device = CudaDevice::default();
+        let bs = 512usize;
+        let ba = 16usize;
+        let h = 4usize;
+        let hd = 32usize;
+        let d_pol = h * hd;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let variants: &[(&str, bool)] = &[("base", false), ("1w_v8", true)];
+
+        for run in 1..=2usize {
+            eprintln!("=== Wave 39D D1 Policy Cross-Attn A/B Run {run}/2 (B={bs}, A={ba}) ===");
+
+            // 1. Isolated policy_cross_attn: pure BF16 fwd-only & AMP-BF16 fwd+bwd (grads consumed!)
+            for &bn in &[16usize, 32, 64] {
+                let q_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * d_pol], [bs, ba, d_pol]), (&device, DType::BF16));
+                let k_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * d_pol], [bs, bn, d_pol]), (&device, DType::BF16));
+                let v_p = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * d_pol], [bs, bn, d_pol]), (&device, DType::BF16));
+                let p_p = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![0.0f32; bs * bn], [bs, bn]), (&device, DType::BF16));
+
+                let mut fwd_us: Vec<Vec<f64>> = vec![Vec::with_capacity(20); variants.len()];
+                let inner_rep = 8usize;
+                for &(_, on) in variants {
+                    set_wave39d_policy_1w_v8(on);
+                    for _ in 0..3 {
+                        let o = try_fused_policy_cross_attn(q_p.clone(), k_p.clone(), v_p.clone(), p_p.clone(), scale, h).unwrap();
+                        std::hint::black_box(o);
+                    }
+                    CudaBf16::sync(&device).expect("warm");
+                }
+                for _ in 0..20 {
+                    for (vi, &(_, on)) in variants.iter().enumerate() {
+                        set_wave39d_policy_1w_v8(on);
+                        CudaBf16::sync(&device).expect("pre");
+                        let t0 = Instant::now();
+                        for _ in 0..inner_rep {
+                            let o = try_fused_policy_cross_attn(q_p.clone(), k_p.clone(), v_p.clone(), p_p.clone(), scale, h).unwrap();
+                            std::hint::black_box(o);
+                        }
+                        CudaBf16::sync(&device).expect("post");
+                        fwd_us[vi].push(t0.elapsed().as_secs_f64() * 1e6 / inner_rep as f64);
+                    }
+                }
+                let mut line = format!("[W39D ISO-XATTN FWD   R{run} A={ba:2} N={bn:2}]");
+                let mut bmed = 1.0f64;
+                for (vi, &(name, _)) in variants.iter().enumerate() {
+                    fwd_us[vi].sort_by(|a, b| a.total_cmp(b));
+                    let med = fwd_us[vi][fwd_us[vi].len() / 2];
+                    if vi == 0 { bmed = med; }
+                    let _ = write!(line, " {name}={:6.1}/{med:6.1}us({:.2}x)", fwd_us[vi][0], bmed / med);
+                }
+                eprintln!("{line}");
+
+                let q_a = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * d_pol], [bs, ba, d_pol]), &device).require_grad();
+                let k_a = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * d_pol], [bs, bn, d_pol]), &device).require_grad();
+                let v_a = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * d_pol], [bs, bn, d_pol]), &device).require_grad();
+                let p_a = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.0f32; bs * bn], [bs, bn]), &device);
+                let dy_a = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.05f32; bs * ba * d_pol], [bs, ba, d_pol]), &device);
+                let mut fb_us: Vec<Vec<f64>> = vec![Vec::with_capacity(16); variants.len()];
+                for &(_, on) in variants {
+                    set_wave39d_policy_1w_v8(on);
+                    for _ in 0..3 {
+                        let o = try_fused_policy_cross_attn(q_a.clone(), k_a.clone().cast(FloatDType::BF16), v_a.clone().cast(FloatDType::BF16), p_a.clone(), scale, h).unwrap();
+                        let g = (o.cast(FloatDType::F32) * dy_a.clone()).sum().backward();
+                        std::hint::black_box((q_a.grad(&g), k_a.grad(&g), v_a.grad(&g)));
+                    }
+                    AdCuda::sync(&device).expect("warm");
+                }
+                for _ in 0..16 {
+                    for (vi, &(_, on)) in variants.iter().enumerate() {
+                        set_wave39d_policy_1w_v8(on);
+                        AdCuda::sync(&device).expect("pre");
+                        let t0 = Instant::now();
+                        for _ in 0..4 {
+                            let o = try_fused_policy_cross_attn(q_a.clone(), k_a.clone().cast(FloatDType::BF16), v_a.clone().cast(FloatDType::BF16), p_a.clone(), scale, h).unwrap();
+                            let g = (o.cast(FloatDType::F32) * dy_a.clone()).sum().backward();
+                            std::hint::black_box((q_a.grad(&g), k_a.grad(&g), v_a.grad(&g)));
+                        }
+                        AdCuda::sync(&device).expect("post");
+                        fb_us[vi].push(t0.elapsed().as_secs_f64() * 1e6 / 4.0);
+                    }
+                }
+                let mut line_fb = format!("[W39D ISO-XATTN F+B   R{run} A={ba:2} N={bn:2}]");
+                let mut bmed_fb = 1.0f64;
+                for (vi, &(name, _)) in variants.iter().enumerate() {
+                    fb_us[vi].sort_by(|a, b| a.total_cmp(b));
+                    let med = fb_us[vi][fb_us[vi].len() / 2];
+                    if vi == 0 { bmed_fb = med; }
+                    let _ = write!(line_fb, " {name}={:6.1}/{med:6.1}us({:.2}x)", fb_us[vi][0], bmed_fb / med);
+                }
+                eprintln!("{line_fb}");
+            }
+
+            // 2. Full V4Model (static, B=512, A=16, N in {16, 32, 64}): AMP-BF16 train+AdamW & pure-BF16 infer
+            let cfg = V4Config::tactical_192x3();
+            for &bn in &[16usize, 32, 64] {
+                let mut rng = SplitMix64::new(39_490 + bn as u64);
+                let codes: Vec<i32> = (0..bs * bn * bn)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+
+                let pair_t = Tensor::<AdCuda, 3, BurnInt>::from_data(TensorData::new(codes.clone(), [bs, bn, bn]), &device);
+                let ent_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), &device);
+                let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+                let goal_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), &device);
+                let act_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), &device);
+                let ai_t = Tensor::<AdCuda, 2, BurnInt>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let ti_t = Tensor::<AdCuda, 2, BurnInt>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), &device);
+                let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &device);
+
+                let m0 = V4Model::<AdCuda>::new(cfg, &device).with_amp_bf16(true);
+                let mut models: Vec<V4Model<AdCuda>> = variants.iter().map(|_| m0.clone()).collect();
+                let mut optims: Vec<V4FusedAdamW<AdCuda>> = variants.iter().map(|_| V4FusedAdamW::new(V4FusedAdamWConfig::new().with_ema_decay(Some(0.995)))).collect();
+                let steps = 10usize;
+                let mut tr_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(steps); variants.len()];
+                for (vi, &(_, on)) in variants.iter().enumerate() {
+                    set_wave39d_policy_1w_v8(on);
+                    for _ in 0..2 {
+                        let o = models[vi].forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                        let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0) + o.value.hl_logits.mean() + o.policy_q.sibling_q.mean();
+                        let g = l.backward();
+                        let m = models[vi].clone();
+                        models[vi] = optims[vi].step(1e-3, m, g);
+                    }
+                }
+                for _ in 0..steps {
+                    for (vi, &(_, on)) in variants.iter().enumerate() {
+                        set_wave39d_policy_1w_v8(on);
+                        AdCuda::sync(&device).expect("pre");
+                        let t0 = Instant::now();
+                        let o = models[vi].forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                        let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0) + o.value.hl_logits.mean() + o.policy_q.sibling_q.mean();
+                        let g = l.backward();
+                        let m = models[vi].clone();
+                        models[vi] = optims[vi].step(1e-3, m, g);
+                        AdCuda::sync(&device).expect("post");
+                        tr_ms[vi].push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                let mut line_tr = format!("[W39D V4Model TRAIN   R{run} A={ba:2} N={bn:2}]");
+                let mut bmed_tr = 1.0f64;
+                for (vi, &(name, _)) in variants.iter().enumerate() {
+                    tr_ms[vi].sort_by(|a, b| a.total_cmp(b));
+                    let med = tr_ms[vi][tr_ms[vi].len() / 2];
+                    if vi == 0 { bmed_tr = med; }
+                    let _ = write!(line_tr, " {name}={:5.2}/{med:5.2}ms({:.3}x)", tr_ms[vi][0], bmed_tr / med);
+                }
+                eprintln!("{line_tr}");
+
+                let bf_model = V4Model::<CudaBf16>::new(cfg, &device);
+                let pair_b = Tensor::<CudaBf16, 3, BurnInt>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+                let ent_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), (&device, DType::BF16));
+                let mask_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), (&device, DType::BF16));
+                let goal_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), (&device, DType::BF16));
+                let act_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), (&device, DType::BF16));
+                let ai_b = Tensor::<CudaBf16, 2, BurnInt>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let ti_b = Tensor::<CudaBf16, 2, BurnInt>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let mut inf_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(14); variants.len()];
+                for &(_, on) in variants {
+                    set_wave39d_policy_1w_v8(on);
+                    for _ in 0..3 {
+                        let o = bf_model.forward(ent_b.clone(), mask_b.clone(), pair_b.clone(), Some(goal_b.clone()), act_b.clone(), ai_b.clone(), ti_b.clone());
+                        std::hint::black_box((o.value.hl_logits, o.policy_q.policy_logits));
+                    }
+                    CudaBf16::sync(&device).expect("warm");
+                }
+                for _ in 0..14 {
+                    for (vi, &(_, on)) in variants.iter().enumerate() {
+                        set_wave39d_policy_1w_v8(on);
+                        CudaBf16::sync(&device).expect("pre");
+                        let t0 = Instant::now();
+                        let o = bf_model.forward(ent_b.clone(), mask_b.clone(), pair_b.clone(), Some(goal_b.clone()), act_b.clone(), ai_b.clone(), ti_b.clone());
+                        std::hint::black_box((o.value.hl_logits, o.policy_q.policy_logits));
+                        CudaBf16::sync(&device).expect("post");
+                        inf_ms[vi].push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                let mut line_inf = format!("[W39D V4Model INFER   R{run} A={ba:2} N={bn:2}]");
+                let mut bmed_inf = 1.0f64;
+                for (vi, &(name, _)) in variants.iter().enumerate() {
+                    inf_ms[vi].sort_by(|a, b| a.total_cmp(b));
+                    let med = inf_ms[vi][inf_ms[vi].len() / 2];
+                    if vi == 0 { bmed_inf = med; }
+                    let _ = write!(line_inf, " {name}={:5.2}/{med:5.2}ms({:.3}x)", inf_ms[vi][0], bmed_inf / med);
+                }
+                eprintln!("{line_inf}");
             }
         }
     }
