@@ -1,0 +1,1341 @@
+//! Wave 39B: Portable WGPU (`Wgpu` / `Vulkan`) `V4MoeModel` FlashPairBias parity,
+//! edge-case coverage, adapter `max_storage_buffer_binding_size` chunking guard, 5-step
+//! `V4FusedAdamW` convergence, 2-run synced interleaved A/B benchmarks, and separate-process
+//! CubeCL reserved VRAM probes.
+//!
+//! Honest adapter note: passing these tests validates Burn/CubeCL WGPU/Vulkan compute execution
+//! on the reported hardware adapter (NVIDIA Vulkan on this workstation) only; it never implies
+//! AMD ROCm or CUDA compatibility.
+
+#![cfg(all(feature = "burn-ndarray", feature = "gpu-wgpu"))]
+
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use burn_autodiff::Autodiff;
+use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+use burn_core::module::{AutodiffModule, Module, ModuleVisitor, Param};
+use burn_core::tensor::backend::{AutodiffBackend, Backend};
+use burn_core::tensor::{Int, Tensor, TensorData};
+use burn_ndarray::{NdArray, NdArrayDevice};
+use burn_nn::Linear;
+use burn_wgpu::graphics::AutoGraphicsApi;
+use burn_wgpu::{RuntimeOptions, Vulkan, Wgpu, WgpuDevice, init_setup};
+use cortex_env::SplitMix64;
+use cortex_nn::v4_burn::{set_wgpu_elemwise_switches, set_wgpu_flash_attn_switch};
+use cortex_nn::v4_moe::{CpuV4MoeNet, CpuV4MoeScratch};
+use cortex_nn::v4_moe_burn::{
+    set_wgpu_moe_flash_pair_bias_switch, set_wgpu_moe_max_storage_bytes_override,
+    wgpu_moe_max_storage_buffer_bytes,
+};
+use cortex_nn::{
+    PAIR_BUCKETS_TACTICAL, PAIR_JOINT_COUNT_TACTICAL, V4Config, V4FusedAdamWConfig, V4MoeConfig,
+    V4MoeFfn, V4MoeModel, masked_t2_kl_loss,
+};
+
+type CpuAd = Autodiff<NdArray<f32>, NoCheckpointing>;
+type WgpuAd = Autodiff<Wgpu<f32, i32, u32>, NoCheckpointing>;
+type WgpuPlain = Wgpu<f32, i32, u32>;
+type VulkanAd = Autodiff<Vulkan<f32, i32>, NoCheckpointing>;
+type VulkanPlain = Vulkan<f32, i32>;
+
+struct WgpuHardwareHandle {
+    device: WgpuDevice,
+    adapter_desc: String,
+    max_storage_bytes: u64,
+}
+
+fn init_wgpu_gpu() -> &'static WgpuHardwareHandle {
+    static HANDLE: OnceLock<WgpuHardwareHandle> = OnceLock::new();
+    HANDLE.get_or_init(|| {
+        let device = WgpuDevice::default();
+        let setup = init_setup::<AutoGraphicsApi>(&device, RuntimeOptions::default());
+        let info = setup.adapter.get_info();
+        let device_type = format!("{:?}", info.device_type);
+        let backend = format!("{:?}", info.backend);
+        let adapter_desc = format!(
+            "adapter=\"{}\" vendor=0x{:04x} device=0x{:04x} type={} backend={} driver=\"{}\" driver_info=\"{}\"",
+            info.name,
+            info.vendor,
+            info.device,
+            device_type,
+            backend,
+            info.driver,
+            info.driver_info
+        );
+        let max_storage_bytes = wgpu_moe_max_storage_buffer_bytes::<WgpuPlain>(&device)
+            .expect("WgpuDevice must report max_page_size");
+        eprintln!(
+            "[Wave39B WGPU] {adapter_desc} | max_storage_buffer_bytes={} ({:.1} MiB) | note=NVIDIA Vulkan only, never implies AMD ROCm/CUDA",
+            max_storage_bytes,
+            max_storage_bytes as f64 / (1024.0 * 1024.0),
+        );
+        assert!(
+            device_type == "DiscreteGpu" || device_type == "IntegratedGpu",
+            "WGPU adapter must be a hardware GPU, got {device_type} ({adapter_desc})"
+        );
+        assert_ne!(backend, "Noop", "WGPU backend must not be Noop");
+        let name_lc = info.name.to_ascii_lowercase();
+        for forbidden in ["warp", "llvmpipe", "swiftshader", "lavapipe", "software"] {
+            assert!(
+                !name_lc.contains(forbidden),
+                "WGPU selected software adapter matching '{forbidden}' ({adapter_desc})"
+            );
+        }
+        WgpuHardwareHandle {
+            device,
+            adapter_desc,
+            max_storage_bytes,
+        }
+    })
+}
+
+struct Wave39bGuard;
+impl Drop for Wave39bGuard {
+    fn drop(&mut self) {
+        set_wgpu_elemwise_switches(true, true);
+        set_wgpu_flash_attn_switch(true);
+        set_wgpu_moe_flash_pair_bias_switch(true);
+        set_wgpu_moe_max_storage_bytes_override(0);
+    }
+}
+
+fn rand_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut rng = SplitMix64::new(seed);
+    (0..len)
+        .map(|_| (rng.next_f32() * 2.0 - 1.0) * scale)
+        .collect()
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let mut m = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        assert!(x.is_finite() && y.is_finite(), "non-finite value: x={x}, y={y}");
+        m = m.max((x - y).abs());
+    }
+    m
+}
+
+fn mae_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| {
+            assert!(x.is_finite() && y.is_finite(), "non-finite value: x={x}, y={y}");
+            (x - y).abs()
+        })
+        .sum::<f32>()
+        / a.len().max(1) as f32
+}
+
+fn push_param_grad<B: AutodiffBackend, const D: usize>(
+    out: &mut Vec<(String, Vec<f32>)>,
+    name: String,
+    param: &Param<Tensor<B, D>>,
+    grads: &B::Gradients,
+) {
+    let g = param
+        .grad(grads)
+        .unwrap_or_else(|| panic!("missing grad for {name}"))
+        .into_data()
+        .convert::<f32>()
+        .to_vec::<f32>()
+        .expect("f32 grad");
+    assert!(g.iter().all(|v| v.is_finite()), "non-finite grad for {name}");
+    out.push((name, g));
+}
+
+fn push_linear_grads<B: AutodiffBackend>(
+    out: &mut Vec<(String, Vec<f32>)>,
+    name: &str,
+    lin: &Linear<B>,
+    grads: &B::Gradients,
+) {
+    push_param_grad(out, format!("{name}.weight"), &lin.weight, grads);
+    if let Some(ref b) = lin.bias {
+        push_param_grad(out, format!("{name}.bias"), b, grads);
+    }
+}
+
+fn collect_moe_model_grads<B: AutodiffBackend>(
+    model: &V4MoeModel<B>,
+    grads: &B::Gradients,
+) -> Vec<(String, Vec<f32>)> {
+    let mut out = Vec::new();
+    push_linear_grads(&mut out, "enc_linear", &model.enc_linear, grads);
+    if let Some(ref fp) = model.film_proj {
+        push_linear_grads(&mut out, "film_proj", fp, grads);
+    }
+    push_param_grad(&mut out, "pair_table".to_string(), &model.pair_table, grads);
+    if let Some(ref ptd) = model.pair_table_dyn {
+        push_param_grad(&mut out, "pair_table_dyn".to_string(), ptd, grads);
+    }
+    for (li, layer) in model.layers.iter().enumerate() {
+        push_param_grad(&mut out, format!("L{li}.norm1.gamma"), &layer.norm1.gamma, grads);
+        push_linear_grads(&mut out, &format!("L{li}.qkv"), &layer.qkv, grads);
+        push_linear_grads(&mut out, &format!("L{li}.o_proj"), &layer.o_proj, grads);
+        push_param_grad(&mut out, format!("L{li}.norm2.gamma"), &layer.norm2.gamma, grads);
+        if let Some(ref sg) = layer.smolgen_proj {
+            push_linear_grads(&mut out, &format!("L{li}.smolgen_proj"), sg, grads);
+        }
+        push_linear_grads(&mut out, &format!("L{li}.moe.router"), &layer.moe.router, grads);
+        push_linear_grads(&mut out, &format!("L{li}.moe.shared.gu"), &layer.moe.shared.gate_up, grads);
+        push_linear_grads(&mut out, &format!("L{li}.moe.shared.dn"), &layer.moe.shared.down, grads);
+        for (ei, exp) in layer.moe.routed.iter().enumerate() {
+            push_linear_grads(&mut out, &format!("L{li}.moe.r{ei}.gu"), &exp.gate_up, grads);
+            push_linear_grads(&mut out, &format!("L{li}.moe.r{ei}.dn"), &exp.down, grads);
+        }
+    }
+    push_param_grad(&mut out, "final_norm.gamma".to_string(), &model.final_norm.gamma, grads);
+    for (name, lin) in [
+        ("val_fc1", &model.val_fc1),
+        ("val_fc2", &model.val_fc2),
+        ("act_proj", &model.act_proj),
+        ("actor_proj", &model.actor_proj),
+        ("target_proj", &model.target_proj),
+        ("pol_k", &model.pol_k),
+        ("pol_v", &model.pol_v),
+        ("pol_o", &model.pol_o),
+        ("pol_fc1", &model.pol_fc1),
+        ("pol_fc2", &model.pol_fc2),
+        ("survival_head", &model.survival_head),
+    ] {
+        push_linear_grads(&mut out, name, lin, grads);
+    }
+    out
+}
+
+fn compare_grads(a: &[(String, Vec<f32>)], b: &[(String, Vec<f32>)]) -> (f32, String) {
+    assert_eq!(a.len(), b.len());
+    let mut worst = 0.0f32;
+    let mut worst_name = String::new();
+    for ((na, va), (nb, vb)) in a.iter().zip(b.iter()) {
+        assert_eq!(na, nb);
+        let err = max_abs_diff(va, vb);
+        if err > worst {
+            worst = err;
+            worst_name.clone_from(na);
+        }
+    }
+    (worst, worst_name)
+}
+
+fn flatten_model_params<B: Backend>(model: &V4MoeModel<B>) -> Vec<f32> {
+    struct Collector(Vec<f32>);
+    impl<B: Backend> ModuleVisitor<B> for Collector {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+            let v = param
+                .val()
+                .into_data()
+                .convert::<f32>()
+                .to_vec::<f32>()
+                .expect("param f32");
+            self.0.extend_from_slice(&v);
+        }
+    }
+    let mut c = Collector(Vec::new());
+    model.visit(&mut c);
+    c.0
+}
+
+fn build_active_cpu_moe_net(cfg: V4MoeConfig, seed: u64) -> CpuV4MoeNet {
+    let cdev = NdArrayDevice::default();
+    let mut m = V4MoeModel::<CpuAd>::new(cfg, &cdev).expect("init V4MoeModel");
+    let base = cfg.base;
+    let mut rng = SplitMix64::new(seed);
+    let mut fill = |len: usize, scale: f32| -> Vec<f32> {
+        (0..len)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * scale)
+            .collect()
+    };
+    let pt_len = base.n_layers * base.n_heads * base.pair_buckets;
+    m.pair_table = Param::initialized(
+        m.pair_table.id,
+        Tensor::<CpuAd, 3>::from_data(
+            TensorData::new(fill(pt_len, 0.18), [base.n_layers, base.n_heads, base.pair_buckets]),
+            &cdev,
+        )
+        .require_grad(),
+    );
+    if let Some(ref ptd) = m.pair_table_dyn {
+        m.pair_table_dyn = Some(Param::initialized(
+            ptd.id,
+            Tensor::<CpuAd, 3>::from_data(
+                TensorData::new(fill(pt_len, 0.14), [base.n_layers, base.n_heads, base.pair_buckets]),
+                &cdev,
+            )
+            .require_grad(),
+        ));
+    }
+    if let Some(ref mut fp) = m.film_proj {
+        let fd = base.film_out_dim();
+        fp.weight = Param::initialized(
+            fp.weight.id,
+            Tensor::<CpuAd, 2>::from_data(
+                TensorData::new(fill(base.goal_dim * fd, 0.05), [base.goal_dim, fd]),
+                &cdev,
+            )
+            .require_grad(),
+        );
+    }
+    for (li, layer) in m.layers.iter_mut().enumerate() {
+        if let Some(ref mut sg) = layer.smolgen_proj {
+            let sg_out = 2 * base.n_heads;
+            sg.weight = Param::initialized(
+                sg.weight.id,
+                Tensor::<CpuAd, 2>::from_data(
+                    TensorData::new(fill(base.d_model * sg_out, 0.05), [base.d_model, sg_out]),
+                    &cdev,
+                )
+                .require_grad(),
+            );
+        }
+        for (ei, rb) in layer.moe.routing_bias_mut().iter_mut().enumerate() {
+            *rb = ((ei as f32) - (cfg.num_routed_experts as f32) * 0.5 + (li as f32) * 0.25) * 0.03;
+        }
+    }
+    m.to_cpu_moe_net()
+}
+
+fn set_det_survival_head<B: AutodiffBackend>(
+    model: &mut V4MoeModel<B>,
+    sw: &[f32],
+    sb: &[f32],
+    device: &B::Device,
+) {
+    let w_dims = model.survival_head.weight.val().dims();
+    model.survival_head.weight = Param::initialized(
+        model.survival_head.weight.id,
+        Tensor::<B, 2>::from_data(TensorData::new(sw.to_vec(), w_dims), device).require_grad(),
+    );
+    if let Some(ref bp) = model.survival_head.bias {
+        let b_dims = bp.val().dims();
+        model.survival_head.bias = Some(Param::initialized(
+            bp.id,
+            Tensor::<B, 1>::from_data(TensorData::new(sb.to_vec(), b_dims), device).require_grad(),
+        ));
+    }
+}
+
+/// Comprehensive `V4MoeFfn` WGPU/Vulkan edge-case parity:
+/// - `K ∈ {1, 8, 32}`, `top_k ∈ {1, 2, 8}`
+/// - Equal & unequal `s_ff != e_ff`
+/// - Frozen experts (partial routed, shared-only, all experts frozen)
+/// - All-masked batch item & all-masked entire batch + empty experts
+/// - Deterministic smaller-index ties
+/// - Exact device routing counts vs CPU `NdArray` & unfused WGPU
+/// - Adapter `max_storage_buffer_binding_size` chunking & fallback guard
+#[test]
+#[ignore = "Wave 39B: Live WGPU/Vulkan V4MoeFfn edge-case parity; run with --ignored --nocapture --test-threads=1"]
+fn wgpu_wave39b_moe_ffn_edge_parity() {
+    let _guard = Wave39bGuard;
+    set_wgpu_elemwise_switches(true, true);
+    set_wgpu_flash_attn_switch(true);
+
+    let hw = init_wgpu_gpu();
+    let wdev = &hw.device;
+    let cdev = NdArrayDevice::default();
+
+    assert!(hw.max_storage_bytes >= 128 * 1024 * 1024);
+
+    // 0. Standalone single-expert `V4MoeExpertBurn::forward` parity (K=1 expert SwiGLU path)
+    //    + verify `V4MoeConfig::validate()` rejects K=1 (`num_routed_experts < 2`).
+    {
+        let base_cfg = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32);
+        assert!(base_cfg.with_moe(1, 1, 64, 64).validate().is_err());
+
+        let (m, d, d_ff) = (24usize, 64usize, 96usize);
+        let gu_v = rand_vec(d * 2 * d_ff, 39_050, 0.2);
+        let dn_v = rand_vec(d_ff * d, 39_051, 0.2);
+        let x_v = rand_vec(m * d, 39_052, 0.7);
+        let wl_v = rand_vec(m * d, 39_053, 0.3);
+
+        let build_exp = |dev: &WgpuDevice| -> cortex_nn::V4MoeExpertBurn<WgpuAd> {
+            let mut e = cortex_nn::V4MoeExpertBurn::<WgpuAd>::new(d, d_ff, dev);
+            e.gate_up.weight = Param::initialized(
+                e.gate_up.weight.id,
+                Tensor::<WgpuAd, 2>::from_data(TensorData::new(gu_v.clone(), [d, 2 * d_ff]), dev)
+                    .require_grad(),
+            );
+            e.down.weight = Param::initialized(
+                e.down.weight.id,
+                Tensor::<WgpuAd, 2>::from_data(TensorData::new(dn_v.clone(), [d_ff, d]), dev)
+                    .require_grad(),
+            );
+            e
+        };
+        let run_exp = |dev: &WgpuDevice| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let exp = build_exp(dev);
+            let x = Tensor::<WgpuAd, 2>::from_data(TensorData::new(x_v.clone(), [m, d]), dev)
+                .require_grad();
+            let wl = Tensor::<WgpuAd, 2>::from_data(TensorData::new(wl_v.clone(), [m, d]), dev);
+            let y = exp.forward(x.clone(), d_ff);
+            let y_v = y.clone().inner().into_data().to_vec::<f32>().unwrap();
+            let g = (y * wl).sum().backward();
+            let dx = x.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
+            let dgu = exp.gate_up.weight.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
+            (y_v, dx, dgu)
+        };
+        let (yf, dxf, dguf) = run_exp(wdev);
+        let mut exp_c = cortex_nn::V4MoeExpertBurn::<CpuAd>::new(d, d_ff, &cdev);
+        exp_c.gate_up.weight = Param::initialized(
+            exp_c.gate_up.weight.id,
+            Tensor::<CpuAd, 2>::from_data(TensorData::new(gu_v, [d, 2 * d_ff]), &cdev)
+                .require_grad(),
+        );
+        exp_c.down.weight = Param::initialized(
+            exp_c.down.weight.id,
+            Tensor::<CpuAd, 2>::from_data(TensorData::new(dn_v, [d_ff, d]), &cdev).require_grad(),
+        );
+        let xc = Tensor::<CpuAd, 2>::from_data(TensorData::new(x_v, [m, d]), &cdev).require_grad();
+        let wlc = Tensor::<CpuAd, 2>::from_data(TensorData::new(wl_v, [m, d]), &cdev);
+        let yc = exp_c.forward(xc.clone(), d_ff);
+        let yu = yc.clone().inner().into_data().to_vec::<f32>().unwrap();
+        let gc = (yc * wlc).sum().backward();
+        let dxu = xc.grad(&gc).unwrap().into_data().to_vec::<f32>().unwrap();
+        let dguu = exp_c.gate_up.weight.grad(&gc).unwrap().into_data().to_vec::<f32>().unwrap();
+        assert!(max_abs_diff(&yf, &yu) < 2e-4, "single-expert fwd mismatch");
+        assert!(max_abs_diff(&dxf, &dxu) < 5e-4, "single-expert dx mismatch");
+        assert!(max_abs_diff(&dguf, &dguu) < 5e-4, "single-expert dgu mismatch");
+    }
+
+    // 1. Sweep K ∈ {2, 8, 32}, top_k ∈ {1, 2, 8}, equal & unequal s_ff != e_ff, partial/all-masked, empty experts.
+    #[allow(clippy::type_complexity)]
+    let cases: &[(&str, usize, usize, usize, usize, bool, bool, u64)] = &[
+        // (label, K, top_k, s_ff, e_ff, skew_empty_experts, all_masked_batch, seed)
+        ("k2_tk1_eq", 2, 1, 64, 64, false, false, 39_101),
+        ("k2_tk2_uneq", 2, 2, 96, 64, false, false, 39_100),
+        ("k8_tk1_eq", 8, 1, 128, 128, true, false, 39_102),
+        ("k8_tk2_eq_allmask", 8, 2, 128, 128, true, true, 39_103),
+        ("k8_tk8_eq", 8, 8, 64, 64, false, false, 39_104),
+        ("k8_tk2_uneq_128_64", 8, 2, 128, 64, true, false, 39_105),
+        ("k8_tk2_uneq_64_128", 8, 2, 64, 128, false, false, 39_106),
+        ("k32_tk1_eq", 32, 1, 32, 32, true, false, 39_107),
+        ("k32_tk2_uneq", 32, 2, 64, 32, true, false, 39_108),
+        ("k32_tk8_eq", 32, 8, 32, 32, false, false, 39_109),
+    ];
+
+    for &(label, k, top_k, s_ff, e_ff, skew_empty, all_masked, seed) in cases {
+        let base_cfg = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32);
+        let cfg = base_cfg.with_moe(k, top_k, s_ff, e_ff);
+        let d = base_cfg.d_model;
+        let (b, n) = (3usize, 12usize);
+        let t = b * n;
+
+        let mut ffn_c = V4MoeFfn::<CpuAd>::new(&cfg, &cdev).unwrap();
+        if skew_empty && k >= 4 {
+            // Force some experts to be heavily favored and others completely empty (0 tokens).
+            for (ei, rb) in ffn_c.routing_bias_mut().iter_mut().enumerate() {
+                *rb = if ei < top_k { 4.0 } else if ei >= k - 2 { -8.0 } else { 0.0 };
+            }
+        }
+        let cpu_ffn = ffn_c.to_cpu_moe_ffn();
+
+        let x_v = rand_vec(t * d, seed, 0.7);
+        let w_loss_v = rand_vec(t * d, seed + 1, 0.3);
+        let mut mask_v = vec![1.0f32; t];
+        if all_masked {
+            mask_v.fill(0.0);
+        } else {
+            // Batch 0 all-masked, batch 1 partial-masked, batch 2 active.
+            for v in mask_v.iter_mut().take(n) {
+                *v = 0.0;
+            }
+            mask_v[n + n - 1] = 0.0;
+            mask_v[n + n - 2] = 0.0;
+        }
+
+        // Reference CPU Burn + CpuV4MoeFfn
+        let x_c = Tensor::<CpuAd, 3>::from_data(TensorData::new(x_v.clone(), [b, n, d]), &cdev)
+            .require_grad();
+        let m_c = Tensor::<CpuAd, 2>::from_data(TensorData::new(mask_v.clone(), [b, n]), &cdev);
+        let wl_c = Tensor::<CpuAd, 3>::from_data(TensorData::new(w_loss_v.clone(), [b, n, d]), &cdev);
+        let (y_c, cnt_c) = ffn_c.forward_device(x_c.clone(), Some(&m_c));
+        let y_c_v = y_c.clone().inner().into_data().to_vec::<f32>().unwrap();
+        let cnt_c_u64: Vec<u64> = cnt_c
+            .inner()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.round() as u64)
+            .collect();
+        let g_c = (y_c * wl_c).sum().backward();
+        let dx_c = x_c.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap();
+        let drw_c = ffn_c.router.weight.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap();
+        let dsg_c = ffn_c.shared.gate_up.weight.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap();
+        let dr0_c = ffn_c.routed[0].gate_up.weight.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap();
+        let drlast_c = ffn_c.routed[k - 1].gate_up.weight.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap();
+
+        let mut sc = CpuV4MoeScratch::for_config(&cfg, t);
+        let mut y_cpu_raw = vec![0.0f32; t * d];
+        let mut cnt_cpu_raw = vec![0u64; k];
+        cpu_ffn.forward(&x_v, Some(&mask_v), &mut y_cpu_raw, Some(&mut cnt_cpu_raw), &mut sc);
+        assert_eq!(cnt_c_u64, cnt_cpu_raw, "[{label}] CPU burn vs CpuV4MoeFfn counts");
+
+        // Run WGPU vs CPU NdArray
+        let ffn_w = V4MoeFfn::<WgpuAd>::new(&cfg, wdev)
+            .unwrap()
+            .load_from_cpu_ffn(&cpu_ffn, wdev);
+        let x_w = Tensor::<WgpuAd, 3>::from_data(TensorData::new(x_v.clone(), [b, n, d]), wdev)
+            .require_grad();
+        let m_w = Tensor::<WgpuAd, 2>::from_data(TensorData::new(mask_v.clone(), [b, n]), wdev);
+        let wl_w = Tensor::<WgpuAd, 3>::from_data(TensorData::new(w_loss_v.clone(), [b, n, d]), wdev);
+        let (y_w, cnt_w) = ffn_w.forward_device(x_w.clone(), Some(&m_w));
+        let yf = y_w.clone().inner().into_data().to_vec::<f32>().unwrap();
+        let cf: Vec<u64> = cnt_w
+            .inner()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.round() as u64)
+            .collect();
+        let g_w = (y_w * wl_w).sum().backward();
+        let dxf = x_w.grad(&g_w).unwrap().into_data().to_vec::<f32>().unwrap();
+        let drwf = ffn_w.router.weight.grad(&g_w).unwrap().into_data().to_vec::<f32>().unwrap();
+        let dsgf = ffn_w.shared.gate_up.weight.grad(&g_w).unwrap().into_data().to_vec::<f32>().unwrap();
+        let dr0f = ffn_w.routed[0].gate_up.weight.grad(&g_w).unwrap().into_data().to_vec::<f32>().unwrap();
+        let drlf = ffn_w.routed[k - 1].gate_up.weight.grad(&g_w).unwrap().into_data().to_vec::<f32>().unwrap();
+
+        assert_eq!(cf, cnt_cpu_raw, "[{label}] WGPU counts mismatch");
+        if all_masked {
+            assert!(cf.iter().all(|&c| c == 0), "[{label}] all-masked counts must be 0");
+            assert!(drlf.iter().all(|&v| v.abs() < 1e-6), "[{label}] all-masked routed grad must be 0");
+        } else if skew_empty && k >= 4 {
+            assert_eq!(cf[k - 1], 0, "[{label}] expected empty expert k-1");
+            assert!(drlf.iter().all(|&v| v.abs() < 1e-6), "[{label}] empty expert grad must be 0");
+        }
+
+        let ef_c = max_abs_diff(&yf, &y_c_v);
+        let g_fc = max_abs_diff(&dxf, &dx_c)
+            .max(max_abs_diff(&drwf, &drw_c))
+            .max(max_abs_diff(&dsgf, &dsg_c))
+            .max(max_abs_diff(&dr0f, &dr0_c))
+            .max(max_abs_diff(&drlf, &drlast_c));
+        eprintln!(
+            "[Wave39B FFN {label:18}] K={k:2} top_k={top_k} {s_ff:3}/{e_ff:3} | vs CPU: fwd={ef_c:.2e} grad={g_fc:.2e} | counts_sum={}",
+            cf.iter().sum::<u64>()
+        );
+        assert!(ef_c < 2e-4, "[{label}] fwd vs cpu={ef_c:.2e}");
+        assert!(g_fc < 5e-4, "[{label}] grad vs cpu={g_fc:.2e}");
+    }
+
+    // 2. Deterministic ties on WGPU (all-zero router -> exact smaller-index selection 0..top_k).
+    {
+        let base_cfg = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32);
+        let cfg = base_cfg.with_moe(8, 2, 128, 64);
+        let mut ffn_w = V4MoeFfn::<WgpuAd>::new(&cfg, wdev).unwrap();
+        ffn_w.router.weight = Param::from_tensor(Tensor::<WgpuAd, 2>::zeros([64, 8], wdev));
+        ffn_w.router.bias = Some(Param::from_tensor(Tensor::<WgpuAd, 1>::zeros([8], wdev)));
+        let x_v = rand_vec(2 * 10 * 64, 39_201, 0.7);
+        let mut m_v = vec![1.0f32; 20];
+        m_v[9] = 0.0;
+        m_v[19] = 0.0;
+        let x_w = Tensor::<WgpuAd, 3>::from_data(TensorData::new(x_v.clone(), [2, 10, 64]), wdev);
+        let m_w = Tensor::<WgpuAd, 2>::from_data(TensorData::new(m_v.clone(), [2, 10]), wdev);
+        let (y_w, c_w) = ffn_w.forward_device(x_w, Some(&m_w));
+        let counts: Vec<u64> = c_w
+            .inner()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.round() as u64)
+            .collect();
+        assert_eq!(counts, vec![18, 18, 0, 0, 0, 0, 0, 0], "deterministic tie-break failed");
+        let cpu_ffn = ffn_w.to_cpu_moe_ffn();
+        let mut sc = CpuV4MoeScratch::for_config(&cfg, 20);
+        let mut y_cpu = vec![0.0f32; 20 * 64];
+        cpu_ffn.forward(&x_v, Some(&m_v), &mut y_cpu, None, &mut sc);
+        let tie_err = max_abs_diff(&y_w.inner().into_data().to_vec::<f32>().unwrap(), &y_cpu);
+        assert!(tie_err < 2e-4, "deterministic tie fwd err={tie_err:.2e}");
+    }
+
+    // 3. Frozen experts (partial routed frozen, shared frozen, all experts frozen) on Vulkan<u8> + Wgpu<u32>.
+    for &(freeze_mode, s_ff, e_ff) in &[
+        ("partial_routed_eq", 64usize, 64usize),
+        ("partial_routed_uneq", 96, 64),
+        ("shared_frozen_uneq", 96, 64),
+        ("all_experts_frozen", 64, 64),
+    ] {
+        let base_cfg = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32);
+        let cfg = base_cfg.with_moe(8, 2, s_ff, e_ff);
+        let cpu_ffn = V4MoeFfn::<CpuAd>::new(&cfg, &cdev).unwrap().to_cpu_moe_ffn();
+        let x_v = rand_vec(2 * 8 * 64, 39_300, 0.7);
+        let wl_v = rand_vec(2 * 8 * 64, 39_301, 0.4);
+        let m_v = vec![1.0f32; 16];
+
+        let apply_freeze = |ffn: &mut V4MoeFfn<VulkanAd>| {
+            let freeze_lin = |lin: &mut Linear<VulkanAd>| {
+                let w = lin.weight.val().set_require_grad(false);
+                lin.weight = Param::initialized(lin.weight.id, w);
+            };
+            match freeze_mode {
+                "partial_routed_eq" | "partial_routed_uneq" => {
+                    for exp in ffn.routed.iter_mut().take(4) {
+                        freeze_lin(&mut exp.gate_up);
+                        freeze_lin(&mut exp.down);
+                    }
+                }
+                "shared_frozen_uneq" => {
+                    freeze_lin(&mut ffn.shared.gate_up);
+                    freeze_lin(&mut ffn.shared.down);
+                }
+                "all_experts_frozen" => {
+                    freeze_lin(&mut ffn.shared.gate_up);
+                    freeze_lin(&mut ffn.shared.down);
+                    for exp in &mut ffn.routed {
+                        freeze_lin(&mut exp.gate_up);
+                        freeze_lin(&mut exp.down);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        };
+        let apply_freeze_cpu = |ffn: &mut V4MoeFfn<CpuAd>| {
+            let freeze_lin = |lin: &mut Linear<CpuAd>| {
+                let w = lin.weight.val().set_require_grad(false);
+                lin.weight = Param::initialized(lin.weight.id, w);
+            };
+            match freeze_mode {
+                "partial_routed_eq" | "partial_routed_uneq" => {
+                    for exp in ffn.routed.iter_mut().take(4) {
+                        freeze_lin(&mut exp.gate_up);
+                        freeze_lin(&mut exp.down);
+                    }
+                }
+                "shared_frozen_uneq" => {
+                    freeze_lin(&mut ffn.shared.gate_up);
+                    freeze_lin(&mut ffn.shared.down);
+                }
+                "all_experts_frozen" => {
+                    freeze_lin(&mut ffn.shared.gate_up);
+                    freeze_lin(&mut ffn.shared.down);
+                    for exp in &mut ffn.routed {
+                        freeze_lin(&mut exp.gate_up);
+                        freeze_lin(&mut exp.down);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        };
+
+        let mut ffn_vk = V4MoeFfn::<VulkanAd>::new(&cfg, wdev)
+            .unwrap()
+            .load_from_cpu_ffn(&cpu_ffn, wdev);
+        apply_freeze(&mut ffn_vk);
+        let x_vk = Tensor::<VulkanAd, 3>::from_data(TensorData::new(x_v.clone(), [2, 8, 64]), wdev)
+            .require_grad();
+        let m_vk = Tensor::<VulkanAd, 2>::from_data(TensorData::new(m_v.clone(), [2, 8]), wdev);
+        let wl_vk = Tensor::<VulkanAd, 3>::from_data(TensorData::new(wl_v.clone(), [2, 8, 64]), wdev);
+        let (y_vk, _) = ffn_vk.forward_device(x_vk.clone(), Some(&m_vk));
+        let yf = y_vk.clone().inner().into_data().to_vec::<f32>().unwrap();
+        let g_vk = (y_vk * wl_vk).sum().backward();
+        let dxf = x_vk.grad(&g_vk).unwrap().into_data().to_vec::<f32>().unwrap();
+        let drwf = ffn_vk.router.weight.grad(&g_vk).unwrap().into_data().to_vec::<f32>().unwrap();
+        let dsgf = ffn_vk.shared.gate_up.weight.grad(&g_vk).map(|t| t.into_data().to_vec::<f32>().unwrap());
+        let dr7f = ffn_vk.routed[7].gate_up.weight.grad(&g_vk).map(|t| t.into_data().to_vec::<f32>().unwrap());
+
+        let mut ffn_cpu = V4MoeFfn::<CpuAd>::new(&cfg, &cdev)
+            .unwrap()
+            .load_from_cpu_ffn(&cpu_ffn, &cdev);
+        apply_freeze_cpu(&mut ffn_cpu);
+        let x_c = Tensor::<CpuAd, 3>::from_data(TensorData::new(x_v, [2, 8, 64]), &cdev)
+            .require_grad();
+        let m_c = Tensor::<CpuAd, 2>::from_data(TensorData::new(m_v, [2, 8]), &cdev);
+        let wl_c = Tensor::<CpuAd, 3>::from_data(TensorData::new(wl_v, [2, 8, 64]), &cdev);
+        let (y_c, _) = ffn_cpu.forward_device(x_c.clone(), Some(&m_c));
+        let yu = y_c.clone().inner().into_data().to_vec::<f32>().unwrap();
+        let g_c = (y_c * wl_c).sum().backward();
+        let dxu = x_c.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap();
+        let drwu = ffn_cpu.router.weight.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap();
+        let dsgu = ffn_cpu.shared.gate_up.weight.grad(&g_c).map(|t| t.into_data().to_vec::<f32>().unwrap());
+        let dr7u = ffn_cpu.routed[7].gate_up.weight.grad(&g_c).map(|t| t.into_data().to_vec::<f32>().unwrap());
+
+        assert!(max_abs_diff(&yf, &yu) < 2e-4, "[{freeze_mode}] fwd mismatch");
+        assert!(max_abs_diff(&dxf, &dxu) < 5e-4, "[{freeze_mode}] dx mismatch");
+        assert!(max_abs_diff(&drwf, &drwu) < 5e-4, "[{freeze_mode}] router grad mismatch");
+        assert_eq!(dsgf.is_some(), dsgu.is_some(), "[{freeze_mode}] shared grad presence");
+        if let (Some(a), Some(b)) = (dsgf, dsgu) {
+            assert!(max_abs_diff(&a, &b) < 5e-4, "[{freeze_mode}] shared grad mismatch");
+        }
+        assert_eq!(dr7f.is_some(), dr7u.is_some(), "[{freeze_mode}] r7 grad presence");
+        if let (Some(a), Some(b)) = (dr7f, dr7u) {
+            assert!(max_abs_diff(&a, &b) < 5e-4, "[{freeze_mode}] r7 grad mismatch");
+        }
+        eprintln!("[Wave39B Frozen {freeze_mode:20}] Vulkan<u8> vs CPU PASS");
+    }
+
+    // 4. Adapter `max_storage_buffer_binding_size` chunking & sub-row fallback guard parity.
+    for &(label, s_ff, e_ff, override_bytes) in &[
+        ("chunk_eq_16KiB", 64usize, 64usize, 16_384u64),
+        ("chunk_uneq_16KiB", 96, 64, 16_384u64),
+        ("subrow_fallback_64B", 64, 64, 64u64),
+    ] {
+        let base_cfg = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32);
+        let cfg = base_cfg.with_moe(8, 2, s_ff, e_ff);
+        let cpu_ffn = V4MoeFfn::<CpuAd>::new(&cfg, &cdev).unwrap().to_cpu_moe_ffn();
+        let x_v = rand_vec(4 * 10 * 64, 39_400, 0.7);
+        let wl_v = rand_vec(4 * 10 * 64, 39_401, 0.3);
+        let m_v = vec![1.0f32; 40];
+
+        set_wgpu_moe_flash_pair_bias_switch(true);
+        set_wgpu_moe_max_storage_bytes_override(0);
+        let ffn_ref = V4MoeFfn::<WgpuAd>::new(&cfg, wdev)
+            .unwrap()
+            .load_from_cpu_ffn(&cpu_ffn, wdev);
+        let x_ref = Tensor::<WgpuAd, 3>::from_data(TensorData::new(x_v.clone(), [4, 10, 64]), wdev)
+            .require_grad();
+        let m_ref = Tensor::<WgpuAd, 2>::from_data(TensorData::new(m_v.clone(), [4, 10]), wdev);
+        let wl_ref = Tensor::<WgpuAd, 3>::from_data(TensorData::new(wl_v.clone(), [4, 10, 64]), wdev);
+        let (y_ref, _) = ffn_ref.forward_device(x_ref.clone(), Some(&m_ref));
+        let y_ref_v = y_ref.clone().inner().into_data().to_vec::<f32>().unwrap();
+        let g_ref = (y_ref * wl_ref).sum().backward();
+        let dx_ref = x_ref.grad(&g_ref).unwrap().into_data().to_vec::<f32>().unwrap();
+        let dsg_ref = ffn_ref.shared.gate_up.weight.grad(&g_ref).unwrap().into_data().to_vec::<f32>().unwrap();
+
+        set_wgpu_moe_max_storage_bytes_override(override_bytes);
+        let ffn_lim = V4MoeFfn::<WgpuAd>::new(&cfg, wdev)
+            .unwrap()
+            .load_from_cpu_ffn(&cpu_ffn, wdev);
+        let x_lim = Tensor::<WgpuAd, 3>::from_data(TensorData::new(x_v, [4, 10, 64]), wdev)
+            .require_grad();
+        let m_lim = Tensor::<WgpuAd, 2>::from_data(TensorData::new(m_v, [4, 10]), wdev);
+        let wl_lim = Tensor::<WgpuAd, 3>::from_data(TensorData::new(wl_v, [4, 10, 64]), wdev);
+        let (y_lim, _) = ffn_lim.forward_device(x_lim.clone(), Some(&m_lim));
+        let y_lim_v = y_lim.clone().inner().into_data().to_vec::<f32>().unwrap();
+        let g_lim = (y_lim * wl_lim).sum().backward();
+        let dx_lim = x_lim.grad(&g_lim).unwrap().into_data().to_vec::<f32>().unwrap();
+        let dsg_lim = ffn_lim.shared.gate_up.weight.grad(&g_lim).unwrap().into_data().to_vec::<f32>().unwrap();
+        set_wgpu_moe_max_storage_bytes_override(0);
+
+        let e_y = max_abs_diff(&y_ref_v, &y_lim_v);
+        let e_dx = max_abs_diff(&dx_ref, &dx_lim);
+        let e_sg = max_abs_diff(&dsg_ref, &dsg_lim);
+        eprintln!(
+            "[Wave39B StorageGuard {label:20}] limit={override_bytes}B | fwd={e_y:.2e} dx={e_dx:.2e} dsg={e_sg:.2e}"
+        );
+        assert!(e_y < 1e-4 && e_dx < 2e-4 && e_sg < 2e-4);
+    }
+}
+
+/// Full `V4MoeModel` static & Smolgen parity (Wave 39B WGPU FlashPairBias vs unfused WGPU & CPU
+/// `NdArray`) with 5-step `V4FusedAdamW` + device routing bias updates.
+#[test]
+#[ignore = "Wave 39B: Full V4MoeModel WGPU/Vulkan 5-step V4FusedAdamW parity vs unfused WGPU & CPU; run with --ignored --nocapture --test-threads=1"]
+fn wgpu_wave39b_v4_moe_model_5step_adamw_parity() {
+    let _guard = Wave39bGuard;
+    set_wgpu_elemwise_switches(true, true);
+    set_wgpu_flash_attn_switch(true);
+
+    let hw = init_wgpu_gpu();
+    let wdev = &hw.device;
+    let cdev = NdArrayDevice::default();
+
+    let opt_cfg = V4FusedAdamWConfig::new()
+        .with_beta1(0.9)
+        .with_beta2(0.999)
+        .with_eps(1e-8)
+        .with_weight_decay(1e-4)
+        .with_max_grad_norm(Some(1.0))
+        .with_ema_decay(None);
+
+    let cases: &[(&str, V4MoeConfig, usize, usize, usize, bool, u64)] = &[
+        (
+            "tact192_static_eq_n32",
+            V4Config::tactical_192x3().with_smolgen(false).with_moe(8, 2, 128, 128),
+            3,
+            32,
+            8,
+            false,
+            39_501,
+        ),
+        (
+            "tact192_smolgen_eq_n32",
+            V4Config::tactical_192x3().with_smolgen(true).with_moe(8, 2, 128, 128),
+            3,
+            32,
+            8,
+            true,
+            39_502,
+        ),
+        (
+            "tact192_smolgen_uneq_n16",
+            V4Config::tactical_192x3().with_smolgen(true).with_moe(8, 2, 128, 64),
+            2,
+            16,
+            6,
+            false,
+            39_503,
+        ),
+    ];
+
+    for &(label, cfg, b, n, a, all_mask_b0, seed) in cases {
+        let base = cfg.base;
+        let init_cpu = build_active_cpu_moe_net(cfg, seed);
+        let surv_w = rand_vec(base.d_model * 3, seed + 10, 0.1);
+        let surv_b = rand_vec(3, seed + 11, 0.05);
+
+        let ent_v = rand_vec(b * n * base.entity_dim, seed + 20, 0.5);
+        let mut mask_v = vec![1.0f32; b * n];
+        for bi in 0..b {
+            if all_mask_b0 && bi == 0 {
+                for j in 0..n {
+                    mask_v[bi * n + j] = 0.0;
+                }
+            } else {
+                mask_v[bi * n + (n - 1)] = 0.0;
+            }
+        }
+        let mut rng = SplitMix64::new(seed + 21);
+        let pair_v: Vec<i32> = (0..b * n * n)
+            .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+            .collect();
+        let goal_v = rand_vec(b * base.goal_dim, seed + 22, 0.5);
+        let act_v = rand_vec(b * a * base.action_dim, seed + 23, 0.5);
+        let ai_v: Vec<i32> = (0..b * a).map(|k| if k % 5 == 0 { -1 } else { (k % (n - 1)) as i32 }).collect();
+        let ti_v: Vec<i32> = (0..b * a).map(|k| if k % 4 == 0 { -1 } else { ((k + 2) % (n - 1)) as i32 }).collect();
+        let t_pol_v = rand_vec(b * a, seed + 24, 1.0);
+        let a_mask_v = vec![1.0f32; b * a];
+
+        #[allow(clippy::type_complexity)]
+        let run_5steps = |flash_on: bool| -> (Vec<f32>, Vec<Vec<u64>>, Vec<(String, Vec<f32>)>, Vec<f32>, Vec<Vec<f32>>, f32, Vec<f32>) {
+            set_wgpu_moe_flash_pair_bias_switch(flash_on);
+            let mut m = V4MoeModel::<WgpuAd>::from_cpu_moe_net(&init_cpu, wdev);
+            set_det_survival_head(&mut m, &surv_w, &surv_b, wdev);
+            let mut opt = opt_cfg.init::<WgpuAd>();
+
+            let ent = Tensor::<WgpuAd, 3>::from_data(TensorData::new(ent_v.clone(), [b, n, base.entity_dim]), wdev);
+            let mask = Tensor::<WgpuAd, 2>::from_data(TensorData::new(mask_v.clone(), [b, n]), wdev);
+            let pair = Tensor::<WgpuAd, 3, Int>::from_data(TensorData::new(pair_v.clone(), [b, n, n]), wdev);
+            let goal = Tensor::<WgpuAd, 2>::from_data(TensorData::new(goal_v.clone(), [b, base.goal_dim]), wdev);
+            let act = Tensor::<WgpuAd, 3>::from_data(TensorData::new(act_v.clone(), [b, a, base.action_dim]), wdev);
+            let ai = Tensor::<WgpuAd, 2, Int>::from_data(TensorData::new(ai_v.clone(), [b, a]), wdev);
+            let ti = Tensor::<WgpuAd, 2, Int>::from_data(TensorData::new(ti_v.clone(), [b, a]), wdev);
+            let t_pol = Tensor::<WgpuAd, 2>::from_data(TensorData::new(t_pol_v.clone(), [b, a]), wdev);
+            let a_mask = Tensor::<WgpuAd, 2>::from_data(TensorData::new(a_mask_v.clone(), [b, a]), wdev);
+
+            // Step 0 + plain valid() inference check
+            let (val_toks, _) = m.valid().forward_trunk_with_counts(
+                ent.clone().inner(),
+                mask.clone().inner(),
+                pair.clone().inner(),
+                Some(goal.clone().inner()),
+            );
+            let val_v = val_toks.into_data().to_vec::<f32>().unwrap();
+
+            let (o0, lc0) = m.forward_with_counts(
+                ent.clone(),
+                mask.clone(),
+                pair.clone(),
+                Some(goal.clone()),
+                act.clone(),
+                ai.clone(),
+                ti.clone(),
+            );
+            let fwd0 = o0.tokens.clone().inner().into_data().to_vec::<f32>().unwrap();
+            let counts0: Vec<Vec<u64>> = lc0
+                .iter()
+                .map(|c| {
+                    c.clone()
+                        .inner()
+                        .into_data()
+                        .to_vec::<f32>()
+                        .unwrap()
+                        .into_iter()
+                        .map(|v| v.round() as u64)
+                        .collect()
+                })
+                .collect();
+            let l0 = masked_t2_kl_loss(o0.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                + o0.value.hl_logits.powf_scalar(2.0).mean()
+                + o0.policy_q.sibling_q.powf_scalar(2.0).mean()
+                + m.forward_survival(o0.tokens).powf_scalar(2.0).mean();
+            let g0 = l0.backward();
+            let grads0 = collect_moe_model_grads(&m, &g0);
+            m = opt.step(4e-4, m, g0);
+            m.apply_routing_bias_updates_device(&lc0);
+
+            let mut loss4 = 0.0f32;
+            for step in 1..5 {
+                let (o, lc) = m.forward_with_counts(
+                    ent.clone(),
+                    mask.clone(),
+                    pair.clone(),
+                    Some(goal.clone()),
+                    act.clone(),
+                    ai.clone(),
+                    ti.clone(),
+                );
+                let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                    + o.value.hl_logits.powf_scalar(2.0).mean()
+                    + o.policy_q.sibling_q.powf_scalar(2.0).mean()
+                    + m.forward_survival(o.tokens).powf_scalar(2.0).mean();
+                if step == 4 {
+                    loss4 = l.clone().into_data().to_vec::<f32>().unwrap()[0];
+                }
+                let g = l.backward();
+                m = opt.step(4e-4, m, g);
+                m.apply_routing_bias_updates_device(&lc);
+            }
+            let w5 = flatten_model_params(&m);
+            let rb5: Vec<Vec<f32>> = m.layers.iter().map(|l| l.moe.routing_bias().to_vec()).collect();
+            (fwd0, counts0, grads0, w5, rb5, loss4, val_v)
+        };
+
+        // CPU NdArray 5-step reference
+        let (fwd_c, counts_c, grads_c, w5_c, rb5_c, loss4_c) = {
+            let mut m = V4MoeModel::<CpuAd>::from_cpu_moe_net(&init_cpu, &cdev);
+            set_det_survival_head(&mut m, &surv_w, &surv_b, &cdev);
+            let mut opt = opt_cfg.init::<CpuAd>();
+
+            let ent = Tensor::<CpuAd, 3>::from_data(TensorData::new(ent_v.clone(), [b, n, base.entity_dim]), &cdev);
+            let mask = Tensor::<CpuAd, 2>::from_data(TensorData::new(mask_v.clone(), [b, n]), &cdev);
+            let pair = Tensor::<CpuAd, 3, Int>::from_data(TensorData::new(pair_v.clone(), [b, n, n]), &cdev);
+            let goal = Tensor::<CpuAd, 2>::from_data(TensorData::new(goal_v.clone(), [b, base.goal_dim]), &cdev);
+            let act = Tensor::<CpuAd, 3>::from_data(TensorData::new(act_v.clone(), [b, a, base.action_dim]), &cdev);
+            let ai = Tensor::<CpuAd, 2, Int>::from_data(TensorData::new(ai_v.clone(), [b, a]), &cdev);
+            let ti = Tensor::<CpuAd, 2, Int>::from_data(TensorData::new(ti_v.clone(), [b, a]), &cdev);
+            let t_pol = Tensor::<CpuAd, 2>::from_data(TensorData::new(t_pol_v.clone(), [b, a]), &cdev);
+            let a_mask = Tensor::<CpuAd, 2>::from_data(TensorData::new(a_mask_v.clone(), [b, a]), &cdev);
+
+            let (o0, lc0) = m.forward_with_counts(
+                ent.clone(),
+                mask.clone(),
+                pair.clone(),
+                Some(goal.clone()),
+                act.clone(),
+                ai.clone(),
+                ti.clone(),
+            );
+            let fwd0 = o0.tokens.clone().inner().into_data().to_vec::<f32>().unwrap();
+            let counts0: Vec<Vec<u64>> = lc0
+                .iter()
+                .map(|c| {
+                    c.clone()
+                        .inner()
+                        .into_data()
+                        .to_vec::<f32>()
+                        .unwrap()
+                        .into_iter()
+                        .map(|v| v.round() as u64)
+                        .collect()
+                })
+                .collect();
+            let l0 = masked_t2_kl_loss(o0.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                + o0.value.hl_logits.powf_scalar(2.0).mean()
+                + o0.policy_q.sibling_q.powf_scalar(2.0).mean()
+                + m.forward_survival(o0.tokens).powf_scalar(2.0).mean();
+            let g0 = l0.backward();
+            let grads0 = collect_moe_model_grads(&m, &g0);
+            m = opt.step(4e-4, m, g0);
+            m.apply_routing_bias_updates_device(&lc0);
+
+            let mut loss4 = 0.0f32;
+            for step in 1..5 {
+                let (o, lc) = m.forward_with_counts(
+                    ent.clone(),
+                    mask.clone(),
+                    pair.clone(),
+                    Some(goal.clone()),
+                    act.clone(),
+                    ai.clone(),
+                    ti.clone(),
+                );
+                let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                    + o.value.hl_logits.powf_scalar(2.0).mean()
+                    + o.policy_q.sibling_q.powf_scalar(2.0).mean()
+                    + m.forward_survival(o.tokens).powf_scalar(2.0).mean();
+                if step == 4 {
+                    loss4 = l.clone().into_data().to_vec::<f32>().unwrap()[0];
+                }
+                let g = l.backward();
+                m = opt.step(4e-4, m, g);
+                m.apply_routing_bias_updates_device(&lc);
+            }
+            let rb5: Vec<Vec<f32>> = m.layers.iter().map(|l| l.moe.routing_bias().to_vec()).collect();
+            (fwd0, counts0, grads0, flatten_model_params(&m), rb5, loss4)
+        };
+
+        let (fwd_u, cnt_u, grads_u, w5_u, rb5_u, loss4_u, val_u) = run_5steps(false);
+        assert_eq!(cnt_u, counts_c, "[{label}] unfused WGPU vs CPU counts");
+        assert_eq!(rb5_u, rb5_c, "[{label}] unfused WGPU vs CPU 5-step routing_bias");
+
+        let (fwd_f, cnt_f, grads_f, w5_f, rb5_f, loss4_f, val_f) = run_5steps(true);
+        assert_eq!(cnt_f, cnt_u, "[{label}] routing counts vs unfused WGPU");
+        assert_eq!(cnt_f, counts_c, "[{label}] routing counts vs CPU");
+        assert_eq!(rb5_f, rb5_u, "[{label}] 5-step routing_bias vs unfused WGPU");
+        assert_eq!(rb5_f, rb5_c, "[{label}] 5-step routing_bias vs CPU");
+
+        let fwd_fu = max_abs_diff(&fwd_f, &fwd_u);
+        let val_fu = max_abs_diff(&val_f, &val_u);
+        let (grad_fu, worst_fu) = compare_grads(&grads_f, &grads_u);
+        let w5_fu_mae = mae_diff(&w5_f, &w5_u);
+        let l4_fu = (loss4_f - loss4_u).abs();
+
+        let fwd_fc = max_abs_diff(&fwd_f, &fwd_c);
+        let (grad_fc, worst_fc) = compare_grads(&grads_f, &grads_c);
+        let w5_fc_mae = mae_diff(&w5_f, &w5_c);
+        let l4_fc = (loss4_f - loss4_c).abs();
+
+        eprintln!(
+            "[Wave39B 5-step {label} flash_b1] vs WGPU-unfused: fwd={fwd_fu:.2e} val={val_fu:.2e} grad={grad_fu:.2e} ({worst_fu}) l4={l4_fu:.2e} w5_mae={w5_fu_mae:.2e} | vs CPU: fwd={fwd_fc:.2e} grad={grad_fc:.2e} ({worst_fc}) l4={l4_fc:.2e} w5_mae={w5_fc_mae:.2e}"
+        );
+        assert!(fwd_fu < 2e-4, "[{label}] fwd_fu={fwd_fu:.2e}");
+        assert!(val_fu < 2e-4, "[{label}] val_fu={val_fu:.2e}");
+        assert!(grad_fu < 3e-4, "[{label}] grad_fu={grad_fu:.2e} ({worst_fu})");
+        assert!(l4_fu < 2e-4, "[{label}] l4_fu={l4_fu:.2e}");
+        assert!(w5_fu_mae < 3e-5, "[{label}] w5_fu_mae={w5_fu_mae:.2e}");
+
+        assert!(fwd_fc < 5e-4, "[{label}] fwd_fc={fwd_fc:.2e}");
+        assert!(grad_fc < 5e-4, "[{label}] grad_fc={grad_fc:.2e} ({worst_fc})");
+        assert!(l4_fc < 5e-4, "[{label}] l4_fc={l4_fc:.2e}");
+        assert!(w5_fc_mae < 5e-5, "[{label}] w5_fc_mae={w5_fc_mae:.2e}");
+
+        // Also smoke-check Vulkan<u8> plain on Wave 39B FlashPairBias.
+        set_wgpu_moe_flash_pair_bias_switch(true);
+        let mv = V4MoeModel::<VulkanPlain>::from_cpu_moe_net(&init_cpu, wdev);
+        let (tok_vk, lc_vk) = mv.forward_trunk_with_counts(
+            Tensor::<VulkanPlain, 3>::from_data(TensorData::new(ent_v, [b, n, base.entity_dim]), wdev),
+            Tensor::<VulkanPlain, 2>::from_data(TensorData::new(mask_v, [b, n]), wdev),
+            Tensor::<VulkanPlain, 3, Int>::from_data(TensorData::new(pair_v, [b, n, n]), wdev),
+            Some(Tensor::<VulkanPlain, 2>::from_data(TensorData::new(goal_v, [b, base.goal_dim]), wdev)),
+        );
+        let vk_err = max_abs_diff(&tok_vk.into_data().to_vec::<f32>().unwrap(), &fwd_c);
+        assert!(vk_err < 5e-4, "[{label}] VulkanPlain err={vk_err:.2e}");
+        let vk_counts: Vec<Vec<u64>> = lc_vk
+            .iter()
+            .map(|c| {
+                c.clone()
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap()
+                    .into_iter()
+                    .map(|v| v.round() as u64)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(vk_counts, counts_c, "[{label}] VulkanPlain counts mismatch");
+    }
+}
+
+/// 2-run synced interleaved WGPU/Vulkan A/B benchmark for `V4MoeModel` (`192x3 K=8 top_k=2 128/128`):
+/// compares `base` (unfused attn, W35A RMSNorm ON) vs `w39b` (Wave 39B FlashPairBias) across static
+/// & Smolgen, train + infer.
+#[test]
+#[ignore = "Wave 39B: 2-run synced interleaved WGPU/Vulkan A/B benchmark (base vs W39B FlashPairBias); run with --ignored --nocapture --test-threads=1"]
+fn wgpu_wave39b_ab_bench() {
+    let _guard = Wave39bGuard;
+    set_wgpu_elemwise_switches(true, true);
+    set_wgpu_flash_attn_switch(true);
+
+    let hw = init_wgpu_gpu();
+    let dev = &hw.device;
+    let opt_cfg = V4FusedAdamWConfig::new()
+        .with_weight_decay(1e-4)
+        .with_max_grad_norm(Some(1.0))
+        .with_ema_decay(None);
+
+    let batches: Vec<usize> = std::env::var("W39B_BATCHES")
+        .ok()
+        .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| vec![128, 256]);
+    let ns: Vec<usize> = std::env::var("W39B_NS")
+        .ok()
+        .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| vec![16, 32, 64]);
+
+    let modes: &[(&str, bool)] = &[("base", false), ("w39b", true)];
+
+    eprintln!(
+        "[Wave39B A/B Bench] {} | max_storage={:.1} MiB | batches={batches:?} ns={ns:?} | note=NVIDIA Vulkan only, never implies AMD ROCm/CUDA",
+        hw.adapter_desc,
+        hw.max_storage_bytes as f64 / (1024.0 * 1024.0),
+    );
+
+    let ba = 16usize;
+    for &(mode_label, smolgen) in &[("static", false), ("smolgen", true)] {
+        let cfg = V4Config::tactical_192x3()
+            .with_smolgen(smolgen)
+            .with_moe(8, 2, 128, 128);
+        let base = cfg.base;
+
+        for &bs in &batches {
+            for &bn in &ns {
+                let mut rng = SplitMix64::new(39_800 + (bs as u64) * 31 + bn as u64);
+                let codes: Vec<i32> = (0..bs * bn * bn)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let pair_t = Tensor::<WgpuAd, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), dev);
+                let ent_t = Tensor::<WgpuAd, 3>::from_data(
+                    TensorData::new(vec![0.1f32; bs * bn * base.entity_dim], [bs, bn, base.entity_dim]),
+                    dev,
+                );
+                let mask_t = Tensor::<WgpuAd, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), dev);
+                let goal_t = Tensor::<WgpuAd, 2>::from_data(
+                    TensorData::new(vec![0.25f32; bs * base.goal_dim], [bs, base.goal_dim]),
+                    dev,
+                );
+                let act_t = Tensor::<WgpuAd, 3>::from_data(
+                    TensorData::new(vec![0.1f32; bs * ba * base.action_dim], [bs, ba, base.action_dim]),
+                    dev,
+                );
+                let ai_t = Tensor::<WgpuAd, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    dev,
+                );
+                let ti_t = Tensor::<WgpuAd, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    dev,
+                );
+                let t_pol = Tensor::<WgpuAd, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), dev);
+                let a_mask = Tensor::<WgpuAd, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), dev);
+
+                // --- Training A/B ---
+                let mut models: Vec<Option<V4MoeModel<WgpuAd>>> = (0..2)
+                    .map(|_| Some(V4MoeModel::<WgpuAd>::new(cfg, dev).unwrap()))
+                    .collect();
+                let mut opts: Vec<_> = (0..2).map(|_| opt_cfg.init::<WgpuAd>()).collect();
+
+                for _ in 0..2 {
+                    for (mi, &(_, fl)) in modes.iter().enumerate() {
+                        set_wgpu_moe_flash_pair_bias_switch(fl);
+                        let m = models[mi].take().unwrap();
+                        let (o, lc) = m.forward_with_counts(
+                            ent_t.clone(),
+                            mask_t.clone(),
+                            pair_t.clone(),
+                            Some(goal_t.clone()),
+                            act_t.clone(),
+                            ai_t.clone(),
+                            ti_t.clone(),
+                        );
+                        std::hint::black_box(&lc);
+                        let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + o.value.hl_logits.mean()
+                            + o.policy_q.sibling_q.mean();
+                        let g = l.backward();
+                        models[mi] = Some(opts[mi].step(4e-4, m, g));
+                    }
+                }
+                WgpuAd::sync(dev).expect("train warmup sync");
+
+                for run in 1..=2usize {
+                    let rounds = 4usize;
+                    let mut times = [Vec::with_capacity(rounds), Vec::with_capacity(rounds)];
+                    for r in 0..rounds {
+                        for step_off in 0..2usize {
+                            let mi = (r + run + step_off) % 2;
+                            let (_, fl) = modes[mi];
+                            set_wgpu_moe_flash_pair_bias_switch(fl);
+                            WgpuAd::sync(dev).unwrap();
+                            let t0 = Instant::now();
+                            let m = models[mi].take().unwrap();
+                            let (o, lc) = m.forward_with_counts(
+                                ent_t.clone(),
+                                mask_t.clone(),
+                                pair_t.clone(),
+                                Some(goal_t.clone()),
+                                act_t.clone(),
+                                ai_t.clone(),
+                                ti_t.clone(),
+                            );
+                            std::hint::black_box(&lc);
+                            let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                                + o.value.hl_logits.mean()
+                                + o.policy_q.sibling_q.mean();
+                            let g = l.backward();
+                            models[mi] = Some(opts[mi].step(4e-4, m, g));
+                            WgpuAd::sync(dev).unwrap();
+                            times[mi].push(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                    let meds: Vec<f64> = times
+                        .iter_mut()
+                        .map(|v| {
+                            v.sort_by(|a, b| a.total_cmp(b));
+                            (v[rounds / 2 - 1] + v[rounds / 2]) * 0.5
+                        })
+                        .collect();
+                    let mins: Vec<f64> = times.iter().map(|v| v[0]).collect();
+                    eprintln!(
+                        "[Wave39B Train R{run} {mode_label:7} B={bs:3} N={bn:2}] base={:.2}ms | w39b={:.2}ms ({:.2}x, min {:.2}x, {:.0} s/s)",
+                        meds[0],
+                        meds[1],
+                        meds[0] / meds[1],
+                        mins[0] / mins[1],
+                        (bs as f64) * 1000.0 / meds[1],
+                    );
+                }
+
+                // --- Pure Inference A/B (plain Wgpu<f32, i32>) ---
+                let m_inf = models[1].as_ref().unwrap().valid();
+                let ent_i = ent_t.inner();
+                let mask_i = mask_t.inner();
+                let pair_i = pair_t.inner();
+                let goal_i = goal_t.inner();
+                let act_i = act_t.inner();
+                let ai_i = ai_t.inner();
+                let ti_i = ti_t.inner();
+
+                for &(_, fl) in modes {
+                    set_wgpu_moe_flash_pair_bias_switch(fl);
+                    for _ in 0..2 {
+                        let (o, lc) = m_inf.forward_with_counts(
+                            ent_i.clone(),
+                            mask_i.clone(),
+                            pair_i.clone(),
+                            Some(goal_i.clone()),
+                            act_i.clone(),
+                            ai_i.clone(),
+                            ti_i.clone(),
+                        );
+                        std::hint::black_box((&o.policy_q.policy_logits, &lc));
+                    }
+                }
+                WgpuPlain::sync(dev).expect("infer warmup sync");
+
+                for run in 1..=2usize {
+                    let rounds = 6usize;
+                    let mut times = [Vec::with_capacity(rounds), Vec::with_capacity(rounds)];
+                    for r in 0..rounds {
+                        for step_off in 0..2usize {
+                            let mi = (r + run + step_off) % 2;
+                            let (_, fl) = modes[mi];
+                            set_wgpu_moe_flash_pair_bias_switch(fl);
+                            WgpuPlain::sync(dev).unwrap();
+                            let t0 = Instant::now();
+                            let (o, lc) = m_inf.forward_with_counts(
+                                ent_i.clone(),
+                                mask_i.clone(),
+                                pair_i.clone(),
+                                Some(goal_i.clone()),
+                                act_i.clone(),
+                                ai_i.clone(),
+                                ti_i.clone(),
+                            );
+                            std::hint::black_box((&o.policy_q.policy_logits, &lc));
+                            WgpuPlain::sync(dev).unwrap();
+                            times[mi].push(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                    let meds: Vec<f64> = times
+                        .iter_mut()
+                        .map(|v| {
+                            v.sort_by(|a, b| a.total_cmp(b));
+                            (v[rounds / 2 - 1] + v[rounds / 2]) * 0.5
+                        })
+                        .collect();
+                    let mins: Vec<f64> = times.iter().map(|v| v[0]).collect();
+                    eprintln!(
+                        "[Wave39B Infer R{run} {mode_label:7} B={bs:3} N={bn:2}] base={:.2}ms | w39b={:.2}ms ({:.2}x, min {:.2}x, {:.0} s/s)",
+                        meds[0],
+                        meds[1],
+                        meds[0] / meds[1],
+                        mins[0] / mins[1],
+                        (bs as f64) * 1000.0 / meds[1],
+                    );
+                }
+
+                let w_check = flatten_model_params(models[1].as_ref().unwrap());
+                assert!(w_check.iter().all(|v| v.is_finite()), "non-finite post-bench weights");
+            }
+        }
+    }
+}
+
+/// Separate-process CubeCL reserved VRAM probe for `V4MoeModel` (`192x3 K=8 top_k=2 128/128`).
+/// Configure via env vars: `W39B_FLASH=0|1`, `W39B_SMOLGEN=0|1`, `W39B_B=256`, `W39B_N=64`.
+#[test]
+#[ignore = "Wave 39B: Separate-process CubeCL reserved VRAM probe; run with --ignored --nocapture --test-threads=1"]
+fn wgpu_wave39b_vram_probe() {
+    let _guard = Wave39bGuard;
+    set_wgpu_elemwise_switches(true, true);
+    set_wgpu_flash_attn_switch(true);
+
+    let flash_on = std::env::var("W39B_FLASH").map(|v| v != "0").unwrap_or(true);
+    let smolgen = std::env::var("W39B_SMOLGEN").map(|v| v == "1").unwrap_or(false);
+    let bs: usize = std::env::var("W39B_B").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+    let bn: usize = std::env::var("W39B_N").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let ba = 16usize;
+
+    set_wgpu_moe_flash_pair_bias_switch(flash_on);
+    let hw = init_wgpu_gpu();
+    let dev = &hw.device;
+
+    let cfg = V4Config::tactical_192x3()
+        .with_smolgen(smolgen)
+        .with_moe(8, 2, 128, 128);
+    let base = cfg.base;
+    let opt_cfg = V4FusedAdamWConfig::new()
+        .with_weight_decay(1e-4)
+        .with_max_grad_norm(Some(1.0))
+        .with_ema_decay(None);
+
+    let mut rng = SplitMix64::new(39_999);
+    let codes: Vec<i32> = (0..bs * bn * bn)
+        .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+        .collect();
+    let pair_t = Tensor::<WgpuAd, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), dev);
+    let ent_t = Tensor::<WgpuAd, 3>::from_data(
+        TensorData::new(vec![0.1f32; bs * bn * base.entity_dim], [bs, bn, base.entity_dim]),
+        dev,
+    );
+    let mask_t = Tensor::<WgpuAd, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), dev);
+    let goal_t = Tensor::<WgpuAd, 2>::from_data(
+        TensorData::new(vec![0.25f32; bs * base.goal_dim], [bs, base.goal_dim]),
+        dev,
+    );
+    let act_t = Tensor::<WgpuAd, 3>::from_data(
+        TensorData::new(vec![0.1f32; bs * ba * base.action_dim], [bs, ba, base.action_dim]),
+        dev,
+    );
+    let ai_t = Tensor::<WgpuAd, 2, Int>::from_data(
+        TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+        dev,
+    );
+    let ti_t = Tensor::<WgpuAd, 2, Int>::from_data(
+        TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+        dev,
+    );
+    let t_pol = Tensor::<WgpuAd, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), dev);
+    let a_mask = Tensor::<WgpuAd, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), dev);
+
+    let mut model = V4MoeModel::<WgpuAd>::new(cfg, dev).unwrap();
+    let mut opt = opt_cfg.init::<WgpuAd>();
+    for _ in 0..3 {
+        let (o, lc) = model.forward_with_counts(
+            ent_t.clone(),
+            mask_t.clone(),
+            pair_t.clone(),
+            Some(goal_t.clone()),
+            act_t.clone(),
+            ai_t.clone(),
+            ti_t.clone(),
+        );
+        std::hint::black_box(&lc);
+        let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+            + o.value.hl_logits.mean()
+            + o.policy_q.sibling_q.mean();
+        let g = l.backward();
+        model = opt.step(4e-4, model, g);
+        WgpuAd::sync(dev).unwrap();
+    }
+
+    let client = <burn_wgpu::WgpuRuntime as cubecl::prelude::Runtime>::client(dev);
+    let mem = client.memory_usage().expect("wgpu memory_usage");
+    let reserved_mib = mem.bytes_reserved as f64 / (1024.0 * 1024.0);
+    let in_use_mib = mem.bytes_in_use as f64 / (1024.0 * 1024.0);
+    let finite = flatten_model_params(&model)
+        .iter()
+        .all(|x| x.is_finite());
+    eprintln!(
+        "[Wave39B VRAM Probe] flash_on={flash_on} smolgen={smolgen} B={bs} N={bn} cubecl_reserved={reserved_mib:.1} MiB cubecl_in_use={in_use_mib:.1} MiB allocs={} finite={finite}",
+        mem.number_allocs
+    );
+    assert!(finite, "non-finite weights in VRAM probe");
+}
