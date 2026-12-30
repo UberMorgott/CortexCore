@@ -1463,3 +1463,35 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | **`SimBa 96×64×48 b2` 1T `B=64`** | FP32 / W8 / W4G32 | `23.66→23.37` (`1.013×`) / `15.23→15.32` (`0.994×`) / `16.66→16.48` (`1.011×`) | `22.88→22.53` (`1.015×`) / `14.83→14.86` (`0.998×`) / `16.15→16.25` (`0.993×`) |
 | **`SimBa 96×128×48 b3` 1T `B=1`** | FP32 / **W8** / **W4G32** | `4.448→4.566` (`0.974×`) / **`1.798→1.728`** (**`1.041×`**) / `1.418→1.381` (`1.027×`) | `3.923→3.998` (`0.981×`) / **`1.753→1.704`** (**`1.029×`**) / `1.408→1.396` (`1.009×`) |
 | **`SimBa 96×128×48 b3` 1T `B=64`** | FP32 / W8 / W4G32 | `104.3→103.5` (`1.008×`) / `47.17→47.65` (`0.990×`) / `51.69→51.03` (`1.013×`) | `102.9→101.8` (`1.011×`) / `47.31→47.87` (`0.988×`) / `50.15→50.73` (`0.988×`) |
+
+
+---
+
+## 50. Wave 38B — CUDA `V4MoeModel` & `V4MoePreparedInfer` Complete Wave 35C Parity (`v4_moe_burn.rs`, `v4_moe_cuda.rs`, `v4_policy_cuda.rs`)
+
+- **Goal**: Bring `V4MoeModel` and immutable `V4MoePreparedInfer` to full Wave 35C parity (zero new production GPU kernels, zero `Record`/`ParamId`/`.cbin` v6/Cargo changes, zero host syncs) while cleaning all `--features gpu-cuda` Clippy warnings in owned files.
+- **Changes**:
+  - Wired all 5 Wave 35C outside-trunk & policy-head CUDA fusions into shared `forward_with_counts_impl` / `forward_trunk_with_counts_pad_impl` for both `V4MoeModel` and `V4MoePreparedInfer`:
+    1. `try_fused_extract_row0` (value head & Smolgen `h0`),
+    2. `try_fused_smolgen_blend` (AMP-BF16 & pure `Cuda<bf16>`, keeping FP32 unfused parity),
+    3. Single `pad_penalty_2d` computation reused across trunk & policy head while preserving original `entity_mask` for MoE router & routing counts,
+    4. `try_fused_gather_pair_add` (upfront `[B, A]` actor/target shape checks, delayed one-hot fallback, negative/OOB=0 & duplicate-index grad accumulation),
+    5. `try_fused_policy_cross_attn` (Blackwell MMA rectangular cross-attention with `A>64`/`N>64` fallback).
+  - Added independent 4-bit ablation toggles (`W38B_ROW0_SMOLGEN_MASK`, `W38B_POLICY_MASK`, `W38B_DEFAULT_MASK`) in `v4_moe_cuda.rs` and fixed remaining `gpu-cuda` Clippy lints across all 3 owned files (**0 warnings**).
+- **Verification**:
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`, `cargo check -p cortex-nn --features burn-ndarray,gpu-wgpu,gpu-cuda --tests`, `cargo test -p cortex-nn --features burn-ndarray --lib -- v4_moe` (16/16 incl. zero-host-sync audit), `wave38b_cuda_v4_moe_parity` (FP32/AMP-BF16/pure-BF16/bit-identical `V4MoePreparedInfer`/negative+OOB+duplicate indices/`A=70`/`N=70`/5-step `V4FusedAdamW`), plus `wave36a_*` (2/2), `wave35d_*` (2/2), `wave35c_*` (2/2) ALL PASS.
+
+2-run synced solo RTX 5070 Ti interleaved A/B (`V4MoeModel 192×3, K=8, top_k=2, 128/128, 2.68M` params, `B=512, A=16`, median ms: R1 / R2):
+
+| Workload | `base` (ms) | `r0_sg` (ms) | `pol` (ms) | **Wave 38B `all` (ms)** | Speedup (R1 / R2) | Separate-Process dVRAM (`N=64`) |
+|---|---:|---:|---:|---:|---:|---|
+| **Train `static N=16`** | `10.41 / 10.35` | `10.70 / 9.76` | `10.13 / 9.25` | **`9.01 / 9.07`** | **`1.15× / 1.14×`** | — |
+| **Train `static N=32`** | `11.74 / 11.85` | `11.86 / 11.78` | `11.44 / 11.63` | **`11.54 / 11.50`** | **`1.02× / 1.03×`** | — |
+| **Train `static N=64`** | `20.41 / 20.44` | `20.32 / 20.45` | `20.00 / 19.95` | **`20.34 / 20.38`** (iso `19.39`) | `1.00× / 1.00×` (min `1.02×`) | `1,383 → 1,348 MiB` (**`-35 MiB`**) |
+| **Train `smolgen N=16`** | `10.68 / 10.48` | `9.69 / 11.69` | `10.12 / 12.12` | **`9.52 / 9.62`** | **`1.12× / 1.09×`** | — |
+| **Train `smolgen N=32`** | `13.17 / 13.31` | `12.13 / 12.73` | `12.51 / 12.77` | **`12.15 / 11.68`** | **`1.08× / 1.14×`** | — |
+| **Train `smolgen N=64`** | `21.79 / 21.87` | `20.64 / 20.67` | `21.13 / 21.31` | **`20.27 / 20.23`** | **`1.07× / 1.08×`** | `1,471 → 1,361 MiB` (**`-110 MiB`**) |
+| **Pure `BF16` `static N=64`** | `7.55 / 6.48` | `6.87 / 6.41` | `6.61 / 6.20` | **`7.06 / 6.22`** | **`1.07× / 1.04×`** | — |
+| **Pure `BF16` `smolgen N=64`** | `6.85 / 6.89` | `6.52 / 6.59` | `6.64 / 6.68` | **`6.32 / 6.30`** (iso **`5.82`**, `87.9k s/s`) | **`1.08× / 1.09×`** | `587 → 545 MiB` (**`-42 MiB`**) |
+| **`PreparedInfer` `static N=64`** | `6.28 / 6.20` | `6.17 / 6.24` | `5.94 / 5.89` | **`5.85 / 5.87`** | **`1.07× / 1.06×`** | — |
+| **`PreparedInfer` `smolgen N=64`** | `6.54 / 6.58` | `6.28 / 6.41` | `6.24 / 6.29` | **`5.99 / 6.07`** (iso **`5.48`**, **`93.5k s/s`**) | **`1.09× / 1.08×`** | `544 → 547 MiB` (`+3 MiB`) |
