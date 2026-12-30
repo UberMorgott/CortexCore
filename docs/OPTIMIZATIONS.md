@@ -800,3 +800,38 @@ Synced RTX 5070 Ti (`sm_120`, 2 release runs, `AdCuda::sync` pre/post, grads con
 | **`B=512 smolgen N=16 / 32 / 64`** | `4.58 / 5.69 / 10.14 ms` | **`4.38 / 5.35 / 8.00 ms`** | **`1.05× / 1.06× / 1.27×`** | `117.0k / 95.8k / 64.0k` | — |
 | **`B=1024 static N=16 / 32 / 64`** | `5.04 / 8.45 / 19.32 ms` | **`4.98 / 7.49 / 14.83 ms`** | **`1.01–1.09× / 1.13–1.14× / 1.30×`** | `205.7k / 136.7k / 69.1k` | `N=64`: `3652 → 3394 MiB` (`-258 MiB`) |
 | **`B=1024 smolgen N=16 / 32 / 64`** | `5.44 / 8.53 / 19.02 ms` | **`5.23 / 7.71 / 14.96 ms`** | **`0.99–1.06× / 1.10–1.11× / 1.26–1.28×`** | `195.9k / 132.9k / 68.4k` | `N=64`: `3652 → 3396 MiB` (`-256 MiB`) |
+
+
+---
+
+## 30. Wave 32B — CPU AVX-512 Small-LUT `vpermps`, Direct-Dispatch Register-Resident `d_ff=128` SwiGLU & `d={96,128}` RMSNorm, and Zero-Overscan `ReplayRing::pack_picked`
+
+Applied `Measure -> Read ASM -> Change -> Measure` across `crates/cortex-nn/src/{simd.rs, v4_vnni.rs}` and `crates/cortex-train/src/replay.rs` on AMD Ryzen 7 9800X3D (`RUSTFLAGS="-C target-cpu=native"`), keeping every proven speedup and reverting non-winning sub-parts:
+
+- **Kept — `load_bias_16` `vpermps` (`_mm512_permutexvar_ps`) Small-LUT Fast Path (`lut_entries <= 16`) (`simd.rs`)**:
+  - `preload_small_lut<BIAS_MODE>` loads `lut1` (and pre-blends `g1*lut1 + g2*lut2` for Smolgen) **once per head** into a single ZMM using fault-suppressing `_mm512_maskz_loadu_ps(u16::MAX >> (15 - max_code), ...)` (zero OOB reads even at `lut_entries == 1` on the last head).
+  - Inside `load_bias_16<BIAS_MODE, true>`, `_mm512_permutexvar_ps` / `_mm512_maskz_permutexvar_ps` replaces 1–2× `vgatherdps` (+ per-chunk Smolgen `vmulps + vfmadd213ps`) with a single 3-cycle lane permute (**0 ULP bit-exact** across `lut_entries in 1..=16`, static & Smolgen, OOB & `u32::MAX` codes).
+  - Accelerates both `self_attend_v4` (`1.15×–1.35×` static, **`1.34×–1.71×`** Smolgen) and `self_attend_v4_query0` (`1.04×–1.14×` static, **`1.16×–1.24×`** Smolgen), lifting PoE-like `pair_buckets=16` Smolgen `128×2` `N=64` end-to-end `eval_value_only` from `53.65 -> 48.12 µs` (**`1.11×`**).
+- **Kept — Zero-Overscan `ReplayRing::pack_picked` & `SiblingPairReplay::pack_pairs` (`replay.rs`)**:
+  - Replaced full-buffer `reset_zero_buf` (`clear() + resize(len, 0.0)`, which wiped ~5–10 MiB before immediately overwriting valid rows) with safe `ensure_buf_len` (`if buf.len() < len { buf.resize(len, 0.0) } else { buf.truncate(len) }`) plus per-row tail-only `.fill(0.0)` over `[valid..row_len]` across all 10 `ReplayBatch` and 3 `SiblingPairBatch` buffers.
+  - Verified **100% bitwise identical** (`to_bits()`) under quiet-NaN-poisoned reused batches across `n_ent=0`, `n_act=0`, short slices, and shape changes, with **0 steady-state heap allocations** (`replay_zero_alloc`).
+- **Kept — Direct-Dispatch Register-Resident AVX-512 `swiglu_batch_u7` (`d_ff == 128`) & `rms_norm[_film]_batch_u7` (`d in {96, 128, 192}`) (`v4_vnni.rs`)**:
+  - Dispatches directly from `rms_norm[_film]_batch_u7` / `swiglu_batch_u7` into per-dimension specializations (eliminating double Windows x64 ABI `xmm6..xmm15` save/restore frames).
+  - `avx512_vnni_swiglu_reg128`: 8 explicit ZMMs (`0` loop spills, calling `simd::avx512::silu_zmm_x2`) accelerates every MoE expert (`1.00×–1.08×` min / `1.01×–1.14×` med under load; `1.05×–1.15×` across contended runs).
+  - `avx512_vnni_rms_norm_reg<6|8|12, FILM>`: exact `sum_sq_zmm` 4-acc + tail order, **0 ULP bit-exact** across all 4 `VnniBackend`s (`Scalar == Avx2 == AvxVnni == Avx512Vnni`), winning `1.01×–1.07×` (`norm`) and `1.04×–1.19×` (`norm+film`) on `d in {96, 128}`.
+- **Reverted after ASM + Interleaved A/B (No Gain)**:
+  - `swiglu_batch_u7` `d_ff == 256` (16 ZMMs): `silu_zmm_x2` holds ~18 live constants/temps, causing 2 ZMM loop spills (or stack `[__m512; 16]` zero-init if looped) and noisy `0.99×–1.08×` vs 4-wide L1D `row_buf`.
+  - `rms_norm[_film]_batch_u7` `d in {160, 256}`: LLVM LICM hoisted all `gamma` (`10..16` ZMMs, `30..48` ZMMs with FiLM) onto `%rsp` before the batch loop, regressing `0.93×–0.99×` vs L1D `row_buf`.
+  - `attend_query0_head` register-resident softmax (`n <= 64`): Zen-5 Store-to-Load Forwarding already serves 1–4 `probs_ptr` cache lines (`64–256 B`) from the store queue, while unrolling 4× `dot4_hd32_zmm` + `exp_neg_zmm` regressed `0.85×–0.95×` at `N=32/48/64` (`~1.00×` at `N=16`). Kept compact `attend_query0_head` with `vpermps` small-LUT fast path.
+
+2-run Zen-5 interleaved release A/B summary (`RUSTFLAGS="-C target-cpu=native"`, min / med µs):
+
+| Microbenchmark / End-to-End | Baseline (`old` / `gather`) | **Wave 32B** | Speedup (R1 / R2) |
+|---|---:|---:|---:|
+| **`self_attend_v4` static `lut=16` (`N=16 / 32 / 48 / 64`)** | `1.86 / 5.84 / 12.53 / 21.48` | **`1.62 / 4.99 / 9.70 / 16.36`** | **`1.15–1.31×` / `1.16–1.35×`** |
+| **`self_attend_v4` Smolgen `lut=16` (`N=16 / 32 / 48 / 64`)** | `2.20 / 7.52 / 15.41 / 27.19` | **`1.64 / 5.02 / 9.59 / 16.17`** | **`1.34–1.68×` / `1.34–1.71×`** |
+| **`self_attend_v4_query0` static / Smolgen `N=64` (`lut=16`)** | `0.860 / 0.995` | **`0.828 / 0.834`** | **`1.04–1.06×` / `1.19–1.24×`** |
+| **PoE `pair_buckets=16` `128×2` `N=64` (`eval_value_only`, static / Smolgen)** | `49.67 / 53.65` | **`48.03 / 48.12`** | **`1.03×` / `1.11×`** |
+| **`rms_norm_film_batch_u7` (`d=96 / d=128`, `n=64`)** | `1.593 / 1.821` (R2: `1.651 / 2.337`) | **`1.525 / 1.726`** (R2: `1.538 / 1.965`) | **`1.04–1.05×` / `1.07–1.19×`** |
+| **`swiglu_batch_u7` `d_ff=128` (`n=64`, MoE experts)** | `2.288` (R2: `2.975`) | **`2.284`** (R2: **`2.743`**) | **`1.00×` (med `1.01×`) / `1.08×` (med `1.14×`)** |
+| **`ReplayRing::pack_picked` (`B=512, max_n=64, ed=80`, `n_ent=16 / 32 / 48`)** | `287.1 / 343.5 / 400.0` | **`164.1 / 181.8 / 203.4`** | **`1.73–1.97×` / `1.75–1.97×`** (med **`2.00×`**) |
