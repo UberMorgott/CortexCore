@@ -44,6 +44,12 @@ static ENABLE_FUSED_RMSNORM: AtomicBool = AtomicBool::new(true);
 #[cfg(test)]
 static ENABLE_FUSED_SWIGLU: AtomicBool = AtomicBool::new(true);
 #[cfg(test)]
+static ENABLE_FUSED_SWIGLU_BF16: AtomicBool = AtomicBool::new(true);
+#[cfg(test)]
+static ENABLE_FUSED_MOE_WEIGHTED_SWIGLU: AtomicBool = AtomicBool::new(true);
+#[cfg(test)]
+static ENABLE_FUSED_RES_RMSNORM_FILM: AtomicBool = AtomicBool::new(true);
+#[cfg(test)]
 static ENABLE_FLASH_ATTN: AtomicBool = AtomicBool::new(true);
 #[cfg(test)]
 static ENABLE_FLASH_PAIR_BIAS: AtomicBool = AtomicBool::new(true);
@@ -55,6 +61,9 @@ pub(crate) fn set_kernel_switches(softmax: bool, rmsnorm: bool, swiglu: bool) {
     ENABLE_FUSED_SOFTMAX.store(softmax, Ordering::Relaxed);
     ENABLE_FUSED_RMSNORM.store(rmsnorm, Ordering::Relaxed);
     ENABLE_FUSED_SWIGLU.store(swiglu, Ordering::Relaxed);
+    ENABLE_FUSED_SWIGLU_BF16.store(swiglu, Ordering::Relaxed);
+    ENABLE_FUSED_MOE_WEIGHTED_SWIGLU.store(swiglu, Ordering::Relaxed);
+    ENABLE_FUSED_RES_RMSNORM_FILM.store(rmsnorm, Ordering::Relaxed);
     ENABLE_FLASH_ATTN.store(false, Ordering::Relaxed);
     ENABLE_FLASH_PAIR_BIAS.store(false, Ordering::Relaxed);
     ENABLE_BF16_FLASH_PAIR_BIAS.store(false, Ordering::Relaxed);
@@ -70,6 +79,9 @@ pub(crate) fn set_all_kernel_switches(
     ENABLE_FUSED_SOFTMAX.store(softmax, Ordering::Relaxed);
     ENABLE_FUSED_RMSNORM.store(rmsnorm, Ordering::Relaxed);
     ENABLE_FUSED_SWIGLU.store(swiglu, Ordering::Relaxed);
+    ENABLE_FUSED_SWIGLU_BF16.store(swiglu, Ordering::Relaxed);
+    ENABLE_FUSED_MOE_WEIGHTED_SWIGLU.store(swiglu, Ordering::Relaxed);
+    ENABLE_FUSED_RES_RMSNORM_FILM.store(rmsnorm, Ordering::Relaxed);
     ENABLE_FLASH_ATTN.store(flash_attn, Ordering::Relaxed);
     ENABLE_FLASH_PAIR_BIAS.store(flash_attn, Ordering::Relaxed);
     ENABLE_BF16_FLASH_PAIR_BIAS.store(flash_attn, Ordering::Relaxed);
@@ -79,6 +91,53 @@ pub(crate) fn set_all_kernel_switches(
 pub(crate) fn set_wave28_switches(flash_pair_bias: bool, bf16_flash_pair_bias: bool) {
     ENABLE_FLASH_PAIR_BIAS.store(flash_pair_bias, Ordering::Relaxed);
     ENABLE_BF16_FLASH_PAIR_BIAS.store(bf16_flash_pair_bias, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn set_wave31b_switches(
+    bf16_swiglu: bool,
+    moe_weighted_swiglu: bool,
+    res_rmsnorm_film: bool,
+) {
+    ENABLE_FUSED_SWIGLU_BF16.store(bf16_swiglu, Ordering::Relaxed);
+    ENABLE_FUSED_MOE_WEIGHTED_SWIGLU.store(moe_weighted_swiglu, Ordering::Relaxed);
+    ENABLE_FUSED_RES_RMSNORM_FILM.store(res_rmsnorm_film, Ordering::Relaxed);
+}
+
+#[inline]
+fn swiglu_bf16_enabled() -> bool {
+    #[cfg(test)]
+    {
+        swiglu_enabled() && ENABLE_FUSED_SWIGLU_BF16.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[inline]
+fn moe_weighted_swiglu_enabled() -> bool {
+    #[cfg(test)]
+    {
+        swiglu_enabled() && ENABLE_FUSED_MOE_WEIGHTED_SWIGLU.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[inline]
+fn res_rmsnorm_film_enabled() -> bool {
+    #[cfg(test)]
+    {
+        rmsnorm_enabled() && ENABLE_FUSED_RES_RMSNORM_FILM.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 #[inline]
@@ -1388,7 +1447,8 @@ impl Backward<Cuda, 2> for FusedRmsNormBwd {
     }
 }
 
-/// Attempts fused CUDA `V4RmsNorm(x: [B, N, D], gamma: [D], eps)`.
+/// Attempts fused CUDA `V4RmsNorm(x: [B, N, D], gamma: [D], eps)` on `AdCuda`, `Cuda`, or
+/// `Cuda<bf16, i32>` (Wave 31B: dual-dtype `{F32, BF16}` with exact IEEE `f32` internal math).
 #[inline]
 pub(crate) fn try_fused_rmsnorm<B: Backend>(
     x: Tensor<B, 3>,
@@ -1396,6 +1456,28 @@ pub(crate) fn try_fused_rmsnorm<B: Backend>(
     eps: f32,
 ) -> Result<Tensor<B, 3>, (Tensor<B, 3>, Tensor<B, 1>)> {
     if !rmsnorm_enabled() {
+        return Err((x, gamma));
+    }
+    let [b, n, d] = x.dims();
+    let x_dt = x.dtype();
+    let g_dt = gamma.dtype();
+    // Wave 31B fast register-resident kernel covers D <= 256 for both F32 and BF16 (including CudaBf16).
+    if res_rmsnorm_film_enabled()
+        && matches!(x_dt, DType::F32 | DType::BF16)
+        && g_dt == x_dt
+        && b > 0
+        && n > 0
+        && d > 0
+        && d <= 256
+        && b <= 65_535
+        && n.div_ceil(4) <= 65_535
+    {
+        return match try_fused_rmsnorm_film(x, gamma, eps, None, x_dt == DType::BF16) {
+            Ok(out) => Ok(out),
+            Err((x, gamma, _)) => Err((x, gamma)),
+        };
+    }
+    if x_dt != DType::F32 || g_dt != DType::F32 {
         return Err((x, gamma));
     }
     if TypeId::of::<B>() == TypeId::of::<AdCuda>() {
@@ -1438,81 +1520,136 @@ pub(crate) fn try_fused_rmsnorm<B: Backend>(
 }
 
 // ============================================================================
-// Kernel #3: Fused SwiGLU `silu(gate) * up` (fwd + bwd, 128-bit Vector<f32, N>)
+// Kernel #3 (Wave 20 + Wave 31B): Dual-Dtype {F32, BF16} Fused SwiGLU
+// `silu(gate) * up` (128-bit Vector<bf16, 8> / Vector<f32, 4> with 4/2/1 fallback,
+// exact IEEE f32 internal math in fwd & bwd, AdCuda / Cuda / Cuda<bf16, i32>)
 // ============================================================================
 
-#[cube(launch_unchecked)]
-fn swiglu_fwd_kernel<N: Size>(
-    gate: &Array<Vector<f32, N>>,
-    up: &Array<Vector<f32, N>>,
-    out: &mut Array<Vector<f32, N>>,
-    len_vec: usize,
-) {
-    let idx = ABSOLUTE_POS;
-    if idx >= len_vec {
-        terminate!();
+#[inline]
+fn pick_elem_vec_size(len: usize, dtype: DType) -> VectorSize {
+    if dtype == DType::BF16 && len.is_multiple_of(8) {
+        8
+    } else if len.is_multiple_of(4) {
+        4
+    } else if len.is_multiple_of(2) {
+        2
+    } else {
+        1
     }
-    let g = gate[idx];
-    let one = Vector::new(1.0_f32);
-    let s = one / (one + (Vector::new(0.0_f32) - g).exp());
-    out[idx] = g * s * up[idx];
 }
 
 #[cube(launch_unchecked)]
-fn swiglu_bwd_2_kernel<N: Size>(
-    gate: &Array<Vector<f32, N>>,
-    up: &Array<Vector<f32, N>>,
-    dy: &Array<Vector<f32, N>>,
-    d_gate: &mut Array<Vector<f32, N>>,
-    d_up: &mut Array<Vector<f32, N>>,
+fn swiglu_fwd_kernel<F: Float, N: Size>(
+    gate: &Array<Vector<F, N>>,
+    up: &Array<Vector<F, N>>,
+    out: &mut Array<Vector<F, N>>,
     len_vec: usize,
+    #[define(F)] _dt: StorageType,
 ) {
     let idx = ABSOLUTE_POS;
     if idx >= len_vec {
         terminate!();
     }
-    let g = gate[idx];
-    let u = up[idx];
-    let d = dy[idx];
-    let one = Vector::new(1.0_f32);
-    let s = one / (one + (Vector::new(0.0_f32) - g).exp());
-    d_gate[idx] = d * u * s * (one + g * (one - s));
-    d_up[idx] = d * g * s;
+    let gv = gate[idx];
+    let uv = up[idx];
+    let vs = comptime!(gv.size());
+    let mut ov = gv;
+    #[unroll]
+    for k in 0..vs {
+        let g = f32::cast_from(gv[k]);
+        let u = f32::cast_from(uv[k]);
+        let s = 1.0f32 / (1.0f32 + (0.0f32 - g).exp());
+        ov[k] = F::cast_from(g * s * u);
+    }
+    out[idx] = ov;
 }
 
 #[cube(launch_unchecked)]
-fn swiglu_bwd_gate_kernel<N: Size>(
-    gate: &Array<Vector<f32, N>>,
-    up: &Array<Vector<f32, N>>,
-    dy: &Array<Vector<f32, N>>,
-    d_gate: &mut Array<Vector<f32, N>>,
+fn swiglu_bwd_2_kernel<F: Float, N: Size>(
+    gate: &Array<Vector<F, N>>,
+    up: &Array<Vector<F, N>>,
+    dy: &Array<Vector<F, N>>,
+    d_gate: &mut Array<Vector<F, N>>,
+    d_up: &mut Array<Vector<F, N>>,
     len_vec: usize,
+    #[define(F)] _dt: StorageType,
 ) {
     let idx = ABSOLUTE_POS;
     if idx >= len_vec {
         terminate!();
     }
-    let g = gate[idx];
-    let one = Vector::new(1.0_f32);
-    let s = one / (one + (Vector::new(0.0_f32) - g).exp());
-    d_gate[idx] = dy[idx] * up[idx] * s * (one + g * (one - s));
+    let gv = gate[idx];
+    let uv = up[idx];
+    let dv = dy[idx];
+    let vs = comptime!(gv.size());
+    let mut dgv = gv;
+    let mut duv = uv;
+    #[unroll]
+    for k in 0..vs {
+        let g = f32::cast_from(gv[k]);
+        let u = f32::cast_from(uv[k]);
+        let d = f32::cast_from(dv[k]);
+        let s = 1.0f32 / (1.0f32 + (0.0f32 - g).exp());
+        dgv[k] = F::cast_from(d * u * s * (1.0f32 + g * (1.0f32 - s)));
+        duv[k] = F::cast_from(d * g * s);
+    }
+    d_gate[idx] = dgv;
+    d_up[idx] = duv;
 }
 
 #[cube(launch_unchecked)]
-fn swiglu_bwd_up_kernel<N: Size>(
-    gate: &Array<Vector<f32, N>>,
-    dy: &Array<Vector<f32, N>>,
-    d_up: &mut Array<Vector<f32, N>>,
+fn swiglu_bwd_gate_kernel<F: Float, N: Size>(
+    gate: &Array<Vector<F, N>>,
+    up: &Array<Vector<F, N>>,
+    dy: &Array<Vector<F, N>>,
+    d_gate: &mut Array<Vector<F, N>>,
     len_vec: usize,
+    #[define(F)] _dt: StorageType,
 ) {
     let idx = ABSOLUTE_POS;
     if idx >= len_vec {
         terminate!();
     }
-    let g = gate[idx];
-    let one = Vector::new(1.0_f32);
-    let s = one / (one + (Vector::new(0.0_f32) - g).exp());
-    d_up[idx] = dy[idx] * g * s;
+    let gv = gate[idx];
+    let uv = up[idx];
+    let dv = dy[idx];
+    let vs = comptime!(gv.size());
+    let mut dgv = gv;
+    #[unroll]
+    for k in 0..vs {
+        let g = f32::cast_from(gv[k]);
+        let u = f32::cast_from(uv[k]);
+        let d = f32::cast_from(dv[k]);
+        let s = 1.0f32 / (1.0f32 + (0.0f32 - g).exp());
+        dgv[k] = F::cast_from(d * u * s * (1.0f32 + g * (1.0f32 - s)));
+    }
+    d_gate[idx] = dgv;
+}
+
+#[cube(launch_unchecked)]
+fn swiglu_bwd_up_kernel<F: Float, N: Size>(
+    gate: &Array<Vector<F, N>>,
+    dy: &Array<Vector<F, N>>,
+    d_up: &mut Array<Vector<F, N>>,
+    len_vec: usize,
+    #[define(F)] _dt: StorageType,
+) {
+    let idx = ABSOLUTE_POS;
+    if idx >= len_vec {
+        terminate!();
+    }
+    let gv = gate[idx];
+    let dv = dy[idx];
+    let vs = comptime!(gv.size());
+    let mut duv = gv;
+    #[unroll]
+    for k in 0..vs {
+        let g = f32::cast_from(gv[k]);
+        let d = f32::cast_from(dv[k]);
+        let s = 1.0f32 / (1.0f32 + (0.0f32 - g).exp());
+        duv[k] = F::cast_from(d * g * s);
+    }
+    d_up[idx] = duv;
 }
 
 #[derive(Debug)]
@@ -1526,16 +1663,13 @@ impl Operation<CudaRt> for SwiGluFwdOp {
     fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
         let gate = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.gate));
         let up = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.up));
+        let dt = gate.dtype;
+        debug_assert_eq!(up.dtype, dt);
         let shape = self.out.shape.clone();
         let len = shape.num_elements();
-        let out = empty_device_contiguous_dtype(
-            gate.client.clone(),
-            gate.device.clone(),
-            shape,
-            DType::F32,
-        );
+        let out = empty_device_contiguous_dtype(gate.client.clone(), gate.device.clone(), shape, dt);
         if len > 0 {
-            let vec_size: VectorSize = if len.is_multiple_of(4) { 4 } else { 1 };
+            let vec_size = pick_elem_vec_size(len, dt);
             let len_vec = len / vec_size as usize;
             let cube_dim = CubeDim::new_1d(256);
             let cube_count = CubeCount::Static(len_vec.div_ceil(256) as u32, 1, 1);
@@ -1549,6 +1683,7 @@ impl Operation<CudaRt> for SwiGluFwdOp {
                     up.into_array_arg(),
                     out.clone().into_array_arg(),
                     len_vec,
+                    dt.into(),
                 );
             }
         }
@@ -1570,9 +1705,12 @@ impl Operation<CudaRt> for SwiGluBwdOp {
         let gate = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.gate));
         let up = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.up));
         let dy = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.dy));
+        let dt = gate.dtype;
+        debug_assert_eq!(up.dtype, dt);
+        debug_assert_eq!(dy.dtype, dt);
         let shape = self.gate.shape.clone();
         let len = shape.num_elements();
-        let vec_size: VectorSize = if len.is_multiple_of(4) { 4 } else { 1 };
+        let vec_size = pick_elem_vec_size(len, dt);
         let len_vec = len / vec_size as usize;
         let cube_dim = CubeDim::new_1d(256);
         let cube_count = CubeCount::Static(len_vec.div_ceil(256) as u32, 1, 1);
@@ -1583,14 +1721,10 @@ impl Operation<CudaRt> for SwiGluBwdOp {
                     gate.client.clone(),
                     gate.device.clone(),
                     shape.clone(),
-                    DType::F32,
+                    dt,
                 );
-                let d_up = empty_device_contiguous_dtype(
-                    gate.client.clone(),
-                    gate.device.clone(),
-                    shape,
-                    DType::F32,
-                );
+                let d_up =
+                    empty_device_contiguous_dtype(gate.client.clone(), gate.device.clone(), shape, dt);
                 if len > 0 {
                     unsafe {
                         swiglu_bwd_2_kernel::launch_unchecked(
@@ -1604,6 +1738,7 @@ impl Operation<CudaRt> for SwiGluBwdOp {
                             d_gate.clone().into_array_arg(),
                             d_up.clone().into_array_arg(),
                             len_vec,
+                            dt.into(),
                         );
                     }
                 }
@@ -1611,12 +1746,8 @@ impl Operation<CudaRt> for SwiGluBwdOp {
                 handles.register_float_tensor::<InnerCuda>(&du_ir.id, d_up);
             }
             (Some(dg_ir), None) => {
-                let d_gate = empty_device_contiguous_dtype(
-                    gate.client.clone(),
-                    gate.device.clone(),
-                    shape,
-                    DType::F32,
-                );
+                let d_gate =
+                    empty_device_contiguous_dtype(gate.client.clone(), gate.device.clone(), shape, dt);
                 if len > 0 {
                     unsafe {
                         swiglu_bwd_gate_kernel::launch_unchecked(
@@ -1629,18 +1760,15 @@ impl Operation<CudaRt> for SwiGluBwdOp {
                             dy.into_array_arg(),
                             d_gate.clone().into_array_arg(),
                             len_vec,
+                            dt.into(),
                         );
                     }
                 }
                 handles.register_float_tensor::<InnerCuda>(&dg_ir.id, d_gate);
             }
             (None, Some(du_ir)) => {
-                let d_up = empty_device_contiguous_dtype(
-                    gate.client.clone(),
-                    gate.device.clone(),
-                    shape,
-                    DType::F32,
-                );
+                let d_up =
+                    empty_device_contiguous_dtype(gate.client.clone(), gate.device.clone(), shape, dt);
                 if len > 0 {
                     unsafe {
                         swiglu_bwd_up_kernel::launch_unchecked(
@@ -1652,6 +1780,7 @@ impl Operation<CudaRt> for SwiGluBwdOp {
                             dy.into_array_arg(),
                             d_up.clone().into_array_arg(),
                             len_vec,
+                            dt.into(),
                         );
                     }
                 }
@@ -1665,12 +1794,13 @@ impl Operation<CudaRt> for SwiGluBwdOp {
 fn cuda_swiglu_fwd(gate: FusionTensor<CudaRt>, up: FusionTensor<CudaRt>) -> FusionTensor<CudaRt> {
     let client = gate.client.clone();
     let shape = gate.shape.clone();
+    let dt = gate.dtype;
     let mut streams = OperationStreams::default();
     streams.tensor(&gate);
     streams.tensor(&up);
     let g_ir = gate.into_ir();
     let u_ir = up.into_ir();
-    let out_ir = TensorIr::uninit(client.create_empty_handle(), shape, DType::F32);
+    let out_ir = TensorIr::uninit(client.create_empty_handle(), shape, dt);
     let ir = OperationIr::Custom(CustomOpIr::new(
         "v4_swiglu_fwd",
         &[g_ir.clone(), u_ir.clone()],
@@ -1693,6 +1823,7 @@ fn cuda_swiglu_bwd(
 ) -> (Option<FusionTensor<CudaRt>>, Option<FusionTensor<CudaRt>>) {
     let client = gate.client.clone();
     let shape = gate.shape.clone();
+    let dt = gate.dtype;
     let mut streams = OperationStreams::default();
     streams.tensor(&gate);
     streams.tensor(&up);
@@ -1702,8 +1833,8 @@ fn cuda_swiglu_bwd(
     let dy_ir = dy.into_ir();
 
     let dg_ir =
-        need_dg.then(|| TensorIr::uninit(client.create_empty_handle(), shape.clone(), DType::F32));
-    let du_ir = need_du.then(|| TensorIr::uninit(client.create_empty_handle(), shape, DType::F32));
+        need_dg.then(|| TensorIr::uninit(client.create_empty_handle(), shape.clone(), dt));
+    let du_ir = need_du.then(|| TensorIr::uninit(client.create_empty_handle(), shape, dt));
     let mut out_irs = Vec::with_capacity(2);
     if let Some(ref d) = dg_ir {
         out_irs.push(d.clone());
@@ -1759,13 +1890,20 @@ impl Backward<Cuda, 2> for FusedSwiGluBwd {
     }
 }
 
-/// Attempts fused CUDA `silu(gate) * up`.
+/// Attempts fused CUDA `silu(gate) * up` for `{F32, BF16}` on `AdCuda`, `Cuda`, or `Cuda<bf16, i32>`.
 #[inline]
 pub(crate) fn try_fused_swiglu<B: Backend>(
     gate: Tensor<B, 3>,
     up: Tensor<B, 3>,
 ) -> Result<Tensor<B, 3>, (Tensor<B, 3>, Tensor<B, 3>)> {
     if !swiglu_enabled() {
+        return Err((gate, up));
+    }
+    let dt = gate.dtype();
+    if up.dtype() != dt || !matches!(dt, DType::F32 | DType::BF16) {
+        return Err((gate, up));
+    }
+    if dt == DType::BF16 && !swiglu_bf16_enabled() {
         return Err((gate, up));
     }
     if TypeId::of::<B>() == TypeId::of::<AdCuda>() {
@@ -1800,6 +1938,15 @@ pub(crate) fn try_fused_swiglu<B: Backend>(
             u_c.into_primitive().tensor(),
         );
         let out_t = Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(out));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<CudaBf16>() {
+        let g_c: Tensor<CudaBf16, 3> = try_cast(gate).ok().unwrap();
+        let u_c: Tensor<CudaBf16, 3> = try_cast(up).ok().unwrap();
+        let out = cuda_swiglu_fwd(
+            g_c.into_primitive().tensor(),
+            u_c.into_primitive().tensor(),
+        );
+        let out_t = Tensor::<CudaBf16, 3>::from_primitive(TensorPrimitive::Float(out));
         Ok(try_cast(out_t).ok().unwrap())
     } else {
         Err((gate, up))
@@ -5227,6 +5374,2371 @@ pub(crate) fn try_fused_flash_pair_bias_attn_bnhd<B: Backend>(
     }
 }
 
+// ============================================================================
+// Kernel #6 (Wave 31B): Fused MoE Weighted-SwiGLU
+//   `h[t, e, c] = F(silu(gate[t, e, c]) * up[t, e, c] * w_f32[t, e])`
+//   - Optional `prepend_one` folds shared expert (`e == 0`, implicit `w = 1.0f32`) with routed
+//     experts (`e >= 1`, `weights[t, e - 1]`), eliminating `[T, E, e_ff]` `swiglu` intermediate,
+//     `Tensor::ones`, `Tensor::cat`, and `weights.cast(BF16)`.
+//   - Forward skips `gate`/`up` loads & `exp()` completely when `w == 0.0` (66% of MoE rows!).
+//   - Backward computes exact FP32 `d_w[t, k]` via single-pass warp `plane_sum` (0 atomics).
+// ============================================================================
+
+#[inline]
+fn pick_row_vec_size(e_ff: usize, dtype: DType) -> VectorSize {
+    if dtype == DType::BF16 && e_ff >= 256 && e_ff.is_multiple_of(8) {
+        8
+    } else if e_ff >= 128 && e_ff.is_multiple_of(4) {
+        4
+    } else if e_ff >= 64 && e_ff.is_multiple_of(2) {
+        2
+    } else {
+        1
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn moe_weighted_swiglu_fwd_kernel<F: Float, N: Size>(
+    gate: &Array<Vector<F, N>>,
+    up: &Array<Vector<F, N>>,
+    weights: &Array<f32>,
+    out: &mut Array<Vector<F, N>>,
+    t_len: usize,
+    e_count: usize,
+    k_routed: usize,
+    e_ff_vec: usize,
+    #[comptime] prepend_one: bool,
+    #[define(F)] _dt: StorageType,
+) {
+    let lane = UNIT_POS_X as usize;
+    let t_idx = (CUBE_POS_X as usize) * (CUBE_DIM_Y as usize) + (UNIT_POS_Y as usize);
+    let e_idx = CUBE_POS_Y as usize;
+    if t_idx >= t_len {
+        terminate!();
+    }
+    let is_shared = comptime!(prepend_one) && e_idx == 0usize;
+    let mut w = f32::new(1.0_f32);
+    if !is_shared {
+        let w_col = if comptime!(prepend_one) {
+            e_idx - 1usize
+        } else {
+            e_idx
+        };
+        w = weights[t_idx * k_routed + w_col];
+    }
+    let row_base = (t_idx * e_count + e_idx) * e_ff_vec;
+    if w == 0.0f32 {
+        let zero_v = Vector::<F, N>::new(F::cast_from(0.0f32));
+        let mut c = lane;
+        while c < e_ff_vec {
+            out[row_base + c] = zero_v;
+            c += 32usize;
+        }
+        terminate!();
+    }
+    let mut c = lane;
+    while c < e_ff_vec {
+        let idx = row_base + c;
+        let gv = gate[idx];
+        let uv = up[idx];
+        let vs = comptime!(gv.size());
+        let mut ov = gv;
+        #[unroll]
+        for j in 0..vs {
+            let g = f32::cast_from(gv[j]);
+            let u = f32::cast_from(uv[j]);
+            let s = 1.0f32 / (1.0f32 + (0.0f32 - g).exp());
+            ov[j] = F::cast_from(g * s * u * w);
+        }
+        out[idx] = ov;
+        c += 32usize;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn moe_weighted_swiglu_bwd_kernel<F: Float, N: Size>(
+    gate: &Array<Vector<F, N>>,
+    up: &Array<Vector<F, N>>,
+    weights: &Array<f32>,
+    dy: &Array<Vector<F, N>>,
+    d_gate: &mut Array<Vector<F, N>>,
+    d_up: &mut Array<Vector<F, N>>,
+    d_w: &mut Array<f32>,
+    t_len: usize,
+    e_count: usize,
+    k_routed: usize,
+    e_ff_vec: usize,
+    #[comptime] prepend_one: bool,
+    #[comptime] need_dg: bool,
+    #[comptime] need_du: bool,
+    #[comptime] need_dw: bool,
+    #[define(F)] _dt: StorageType,
+) {
+    let lane = UNIT_POS_X as usize;
+    let t_idx = (CUBE_POS_X as usize) * (CUBE_DIM_Y as usize) + (UNIT_POS_Y as usize);
+    let e_idx = CUBE_POS_Y as usize;
+    if t_idx >= t_len {
+        terminate!();
+    }
+    let is_shared = comptime!(prepend_one) && e_idx == 0usize;
+    let mut w = f32::new(1.0_f32);
+    let mut w_idx = 0usize;
+    if !is_shared {
+        let w_col = if comptime!(prepend_one) {
+            e_idx - 1usize
+        } else {
+            e_idx
+        };
+        w_idx = t_idx * k_routed + w_col;
+        w = weights[w_idx];
+    }
+    let write_dw_row = comptime!(need_dw) && !is_shared;
+    let row_base = (t_idx * e_count + e_idx) * e_ff_vec;
+
+    if w == 0.0f32 && !write_dw_row {
+        let zero_v = Vector::<F, N>::new(F::cast_from(0.0f32));
+        let mut c = lane;
+        while c < e_ff_vec {
+            let idx = row_base + c;
+            if comptime!(need_dg) {
+                d_gate[idx] = zero_v;
+            }
+            if comptime!(need_du) {
+                d_up[idx] = zero_v;
+            }
+            c += 32usize;
+        }
+        terminate!();
+    }
+
+    let mut dw_acc = f32::new(0.0_f32);
+    let mut c = lane;
+    while c < e_ff_vec {
+        let idx = row_base + c;
+        let gv = gate[idx];
+        let uv = up[idx];
+        let dv = dy[idx];
+        let vs = comptime!(gv.size());
+        let mut dgv = gv;
+        let mut duv = uv;
+        #[unroll]
+        for j in 0..vs {
+            let g = f32::cast_from(gv[j]);
+            let u = f32::cast_from(uv[j]);
+            let d = f32::cast_from(dv[j]);
+            let s = 1.0f32 / (1.0f32 + (0.0f32 - g).exp());
+            let gs = g * s;
+            if write_dw_row {
+                dw_acc += d * gs * u;
+            }
+            if comptime!(need_dg) {
+                dgv[j] = F::cast_from(d * w * u * s * (1.0f32 + g * (1.0f32 - s)));
+            }
+            if comptime!(need_du) {
+                duv[j] = F::cast_from(d * w * gs);
+            }
+        }
+        if comptime!(need_dg) {
+            d_gate[idx] = dgv;
+        }
+        if comptime!(need_du) {
+            d_up[idx] = duv;
+        }
+        c += 32usize;
+    }
+
+    if write_dw_row {
+        let total = plane_sum(dw_acc);
+        if lane == 0usize {
+            d_w[w_idx] = total;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MoeWeightedSwiGluFwdOp {
+    gate: TensorIr,
+    up: TensorIr,
+    weights: TensorIr,
+    out: TensorIr,
+    prepend_one: bool,
+}
+
+impl Operation<CudaRt> for MoeWeightedSwiGluFwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let gate = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.gate));
+        let up = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.up));
+        let weights = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.weights));
+        let dt = gate.dtype;
+        debug_assert_eq!(up.dtype, dt);
+        debug_assert_eq!(weights.dtype, DType::F32);
+
+        let shape = self.out.shape.clone();
+        let t_len = shape[0];
+        let e_count = shape[1];
+        let e_ff = shape[2];
+        let k_routed = self.weights.shape[1];
+        let out = empty_device_contiguous_dtype(gate.client.clone(), gate.device.clone(), shape, dt);
+        if t_len > 0 && e_count > 0 && e_ff > 0 {
+            let vec_size = pick_row_vec_size(e_ff, dt);
+            let e_ff_vec = e_ff / vec_size as usize;
+            let cube_dim = CubeDim::new_2d(32, 4);
+            let cube_count = CubeCount::Static(t_len.div_ceil(4) as u32, e_count as u32, 1);
+            unsafe {
+                moe_weighted_swiglu_fwd_kernel::launch_unchecked(
+                    &out.client,
+                    cube_count,
+                    cube_dim,
+                    vec_size,
+                    gate.into_array_arg(),
+                    up.into_array_arg(),
+                    weights.into_array_arg(),
+                    out.clone().into_array_arg(),
+                    t_len,
+                    e_count,
+                    k_routed,
+                    e_ff_vec,
+                    self.prepend_one,
+                    dt.into(),
+                );
+            }
+        }
+        handles.register_float_tensor::<InnerCuda>(&self.out.id, out);
+    }
+}
+
+#[derive(Debug)]
+struct MoeWeightedSwiGluBwdOp {
+    gate: TensorIr,
+    up: TensorIr,
+    weights: TensorIr,
+    dy: TensorIr,
+    d_gate: Option<TensorIr>,
+    d_up: Option<TensorIr>,
+    d_w: Option<TensorIr>,
+    prepend_one: bool,
+}
+
+impl Operation<CudaRt> for MoeWeightedSwiGluBwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let gate = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.gate));
+        let up = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.up));
+        let weights = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.weights));
+        let dy = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.dy));
+        let dt = gate.dtype;
+        debug_assert_eq!(up.dtype, dt);
+        debug_assert_eq!(dy.dtype, dt);
+        debug_assert_eq!(weights.dtype, DType::F32);
+
+        let shape = self.gate.shape.clone();
+        let t_len = shape[0];
+        let e_count = shape[1];
+        let e_ff = shape[2];
+        let k_routed = self.weights.shape[1];
+
+        let dg_t = self.d_gate.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(gate.client.clone(), gate.device.clone(), ir.shape.clone(), dt)
+        });
+        let du_t = self.d_up.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(gate.client.clone(), gate.device.clone(), ir.shape.clone(), dt)
+        });
+        let dw_t = self.d_w.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                gate.client.clone(),
+                gate.device.clone(),
+                ir.shape.clone(),
+                DType::F32,
+            )
+        });
+
+        let dummy_f = |d_type: DType, elems: usize| {
+            empty_device_contiguous_dtype(
+                gate.client.clone(),
+                gate.device.clone(),
+                Shape::from([elems]),
+                d_type,
+            )
+        };
+
+        if t_len > 0 && e_count > 0 && e_ff > 0 {
+            let vec_size = pick_row_vec_size(e_ff, dt);
+            let e_ff_vec = e_ff / vec_size as usize;
+            let cube_dim = CubeDim::new_2d(32, 4);
+            let cube_count = CubeCount::Static(t_len.div_ceil(4) as u32, e_count as u32, 1);
+            let dg_arg = dg_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy_f(dt, vec_size as usize).into_array_arg());
+            let du_arg = du_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy_f(dt, vec_size as usize).into_array_arg());
+            let dw_arg = dw_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy_f(DType::F32, 1).into_array_arg());
+            unsafe {
+                moe_weighted_swiglu_bwd_kernel::launch_unchecked(
+                    &gate.client,
+                    cube_count,
+                    cube_dim,
+                    vec_size,
+                    gate.clone().into_array_arg(),
+                    up.into_array_arg(),
+                    weights.into_array_arg(),
+                    dy.into_array_arg(),
+                    dg_arg,
+                    du_arg,
+                    dw_arg,
+                    t_len,
+                    e_count,
+                    k_routed,
+                    e_ff_vec,
+                    self.prepend_one,
+                    dg_t.is_some(),
+                    du_t.is_some(),
+                    dw_t.is_some(),
+                    dt.into(),
+                );
+            }
+        }
+
+        if let (Some(ir), Some(t)) = (&self.d_gate, dg_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+        if let (Some(ir), Some(t)) = (&self.d_up, du_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+        if let (Some(ir), Some(t)) = (&self.d_w, dw_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+    }
+}
+
+fn cuda_moe_weighted_swiglu_fwd(
+    gate: FusionTensor<CudaRt>,
+    up: FusionTensor<CudaRt>,
+    weights: FusionTensor<CudaRt>,
+    prepend_one: bool,
+) -> FusionTensor<CudaRt> {
+    let client = gate.client.clone();
+    let shape = gate.shape.clone();
+    let dt = gate.dtype;
+    let mut streams = OperationStreams::default();
+    streams.tensor(&gate);
+    streams.tensor(&up);
+    streams.tensor(&weights);
+    let g_ir = gate.into_ir();
+    let u_ir = up.into_ir();
+    let w_ir = weights.into_ir();
+    let out_ir = TensorIr::uninit(client.create_empty_handle(), shape, dt);
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_moe_weighted_swiglu_fwd",
+        &[g_ir.clone(), u_ir.clone(), w_ir.clone()],
+        core::slice::from_ref(&out_ir),
+    ));
+    let op = MoeWeightedSwiGluFwdOp {
+        gate: g_ir,
+        up: u_ir,
+        weights: w_ir,
+        out: out_ir,
+        prepend_one,
+    };
+    client.register(streams, ir, op).pop().unwrap()
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn cuda_moe_weighted_swiglu_bwd(
+    gate: FusionTensor<CudaRt>,
+    up: FusionTensor<CudaRt>,
+    weights: FusionTensor<CudaRt>,
+    dy: FusionTensor<CudaRt>,
+    prepend_one: bool,
+    need_dg: bool,
+    need_du: bool,
+    need_dw: bool,
+) -> (
+    Option<FusionTensor<CudaRt>>,
+    Option<FusionTensor<CudaRt>>,
+    Option<FusionTensor<CudaRt>>,
+) {
+    let client = gate.client.clone();
+    let shape = gate.shape.clone();
+    let w_shape = weights.shape.clone();
+    let dt = gate.dtype;
+    let mut streams = OperationStreams::default();
+    streams.tensor(&gate);
+    streams.tensor(&up);
+    streams.tensor(&weights);
+    streams.tensor(&dy);
+    let g_ir = gate.into_ir();
+    let u_ir = up.into_ir();
+    let w_ir = weights.into_ir();
+    let dy_ir = dy.into_ir();
+
+    let dg_ir =
+        need_dg.then(|| TensorIr::uninit(client.create_empty_handle(), shape.clone(), dt));
+    let du_ir = need_du.then(|| TensorIr::uninit(client.create_empty_handle(), shape, dt));
+    let dw_ir =
+        need_dw.then(|| TensorIr::uninit(client.create_empty_handle(), w_shape, DType::F32));
+
+    let mut out_irs = Vec::with_capacity(3);
+    if let Some(ref d) = dg_ir {
+        out_irs.push(d.clone());
+    }
+    if let Some(ref d) = du_ir {
+        out_irs.push(d.clone());
+    }
+    if let Some(ref d) = dw_ir {
+        out_irs.push(d.clone());
+    }
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_moe_weighted_swiglu_bwd",
+        &[g_ir.clone(), u_ir.clone(), w_ir.clone(), dy_ir.clone()],
+        &out_irs,
+    ));
+    let op = MoeWeightedSwiGluBwdOp {
+        gate: g_ir,
+        up: u_ir,
+        weights: w_ir,
+        dy: dy_ir,
+        d_gate: dg_ir,
+        d_up: du_ir,
+        d_w: dw_ir,
+        prepend_one,
+    };
+    let mut outs = client.register(streams, ir, op).into_iter();
+    let dg = if need_dg { outs.next() } else { None };
+    let du = if need_du { outs.next() } else { None };
+    let dw = if need_dw { outs.next() } else { None };
+    (dg, du, dw)
+}
+
+#[derive(Debug)]
+struct FusedMoeWeightedSwiGluBwd;
+
+impl Backward<Cuda, 3> for FusedMoeWeightedSwiGluBwd {
+    type State = (
+        FusionTensor<CudaRt>,
+        FusionTensor<CudaRt>,
+        FusionTensor<CudaRt>,
+        bool,
+    );
+
+    fn backward(
+        self,
+        ops: Ops<Self::State, 3>,
+        grads: &mut Gradients,
+        _checkpointer: &mut Checkpointer,
+    ) {
+        let (gate, up, weights, prepend_one) = ops.state;
+        let dy = grads.consume::<Cuda>(&ops.node);
+        let [parent_g, parent_u, parent_w] = ops.parents;
+        let need_dg = parent_g.is_some();
+        let need_du = parent_u.is_some();
+        let need_dw = parent_w.is_some();
+        if !need_dg && !need_du && !need_dw {
+            return;
+        }
+        let (dg, du, dw) = cuda_moe_weighted_swiglu_bwd(
+            gate,
+            up,
+            weights,
+            dy,
+            prepend_one,
+            need_dg,
+            need_du,
+            need_dw,
+        );
+        if let (Some(n), Some(g)) = (parent_g, dg) {
+            grads.register::<Cuda>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_u, du) {
+            grads.register::<Cuda>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_w, dw) {
+            grads.register::<Cuda>(n.id, g);
+        }
+    }
+}
+
+/// Attempts fused MoE Weighted-SwiGLU `F(silu(gate) * up * w_f32)` on `AdCuda`, `Cuda`, or
+/// `Cuda<bf16, i32>` with exact FP32 `d_w`.
+/// - `gate, up: [T, E, e_ff]` in `{F32, BF16}`
+/// - `weights: [T, K]` in `F32` (`E == K + 1` when `prepend_one`, else `E == K`).
+#[inline]
+#[allow(clippy::type_complexity)]
+pub(crate) fn try_fused_moe_weighted_swiglu<B: Backend>(
+    gate: Tensor<B, 3>,
+    up: Tensor<B, 3>,
+    weights: Tensor<B, 2>,
+    prepend_one: bool,
+) -> Result<Tensor<B, 3>, (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 2>)> {
+    if !moe_weighted_swiglu_enabled() {
+        return Err((gate, up, weights));
+    }
+    let [t, e_count, e_ff] = gate.dims();
+    let [tw, k] = weights.dims();
+    let dt = gate.dtype();
+    let expected_e = if prepend_one { k + 1 } else { k };
+    let valid = up.dtype() == dt
+        && matches!(dt, DType::F32 | DType::BF16)
+        && weights.dtype() == DType::F32
+        && t > 0
+        && tw == t
+        && k > 0
+        && e_count == expected_e
+        && e_ff > 0
+        && t.div_ceil(4) <= 65_535
+        && e_count <= 65_535;
+    if !valid {
+        return Err((gate, up, weights));
+    }
+    if TypeId::of::<B>() == TypeId::of::<AdCuda>() {
+        let g_c: Tensor<AdCuda, 3> = try_cast(gate).ok().unwrap();
+        let u_c: Tensor<AdCuda, 3> = try_cast(up).ok().unwrap();
+        let w_c: Tensor<AdCuda, 2> = try_cast(weights).ok().unwrap();
+        let g_ad = g_c.into_primitive().tensor();
+        let u_ad = u_c.into_primitive().tensor();
+        let w_ad = w_c.into_primitive().tensor();
+
+        let out_ad = match FusedMoeWeightedSwiGluBwd
+            .prepare::<NoCheckpointing>([
+                g_ad.node.clone(),
+                u_ad.node.clone(),
+                w_ad.node.clone(),
+            ])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => {
+                let g_p = g_ad.primitive;
+                let u_p = u_ad.primitive;
+                let w_p = w_ad.primitive;
+                let out = cuda_moe_weighted_swiglu_fwd(
+                    g_p.clone(),
+                    u_p.clone(),
+                    w_p.clone(),
+                    prepend_one,
+                );
+                prep.finish((g_p, u_p, w_p, prepend_one), out)
+            }
+            OpsKind::UnTracked(prep) => {
+                let out = cuda_moe_weighted_swiglu_fwd(
+                    g_ad.primitive,
+                    u_ad.primitive,
+                    w_ad.primitive,
+                    prepend_one,
+                );
+                prep.finish(out)
+            }
+        };
+        let out_t = Tensor::<AdCuda, 3>::from_primitive(TensorPrimitive::Float(out_ad));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<Cuda>() {
+        let g_c: Tensor<Cuda, 3> = try_cast(gate).ok().unwrap();
+        let u_c: Tensor<Cuda, 3> = try_cast(up).ok().unwrap();
+        let w_c: Tensor<Cuda, 2> = try_cast(weights).ok().unwrap();
+        let out = cuda_moe_weighted_swiglu_fwd(
+            g_c.into_primitive().tensor(),
+            u_c.into_primitive().tensor(),
+            w_c.into_primitive().tensor(),
+            prepend_one,
+        );
+        let out_t = Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(out));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<CudaBf16>() {
+        let g_c: Tensor<CudaBf16, 3> = try_cast(gate).ok().unwrap();
+        let u_c: Tensor<CudaBf16, 3> = try_cast(up).ok().unwrap();
+        let w_c: Tensor<CudaBf16, 2> = try_cast(weights).ok().unwrap();
+        let out = cuda_moe_weighted_swiglu_fwd(
+            g_c.into_primitive().tensor(),
+            u_c.into_primitive().tensor(),
+            w_c.into_primitive().tensor(),
+            prepend_one,
+        );
+        let out_t = Tensor::<CudaBf16, 3>::from_primitive(TensorPrimitive::Float(out));
+        Ok(try_cast(out_t).ok().unwrap())
+    } else {
+        Err((gate, up, weights))
+    }
+}
+
+// ============================================================================
+// Kernel #7 (Wave 31B): Fused [ResidualAdd(BF16/F32->F32)] + RMSNorm + [FiLM]
+//   + [Cast->BF16/F32] (`D <= 256`, register-resident fwd, single-pass CTA/batch
+//   bwd fusing `d_x`, `d_film`, and `d_gamma` partials with algebraic `A[b, c]`
+//   factorization; preserves Smolgen pre-norm `h0` by returning `(x_sum, y)`).
+// ============================================================================
+
+#[inline]
+fn rmsnorm_d_mode(d: usize) -> (u32, bool) {
+    if d <= 128 {
+        (0, d == 128)
+    } else if d == 192 {
+        (1, true)
+    } else {
+        (2, d == 256)
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn res_rmsnorm_film_fwd_kernel<X: Float, R: Float, G: Float, Y: Float>(
+    x: &Array<X>,
+    res: &Array<R>,
+    gamma: &Array<G>,
+    film: &Array<G>,
+    x_sum: &mut Array<X>,
+    out: &mut Array<Y>,
+    inv_rms_out: &mut Array<f32>,
+    eps: f32,
+    n_len: usize,
+    d: usize,
+    #[comptime] has_res: bool,
+    #[comptime] write_x_sum: bool,
+    #[comptime] has_film: bool,
+    #[comptime] save_inv_rms: bool,
+    #[comptime] d_mode: u32,
+    #[comptime] exact_d: bool,
+    #[define(X)] _x_dt: StorageType,
+    #[define(R)] _r_dt: StorageType,
+    #[define(G)] _g_dt: StorageType,
+    #[define(Y)] _y_dt: StorageType,
+) {
+    let lane = UNIT_POS_X as usize;
+    let tok = (CUBE_POS_X as usize) * (CUBE_DIM_Y as usize) + (UNIT_POS_Y as usize);
+    if tok >= n_len {
+        terminate!();
+    }
+    let batch_idx = CUBE_POS_Y as usize;
+    let row = batch_idx * n_len + tok;
+    let base = row * d;
+    let film_base = batch_idx * (2usize * d);
+
+    let zero = f32::new(0.0_f32);
+    let one = f32::new(1.0_f32);
+    let mut sum_sq = zero;
+
+    // Pass 1: Load x (+ res), optionally write x_sum, keep s_k in registers, accumulate sum_sq.
+    let c0 = lane;
+    let mut s0 = zero;
+    if comptime!(exact_d) || c0 < d {
+        let mut v = f32::cast_from(x[base + c0]);
+        if comptime!(has_res) {
+            v += f32::cast_from(res[base + c0]);
+            if comptime!(write_x_sum) {
+                x_sum[base + c0] = X::cast_from(v);
+            }
+        }
+        s0 = v;
+        sum_sq += v * v;
+    }
+
+    let c1 = lane + 32usize;
+    let mut s1 = zero;
+    if comptime!(exact_d) || c1 < d {
+        let mut v = f32::cast_from(x[base + c1]);
+        if comptime!(has_res) {
+            v += f32::cast_from(res[base + c1]);
+            if comptime!(write_x_sum) {
+                x_sum[base + c1] = X::cast_from(v);
+            }
+        }
+        s1 = v;
+        sum_sq += v * v;
+    }
+
+    let c2 = lane + 64usize;
+    let mut s2 = zero;
+    if comptime!(exact_d) || c2 < d {
+        let mut v = f32::cast_from(x[base + c2]);
+        if comptime!(has_res) {
+            v += f32::cast_from(res[base + c2]);
+            if comptime!(write_x_sum) {
+                x_sum[base + c2] = X::cast_from(v);
+            }
+        }
+        s2 = v;
+        sum_sq += v * v;
+    }
+
+    let c3 = lane + 96usize;
+    let mut s3 = zero;
+    if comptime!(exact_d) || c3 < d {
+        let mut v = f32::cast_from(x[base + c3]);
+        if comptime!(has_res) {
+            v += f32::cast_from(res[base + c3]);
+            if comptime!(write_x_sum) {
+                x_sum[base + c3] = X::cast_from(v);
+            }
+        }
+        s3 = v;
+        sum_sq += v * v;
+    }
+
+    let c4 = lane + 128usize;
+    let mut s4 = zero;
+    if comptime!(d_mode >= 1) {
+        if comptime!(exact_d) || c4 < d {
+            let mut v = f32::cast_from(x[base + c4]);
+            if comptime!(has_res) {
+                v += f32::cast_from(res[base + c4]);
+                if comptime!(write_x_sum) {
+                    x_sum[base + c4] = X::cast_from(v);
+                }
+            }
+            s4 = v;
+            sum_sq += v * v;
+        }
+    }
+
+    let c5 = lane + 160usize;
+    let mut s5 = zero;
+    if comptime!(d_mode >= 1) {
+        if comptime!(exact_d) || c5 < d {
+            let mut v = f32::cast_from(x[base + c5]);
+            if comptime!(has_res) {
+                v += f32::cast_from(res[base + c5]);
+                if comptime!(write_x_sum) {
+                    x_sum[base + c5] = X::cast_from(v);
+                }
+            }
+            s5 = v;
+            sum_sq += v * v;
+        }
+    }
+
+    let c6 = lane + 192usize;
+    let mut s6 = zero;
+    if comptime!(d_mode == 2) {
+        if comptime!(exact_d) || c6 < d {
+            let mut v = f32::cast_from(x[base + c6]);
+            if comptime!(has_res) {
+                v += f32::cast_from(res[base + c6]);
+                if comptime!(write_x_sum) {
+                    x_sum[base + c6] = X::cast_from(v);
+                }
+            }
+            s6 = v;
+            sum_sq += v * v;
+        }
+    }
+
+    let c7 = lane + 224usize;
+    let mut s7 = zero;
+    if comptime!(d_mode == 2) {
+        if comptime!(exact_d) || c7 < d {
+            let mut v = f32::cast_from(x[base + c7]);
+            if comptime!(has_res) {
+                v += f32::cast_from(res[base + c7]);
+                if comptime!(write_x_sum) {
+                    x_sum[base + c7] = X::cast_from(v);
+                }
+            }
+            s7 = v;
+            sum_sq += v * v;
+        }
+    }
+
+    let total_sq = plane_sum(sum_sq);
+    let inv_r = one / (total_sq / (d as f32) + eps).sqrt();
+    if comptime!(save_inv_rms) {
+        if lane == 0usize {
+            inv_rms_out[row] = inv_r;
+        }
+    }
+
+    // Pass 2: Normalize + optional FiLM + cast directly from registers (0 reloads of x/res!).
+    if comptime!(exact_d) || c0 < d {
+        let mut h = s0 * inv_r * f32::cast_from(gamma[c0]);
+        if comptime!(has_film) {
+            h = (one + f32::cast_from(film[film_base + c0])) * h
+                + f32::cast_from(film[film_base + d + c0]);
+        }
+        out[base + c0] = Y::cast_from(h);
+    }
+    if comptime!(exact_d) || c1 < d {
+        let mut h = s1 * inv_r * f32::cast_from(gamma[c1]);
+        if comptime!(has_film) {
+            h = (one + f32::cast_from(film[film_base + c1])) * h
+                + f32::cast_from(film[film_base + d + c1]);
+        }
+        out[base + c1] = Y::cast_from(h);
+    }
+    if comptime!(exact_d) || c2 < d {
+        let mut h = s2 * inv_r * f32::cast_from(gamma[c2]);
+        if comptime!(has_film) {
+            h = (one + f32::cast_from(film[film_base + c2])) * h
+                + f32::cast_from(film[film_base + d + c2]);
+        }
+        out[base + c2] = Y::cast_from(h);
+    }
+    if comptime!(exact_d) || c3 < d {
+        let mut h = s3 * inv_r * f32::cast_from(gamma[c3]);
+        if comptime!(has_film) {
+            h = (one + f32::cast_from(film[film_base + c3])) * h
+                + f32::cast_from(film[film_base + d + c3]);
+        }
+        out[base + c3] = Y::cast_from(h);
+    }
+    if comptime!(d_mode >= 1) {
+        if comptime!(exact_d) || c4 < d {
+            let mut h = s4 * inv_r * f32::cast_from(gamma[c4]);
+            if comptime!(has_film) {
+                h = (one + f32::cast_from(film[film_base + c4])) * h
+                    + f32::cast_from(film[film_base + d + c4]);
+            }
+            out[base + c4] = Y::cast_from(h);
+        }
+        if comptime!(exact_d) || c5 < d {
+            let mut h = s5 * inv_r * f32::cast_from(gamma[c5]);
+            if comptime!(has_film) {
+                h = (one + f32::cast_from(film[film_base + c5])) * h
+                    + f32::cast_from(film[film_base + d + c5]);
+            }
+            out[base + c5] = Y::cast_from(h);
+        }
+    }
+    if comptime!(d_mode == 2) {
+        if comptime!(exact_d) || c6 < d {
+            let mut h = s6 * inv_r * f32::cast_from(gamma[c6]);
+            if comptime!(has_film) {
+                h = (one + f32::cast_from(film[film_base + c6])) * h
+                    + f32::cast_from(film[film_base + d + c6]);
+            }
+            out[base + c6] = Y::cast_from(h);
+        }
+        if comptime!(exact_d) || c7 < d {
+            let mut h = s7 * inv_r * f32::cast_from(gamma[c7]);
+            if comptime!(has_film) {
+                h = (one + f32::cast_from(film[film_base + c7])) * h
+                    + f32::cast_from(film[film_base + d + c7]);
+            }
+            out[base + c7] = Y::cast_from(h);
+        }
+    }
+}
+
+/// Single-pass CTA-per-batch backward kernel for `RMSNorm + [FiLM] + [Cast]`:
+/// reads `x_sum` and `dy` ONCE, computes `dx`, complete `d_film[b, 0..2*D]`, and per-batch
+/// `d_gamma_partials[b, 0..D]` using the algebraic factorization
+/// `A[b, c] = sum_n (dy[b, n, c] * inv_r[b, n] * x_sum[b, n, c])`:
+/// - `d_fg[b, c] = gamma[c] * A[b, c]`
+/// - `d_gamma_partial[b, c] = (1 + fg[b, c]) * A[b, c]`
+/// - `d_fb[b, c] = sum_n dy[b, n, c]`
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn rmsnorm_film_bwd_kernel<X: Float, G: Float, Y: Float>(
+    x_sum: &Array<X>,
+    gamma: &Array<G>,
+    film: &Array<G>,
+    dy: &Array<Y>,
+    inv_rms: &Array<f32>,
+    dx: &mut Array<X>,
+    d_film: &mut Array<G>,
+    d_gamma_partials: &mut Array<f32>,
+    n_len: usize,
+    d: usize,
+    #[comptime] has_film: bool,
+    #[comptime] need_dx: bool,
+    #[comptime] need_dg: bool,
+    #[comptime] need_dfilm: bool,
+    #[comptime] d_mode: u32,
+    #[comptime] exact_d: bool,
+    #[define(X)] _x_dt: StorageType,
+    #[define(G)] _g_dt: StorageType,
+    #[define(Y)] _y_dt: StorageType,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp_id = UNIT_POS_Y as usize;
+    let batch_idx = CUBE_POS_X as usize;
+    let film_base = batch_idx * (2usize * d);
+
+    let smem_stride = comptime!(if d_mode == 0 {
+        128usize
+    } else if d_mode == 1 {
+        192usize
+    } else {
+        256usize
+    });
+    let mut s_a = SharedMemory::<f32>::new(comptime!(if need_dg || need_dfilm {
+        4usize * smem_stride
+    } else {
+        1usize
+    }));
+    let mut s_fb = SharedMemory::<f32>::new(comptime!(if need_dfilm {
+        4usize * smem_stride
+    } else {
+        1usize
+    }));
+
+    let zero = f32::new(0.0_f32);
+    let one = f32::new(1.0_f32);
+    let inv_d = one / (d as f32);
+
+    let c0 = lane;
+    let c1 = lane + 32usize;
+    let c2 = lane + 64usize;
+    let c3 = lane + 96usize;
+    let c4 = lane + 128usize;
+    let c5 = lane + 160usize;
+    let c6 = lane + 192usize;
+    let c7 = lane + 224usize;
+
+    // Preload eff_g[k] = gamma[c] * (1 + fg[b, c]) once per batch.
+    let mut eg0 = zero;
+    if comptime!(exact_d) || c0 < d {
+        let mut g = f32::cast_from(gamma[c0]);
+        if comptime!(has_film) {
+            g *= one + f32::cast_from(film[film_base + c0]);
+        }
+        eg0 = g;
+    }
+    let mut eg1 = zero;
+    if comptime!(exact_d) || c1 < d {
+        let mut g = f32::cast_from(gamma[c1]);
+        if comptime!(has_film) {
+            g *= one + f32::cast_from(film[film_base + c1]);
+        }
+        eg1 = g;
+    }
+    let mut eg2 = zero;
+    if comptime!(exact_d) || c2 < d {
+        let mut g = f32::cast_from(gamma[c2]);
+        if comptime!(has_film) {
+            g *= one + f32::cast_from(film[film_base + c2]);
+        }
+        eg2 = g;
+    }
+    let mut eg3 = zero;
+    if comptime!(exact_d) || c3 < d {
+        let mut g = f32::cast_from(gamma[c3]);
+        if comptime!(has_film) {
+            g *= one + f32::cast_from(film[film_base + c3]);
+        }
+        eg3 = g;
+    }
+    let mut eg4 = zero;
+    let mut eg5 = zero;
+    if comptime!(d_mode >= 1) {
+        if comptime!(exact_d) || c4 < d {
+            let mut g = f32::cast_from(gamma[c4]);
+            if comptime!(has_film) {
+                g *= one + f32::cast_from(film[film_base + c4]);
+            }
+            eg4 = g;
+        }
+        if comptime!(exact_d) || c5 < d {
+            let mut g = f32::cast_from(gamma[c5]);
+            if comptime!(has_film) {
+                g *= one + f32::cast_from(film[film_base + c5]);
+            }
+            eg5 = g;
+        }
+    }
+    let mut eg6 = zero;
+    let mut eg7 = zero;
+    if comptime!(d_mode == 2) {
+        if comptime!(exact_d) || c6 < d {
+            let mut g = f32::cast_from(gamma[c6]);
+            if comptime!(has_film) {
+                g *= one + f32::cast_from(film[film_base + c6]);
+            }
+            eg6 = g;
+        }
+        if comptime!(exact_d) || c7 < d {
+            let mut g = f32::cast_from(gamma[c7]);
+            if comptime!(has_film) {
+                g *= one + f32::cast_from(film[film_base + c7]);
+            }
+            eg7 = g;
+        }
+    }
+
+    let mut aa0 = zero;
+    let mut aa1 = zero;
+    let mut aa2 = zero;
+    let mut aa3 = zero;
+    let mut aa4 = zero;
+    let mut aa5 = zero;
+    let mut aa6 = zero;
+    let mut aa7 = zero;
+
+    let mut fb0 = zero;
+    let mut fb1 = zero;
+    let mut fb2 = zero;
+    let mut fb3 = zero;
+    let mut fb4 = zero;
+    let mut fb5 = zero;
+    let mut fb6 = zero;
+    let mut fb7 = zero;
+
+    let mut tok = warp_id;
+    while tok < n_len {
+        let row = batch_idx * n_len + tok;
+        let base = row * d;
+        let inv_r = inv_rms[row];
+        let mut dot = zero;
+
+        let mut s0 = zero;
+        let mut y0 = zero;
+        if comptime!(exact_d) || c0 < d {
+            s0 = f32::cast_from(x_sum[base + c0]);
+            y0 = f32::cast_from(dy[base + c0]);
+            if comptime!(need_dx) {
+                dot += eg0 * y0 * s0;
+            }
+            if comptime!(need_dg || need_dfilm) {
+                aa0 += (y0 * inv_r) * s0;
+            }
+            if comptime!(need_dfilm) {
+                fb0 += y0;
+            }
+        }
+        let mut s1 = zero;
+        let mut y1 = zero;
+        if comptime!(exact_d) || c1 < d {
+            s1 = f32::cast_from(x_sum[base + c1]);
+            y1 = f32::cast_from(dy[base + c1]);
+            if comptime!(need_dx) {
+                dot += eg1 * y1 * s1;
+            }
+            if comptime!(need_dg || need_dfilm) {
+                aa1 += (y1 * inv_r) * s1;
+            }
+            if comptime!(need_dfilm) {
+                fb1 += y1;
+            }
+        }
+        let mut s2 = zero;
+        let mut y2 = zero;
+        if comptime!(exact_d) || c2 < d {
+            s2 = f32::cast_from(x_sum[base + c2]);
+            y2 = f32::cast_from(dy[base + c2]);
+            if comptime!(need_dx) {
+                dot += eg2 * y2 * s2;
+            }
+            if comptime!(need_dg || need_dfilm) {
+                aa2 += (y2 * inv_r) * s2;
+            }
+            if comptime!(need_dfilm) {
+                fb2 += y2;
+            }
+        }
+        let mut s3 = zero;
+        let mut y3 = zero;
+        if comptime!(exact_d) || c3 < d {
+            s3 = f32::cast_from(x_sum[base + c3]);
+            y3 = f32::cast_from(dy[base + c3]);
+            if comptime!(need_dx) {
+                dot += eg3 * y3 * s3;
+            }
+            if comptime!(need_dg || need_dfilm) {
+                aa3 += (y3 * inv_r) * s3;
+            }
+            if comptime!(need_dfilm) {
+                fb3 += y3;
+            }
+        }
+        let mut s4 = zero;
+        let mut y4 = zero;
+        let mut s5 = zero;
+        let mut y5 = zero;
+        if comptime!(d_mode >= 1) {
+            if comptime!(exact_d) || c4 < d {
+                s4 = f32::cast_from(x_sum[base + c4]);
+                y4 = f32::cast_from(dy[base + c4]);
+                if comptime!(need_dx) {
+                    dot += eg4 * y4 * s4;
+                }
+                if comptime!(need_dg || need_dfilm) {
+                    aa4 += (y4 * inv_r) * s4;
+                }
+                if comptime!(need_dfilm) {
+                    fb4 += y4;
+                }
+            }
+            if comptime!(exact_d) || c5 < d {
+                s5 = f32::cast_from(x_sum[base + c5]);
+                y5 = f32::cast_from(dy[base + c5]);
+                if comptime!(need_dx) {
+                    dot += eg5 * y5 * s5;
+                }
+                if comptime!(need_dg || need_dfilm) {
+                    aa5 += (y5 * inv_r) * s5;
+                }
+                if comptime!(need_dfilm) {
+                    fb5 += y5;
+                }
+            }
+        }
+        let mut s6 = zero;
+        let mut y6 = zero;
+        let mut s7 = zero;
+        let mut y7 = zero;
+        if comptime!(d_mode == 2) {
+            if comptime!(exact_d) || c6 < d {
+                s6 = f32::cast_from(x_sum[base + c6]);
+                y6 = f32::cast_from(dy[base + c6]);
+                if comptime!(need_dx) {
+                    dot += eg6 * y6 * s6;
+                }
+                if comptime!(need_dg || need_dfilm) {
+                    aa6 += (y6 * inv_r) * s6;
+                }
+                if comptime!(need_dfilm) {
+                    fb6 += y6;
+                }
+            }
+            if comptime!(exact_d) || c7 < d {
+                s7 = f32::cast_from(x_sum[base + c7]);
+                y7 = f32::cast_from(dy[base + c7]);
+                if comptime!(need_dx) {
+                    dot += eg7 * y7 * s7;
+                }
+                if comptime!(need_dg || need_dfilm) {
+                    aa7 += (y7 * inv_r) * s7;
+                }
+                if comptime!(need_dfilm) {
+                    fb7 += y7;
+                }
+            }
+        }
+
+        if comptime!(need_dx) {
+            let dot_sum = plane_sum(dot);
+            let coeff = inv_r * inv_r * inv_d * dot_sum;
+            if comptime!(exact_d) || c0 < d {
+                dx[base + c0] = X::cast_from(inv_r * (eg0 * y0 - s0 * coeff));
+            }
+            if comptime!(exact_d) || c1 < d {
+                dx[base + c1] = X::cast_from(inv_r * (eg1 * y1 - s1 * coeff));
+            }
+            if comptime!(exact_d) || c2 < d {
+                dx[base + c2] = X::cast_from(inv_r * (eg2 * y2 - s2 * coeff));
+            }
+            if comptime!(exact_d) || c3 < d {
+                dx[base + c3] = X::cast_from(inv_r * (eg3 * y3 - s3 * coeff));
+            }
+            if comptime!(d_mode >= 1) {
+                if comptime!(exact_d) || c4 < d {
+                    dx[base + c4] = X::cast_from(inv_r * (eg4 * y4 - s4 * coeff));
+                }
+                if comptime!(exact_d) || c5 < d {
+                    dx[base + c5] = X::cast_from(inv_r * (eg5 * y5 - s5 * coeff));
+                }
+            }
+            if comptime!(d_mode == 2) {
+                if comptime!(exact_d) || c6 < d {
+                    dx[base + c6] = X::cast_from(inv_r * (eg6 * y6 - s6 * coeff));
+                }
+                if comptime!(exact_d) || c7 < d {
+                    dx[base + c7] = X::cast_from(inv_r * (eg7 * y7 - s7 * coeff));
+                }
+            }
+        }
+
+        tok += 4usize;
+    }
+
+    // Cross-warp reduction of A[b, c] & fb[b, c] via SMEM (zero atomics).
+    if comptime!(need_dg || need_dfilm) {
+        let w_off = warp_id * smem_stride;
+        if comptime!(exact_d) || c0 < d {
+            s_a[w_off + c0] = aa0;
+            if comptime!(need_dfilm) {
+                s_fb[w_off + c0] = fb0;
+            }
+        }
+        if comptime!(exact_d) || c1 < d {
+            s_a[w_off + c1] = aa1;
+            if comptime!(need_dfilm) {
+                s_fb[w_off + c1] = fb1;
+            }
+        }
+        if comptime!(exact_d) || c2 < d {
+            s_a[w_off + c2] = aa2;
+            if comptime!(need_dfilm) {
+                s_fb[w_off + c2] = fb2;
+            }
+        }
+        if comptime!(exact_d) || c3 < d {
+            s_a[w_off + c3] = aa3;
+            if comptime!(need_dfilm) {
+                s_fb[w_off + c3] = fb3;
+            }
+        }
+        if comptime!(d_mode >= 1) {
+            if comptime!(exact_d) || c4 < d {
+                s_a[w_off + c4] = aa4;
+                if comptime!(need_dfilm) {
+                    s_fb[w_off + c4] = fb4;
+                }
+            }
+            if comptime!(exact_d) || c5 < d {
+                s_a[w_off + c5] = aa5;
+                if comptime!(need_dfilm) {
+                    s_fb[w_off + c5] = fb5;
+                }
+            }
+        }
+        if comptime!(d_mode == 2) {
+            if comptime!(exact_d) || c6 < d {
+                s_a[w_off + c6] = aa6;
+                if comptime!(need_dfilm) {
+                    s_fb[w_off + c6] = fb6;
+                }
+            }
+            if comptime!(exact_d) || c7 < d {
+                s_a[w_off + c7] = aa7;
+                if comptime!(need_dfilm) {
+                    s_fb[w_off + c7] = fb7;
+                }
+            }
+        }
+
+        sync_cube();
+
+        if warp_id == 0usize {
+            let s1_off = smem_stride;
+            let s2_off = 2usize * smem_stride;
+            let s3_off = 3usize * smem_stride;
+            let dg_base = batch_idx * d;
+
+            if comptime!(exact_d) || c0 < d {
+                let ta = s_a[c0] + s_a[s1_off + c0] + s_a[s2_off + c0] + s_a[s3_off + c0];
+                if comptime!(need_dfilm) {
+                    let tfb = s_fb[c0] + s_fb[s1_off + c0] + s_fb[s2_off + c0] + s_fb[s3_off + c0];
+                    d_film[film_base + c0] = G::cast_from(f32::cast_from(gamma[c0]) * ta);
+                    d_film[film_base + d + c0] = G::cast_from(tfb);
+                }
+                if comptime!(need_dg) {
+                    let sc = if comptime!(has_film) {
+                        one + f32::cast_from(film[film_base + c0])
+                    } else {
+                        one
+                    };
+                    d_gamma_partials[dg_base + c0] = sc * ta;
+                }
+            }
+            if comptime!(exact_d) || c1 < d {
+                let ta = s_a[c1] + s_a[s1_off + c1] + s_a[s2_off + c1] + s_a[s3_off + c1];
+                if comptime!(need_dfilm) {
+                    let tfb = s_fb[c1] + s_fb[s1_off + c1] + s_fb[s2_off + c1] + s_fb[s3_off + c1];
+                    d_film[film_base + c1] = G::cast_from(f32::cast_from(gamma[c1]) * ta);
+                    d_film[film_base + d + c1] = G::cast_from(tfb);
+                }
+                if comptime!(need_dg) {
+                    let sc = if comptime!(has_film) {
+                        one + f32::cast_from(film[film_base + c1])
+                    } else {
+                        one
+                    };
+                    d_gamma_partials[dg_base + c1] = sc * ta;
+                }
+            }
+            if comptime!(exact_d) || c2 < d {
+                let ta = s_a[c2] + s_a[s1_off + c2] + s_a[s2_off + c2] + s_a[s3_off + c2];
+                if comptime!(need_dfilm) {
+                    let tfb = s_fb[c2] + s_fb[s1_off + c2] + s_fb[s2_off + c2] + s_fb[s3_off + c2];
+                    d_film[film_base + c2] = G::cast_from(f32::cast_from(gamma[c2]) * ta);
+                    d_film[film_base + d + c2] = G::cast_from(tfb);
+                }
+                if comptime!(need_dg) {
+                    let sc = if comptime!(has_film) {
+                        one + f32::cast_from(film[film_base + c2])
+                    } else {
+                        one
+                    };
+                    d_gamma_partials[dg_base + c2] = sc * ta;
+                }
+            }
+            if comptime!(exact_d) || c3 < d {
+                let ta = s_a[c3] + s_a[s1_off + c3] + s_a[s2_off + c3] + s_a[s3_off + c3];
+                if comptime!(need_dfilm) {
+                    let tfb = s_fb[c3] + s_fb[s1_off + c3] + s_fb[s2_off + c3] + s_fb[s3_off + c3];
+                    d_film[film_base + c3] = G::cast_from(f32::cast_from(gamma[c3]) * ta);
+                    d_film[film_base + d + c3] = G::cast_from(tfb);
+                }
+                if comptime!(need_dg) {
+                    let sc = if comptime!(has_film) {
+                        one + f32::cast_from(film[film_base + c3])
+                    } else {
+                        one
+                    };
+                    d_gamma_partials[dg_base + c3] = sc * ta;
+                }
+            }
+            if comptime!(d_mode >= 1) {
+                if comptime!(exact_d) || c4 < d {
+                    let ta = s_a[c4] + s_a[s1_off + c4] + s_a[s2_off + c4] + s_a[s3_off + c4];
+                    if comptime!(need_dfilm) {
+                        let tfb =
+                            s_fb[c4] + s_fb[s1_off + c4] + s_fb[s2_off + c4] + s_fb[s3_off + c4];
+                        d_film[film_base + c4] = G::cast_from(f32::cast_from(gamma[c4]) * ta);
+                        d_film[film_base + d + c4] = G::cast_from(tfb);
+                    }
+                    if comptime!(need_dg) {
+                        let sc = if comptime!(has_film) {
+                            one + f32::cast_from(film[film_base + c4])
+                        } else {
+                            one
+                        };
+                        d_gamma_partials[dg_base + c4] = sc * ta;
+                    }
+                }
+                if comptime!(exact_d) || c5 < d {
+                    let ta = s_a[c5] + s_a[s1_off + c5] + s_a[s2_off + c5] + s_a[s3_off + c5];
+                    if comptime!(need_dfilm) {
+                        let tfb =
+                            s_fb[c5] + s_fb[s1_off + c5] + s_fb[s2_off + c5] + s_fb[s3_off + c5];
+                        d_film[film_base + c5] = G::cast_from(f32::cast_from(gamma[c5]) * ta);
+                        d_film[film_base + d + c5] = G::cast_from(tfb);
+                    }
+                    if comptime!(need_dg) {
+                        let sc = if comptime!(has_film) {
+                            one + f32::cast_from(film[film_base + c5])
+                        } else {
+                            one
+                        };
+                        d_gamma_partials[dg_base + c5] = sc * ta;
+                    }
+                }
+            }
+            if comptime!(d_mode == 2) {
+                if comptime!(exact_d) || c6 < d {
+                    let ta = s_a[c6] + s_a[s1_off + c6] + s_a[s2_off + c6] + s_a[s3_off + c6];
+                    if comptime!(need_dfilm) {
+                        let tfb =
+                            s_fb[c6] + s_fb[s1_off + c6] + s_fb[s2_off + c6] + s_fb[s3_off + c6];
+                        d_film[film_base + c6] = G::cast_from(f32::cast_from(gamma[c6]) * ta);
+                        d_film[film_base + d + c6] = G::cast_from(tfb);
+                    }
+                    if comptime!(need_dg) {
+                        let sc = if comptime!(has_film) {
+                            one + f32::cast_from(film[film_base + c6])
+                        } else {
+                            one
+                        };
+                        d_gamma_partials[dg_base + c6] = sc * ta;
+                    }
+                }
+                if comptime!(exact_d) || c7 < d {
+                    let ta = s_a[c7] + s_a[s1_off + c7] + s_a[s2_off + c7] + s_a[s3_off + c7];
+                    if comptime!(need_dfilm) {
+                        let tfb =
+                            s_fb[c7] + s_fb[s1_off + c7] + s_fb[s2_off + c7] + s_fb[s3_off + c7];
+                        d_film[film_base + c7] = G::cast_from(f32::cast_from(gamma[c7]) * ta);
+                        d_film[film_base + d + c7] = G::cast_from(tfb);
+                    }
+                    if comptime!(need_dg) {
+                        let sc = if comptime!(has_film) {
+                            one + f32::cast_from(film[film_base + c7])
+                        } else {
+                            one
+                        };
+                        d_gamma_partials[dg_base + c7] = sc * ta;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ResRmsNormFilmFwdOp {
+    x: TensorIr,
+    res: Option<TensorIr>,
+    gamma: TensorIr,
+    film: Option<TensorIr>,
+    x_sum: Option<TensorIr>,
+    out: TensorIr,
+    inv_rms: Option<TensorIr>,
+    eps: f32,
+}
+
+impl Operation<CudaRt> for ResRmsNormFilmFwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let x = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.x));
+        let res = self
+            .res
+            .as_ref()
+            .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCuda>(ir)));
+        let gamma = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.gamma));
+        let film = self
+            .film
+            .as_ref()
+            .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCuda>(ir)));
+
+        let x_dt = x.dtype;
+        let r_dt = res.as_ref().map(|t| t.dtype).unwrap_or(x_dt);
+        let g_dt = gamma.dtype;
+        let y_dt = self.out.dtype;
+
+        let shape = self.out.shape.clone();
+        let b = shape[0];
+        let n = shape[1];
+        let d = shape[2];
+
+        let out = empty_device_contiguous_dtype(x.client.clone(), x.device.clone(), shape, y_dt);
+        let x_sum_t = self.x_sum.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(x.client.clone(), x.device.clone(), ir.shape.clone(), x_dt)
+        });
+        let inv_rms_t = self.inv_rms.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                x.client.clone(),
+                x.device.clone(),
+                ir.shape.clone(),
+                DType::F32,
+            )
+        });
+
+        let dummy = |dt: DType| {
+            empty_device_contiguous_dtype(x.client.clone(), x.device.clone(), Shape::from([1]), dt)
+        };
+
+        if b > 0 && n > 0 && d > 0 {
+            let has_res = res.is_some();
+            let write_x_sum = x_sum_t.is_some();
+            let has_film = film.is_some();
+            let save_inv_rms = inv_rms_t.is_some();
+            let (d_mode, exact_d) = rmsnorm_d_mode(d);
+
+            let warps = n.min(4);
+            let cube_dim = CubeDim::new_2d(32, warps as u32);
+            let cube_count = CubeCount::Static(n.div_ceil(warps) as u32, b as u32, 1);
+
+            let res_arg = match res {
+                Some(r) => r.into_array_arg(),
+                None => x.clone().into_array_arg(),
+            };
+            let film_arg = match film {
+                Some(f) => f.into_array_arg(),
+                None => gamma.clone().into_array_arg(),
+            };
+            let x_sum_arg = x_sum_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy(x_dt).into_array_arg());
+            let inv_arg = inv_rms_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy(DType::F32).into_array_arg());
+
+            unsafe {
+                res_rmsnorm_film_fwd_kernel::launch_unchecked(
+                    &out.client,
+                    cube_count,
+                    cube_dim,
+                    x.into_array_arg(),
+                    res_arg,
+                    gamma.into_array_arg(),
+                    film_arg,
+                    x_sum_arg,
+                    out.clone().into_array_arg(),
+                    inv_arg,
+                    self.eps,
+                    n,
+                    d,
+                    has_res,
+                    write_x_sum,
+                    has_film,
+                    save_inv_rms,
+                    d_mode,
+                    exact_d,
+                    x_dt.into(),
+                    r_dt.into(),
+                    g_dt.into(),
+                    y_dt.into(),
+                );
+            }
+        }
+
+        if let (Some(ir), Some(t)) = (&self.x_sum, x_sum_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+        handles.register_float_tensor::<InnerCuda>(&self.out.id, out);
+        if let (Some(ir), Some(t)) = (&self.inv_rms, inv_rms_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RmsNormFilmBwdOp {
+    x_sum: TensorIr,
+    gamma: TensorIr,
+    film: Option<TensorIr>,
+    dy: TensorIr,
+    inv_rms: TensorIr,
+    dx: Option<TensorIr>,
+    d_gamma: Option<TensorIr>,
+    d_film: Option<TensorIr>,
+}
+
+impl Operation<CudaRt> for RmsNormFilmBwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>) {
+        let x_sum = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.x_sum));
+        let gamma = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.gamma));
+        let film = self
+            .film
+            .as_ref()
+            .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCuda>(ir)));
+        let dy = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.dy));
+        let inv_rms = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.inv_rms));
+
+        let x_dt = x_sum.dtype;
+        let g_dt = gamma.dtype;
+        let y_dt = dy.dtype;
+        let shape = self.x_sum.shape.clone();
+        let b = shape[0];
+        let n = shape[1];
+        let d = shape[2];
+
+        let dx_t = self.dx.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                x_sum.client.clone(),
+                x_sum.device.clone(),
+                ir.shape.clone(),
+                x_dt,
+            )
+        });
+        let dg_t = self.d_gamma.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                x_sum.client.clone(),
+                x_sum.device.clone(),
+                ir.shape.clone(),
+                DType::F32,
+            )
+        });
+        let dfilm_t = self.d_film.as_ref().map(|ir| {
+            empty_device_contiguous_dtype(
+                x_sum.client.clone(),
+                x_sum.device.clone(),
+                ir.shape.clone(),
+                g_dt,
+            )
+        });
+
+        let dummy = |dt: DType| {
+            empty_device_contiguous_dtype(
+                x_sum.client.clone(),
+                x_sum.device.clone(),
+                Shape::from([1]),
+                dt,
+            )
+        };
+
+        if b > 0 && n > 0 && d > 0 {
+            let has_film = film.is_some();
+            let need_dx = dx_t.is_some();
+            let need_dg = dg_t.is_some();
+            let need_dfilm = dfilm_t.is_some();
+            let (d_mode, exact_d) = rmsnorm_d_mode(d);
+
+            let partials_t = if need_dg && b > 1 {
+                Some(empty_device_contiguous_dtype(
+                    x_sum.client.clone(),
+                    x_sum.device.clone(),
+                    Shape::from([b, d]),
+                    DType::F32,
+                ))
+            } else {
+                None
+            };
+
+            let film_arg = match film {
+                Some(f) => f.into_array_arg(),
+                None => gamma.clone().into_array_arg(),
+            };
+            let dx_arg = dx_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy(x_dt).into_array_arg());
+            let dfilm_arg = dfilm_t
+                .as_ref()
+                .map(|t| t.clone().into_array_arg())
+                .unwrap_or_else(|| dummy(g_dt).into_array_arg());
+            let dg_part_arg = if let Some(ref p) = partials_t {
+                p.clone().into_array_arg()
+            } else if let Some(ref dg) = dg_t {
+                dg.clone().into_array_arg()
+            } else {
+                dummy(DType::F32).into_array_arg()
+            };
+
+            let cube_dim = CubeDim::new_2d(32, 4);
+            let cube_count = CubeCount::Static(b as u32, 1, 1);
+            unsafe {
+                rmsnorm_film_bwd_kernel::launch_unchecked(
+                    &x_sum.client,
+                    cube_count,
+                    cube_dim,
+                    x_sum.clone().into_array_arg(),
+                    gamma.into_array_arg(),
+                    film_arg,
+                    dy.into_array_arg(),
+                    inv_rms.into_array_arg(),
+                    dx_arg,
+                    dfilm_arg,
+                    dg_part_arg,
+                    n,
+                    d,
+                    has_film,
+                    need_dx,
+                    need_dg,
+                    need_dfilm,
+                    d_mode,
+                    exact_d,
+                    x_dt.into(),
+                    g_dt.into(),
+                    y_dt.into(),
+                );
+            }
+
+            if let (Some(partials), Some(dg)) = (partials_t, &dg_t) {
+                let cube_dim2 = CubeDim::new_1d(64);
+                let cube_count2 = CubeCount::Static(d.div_ceil(64) as u32, 1, 1);
+                unsafe {
+                    rmsnorm_bwd_dgamma_stage2_kernel::launch_unchecked(
+                        &dg.client,
+                        cube_count2,
+                        cube_dim2,
+                        partials.into_array_arg(),
+                        dg.clone().into_array_arg(),
+                        d,
+                        b,
+                    );
+                }
+            }
+        }
+
+        if let (Some(ir), Some(t)) = (&self.dx, dx_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+        if let (Some(ir), Some(t)) = (&self.d_gamma, dg_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+        if let (Some(ir), Some(t)) = (&self.d_film, dfilm_t) {
+            handles.register_float_tensor::<InnerCuda>(&ir.id, t);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cuda_res_rmsnorm_film_fwd(
+    x: FusionTensor<CudaRt>,
+    res: Option<FusionTensor<CudaRt>>,
+    gamma: FusionTensor<CudaRt>,
+    film: Option<FusionTensor<CudaRt>>,
+    eps: f32,
+    out_dtype: DType,
+    write_x_sum: bool,
+    save_inv_rms: bool,
+) -> (
+    Option<FusionTensor<CudaRt>>,
+    FusionTensor<CudaRt>,
+    Option<FusionTensor<CudaRt>>,
+) {
+    let client = x.client.clone();
+    let shape = x.shape.clone();
+    let x_dt = x.dtype;
+    let num_rows = shape[0] * shape[1];
+
+    let mut streams = OperationStreams::default();
+    streams.tensor(&x);
+    if let Some(ref r) = res {
+        streams.tensor(r);
+    }
+    streams.tensor(&gamma);
+    if let Some(ref f) = film {
+        streams.tensor(f);
+    }
+
+    let x_ir = x.into_ir();
+    let res_ir = res.map(|r| r.into_ir());
+    let g_ir = gamma.into_ir();
+    let film_ir = film.map(|f| f.into_ir());
+
+    let x_sum_ir =
+        write_x_sum.then(|| TensorIr::uninit(client.create_empty_handle(), shape.clone(), x_dt));
+    let out_ir = TensorIr::uninit(client.create_empty_handle(), shape, out_dtype);
+    let inv_ir = save_inv_rms.then(|| {
+        TensorIr::uninit(
+            client.create_empty_handle(),
+            Shape::from([num_rows]),
+            DType::F32,
+        )
+    });
+
+    let mut inputs = Vec::with_capacity(4);
+    inputs.push(x_ir.clone());
+    if let Some(ref r) = res_ir {
+        inputs.push(r.clone());
+    }
+    inputs.push(g_ir.clone());
+    if let Some(ref f) = film_ir {
+        inputs.push(f.clone());
+    }
+
+    let mut outputs = Vec::with_capacity(3);
+    if let Some(ref s) = x_sum_ir {
+        outputs.push(s.clone());
+    }
+    outputs.push(out_ir.clone());
+    if let Some(ref i) = inv_ir {
+        outputs.push(i.clone());
+    }
+
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_res_rmsnorm_film_fwd",
+        &inputs,
+        &outputs,
+    ));
+    let op = ResRmsNormFilmFwdOp {
+        x: x_ir,
+        res: res_ir,
+        gamma: g_ir,
+        film: film_ir,
+        x_sum: x_sum_ir,
+        out: out_ir,
+        inv_rms: inv_ir,
+        eps,
+    };
+    let mut outs = client.register(streams, ir, op).into_iter();
+    let x_sum = if write_x_sum { outs.next() } else { None };
+    let out = outs.next().unwrap();
+    let inv_rms = if save_inv_rms { outs.next() } else { None };
+    (x_sum, out, inv_rms)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn cuda_rmsnorm_film_bwd(
+    x_sum: FusionTensor<CudaRt>,
+    gamma: FusionTensor<CudaRt>,
+    film: Option<FusionTensor<CudaRt>>,
+    dy: FusionTensor<CudaRt>,
+    inv_rms: FusionTensor<CudaRt>,
+    need_dx: bool,
+    need_dg: bool,
+    need_dfilm: bool,
+) -> (
+    Option<FusionTensor<CudaRt>>,
+    Option<FusionTensor<CudaRt>>,
+    Option<FusionTensor<CudaRt>>,
+) {
+    let client = x_sum.client.clone();
+    let x_shape = x_sum.shape.clone();
+    let x_dt = x_sum.dtype;
+    let g_shape = gamma.shape.clone();
+    let g_dt = gamma.dtype;
+    let f_shape = film.as_ref().map(|f| f.shape.clone());
+
+    let mut streams = OperationStreams::default();
+    streams.tensor(&x_sum);
+    streams.tensor(&gamma);
+    if let Some(ref f) = film {
+        streams.tensor(f);
+    }
+    streams.tensor(&dy);
+    streams.tensor(&inv_rms);
+
+    let x_ir = x_sum.into_ir();
+    let g_ir = gamma.into_ir();
+    let f_ir = film.map(|f| f.into_ir());
+    let dy_ir = dy.into_ir();
+    let inv_ir = inv_rms.into_ir();
+
+    let dx_ir = need_dx.then(|| TensorIr::uninit(client.create_empty_handle(), x_shape, x_dt));
+    let dg_ir =
+        need_dg.then(|| TensorIr::uninit(client.create_empty_handle(), g_shape, DType::F32));
+    let df_ir = if need_dfilm {
+        f_shape.map(|s| TensorIr::uninit(client.create_empty_handle(), s, g_dt))
+    } else {
+        None
+    };
+
+    let mut inputs = Vec::with_capacity(5);
+    inputs.push(x_ir.clone());
+    inputs.push(g_ir.clone());
+    if let Some(ref f) = f_ir {
+        inputs.push(f.clone());
+    }
+    inputs.push(dy_ir.clone());
+    inputs.push(inv_ir.clone());
+
+    let mut outputs = Vec::with_capacity(3);
+    if let Some(ref d) = dx_ir {
+        outputs.push(d.clone());
+    }
+    if let Some(ref d) = dg_ir {
+        outputs.push(d.clone());
+    }
+    if let Some(ref d) = df_ir {
+        outputs.push(d.clone());
+    }
+
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_rmsnorm_film_bwd",
+        &inputs,
+        &outputs,
+    ));
+    let op = RmsNormFilmBwdOp {
+        x_sum: x_ir,
+        gamma: g_ir,
+        film: f_ir,
+        dy: dy_ir,
+        inv_rms: inv_ir,
+        dx: dx_ir,
+        d_gamma: dg_ir,
+        d_film: df_ir,
+    };
+    let mut outs = client.register(streams, ir, op).into_iter();
+    let dx = if need_dx { outs.next() } else { None };
+    let dg = if need_dg { outs.next() } else { None };
+    let df = if need_dfilm { outs.next() } else { None };
+    (dx, dg, df)
+}
+
+#[inline]
+fn cast_fusion_if_needed(t: FusionTensor<CudaRt>, target: DType) -> FusionTensor<CudaRt> {
+    if t.dtype == target {
+        t
+    } else {
+        let fd = match target {
+            DType::BF16 => burn_core::tensor::FloatDType::BF16,
+            DType::F16 => burn_core::tensor::FloatDType::F16,
+            DType::F64 => burn_core::tensor::FloatDType::F64,
+            _ => burn_core::tensor::FloatDType::F32,
+        };
+        Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(t))
+            .cast(fd)
+            .into_primitive()
+            .tensor()
+    }
+}
+
+#[derive(Debug)]
+struct FusedResAddBwd;
+
+impl Backward<Cuda, 2> for FusedResAddBwd {
+    type State = (DType, DType);
+
+    fn backward(
+        self,
+        ops: Ops<Self::State, 2>,
+        grads: &mut Gradients,
+        _checkpointer: &mut Checkpointer,
+    ) {
+        let (x_dt, res_dt) = ops.state;
+        let d_sum = grads.consume::<Cuda>(&ops.node);
+        let [parent_x, parent_r] = ops.parents;
+        match (parent_x, parent_r) {
+            (Some(nx), Some(nr)) => {
+                grads.register::<Cuda>(nx.id, cast_fusion_if_needed(d_sum.clone(), x_dt));
+                grads.register::<Cuda>(nr.id, cast_fusion_if_needed(d_sum, res_dt));
+            }
+            (Some(nx), None) => {
+                grads.register::<Cuda>(nx.id, cast_fusion_if_needed(d_sum, x_dt));
+            }
+            (None, Some(nr)) => {
+                grads.register::<Cuda>(nr.id, cast_fusion_if_needed(d_sum, res_dt));
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FusedRmsNormFilm2Bwd;
+
+impl Backward<Cuda, 2> for FusedRmsNormFilm2Bwd {
+    type State = (
+        FusionTensor<CudaRt>,
+        FusionTensor<CudaRt>,
+        FusionTensor<CudaRt>,
+    );
+
+    fn backward(
+        self,
+        ops: Ops<Self::State, 2>,
+        grads: &mut Gradients,
+        _checkpointer: &mut Checkpointer,
+    ) {
+        let (x_sum, gamma, inv_rms) = ops.state;
+        let dy = grads.consume::<Cuda>(&ops.node);
+        let [parent_x, parent_g] = ops.parents;
+        let need_dx = parent_x.is_some();
+        let need_dg = parent_g.is_some();
+        if !need_dx && !need_dg {
+            return;
+        }
+        let (dx, dg, _) =
+            cuda_rmsnorm_film_bwd(x_sum, gamma, None, dy, inv_rms, need_dx, need_dg, false);
+        if let (Some(n), Some(g)) = (parent_x, dx) {
+            grads.register::<Cuda>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_g, dg) {
+            grads.register::<Cuda>(n.id, g);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FusedRmsNormFilm3Bwd;
+
+impl Backward<Cuda, 3> for FusedRmsNormFilm3Bwd {
+    type State = (
+        FusionTensor<CudaRt>,
+        FusionTensor<CudaRt>,
+        FusionTensor<CudaRt>,
+        FusionTensor<CudaRt>,
+    );
+
+    fn backward(
+        self,
+        ops: Ops<Self::State, 3>,
+        grads: &mut Gradients,
+        _checkpointer: &mut Checkpointer,
+    ) {
+        let (x_sum, gamma, film, inv_rms) = ops.state;
+        let dy = grads.consume::<Cuda>(&ops.node);
+        let [parent_x, parent_g, parent_f] = ops.parents;
+        let need_dx = parent_x.is_some();
+        let need_dg = parent_g.is_some();
+        let need_df = parent_f.is_some();
+        if !need_dx && !need_dg && !need_df {
+            return;
+        }
+        let (dx, dg, df) = cuda_rmsnorm_film_bwd(
+            x_sum,
+            gamma,
+            Some(film),
+            dy,
+            inv_rms,
+            need_dx,
+            need_dg,
+            need_df,
+        );
+        if let (Some(n), Some(g)) = (parent_x, dx) {
+            grads.register::<Cuda>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_g, dg) {
+            grads.register::<Cuda>(n.id, g);
+        }
+        if let (Some(n), Some(g)) = (parent_f, df) {
+            grads.register::<Cuda>(n.id, g);
+        }
+    }
+}
+
+/// Returns `true` when Wave 31B fused `[ResidualAdd] + RMSNorm + [FiLM] + [Cast]` can run on `B`.
+#[inline]
+pub(crate) fn can_fused_res_rmsnorm_film<B: Backend>(b: usize, n: usize, d: usize) -> bool {
+    if !res_rmsnorm_film_enabled() {
+        return false;
+    }
+    let is_cuda = TypeId::of::<B>() == TypeId::of::<AdCuda>()
+        || TypeId::of::<B>() == TypeId::of::<Cuda>()
+        || TypeId::of::<B>() == TypeId::of::<CudaBf16>();
+    is_cuda && b > 0 && n > 0 && d > 0 && d <= 256 && b <= 65_535 && n.div_ceil(4) <= 65_535
+}
+
+/// Wave 31B fused `x_sum = x + res; y = cast([FiLM](RMSNorm(x_sum, gamma, eps)))`.
+/// Returns `(x_sum, y)` so Smolgen can read pre-`norm1` `h0 = x_sum[:, 0:1, :]`.
+/// `film` (if `Some`) has shape `[B, 2*D]` (`[fg, fb]`) and same dtype as `gamma`.
+#[inline]
+#[allow(clippy::type_complexity)]
+pub(crate) fn try_fused_res_rmsnorm_film<B: Backend>(
+    x: Tensor<B, 3>,
+    res: Tensor<B, 3>,
+    gamma: Tensor<B, 1>,
+    eps: f32,
+    film: Option<Tensor<B, 2>>,
+    out_bf16: bool,
+) -> Result<
+    (Tensor<B, 3>, Tensor<B, 3>),
+    (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 1>, Option<Tensor<B, 2>>),
+> {
+    let [b, n, d] = x.dims();
+    let x_dt = x.dtype();
+    let r_dt = res.dtype();
+    let g_dt = gamma.dtype();
+    let film_ok = film
+        .as_ref()
+        .is_none_or(|f| f.dims() == [b, 2 * d] && f.dtype() == g_dt);
+    let valid = can_fused_res_rmsnorm_film::<B>(b, n, d)
+        && res.dims() == [b, n, d]
+        && gamma.dims() == [d]
+        && matches!(x_dt, DType::F32 | DType::BF16)
+        && matches!(r_dt, DType::F32 | DType::BF16)
+        && matches!(g_dt, DType::F32 | DType::BF16)
+        && film_ok;
+    if !valid {
+        return Err((x, res, gamma, film));
+    }
+    let out_dt = if out_bf16 || x_dt == DType::BF16 {
+        DType::BF16
+    } else {
+        DType::F32
+    };
+
+    if TypeId::of::<B>() == TypeId::of::<AdCuda>() {
+        let any_tracked = x.is_require_grad()
+            || res.is_require_grad()
+            || gamma.is_require_grad()
+            || film.as_ref().is_some_and(|f| f.is_require_grad());
+        let x_c: Tensor<AdCuda, 3> = try_cast(x).ok().unwrap();
+        let r_c: Tensor<AdCuda, 3> = try_cast(res).ok().unwrap();
+        let g_c: Tensor<AdCuda, 1> = try_cast(gamma).ok().unwrap();
+        let f_c: Option<Tensor<AdCuda, 2>> = film.map(|f| try_cast(f).ok().unwrap());
+
+        let x_ad = x_c.into_primitive().tensor();
+        let r_ad = r_c.into_primitive().tensor();
+        let g_ad = g_c.into_primitive().tensor();
+        let f_ad = f_c.map(|f| f.into_primitive().tensor());
+
+        let (x_sum_opt, y_prim, inv_opt) = cuda_res_rmsnorm_film_fwd(
+            x_ad.primitive,
+            Some(r_ad.primitive),
+            g_ad.primitive.clone(),
+            f_ad.as_ref().map(|f| f.primitive.clone()),
+            eps,
+            out_dt,
+            true,
+            any_tracked,
+        );
+        let x_sum_prim = x_sum_opt.unwrap();
+
+        let x_sum_ad = match FusedResAddBwd
+            .prepare::<NoCheckpointing>([x_ad.node.clone(), r_ad.node.clone()])
+            .compute_bound()
+            .stateful()
+        {
+            OpsKind::Tracked(prep) => prep.finish((x_dt, r_dt), x_sum_prim.clone()),
+            OpsKind::UnTracked(prep) => prep.finish(x_sum_prim.clone()),
+        };
+
+        let y_ad = if let Some(f_tensor) = f_ad {
+            match FusedRmsNormFilm3Bwd
+                .prepare::<NoCheckpointing>([
+                    x_sum_ad.node.clone(),
+                    g_ad.node.clone(),
+                    f_tensor.node.clone(),
+                ])
+                .compute_bound()
+                .stateful()
+            {
+                OpsKind::Tracked(prep) => prep.finish(
+                    (
+                        x_sum_prim,
+                        g_ad.primitive,
+                        f_tensor.primitive,
+                        inv_opt.unwrap(),
+                    ),
+                    y_prim,
+                ),
+                OpsKind::UnTracked(prep) => prep.finish(y_prim),
+            }
+        } else {
+            match FusedRmsNormFilm2Bwd
+                .prepare::<NoCheckpointing>([x_sum_ad.node.clone(), g_ad.node.clone()])
+                .compute_bound()
+                .stateful()
+            {
+                OpsKind::Tracked(prep) => {
+                    prep.finish((x_sum_prim, g_ad.primitive, inv_opt.unwrap()), y_prim)
+                }
+                OpsKind::UnTracked(prep) => prep.finish(y_prim),
+            }
+        };
+
+        let xs_t = Tensor::<AdCuda, 3>::from_primitive(TensorPrimitive::Float(x_sum_ad));
+        let y_t = Tensor::<AdCuda, 3>::from_primitive(TensorPrimitive::Float(y_ad));
+        Ok((try_cast(xs_t).ok().unwrap(), try_cast(y_t).ok().unwrap()))
+    } else if TypeId::of::<B>() == TypeId::of::<Cuda>() {
+        let x_c: Tensor<Cuda, 3> = try_cast(x).ok().unwrap();
+        let r_c: Tensor<Cuda, 3> = try_cast(res).ok().unwrap();
+        let g_c: Tensor<Cuda, 1> = try_cast(gamma).ok().unwrap();
+        let f_c: Option<Tensor<Cuda, 2>> = film.map(|f| try_cast(f).ok().unwrap());
+        let (x_sum_opt, y_prim, _) = cuda_res_rmsnorm_film_fwd(
+            x_c.into_primitive().tensor(),
+            Some(r_c.into_primitive().tensor()),
+            g_c.into_primitive().tensor(),
+            f_c.map(|f| f.into_primitive().tensor()),
+            eps,
+            out_dt,
+            true,
+            false,
+        );
+        let xs_t = Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(x_sum_opt.unwrap()));
+        let y_t = Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(y_prim));
+        Ok((try_cast(xs_t).ok().unwrap(), try_cast(y_t).ok().unwrap()))
+    } else if TypeId::of::<B>() == TypeId::of::<CudaBf16>() {
+        let x_c: Tensor<CudaBf16, 3> = try_cast(x).ok().unwrap();
+        let r_c: Tensor<CudaBf16, 3> = try_cast(res).ok().unwrap();
+        let g_c: Tensor<CudaBf16, 1> = try_cast(gamma).ok().unwrap();
+        let f_c: Option<Tensor<CudaBf16, 2>> = film.map(|f| try_cast(f).ok().unwrap());
+        let (x_sum_opt, y_prim, _) = cuda_res_rmsnorm_film_fwd(
+            x_c.into_primitive().tensor(),
+            Some(r_c.into_primitive().tensor()),
+            g_c.into_primitive().tensor(),
+            f_c.map(|f| f.into_primitive().tensor()),
+            eps,
+            out_dt,
+            true,
+            false,
+        );
+        let xs_t =
+            Tensor::<CudaBf16, 3>::from_primitive(TensorPrimitive::Float(x_sum_opt.unwrap()));
+        let y_t = Tensor::<CudaBf16, 3>::from_primitive(TensorPrimitive::Float(y_prim));
+        Ok((try_cast(xs_t).ok().unwrap(), try_cast(y_t).ok().unwrap()))
+    } else {
+        Err((x, res, gamma, film))
+    }
+}
+
+/// Wave 31B fused residual-less `y = cast([FiLM](RMSNorm(x, gamma, eps)))` (L0 `norm1` &
+/// standalone dual-dtype `V4RmsNorm`).
+#[inline]
+#[allow(clippy::type_complexity)]
+pub(crate) fn try_fused_rmsnorm_film<B: Backend>(
+    x: Tensor<B, 3>,
+    gamma: Tensor<B, 1>,
+    eps: f32,
+    film: Option<Tensor<B, 2>>,
+    out_bf16: bool,
+) -> Result<Tensor<B, 3>, (Tensor<B, 3>, Tensor<B, 1>, Option<Tensor<B, 2>>)> {
+    let [b, n, d] = x.dims();
+    let x_dt = x.dtype();
+    let g_dt = gamma.dtype();
+    let film_ok = film
+        .as_ref()
+        .is_none_or(|f| f.dims() == [b, 2 * d] && f.dtype() == g_dt);
+    let valid = can_fused_res_rmsnorm_film::<B>(b, n, d)
+        && gamma.dims() == [d]
+        && matches!(x_dt, DType::F32 | DType::BF16)
+        && matches!(g_dt, DType::F32 | DType::BF16)
+        && film_ok;
+    if !valid {
+        return Err((x, gamma, film));
+    }
+    let out_dt = if out_bf16 || x_dt == DType::BF16 {
+        DType::BF16
+    } else {
+        DType::F32
+    };
+
+    if TypeId::of::<B>() == TypeId::of::<AdCuda>() {
+        let any_tracked = x.is_require_grad()
+            || gamma.is_require_grad()
+            || film.as_ref().is_some_and(|f| f.is_require_grad());
+        let x_c: Tensor<AdCuda, 3> = try_cast(x).ok().unwrap();
+        let g_c: Tensor<AdCuda, 1> = try_cast(gamma).ok().unwrap();
+        let f_c: Option<Tensor<AdCuda, 2>> = film.map(|f| try_cast(f).ok().unwrap());
+
+        let x_ad = x_c.into_primitive().tensor();
+        let g_ad = g_c.into_primitive().tensor();
+        let f_ad = f_c.map(|f| f.into_primitive().tensor());
+
+        let (_, y_prim, inv_opt) = cuda_res_rmsnorm_film_fwd(
+            x_ad.primitive.clone(),
+            None,
+            g_ad.primitive.clone(),
+            f_ad.as_ref().map(|f| f.primitive.clone()),
+            eps,
+            out_dt,
+            false,
+            any_tracked,
+        );
+
+        let y_ad = if let Some(f_tensor) = f_ad {
+            match FusedRmsNormFilm3Bwd
+                .prepare::<NoCheckpointing>([
+                    x_ad.node.clone(),
+                    g_ad.node.clone(),
+                    f_tensor.node.clone(),
+                ])
+                .compute_bound()
+                .stateful()
+            {
+                OpsKind::Tracked(prep) => prep.finish(
+                    (
+                        x_ad.primitive,
+                        g_ad.primitive,
+                        f_tensor.primitive,
+                        inv_opt.unwrap(),
+                    ),
+                    y_prim,
+                ),
+                OpsKind::UnTracked(prep) => prep.finish(y_prim),
+            }
+        } else {
+            match FusedRmsNormFilm2Bwd
+                .prepare::<NoCheckpointing>([x_ad.node.clone(), g_ad.node.clone()])
+                .compute_bound()
+                .stateful()
+            {
+                OpsKind::Tracked(prep) => {
+                    prep.finish((x_ad.primitive, g_ad.primitive, inv_opt.unwrap()), y_prim)
+                }
+                OpsKind::UnTracked(prep) => prep.finish(y_prim),
+            }
+        };
+
+        let y_t = Tensor::<AdCuda, 3>::from_primitive(TensorPrimitive::Float(y_ad));
+        Ok(try_cast(y_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<Cuda>() {
+        let x_c: Tensor<Cuda, 3> = try_cast(x).ok().unwrap();
+        let g_c: Tensor<Cuda, 1> = try_cast(gamma).ok().unwrap();
+        let f_c: Option<Tensor<Cuda, 2>> = film.map(|f| try_cast(f).ok().unwrap());
+        let (_, y_prim, _) = cuda_res_rmsnorm_film_fwd(
+            x_c.into_primitive().tensor(),
+            None,
+            g_c.into_primitive().tensor(),
+            f_c.map(|f| f.into_primitive().tensor()),
+            eps,
+            out_dt,
+            false,
+            false,
+        );
+        let y_t = Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(y_prim));
+        Ok(try_cast(y_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<CudaBf16>() {
+        let x_c: Tensor<CudaBf16, 3> = try_cast(x).ok().unwrap();
+        let g_c: Tensor<CudaBf16, 1> = try_cast(gamma).ok().unwrap();
+        let f_c: Option<Tensor<CudaBf16, 2>> = film.map(|f| try_cast(f).ok().unwrap());
+        let (_, y_prim, _) = cuda_res_rmsnorm_film_fwd(
+            x_c.into_primitive().tensor(),
+            None,
+            g_c.into_primitive().tensor(),
+            f_c.map(|f| f.into_primitive().tensor()),
+            eps,
+            out_dt,
+            false,
+            false,
+        );
+        let y_t = Tensor::<CudaBf16, 3>::from_primitive(TensorPrimitive::Float(y_prim));
+        Ok(try_cast(y_t).ok().unwrap())
+    } else {
+        Err((x, gamma, film))
+    }
+}
+
+/// Wave 31B fused `final_norm(x + res)`: skips writing `x_sum` in inference (`!any_tracked`).
+#[inline]
+#[allow(clippy::type_complexity)]
+pub(crate) fn try_fused_res_rmsnorm_only<B: Backend>(
+    x: Tensor<B, 3>,
+    res: Tensor<B, 3>,
+    gamma: Tensor<B, 1>,
+    eps: f32,
+) -> Result<Tensor<B, 3>, (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 1>)> {
+    let [b, n, d] = x.dims();
+    let x_dt = x.dtype();
+    let r_dt = res.dtype();
+    let g_dt = gamma.dtype();
+    let valid = can_fused_res_rmsnorm_film::<B>(b, n, d)
+        && res.dims() == [b, n, d]
+        && gamma.dims() == [d]
+        && matches!(x_dt, DType::F32 | DType::BF16)
+        && matches!(r_dt, DType::F32 | DType::BF16)
+        && matches!(g_dt, DType::F32 | DType::BF16);
+    if !valid {
+        return Err((x, res, gamma));
+    }
+    let out_dt = x_dt;
+    if TypeId::of::<B>() == TypeId::of::<AdCuda>() {
+        let any_tracked = x.is_require_grad() || res.is_require_grad() || gamma.is_require_grad();
+        let x_c: Tensor<AdCuda, 3> = try_cast(x).ok().unwrap();
+        let r_c: Tensor<AdCuda, 3> = try_cast(res).ok().unwrap();
+        let g_c: Tensor<AdCuda, 1> = try_cast(gamma).ok().unwrap();
+        let x_ad = x_c.into_primitive().tensor();
+        let r_ad = r_c.into_primitive().tensor();
+        let g_ad = g_c.into_primitive().tensor();
+
+        let (x_sum_opt, y_prim, inv_opt) = cuda_res_rmsnorm_film_fwd(
+            x_ad.primitive,
+            Some(r_ad.primitive),
+            g_ad.primitive.clone(),
+            None,
+            eps,
+            out_dt,
+            any_tracked,
+            any_tracked,
+        );
+        let y_ad = if any_tracked {
+            let x_sum_prim = x_sum_opt.unwrap();
+            let x_sum_ad = match FusedResAddBwd
+                .prepare::<NoCheckpointing>([x_ad.node.clone(), r_ad.node.clone()])
+                .compute_bound()
+                .stateful()
+            {
+                OpsKind::Tracked(prep) => prep.finish((x_dt, r_dt), x_sum_prim.clone()),
+                OpsKind::UnTracked(prep) => prep.finish(x_sum_prim.clone()),
+            };
+            match FusedRmsNormFilm2Bwd
+                .prepare::<NoCheckpointing>([x_sum_ad.node.clone(), g_ad.node.clone()])
+                .compute_bound()
+                .stateful()
+            {
+                OpsKind::Tracked(prep) => {
+                    prep.finish((x_sum_prim, g_ad.primitive, inv_opt.unwrap()), y_prim)
+                }
+                OpsKind::UnTracked(prep) => prep.finish(y_prim),
+            }
+        } else {
+            match FusedRmsNormFilm2Bwd
+                .prepare::<NoCheckpointing>([x_ad.node.clone(), g_ad.node.clone()])
+                .compute_bound()
+                .stateful()
+            {
+                OpsKind::Tracked(_) => unreachable!("any_tracked was false"),
+                OpsKind::UnTracked(prep) => prep.finish(y_prim),
+            }
+        };
+        let y_t = Tensor::<AdCuda, 3>::from_primitive(TensorPrimitive::Float(y_ad));
+        Ok(try_cast(y_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<Cuda>() {
+        let x_c: Tensor<Cuda, 3> = try_cast(x).ok().unwrap();
+        let r_c: Tensor<Cuda, 3> = try_cast(res).ok().unwrap();
+        let g_c: Tensor<Cuda, 1> = try_cast(gamma).ok().unwrap();
+        let (_, y_prim, _) = cuda_res_rmsnorm_film_fwd(
+            x_c.into_primitive().tensor(),
+            Some(r_c.into_primitive().tensor()),
+            g_c.into_primitive().tensor(),
+            None,
+            eps,
+            out_dt,
+            false,
+            false,
+        );
+        let y_t = Tensor::<Cuda, 3>::from_primitive(TensorPrimitive::Float(y_prim));
+        Ok(try_cast(y_t).ok().unwrap())
+    } else if TypeId::of::<B>() == TypeId::of::<CudaBf16>() {
+        let x_c: Tensor<CudaBf16, 3> = try_cast(x).ok().unwrap();
+        let r_c: Tensor<CudaBf16, 3> = try_cast(res).ok().unwrap();
+        let g_c: Tensor<CudaBf16, 1> = try_cast(gamma).ok().unwrap();
+        let (_, y_prim, _) = cuda_res_rmsnorm_film_fwd(
+            x_c.into_primitive().tensor(),
+            Some(r_c.into_primitive().tensor()),
+            g_c.into_primitive().tensor(),
+            None,
+            eps,
+            out_dt,
+            false,
+            false,
+        );
+        let y_t = Tensor::<CudaBf16, 3>::from_primitive(TensorPrimitive::Float(y_prim));
+        Ok(try_cast(y_t).ok().unwrap())
+    } else {
+        Err((x, res, gamma))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8055,6 +10567,842 @@ mod tests {
                 }
                 let _ = write!(line, " | gpu={}", vram());
                 eprintln!("{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn wave31b_isolated_fp64_and_fd_parity() {
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+
+        // 1. Dual-dtype {F32, BF16} SwiGLU parity (AdCuda FP32 & AMP-BF16, Cuda, CudaBf16) vs FP64
+        let mut max_swiglu_f32_fwd = 0.0f32;
+        let mut max_swiglu_f32_grad = 0.0f32;
+        let mut max_swiglu_bf16_fwd = 0.0f32;
+        let mut max_swiglu_bf16_grad = 0.0f32;
+        let mut max_swiglu_pure_bf16 = 0.0f32;
+
+        for &(b, n, d_ff) in &[(1usize, 1usize, 17usize), (2, 7, 128), (4, 16, 512)] {
+            let mut g_d = rand_vec(b * n * d_ff, 31_100 + (b * n + d_ff) as u64, 4.0);
+            if g_d.len() >= 4 {
+                g_d[0] = -40.0;
+                g_d[1] = 40.0;
+                g_d[2] = 0.0;
+            }
+            let u_d = rand_vec(b * n * d_ff, 31_200 + (b * n + d_ff) as u64, 2.0);
+            let dy_d = rand_vec(b * n * d_ff, 31_300 + (b * n + d_ff) as u64, 1.0);
+
+            // Exact FP64 oracle
+            let mut y64 = vec![0.0f32; g_d.len()];
+            let mut dg64 = vec![0.0f32; g_d.len()];
+            let mut du64 = vec![0.0f32; g_d.len()];
+            for i in 0..g_d.len() {
+                let g = g_d[i] as f64;
+                let u = u_d[i] as f64;
+                let d = dy_d[i] as f64;
+                let s = 1.0 / (1.0 + (-g).exp());
+                y64[i] = (g * s * u) as f32;
+                dg64[i] = (d * u * s * (1.0 + g * (1.0 - s))) as f32;
+                du64[i] = (d * g * s) as f32;
+            }
+
+            // F32 AdCuda
+            let g_f = Tensor::<AdCuda, 3>::from_data(TensorData::new(g_d.clone(), [b, n, d_ff]), &device).require_grad();
+            let u_f = Tensor::<AdCuda, 3>::from_data(TensorData::new(u_d.clone(), [b, n, d_ff]), &device).require_grad();
+            let w_f = Tensor::<AdCuda, 3>::from_data(TensorData::new(dy_d.clone(), [b, n, d_ff]), &device);
+            let y_f = try_fused_swiglu(g_f.clone(), u_f.clone()).unwrap();
+            let gr_f = (y_f.clone() * w_f).sum().backward();
+            let e_y = max_abs_diff(&y64, &y_f.into_data().to_vec::<f32>().unwrap());
+            let e_dg = max_abs_diff(&dg64, &g_f.grad(&gr_f).unwrap().into_data().to_vec::<f32>().unwrap());
+            let e_du = max_abs_diff(&du64, &u_f.grad(&gr_f).unwrap().into_data().to_vec::<f32>().unwrap());
+            max_swiglu_f32_fwd = max_swiglu_f32_fwd.max(e_y);
+            max_swiglu_f32_grad = max_swiglu_f32_grad.max(e_dg).max(e_du);
+            assert!(e_y < 1e-4 && e_dg < 1e-4 && e_du < 1e-4, "W31B swiglu F32 ({b},{n},{d_ff}): y={e_y} dg={e_dg} du={e_du}");
+
+            // BF16 AdCuda (AMP-BF16: bf16 inputs -> bf16 output -> bf16 grads)
+            let g_bf = Tensor::<AdCuda, 3>::from_data(TensorData::new(g_d.clone(), [b, n, d_ff]), (&device, DType::BF16)).require_grad();
+            let u_bf = Tensor::<AdCuda, 3>::from_data(TensorData::new(u_d.clone(), [b, n, d_ff]), (&device, DType::BF16)).require_grad();
+            let w_bf = Tensor::<AdCuda, 3>::from_data(TensorData::new(dy_d.clone(), [b, n, d_ff]), (&device, DType::BF16));
+            let y_bf = try_fused_swiglu(g_bf.clone(), u_bf.clone()).unwrap();
+            assert_eq!(y_bf.dtype(), DType::BF16);
+            let gr_bf = (y_bf.clone() * w_bf).sum().backward();
+            let y_bf_v = y_bf.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            let dg_bf_v = g_bf.grad(&gr_bf).unwrap().into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            let du_bf_v = u_bf.grad(&gr_bf).unwrap().into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            // Compare against FP64 evaluated on the BF16-rounded inputs!
+            let g_q: Vec<f64> = g_d.iter().map(|&v| bf16::from_f32(v).to_f32() as f64).collect();
+            let u_q: Vec<f64> = u_d.iter().map(|&v| bf16::from_f32(v).to_f32() as f64).collect();
+            let d_q: Vec<f64> = dy_d.iter().map(|&v| bf16::from_f32(v).to_f32() as f64).collect();
+            let mut y64_q = vec![0.0f32; g_q.len()];
+            let mut dg64_q = vec![0.0f32; g_q.len()];
+            let mut du64_q = vec![0.0f32; g_q.len()];
+            for i in 0..g_q.len() {
+                let s = 1.0 / (1.0 + (-g_q[i]).exp());
+                y64_q[i] = bf16::from_f32((g_q[i] * s * u_q[i]) as f32).to_f32();
+                dg64_q[i] = bf16::from_f32((d_q[i] * u_q[i] * s * (1.0 + g_q[i] * (1.0 - s))) as f32).to_f32();
+                du64_q[i] = bf16::from_f32((d_q[i] * g_q[i] * s) as f32).to_f32();
+            }
+            let e_y_bf = max_abs_diff(&y64_q, &y_bf_v);
+            let e_dg_bf = max_abs_diff(&dg64_q, &dg_bf_v);
+            let e_du_bf = max_abs_diff(&du64_q, &du_bf_v);
+            max_swiglu_bf16_fwd = max_swiglu_bf16_fwd.max(e_y_bf);
+            max_swiglu_bf16_grad = max_swiglu_bf16_grad.max(e_dg_bf).max(e_du_bf);
+            // 1 ULP of BF16 at magnitude ~40 is ~0.25; relative tolerance 1.5e-2
+            for i in 0..y64_q.len() {
+                let tol_y = 2e-2 * (1.0 + y64_q[i].abs());
+                let tol_g = 2e-2 * (1.0 + dg64_q[i].abs());
+                let tol_u = 2e-2 * (1.0 + du64_q[i].abs());
+                assert!((y64_q[i] - y_bf_v[i]).abs() <= tol_y, "W31B swiglu BF16 y i={i}: {} vs {}", y64_q[i], y_bf_v[i]);
+                assert!((dg64_q[i] - dg_bf_v[i]).abs() <= tol_g, "W31B swiglu BF16 dg i={i}: {} vs {}", dg64_q[i], dg_bf_v[i]);
+                assert!((du64_q[i] - du_bf_v[i]).abs() <= tol_u, "W31B swiglu BF16 du i={i}: {} vs {}", du64_q[i], du_bf_v[i]);
+            }
+
+            // Pure Cuda<bf16, i32>
+            let g_pb = Tensor::<CudaBf16, 3>::from_data(TensorData::new(g_d, [b, n, d_ff]), (&device, DType::BF16));
+            let u_pb = Tensor::<CudaBf16, 3>::from_data(TensorData::new(u_d, [b, n, d_ff]), (&device, DType::BF16));
+            let y_pb = try_fused_swiglu(g_pb, u_pb).unwrap();
+            assert_eq!(y_pb.dtype(), DType::BF16);
+            let e_pb = max_abs_diff(&y_bf_v, &y_pb.into_data().convert::<f32>().to_vec::<f32>().unwrap());
+            max_swiglu_pure_bf16 = max_swiglu_pure_bf16.max(e_pb);
+            assert!(e_pb == 0.0, "W31B swiglu pure-BF16 != AMP-BF16: {e_pb}");
+        }
+
+        // 2. Fused MoE Weighted-SwiGLU parity vs FP64 + central FD (F32 & BF16, prepend_one true/false, sparse zero weights)
+        let mut max_moe_f32_fwd = 0.0f32;
+        let mut max_moe_f32_dw = 0.0f32;
+        let mut max_moe_fd = 0.0f32;
+        for &(t, k, e_ff, prepend_one, is_bf16) in &[
+            (5usize, 4usize, 37usize, true, false),
+            (17, 8, 128, true, false),
+            (17, 8, 128, true, true),
+            (9, 8, 64, false, false),
+            (9, 8, 64, false, true),
+            (4, 4, 256, true, true),
+        ] {
+            let e_count = if prepend_one { k + 1 } else { k };
+            let g_d = rand_vec(t * e_count * e_ff, 31_400 + (t + e_ff) as u64, 2.5);
+            let u_d = rand_vec(t * e_count * e_ff, 31_450 + (t + e_ff) as u64, 1.5);
+            let dy_d = rand_vec(t * e_count * e_ff, 31_500 + (t + e_ff) as u64, 1.0);
+            let mut w_d = vec![0.0f32; t * k];
+            let mut rng = SplitMix64::new(31_550 + t as u64 + k as u64);
+            for ti in 0..t {
+                // Sparse top-2 weights (75% zero!)
+                let a = (rng.next_u64() as usize) % k;
+                let b = (a + 1) % k;
+                w_d[ti * k + a] = 0.65;
+                w_d[ti * k + b] = 0.35;
+            }
+
+            let dt = if is_bf16 { DType::BF16 } else { DType::F32 };
+            let g_q: Vec<f64> = g_d.iter().map(|&v| if is_bf16 { bf16::from_f32(v).to_f32() as f64 } else { v as f64 }).collect();
+            let u_q: Vec<f64> = u_d.iter().map(|&v| if is_bf16 { bf16::from_f32(v).to_f32() as f64 } else { v as f64 }).collect();
+            let dy_q: Vec<f64> = dy_d.iter().map(|&v| if is_bf16 { bf16::from_f32(v).to_f32() as f64 } else { v as f64 }).collect();
+
+            let mut y64 = vec![0.0f32; g_d.len()];
+            let mut dg64 = vec![0.0f32; g_d.len()];
+            let mut du64 = vec![0.0f32; g_d.len()];
+            let mut dw64 = vec![0.0f32; t * k];
+            for ti in 0..t {
+                for ei in 0..e_count {
+                    let is_sh = prepend_one && ei == 0;
+                    let w = if is_sh { 1.0f64 } else { w_d[ti * k + ei - usize::from(prepend_one)] as f64 };
+                    let mut dw_acc = 0.0f64;
+                    for ci in 0..e_ff {
+                        let idx = (ti * e_count + ei) * e_ff + ci;
+                        let g = g_q[idx];
+                        let u = u_q[idx];
+                        let d = dy_q[idx];
+                        let s = 1.0 / (1.0 + (-g).exp());
+                        let sw = g * s * u;
+                        y64[idx] = (sw * w) as f32;
+                        dg64[idx] = (d * w * u * s * (1.0 + g * (1.0 - s))) as f32;
+                        du64[idx] = (d * w * g * s) as f32;
+                        dw_acc += d * sw;
+                    }
+                    if !is_sh {
+                        dw64[ti * k + ei - usize::from(prepend_one)] = dw_acc as f32;
+                    }
+                }
+            }
+
+            let gt = Tensor::<AdCuda, 3>::from_data(TensorData::new(g_d.clone(), [t, e_count, e_ff]), (&device, dt)).require_grad();
+            let ut = Tensor::<AdCuda, 3>::from_data(TensorData::new(u_d.clone(), [t, e_count, e_ff]), (&device, dt)).require_grad();
+            let wt = Tensor::<AdCuda, 2>::from_data(TensorData::new(w_d.clone(), [t, k]), (&device, DType::F32)).require_grad();
+            let dyt = Tensor::<AdCuda, 3>::from_data(TensorData::new(dy_d.clone(), [t, e_count, e_ff]), (&device, dt));
+            let y_out = try_fused_moe_weighted_swiglu(gt.clone(), ut.clone(), wt.clone(), prepend_one).unwrap();
+            assert_eq!(y_out.dtype(), dt);
+            let grads = (y_out.clone() * dyt).sum().backward();
+
+            let y_v = y_out.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            let dg_v = gt.grad(&grads).unwrap().into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            let du_v = ut.grad(&grads).unwrap().into_data().convert::<f32>().to_vec::<f32>().unwrap();
+            let dw_t = wt.grad(&grads).unwrap();
+            assert_eq!(dw_t.dtype(), DType::F32, "MoE weighted SwiGLU d_w must be F32");
+            let dw_v = dw_t.into_data().to_vec::<f32>().unwrap();
+
+            let e_dw = max_abs_diff(&dw64, &dw_v);
+            if !is_bf16 {
+                let e_y = max_abs_diff(&y64, &y_v);
+                let e_dg = max_abs_diff(&dg64, &dg_v);
+                let e_du = max_abs_diff(&du64, &du_v);
+                max_moe_f32_fwd = max_moe_f32_fwd.max(e_y);
+                max_moe_f32_dw = max_moe_f32_dw.max(e_dw);
+                assert!(e_y < 1e-4 && e_dg < 1e-4 && e_du < 1e-4 && e_dw < 5e-4, "W31B MoE WSwiGLU F32 ({t},{k},{e_ff}): y={e_y} dg={e_dg} du={e_du} dw={e_dw}");
+            } else {
+                for i in 0..y64.len() {
+                    let ty = 2e-2 * (1.0 + y64[i].abs());
+                    let tg = 2e-2 * (1.0 + dg64[i].abs());
+                    let tu = 2e-2 * (1.0 + du64[i].abs());
+                    assert!((y64[i] - y_v[i]).abs() <= ty, "W31B MoE WSwiGLU BF16 y i={i}");
+                    assert!((dg64[i] - dg_v[i]).abs() <= tg, "W31B MoE WSwiGLU BF16 dg i={i}");
+                    assert!((du64[i] - du_v[i]).abs() <= tu, "W31B MoE WSwiGLU BF16 du i={i}");
+                }
+                // d_w is accumulated in exact FP32!
+                assert!(e_dw < 2e-3, "W31B MoE WSwiGLU BF16 d_w err={e_dw}");
+
+                // Also test pure CudaBf16 forward with F32 weights
+                let g_pb = Tensor::<CudaBf16, 3>::from_data(TensorData::new(g_d.clone(), [t, e_count, e_ff]), (&device, DType::BF16));
+                let u_pb = Tensor::<CudaBf16, 3>::from_data(TensorData::new(u_d.clone(), [t, e_count, e_ff]), (&device, DType::BF16));
+                let w_pb = Tensor::<CudaBf16, 2>::from_data(TensorData::new(w_d.clone(), [t, k]), (&device, DType::F32));
+                let y_pb = try_fused_moe_weighted_swiglu(g_pb, u_pb, w_pb, prepend_one).unwrap();
+                assert_eq!(y_pb.dtype(), DType::BF16);
+                let e_pb = max_abs_diff(&y_v, &y_pb.into_data().convert::<f32>().to_vec::<f32>().unwrap());
+                assert!(e_pb == 0.0, "W31B MoE WSwiGLU pure-BF16 != AMP-BF16: {e_pb}");
+            }
+
+            // Central FD on F32 case
+            if !is_bf16 && t == 5 {
+                let eps = 2e-3f32;
+                let eval_l = |gv: &[f32], uv: &[f32], wv: &[f32]| -> f64 {
+                    let g0 = Tensor::<Cuda, 3>::from_data(TensorData::new(gv.to_vec(), [t, e_count, e_ff]), &device);
+                    let u0 = Tensor::<Cuda, 3>::from_data(TensorData::new(uv.to_vec(), [t, e_count, e_ff]), &device);
+                    let w0 = Tensor::<Cuda, 2>::from_data(TensorData::new(wv.to_vec(), [t, k]), &device);
+                    let y0 = try_fused_moe_weighted_swiglu(g0, u0, w0, prepend_one).unwrap().into_data().to_vec::<f32>().unwrap();
+                    y0.iter().zip(dy_d.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
+                };
+                for &idx in &[0usize, 1, 7, t * k - 1] {
+                    let (mut wp, mut wm) = (w_d.clone(), w_d.clone());
+                    wp[idx] += eps;
+                    wm[idx] -= eps;
+                    let fd = ((eval_l(&g_d, &u_d, &wp) - eval_l(&g_d, &u_d, &wm)) / (2.0 * eps as f64)) as f32;
+                    let err = (dw_v[idx] - fd).abs();
+                    max_moe_fd = max_moe_fd.max(err);
+                    assert!(err < 1e-3, "W31B MoE WSwiGLU FD d_w idx={idx}: {} vs {}", dw_v[idx], fd);
+                }
+            }
+        }
+
+        // 3. Fused [ResidualAdd] + RMSNorm + [FiLM] + [Cast->BF16/F32] parity vs FP64 + FD
+        //    Tests BOTH outputs (x_sum and y) receiving independent downstream gradients!
+        let mut max_norm_f32_fwd = 0.0f32;
+        let mut max_norm_f32_grad = 0.0f32;
+        let mut max_norm_bf16_fwd = 0.0f32;
+        let mut max_norm_fd = 0.0f32;
+
+        for &(b, n, d, has_res, res_bf16, has_film, out_bf16) in &[
+            (1usize, 1usize, 32usize, true, false, true, false),
+            (2, 7, 70, true, false, true, false),
+            (2, 7, 70, true, true, true, true),
+            (4, 16, 128, true, true, true, true),
+            (4, 16, 192, true, false, true, false),
+            (4, 16, 192, true, true, true, true),
+            (4, 16, 192, true, true, false, false),
+            (4, 16, 192, false, false, true, true),
+            (2, 32, 256, true, true, true, true),
+            (3, 64, 192, true, true, true, true),
+        ] {
+            let x_d = rand_vec(b * n * d, 31_600 + (b + n + d) as u64, 1.5);
+            let r_d = rand_vec(b * n * d, 31_650 + (b + n + d) as u64, 1.0);
+            let g_d = rand_vec(d, 31_700 + d as u64, 1.2);
+            let f_d = rand_vec(b * 2 * d, 31_750 + (b + d) as u64, 0.5);
+            let dy_d = rand_vec(b * n * d, 31_800 + (b + n + d) as u64, 0.8);
+            let dxs_d = rand_vec(b * n * d, 31_850 + (b + n + d) as u64, 0.6);
+
+            let r_dt = if res_bf16 { DType::BF16 } else { DType::F32 };
+            let y_dt = if out_bf16 { DType::BF16 } else { DType::F32 };
+            let r_q: Vec<f64> = r_d.iter().map(|&v| if res_bf16 { bf16::from_f32(v).to_f32() as f64 } else { v as f64 }).collect();
+            let dy_q: Vec<f64> = dy_d.iter().map(|&v| if out_bf16 { bf16::from_f32(v).to_f32() as f64 } else { v as f64 }).collect();
+
+            // Exact FP64 oracle
+            let mut xs64 = vec![0.0f32; b * n * d];
+            let mut y64 = vec![0.0f32; b * n * d];
+            let mut dx64 = vec![0.0f32; b * n * d];
+            let mut dg64 = vec![0.0f32; d];
+            let mut df64 = vec![0.0f32; b * 2 * d];
+            for bi in 0..b {
+                for ni in 0..n {
+                    let base = (bi * n + ni) * d;
+                    let mut sq = 0.0f64;
+                    let mut sv = vec![0.0f64; d];
+                    for ci in 0..d {
+                        let s = (x_d[base + ci] as f64) + if has_res { r_q[base + ci] } else { 0.0 };
+                        sv[ci] = s;
+                        xs64[base + ci] = s as f32;
+                        sq += s * s;
+                    }
+                    let inv_r = 1.0 / (sq / d as f64 + RMS_NORM_EPS as f64).sqrt();
+                    let mut dot = 0.0f64;
+                    for ci in 0..d {
+                        let fg = if has_film { f_d[bi * 2 * d + ci] as f64 } else { 0.0 };
+                        let fb = if has_film { f_d[bi * 2 * d + d + ci] as f64 } else { 0.0 };
+                        let gv = g_d[ci] as f64;
+                        let h = sv[ci] * inv_r * gv;
+                        y64[base + ci] = ((1.0 + fg) * h + fb) as f32;
+                        let dyv = dy_q[base + ci];
+                        let dh = dyv * (1.0 + fg);
+                        dot += dh * gv * sv[ci];
+                        dg64[ci] += (dh * sv[ci] * inv_r) as f32;
+                        if has_film {
+                            df64[bi * 2 * d + ci] += (dyv * h) as f32;
+                            df64[bi * 2 * d + d + ci] += dyv as f32;
+                        }
+                    }
+                    let coeff = inv_r * inv_r / d as f64 * dot;
+                    for ci in 0..d {
+                        let fg = if has_film { f_d[bi * 2 * d + ci] as f64 } else { 0.0 };
+                        let gv = g_d[ci] as f64;
+                        let dh = dy_q[base + ci] * (1.0 + fg);
+                        let ds_norm = inv_r * (dh * gv - sv[ci] * coeff);
+                        let ds_tot = ds_norm + if has_res { dxs_d[base + ci] as f64 } else { 0.0 };
+                        dx64[base + ci] = ds_tot as f32;
+                    }
+                }
+            }
+
+            let xt = Tensor::<AdCuda, 3>::from_data(TensorData::new(x_d.clone(), [b, n, d]), &device).require_grad();
+            let gt = Tensor::<AdCuda, 1>::from_data(TensorData::new(g_d.clone(), [d]), &device).require_grad();
+            let ft = has_film.then(|| Tensor::<AdCuda, 2>::from_data(TensorData::new(f_d.clone(), [b, 2 * d]), &device).require_grad());
+            let dyt = Tensor::<AdCuda, 3>::from_data(TensorData::new(dy_d.clone(), [b, n, d]), (&device, y_dt));
+
+            if has_res {
+                let rt = Tensor::<AdCuda, 3>::from_data(TensorData::new(r_d.clone(), [b, n, d]), (&device, r_dt)).require_grad();
+                let dxst = Tensor::<AdCuda, 3>::from_data(TensorData::new(dxs_d.clone(), [b, n, d]), &device);
+                let (xs_out, y_out) = try_fused_res_rmsnorm_film(xt.clone(), rt.clone(), gt.clone(), RMS_NORM_EPS, ft.clone(), out_bf16).unwrap();
+                assert_eq!(xs_out.dtype(), DType::F32);
+                assert_eq!(y_out.dtype(), y_dt);
+                let loss = (y_out.clone() * dyt).sum().cast(burn_core::tensor::FloatDType::F32) + (xs_out.clone() * dxst).sum();
+                let grads = loss.backward();
+
+                let xs_v = xs_out.into_data().to_vec::<f32>().unwrap();
+                let y_v = y_out.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+                let dx_v = xt.grad(&grads).unwrap().into_data().to_vec::<f32>().unwrap();
+                let dr_t = rt.grad(&grads).unwrap();
+                assert_eq!(dr_t.dtype(), r_dt);
+                let dr_v = dr_t.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+                let dg_v = gt.grad(&grads).unwrap().into_data().to_vec::<f32>().unwrap();
+
+                let e_xs = max_abs_diff(&xs64, &xs_v);
+                assert!(e_xs < 1e-5, "W31B res_norm x_sum err={e_xs}");
+                let e_dx = max_abs_diff(&dx64, &dx_v);
+                let e_dg = max_abs_diff(&dg64, &dg_v);
+                assert!(e_dx < 5e-4, "W31B res_norm dx err={e_dx} (b={b},n={n},d={d})");
+                assert!(e_dg < 5e-3, "W31B res_norm dg err={e_dg} (b={b},n={n},d={d})");
+                if !out_bf16 {
+                    let e_y = max_abs_diff(&y64, &y_v);
+                    max_norm_f32_fwd = max_norm_f32_fwd.max(e_y);
+                    max_norm_f32_grad = max_norm_f32_grad.max(e_dx).max(e_dg);
+                    assert!(e_y < 1e-4, "W31B res_norm F32 y err={e_y}");
+                } else {
+                    let e_y = max_abs_diff(&y64, &y_v);
+                    max_norm_bf16_fwd = max_norm_bf16_fwd.max(e_y);
+                    for i in 0..y64.len() {
+                        assert!((y64[i] - y_v[i]).abs() <= 2e-2 * (1.0 + y64[i].abs()), "W31B res_norm BF16 y i={i}: {} vs {}", y64[i], y_v[i]);
+                    }
+                }
+                if !res_bf16 {
+                    assert!(max_abs_diff(&dx64, &dr_v) < 5e-4);
+                } else {
+                    for i in 0..dx64.len() {
+                        assert!((dx64[i] - dr_v[i]).abs() <= 2e-2 * (1.0 + dx64[i].abs()), "W31B res_norm BF16 dr i={i}");
+                    }
+                }
+                if let Some(ref f_t) = ft {
+                    let df_v = f_t.grad(&grads).unwrap().into_data().to_vec::<f32>().unwrap();
+                    let e_df = max_abs_diff(&df64, &df_v);
+                    assert!(e_df < 2e-3, "W31B res_norm dfilm err={e_df}");
+                }
+
+                // Pure Cuda<bf16, i32> forward parity
+                if res_bf16 && out_bf16 {
+                    let x_pb = Tensor::<CudaBf16, 3>::from_data(TensorData::new(x_d.clone(), [b, n, d]), (&device, DType::BF16));
+                    let r_pb = Tensor::<CudaBf16, 3>::from_data(TensorData::new(r_d.clone(), [b, n, d]), (&device, DType::BF16));
+                    let g_pb = Tensor::<CudaBf16, 1>::from_data(TensorData::new(g_d.clone(), [d]), (&device, DType::BF16));
+                    let f_pb = has_film.then(|| Tensor::<CudaBf16, 2>::from_data(TensorData::new(f_d.clone(), [b, 2 * d]), (&device, DType::BF16)));
+                    let (xs_pb, y_pb) = try_fused_res_rmsnorm_film(x_pb, r_pb, g_pb, RMS_NORM_EPS, f_pb, true).unwrap();
+                    assert_eq!(xs_pb.dtype(), DType::BF16);
+                    assert_eq!(y_pb.dtype(), DType::BF16);
+                    let y_pb_v = y_pb.into_data().convert::<f32>().to_vec::<f32>().unwrap();
+                    let e_pb = max_abs_diff(&y64, &y_pb_v);
+                    assert!(e_pb < 1.5e-1, "W31B pure-BF16 res_norm err={e_pb}");
+                }
+            } else {
+                let y_out = try_fused_rmsnorm_film(xt.clone(), gt.clone(), RMS_NORM_EPS, ft.clone(), out_bf16).unwrap();
+                assert_eq!(y_out.dtype(), y_dt);
+                let grads = (y_out.clone() * dyt).sum().backward();
+                let dx_v = xt.grad(&grads).unwrap().into_data().to_vec::<f32>().unwrap();
+                let dg_v = gt.grad(&grads).unwrap().into_data().to_vec::<f32>().unwrap();
+                assert!(max_abs_diff(&dx64, &dx_v) < 5e-4);
+                assert!(max_abs_diff(&dg64, &dg_v) < 5e-3);
+                if let Some(ref f_t) = ft {
+                    let df_v = f_t.grad(&grads).unwrap().into_data().to_vec::<f32>().unwrap();
+                    assert!(max_abs_diff(&df64, &df_v) < 2e-3);
+                }
+            }
+
+            // Central FD on (2, 7, 70, res=true, film=true, F32)
+            if b == 2 && n == 7 && d == 70 && !res_bf16 && !out_bf16 {
+                let eps = 2e-3f32;
+                let eval_l = |xv: &[f32], rv: &[f32], gv: &[f32], fv: &[f32]| -> f64 {
+                    let x0 = Tensor::<Cuda, 3>::from_data(TensorData::new(xv.to_vec(), [b, n, d]), &device);
+                    let r0 = Tensor::<Cuda, 3>::from_data(TensorData::new(rv.to_vec(), [b, n, d]), &device);
+                    let g0 = Tensor::<Cuda, 1>::from_data(TensorData::new(gv.to_vec(), [d]), &device);
+                    let f0 = Tensor::<Cuda, 2>::from_data(TensorData::new(fv.to_vec(), [b, 2 * d]), &device);
+                    let (xs0, y0) = try_fused_res_rmsnorm_film(x0, r0, g0, RMS_NORM_EPS, Some(f0), false).unwrap();
+                    let xsv = xs0.into_data().to_vec::<f32>().unwrap();
+                    let yv = y0.into_data().to_vec::<f32>().unwrap();
+                    let ly: f64 = yv.iter().zip(dy_d.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+                    let lx: f64 = xsv.iter().zip(dxs_d.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+                    ly + lx
+                };
+                for &idx in &[0usize, 33, 69, b * n * d - 1] {
+                    let (mut xp, mut xm) = (x_d.clone(), x_d.clone());
+                    xp[idx] += eps;
+                    xm[idx] -= eps;
+                    let fd = ((eval_l(&xp, &r_d, &g_d, &f_d) - eval_l(&xm, &r_d, &g_d, &f_d)) / (2.0 * eps as f64)) as f32;
+                    let err = (dx64[idx] - fd).abs();
+                    max_norm_fd = max_norm_fd.max(err);
+                    assert!(err < 1e-3, "W31B res_norm FD dx idx={idx}: {} vs {}", dx64[idx], fd);
+                }
+                for &idx in &[0usize, 31, 69] {
+                    let (mut gp, mut gm) = (g_d.clone(), g_d.clone());
+                    gp[idx] += eps;
+                    gm[idx] -= eps;
+                    let fd = ((eval_l(&x_d, &r_d, &gp, &f_d) - eval_l(&x_d, &r_d, &gm, &f_d)) / (2.0 * eps as f64)) as f32;
+                    let err = (dg64[idx] - fd).abs();
+                    max_norm_fd = max_norm_fd.max(err);
+                    assert!(err < 1e-3, "W31B res_norm FD dg idx={idx}: {} vs {}", dg64[idx], fd);
+                }
+                for &idx in &[0usize, 69, 70, 139, b * 2 * d - 1] {
+                    let (mut fp, mut fm) = (f_d.clone(), f_d.clone());
+                    fp[idx] += eps;
+                    fm[idx] -= eps;
+                    let fd = ((eval_l(&x_d, &r_d, &g_d, &fp) - eval_l(&x_d, &r_d, &g_d, &fm)) / (2.0 * eps as f64)) as f32;
+                    let err = (df64[idx] - fd).abs();
+                    max_norm_fd = max_norm_fd.max(err);
+                    assert!(err < 1e-3, "W31B res_norm FD df idx={idx}: {} vs {}", df64[idx], fd);
+                }
+            }
+        }
+
+        // 4. Fused try_fused_res_rmsnorm_only (final_norm) parity in AdCuda, Cuda, CudaBf16
+        {
+            let (b, n, d) = (3usize, 16usize, 192usize);
+            let x_d = rand_vec(b * n * d, 31_900, 1.2);
+            let r_d = rand_vec(b * n * d, 31_901, 0.8);
+            let g_d = rand_vec(d, 31_902, 1.1);
+            let dy_d = rand_vec(b * n * d, 31_903, 0.9);
+            let xt = Tensor::<AdCuda, 3>::from_data(TensorData::new(x_d.clone(), [b, n, d]), &device).require_grad();
+            let rt = Tensor::<AdCuda, 3>::from_data(TensorData::new(r_d.clone(), [b, n, d]), (&device, DType::BF16)).require_grad();
+            let gt = Tensor::<AdCuda, 1>::from_data(TensorData::new(g_d.clone(), [d]), &device).require_grad();
+            let dyt = Tensor::<AdCuda, 3>::from_data(TensorData::new(dy_d.clone(), [b, n, d]), &device);
+            let y_only = try_fused_res_rmsnorm_only(xt.clone(), rt.clone(), gt.clone(), RMS_NORM_EPS).unwrap();
+            let g_only = (y_only.clone() * dyt.clone()).sum().backward();
+
+            let x2 = Tensor::<AdCuda, 3>::from_data(TensorData::new(x_d.clone(), [b, n, d]), &device).require_grad();
+            let r2 = Tensor::<AdCuda, 3>::from_data(TensorData::new(r_d.clone(), [b, n, d]), (&device, DType::BF16)).require_grad();
+            let g2 = Tensor::<AdCuda, 1>::from_data(TensorData::new(g_d.clone(), [d]), &device).require_grad();
+            let (_, y_pair) = try_fused_res_rmsnorm_film(x2.clone(), r2.clone(), g2.clone(), RMS_NORM_EPS, None, false).unwrap();
+            let g_pair = (y_pair.clone() * dyt).sum().backward();
+            assert_eq!(max_abs_diff(&y_only.into_data().to_vec::<f32>().unwrap(), &y_pair.into_data().to_vec::<f32>().unwrap()), 0.0);
+            assert_eq!(max_abs_diff(&xt.grad(&g_only).unwrap().into_data().to_vec::<f32>().unwrap(), &x2.grad(&g_pair).unwrap().into_data().to_vec::<f32>().unwrap()), 0.0);
+            assert_eq!(max_abs_diff(&gt.grad(&g_only).unwrap().into_data().to_vec::<f32>().unwrap(), &g2.grad(&g_pair).unwrap().into_data().to_vec::<f32>().unwrap()), 0.0);
+
+            // Pure CudaBf16 inference
+            let x_pb = Tensor::<CudaBf16, 3>::from_data(TensorData::new(x_d, [b, n, d]), (&device, DType::BF16));
+            let r_pb = Tensor::<CudaBf16, 3>::from_data(TensorData::new(r_d, [b, n, d]), (&device, DType::BF16));
+            let g_pb = Tensor::<CudaBf16, 1>::from_data(TensorData::new(g_d, [d]), (&device, DType::BF16));
+            let y_pb = try_fused_res_rmsnorm_only(x_pb, r_pb, g_pb, RMS_NORM_EPS).unwrap();
+            assert_eq!(y_pb.dtype(), DType::BF16);
+        }
+
+        eprintln!(
+            "[Wave31B isolated parity] SwiGLU F32(fwd={max_swiglu_f32_fwd:.2e} grad={max_swiglu_f32_grad:.2e}) BF16(fwd={max_swiglu_bf16_fwd:.2e} grad={max_swiglu_bf16_grad:.2e} pure={max_swiglu_pure_bf16:.2e}) | MoE-WSwiGLU F32(fwd={max_moe_f32_fwd:.2e} dw={max_moe_f32_dw:.2e} fd={max_moe_fd:.2e}) | ResRMSNormFiLM F32(fwd={max_norm_f32_fwd:.2e} grad={max_norm_f32_grad:.2e}) BF16(fwd={max_norm_bf16_fwd:.2e}) fd={max_norm_fd:.2e}"
+        );
+    }
+
+    #[test]
+    fn wave31b_full_v4_model_parity() {
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+
+        for &(has_smolgen, amp_bf16, ns) in &[
+            (false, false, &[1usize, 16, 32, 64, 70][..]),
+            (true, false, &[1, 16, 32, 64, 70]),
+            (false, true, &[1, 16, 32, 64, 70]),
+            (true, true, &[1, 16, 32, 64, 70]),
+        ] {
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+            let mut cpu = CpuV4Net::deterministic_init(cfg, 31_800 + u64::from(has_smolgen) * 19)
+                .expect("init cpu");
+            // Populate non-zero film_proj and smolgen_proj so FiLM & Smolgen grads are non-trivial!
+            let mut flat = cpu.weights().to_vec();
+            let layout = cfg.layout();
+            let mut wrng = SplitMix64::new(31_809);
+            if let Some(fp) = layout.film_proj {
+                for v in &mut flat[fp.w_off..fp.w_off + fp.d_in * fp.d_out] {
+                    *v = (wrng.next_f32() * 2.0 - 1.0) * 0.05;
+                }
+            }
+            if let Some(ptd) = layout.pair_table_dyn {
+                for v in &mut flat[ptd.off..ptd.off + ptd.len] {
+                    *v = (wrng.next_f32() * 2.0 - 1.0) * 0.2;
+                }
+            }
+            for sg in &layout.smolgen_projs {
+                for v in &mut flat[sg.w_off..sg.w_off + sg.d_in * sg.d_out] {
+                    *v = (wrng.next_f32() * 2.0 - 1.0) * 0.1;
+                }
+            }
+            cpu = CpuV4Net::from_weights(cfg, flat).expect("load active weights");
+
+            let model = V4Model::<AdCuda>::new(cfg, &device)
+                .load_weights_from_flat(cpu.weights(), &device)
+                .expect("load weights")
+                .with_amp_bf16(amp_bf16);
+
+            for &n in ns {
+                let b = 2usize;
+                let a = 8usize;
+                let mut rng = SplitMix64::new(31_820 + n as u64 + u64::from(has_smolgen) * 100);
+                let ent_d = rand_vec(b * n * cfg.entity_dim, 31_830 + n as u64, 1.0);
+                let mut mask_d = vec![1.0f32; b * n];
+                if n >= 4 {
+                    mask_d[n - 1] = 0.0;
+                }
+                let codes_d: Vec<i32> = (0..b * n * n)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let goal_d = rand_vec(b * cfg.goal_dim, 31_840 + n as u64, 0.8);
+                let act_d = rand_vec(b * a * cfg.action_dim, 31_850 + n as u64, 0.8);
+                let ai_d: Vec<i32> = (0..b * a).map(|k| (k % n) as i32).collect();
+                let ti_d: Vec<i32> = (0..b * a).map(|k| ((k + 1) % n) as i32).collect();
+                let t_pol_d = vec![1.0f32 / a as f32; b * a];
+                let a_mask_d = vec![1.0f32; b * a];
+
+                let mk = || {
+                    (
+                        Tensor::<AdCuda, 3>::from_data(TensorData::new(ent_d.clone(), [b, n, cfg.entity_dim]), &device),
+                        Tensor::<AdCuda, 2>::from_data(TensorData::new(mask_d.clone(), [b, n]), &device),
+                        Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device),
+                        Some(Tensor::<AdCuda, 2>::from_data(TensorData::new(goal_d.clone(), [b, cfg.goal_dim]), &device)),
+                        Tensor::<AdCuda, 3>::from_data(TensorData::new(act_d.clone(), [b, a, cfg.action_dim]), &device),
+                        Tensor::<AdCuda, 2, Int>::from_data(TensorData::new(ai_d.clone(), [b, a]), &device),
+                        Tensor::<AdCuda, 2, Int>::from_data(TensorData::new(ti_d.clone(), [b, a]), &device),
+                        Tensor::<AdCuda, 2>::from_data(TensorData::new(t_pol_d.clone(), [b, a]), &device),
+                        Tensor::<AdCuda, 2>::from_data(TensorData::new(a_mask_d.clone(), [b, a]), &device),
+                    )
+                };
+
+                // Baseline (Wave 28 without Wave 31B)
+                set_all_kernel_switches(true, true, true, true);
+                set_wave31b_switches(false, false, false);
+                let (e, m, c, g, ac, ai, ti, tp, am) = mk();
+                let o_ref = model.forward(e, m, c, g, ac, ai, ti);
+                let l_ref = masked_t2_kl_loss(o_ref.policy_q.policy_logits.clone(), tp, am, 2.0)
+                    + o_ref.value.hl_logits.clone().mean()
+                    + o_ref.policy_q.sibling_q.clone().mean();
+                let gr_ref = l_ref.backward();
+
+                // Wave 31B enabled
+                set_wave31b_switches(true, true, true);
+                let (e, m, c, g, ac, ai, ti, tp, am) = mk();
+                let o_f = model.forward(e, m, c, g, ac, ai, ti);
+                let l_f = masked_t2_kl_loss(o_f.policy_q.policy_logits.clone(), tp, am, 2.0)
+                    + o_f.value.hl_logits.clone().mean()
+                    + o_f.policy_q.sibling_q.clone().mean();
+                let gr_f = l_f.backward();
+
+                let tol = if amp_bf16 { 4e-2f32 } else { 1e-3f32 };
+                let e_tok = max_abs_diff(&o_ref.tokens.into_data().to_vec::<f32>().unwrap(), &o_f.tokens.into_data().to_vec::<f32>().unwrap());
+                let e_pol = max_abs_diff(&o_ref.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap(), &o_f.policy_q.policy_logits.into_data().to_vec::<f32>().unwrap());
+                let e_hl = max_abs_diff(&o_ref.value.hl_logits.into_data().to_vec::<f32>().unwrap(), &o_f.value.hl_logits.into_data().to_vec::<f32>().unwrap());
+                let e_fp = max_abs_diff(
+                    &model.film_proj.as_ref().unwrap().weight.grad(&gr_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    &model.film_proj.as_ref().unwrap().weight.grad(&gr_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                );
+                let e_enc = max_abs_diff(
+                    &model.enc_linear.weight.grad(&gr_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    &model.enc_linear.weight.grad(&gr_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                );
+                let e_n1 = max_abs_diff(
+                    &model.layers[1].norm1.gamma.grad(&gr_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    &model.layers[1].norm1.gamma.grad(&gr_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                );
+                let e_fn = max_abs_diff(
+                    &model.final_norm.gamma.grad(&gr_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    &model.final_norm.gamma.grad(&gr_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                );
+                assert!(
+                    e_tok < tol && e_pol < tol && e_hl < tol && e_fp < tol && e_enc < tol && e_n1 < tol && e_fn < tol,
+                    "W31B V4Model sg={has_smolgen} amp={amp_bf16} N={n}: tok={e_tok:.2e} pol={e_pol:.2e} hl={e_hl:.2e} film={e_fp:.2e} enc={e_enc:.2e} n1={e_n1:.2e} fn={e_fn:.2e}"
+                );
+                if has_smolgen {
+                    let sg = model.layers[1].smolgen_proj.as_ref().unwrap();
+                    let e_sg = max_abs_diff(
+                        &sg.weight.grad(&gr_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
+                        &sg.weight.grad(&gr_f).unwrap().into_data().to_vec::<f32>().unwrap(),
+                    );
+                    assert!(e_sg < tol, "W31B V4Model L1 smolgen_proj grad err={e_sg:.2e}");
+                }
+
+                // Pure Cuda<bf16, i32> parity (at N=16, 64)
+                if !amp_bf16 && (n == 16 || n == 64) {
+                    let bf_model = model.valid().cast_to_bf16_inference(&device);
+                    let mk_bf = || {
+                        (
+                            Tensor::<CudaBf16, 3>::from_data(TensorData::new(ent_d.clone(), [b, n, cfg.entity_dim]), (&device, DType::BF16)),
+                            Tensor::<CudaBf16, 2>::from_data(TensorData::new(mask_d.clone(), [b, n]), (&device, DType::BF16)),
+                            Tensor::<CudaBf16, 3, Int>::from_data(TensorData::new(codes_d.clone(), [b, n, n]), &device),
+                            Some(Tensor::<CudaBf16, 2>::from_data(TensorData::new(goal_d.clone(), [b, cfg.goal_dim]), (&device, DType::BF16))),
+                            Tensor::<CudaBf16, 3>::from_data(TensorData::new(act_d.clone(), [b, a, cfg.action_dim]), (&device, DType::BF16)),
+                            Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new(ai_d.clone(), [b, a]), &device),
+                            Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new(ti_d.clone(), [b, a]), &device),
+                        )
+                    };
+                    set_wave31b_switches(false, false, false);
+                    let (e, m, c, g, ac, ai, ti) = mk_bf();
+                    let ob_ref = bf_model.forward(e, m, c, g, ac, ai, ti);
+                    set_wave31b_switches(true, true, true);
+                    let (e, m, c, g, ac, ai, ti) = mk_bf();
+                    let ob_f = bf_model.forward(e, m, c, g, ac, ai, ti);
+                    let e_bf = max_abs_diff(
+                        &ob_ref.policy_q.policy_logits.into_data().convert::<f32>().to_vec::<f32>().unwrap(),
+                        &ob_f.policy_q.policy_logits.into_data().convert::<f32>().to_vec::<f32>().unwrap(),
+                    );
+                    assert!(e_bf < 3e-2, "W31B pure-BF16 V4Model sg={has_smolgen} N={n} err={e_bf:.2e}");
+                }
+            }
+        }
+        eprintln!("[Wave31B full V4Model parity] ALL PASS (FP32 + AMP-BF16 + pure-BF16 x static/Smolgen x N=1,16,32,64,70)");
+    }
+
+    #[ignore = "Wave 31B RTX 5070 Ti A/B benchmark for V4Model (sub-kernel breakdown + AMP-BF16+W28+V4FusedAdamW + pure Cuda<bf16> + VRAM)"]
+    #[test]
+    fn wave31b_v4_model_ab_benchmark() {
+        use std::fmt::Write as _;
+        use std::time::Instant;
+
+        use crate::v4_optim_cuda::{V4FusedAdamW, V4FusedAdamWConfig};
+
+        let _guard = SwitchGuard::new();
+        let device = CudaDevice::default();
+        let bs = 512usize;
+        let ba = 16usize;
+
+        let query_vram_mib = || -> u64 {
+            std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next()?.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+
+        // Optional isolated single-case VRAM mode:
+        // W31B_V4_VRAM_MODE=<train_base|train_w31b|infer_base|infer_w31b>:<static|smolgen>:<n>
+        if let Ok(spec) = std::env::var("W31B_V4_VRAM_MODE") {
+            let parts: Vec<&str> = spec.split(':').collect();
+            assert_eq!(parts.len(), 3);
+            let mode = parts[0];
+            let has_smolgen = parts[1] == "smolgen";
+            let bn: usize = parts[2].parse().unwrap();
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+            let w31b_on = mode.ends_with("w31b");
+            set_all_kernel_switches(true, true, true, true);
+            set_wave28_switches(true, true);
+            set_wave31b_switches(w31b_on, w31b_on, w31b_on);
+
+            let v0 = query_vram_mib();
+            let ms = if mode.starts_with("train") {
+                let mut model = V4Model::<AdCuda>::new(cfg, &device).with_amp_bf16(true);
+                let mut optim = V4FusedAdamW::new(V4FusedAdamWConfig::new().with_ema_decay(Some(0.995)));
+                let mut rng = SplitMix64::new(31_900 + bn as u64);
+                let codes: Vec<i32> = (0..bs * bn * bn).map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32).collect();
+                let pair_t = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+                let ent_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), &device);
+                let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+                let goal_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), &device);
+                let act_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), &device);
+                let ai_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let ti_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), &device);
+                let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &device);
+                for _ in 0..3 {
+                    let o = model.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                    let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0) + o.value.hl_logits.mean() + o.policy_q.sibling_q.mean();
+                    let grads = l.backward();
+                    model = optim.step(1e-3, model, grads);
+                }
+                AdCuda::sync(&device).expect("pre");
+                let t0 = Instant::now();
+                let iters = 12usize;
+                for _ in 0..iters {
+                    let o = model.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                    let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0) + o.value.hl_logits.mean() + o.policy_q.sibling_q.mean();
+                    let grads = l.backward();
+                    model = optim.step(1e-3, model, grads);
+                }
+                AdCuda::sync(&device).expect("post");
+                t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+            } else {
+                let model = V4Model::<CudaBf16>::new(cfg, &device);
+                let mut rng = SplitMix64::new(31_910 + bn as u64);
+                let codes: Vec<i32> = (0..bs * bn * bn).map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32).collect();
+                let pair_t = Tensor::<CudaBf16, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+                let ent_t = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), (&device, DType::BF16));
+                let mask_t = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), (&device, DType::BF16));
+                let goal_t = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), (&device, DType::BF16));
+                let act_t = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), (&device, DType::BF16));
+                let ai_t = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let ti_t = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                for _ in 0..4 {
+                    let o = model.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                    let _ = o.value.hl_logits.sum().into_data();
+                }
+                CudaBf16::sync(&device).expect("pre");
+                let t0 = Instant::now();
+                let iters = 20usize;
+                for _ in 0..iters {
+                    let o = model.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                    std::hint::black_box((o.value.hl_logits, o.policy_q.policy_logits));
+                }
+                CudaBf16::sync(&device).expect("post");
+                t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+            };
+            let v1 = query_vram_mib();
+            eprintln!(
+                "W31B_V4_VRAM mode={mode} kind={} N={bn} ms={ms:.2} sps={:.0} vram_before={v0}MiB vram_after={v1}MiB delta={}MiB",
+                parts[1],
+                bs as f64 / (ms * 1e-3),
+                v1.saturating_sub(v0),
+            );
+            return;
+        }
+
+        // Sub-kernel interleaved A/B for V4Model AMP-BF16+W28+V4FusedAdamW and pure Cuda<bf16>
+        let cfgs: &[(&str, bool, bool)] = &[
+            ("base", false, false),
+            ("+swi", true, false),
+            ("+nrm", false, true),
+            ("all", true, true),
+        ];
+
+        for &has_smolgen in &[false, true] {
+            let tag = if has_smolgen { "smolgen" } else { "static" };
+            let cfg = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+
+            for &bn in &[16usize, 32, 64] {
+                let mut rng = SplitMix64::new(31_950 + bn as u64 + u64::from(has_smolgen) * 10);
+                let codes: Vec<i32> = (0..bs * bn * bn).map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32).collect();
+                let pair_t = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes.clone(), [bs, bn, bn]), &device);
+                let ent_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), &device);
+                let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+                let goal_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), &device);
+                let act_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), &device);
+                let ai_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let ti_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), &device);
+                let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &device);
+
+                let mut models: Vec<V4Model<AdCuda>> = cfgs.iter().map(|_| V4Model::<AdCuda>::new(cfg, &device).with_amp_bf16(true)).collect();
+                let mut optims: Vec<V4FusedAdamW<AdCuda>> = cfgs.iter().map(|_| V4FusedAdamW::new(V4FusedAdamWConfig::new().with_ema_decay(Some(0.995)))).collect();
+                let steps = if bn >= 64 { 10usize } else { 14usize };
+                let mut per_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(steps); cfgs.len()];
+
+                let mut run_tr = |ci: usize, swi: bool, nrm: bool| {
+                    set_all_kernel_switches(true, true, true, true);
+                    set_wave28_switches(true, true);
+                    set_wave31b_switches(swi, swi, nrm);
+                    let o = models[ci].forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                    let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0) + o.value.hl_logits.mean() + o.policy_q.sibling_q.mean();
+                    let grads = l.backward();
+                    let m = models[ci].clone();
+                    models[ci] = optims[ci].step(1e-3, m, grads);
+                };
+
+                for (ci, &(_, swi, nrm)) in cfgs.iter().enumerate() {
+                    for _ in 0..2 {
+                        run_tr(ci, swi, nrm);
+                    }
+                }
+                for _ in 0..steps {
+                    for (ci, &(_, swi, nrm)) in cfgs.iter().enumerate() {
+                        AdCuda::sync(&device).expect("pre");
+                        let t0 = Instant::now();
+                        run_tr(ci, swi, nrm);
+                        AdCuda::sync(&device).expect("post");
+                        per_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                let mut line = format!("[W31B V4 TRAIN+ADAMW {tag:7} N={bn:2}]");
+                let mut base_med = 1.0f64;
+                for (ci, &(name, _, _)) in cfgs.iter().enumerate() {
+                    let mut v = per_ms[ci].clone();
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let med = v[v.len() / 2];
+                    if ci == 0 {
+                        base_med = med;
+                    }
+                    let _ = write!(line, " {name}={:5.2}/{med:5.2}ms({:.2}x)", v[0], base_med / med);
+                }
+                eprintln!("{line}");
+
+                // Pure Cuda<bf16> inference interleaved A/B
+                let bf_model = V4Model::<CudaBf16>::new(cfg, &device);
+                let pair_b = Tensor::<CudaBf16, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+                let ent_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), (&device, DType::BF16));
+                let mask_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), (&device, DType::BF16));
+                let goal_b = Tensor::<CudaBf16, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), (&device, DType::BF16));
+                let act_b = Tensor::<CudaBf16, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), (&device, DType::BF16));
+                let ai_b = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                let ti_b = Tensor::<CudaBf16, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+
+                let mut inf_ms: Vec<Vec<f64>> = vec![Vec::with_capacity(14); cfgs.len()];
+                let run_inf = |swi: bool, nrm: bool| {
+                    set_all_kernel_switches(true, true, true, true);
+                    set_wave28_switches(true, true);
+                    set_wave31b_switches(swi, swi, nrm);
+                    let o = bf_model.forward(ent_b.clone(), mask_b.clone(), pair_b.clone(), Some(goal_b.clone()), act_b.clone(), ai_b.clone(), ti_b.clone());
+                    let chk = o.value.hl_logits.sum().into_data().convert::<f32>().to_vec::<f32>().unwrap()[0];
+                    assert!(chk.is_finite());
+                };
+                for &(_, swi, nrm) in cfgs {
+                    for _ in 0..3 {
+                        run_inf(swi, nrm);
+                    }
+                }
+                for _ in 0..14 {
+                    for (ci, &(_, swi, nrm)) in cfgs.iter().enumerate() {
+                        CudaBf16::sync(&device).expect("pre");
+                        let t0 = Instant::now();
+                        run_inf(swi, nrm);
+                        CudaBf16::sync(&device).expect("post");
+                        inf_ms[ci].push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                let mut line_i = format!("[W31B V4 PURE-BF16   {tag:7} N={bn:2}]");
+                let mut base_imed = 1.0f64;
+                for (ci, &(name, _, _)) in cfgs.iter().enumerate() {
+                    let mut v = inf_ms[ci].clone();
+                    v.sort_by(|a, b| a.total_cmp(b));
+                    let med = v[v.len() / 2];
+                    if ci == 0 {
+                        base_imed = med;
+                    }
+                    let _ = write!(line_i, " {name}={:5.2}/{med:5.2}ms({:.2}x)", v[0], base_imed / med);
+                }
+                eprintln!("{line_i}");
             }
         }
     }

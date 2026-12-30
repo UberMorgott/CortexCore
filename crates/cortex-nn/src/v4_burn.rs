@@ -161,7 +161,19 @@ pub(crate) fn linear_forward_3d<B: Backend>(
     qat: bool,
     use_bf16: bool,
 ) -> Tensor<B, 3> {
+    linear_forward_3d_impl(lin, x, qat, use_bf16, false)
+}
+
+#[inline]
+pub(crate) fn linear_forward_3d_impl<B: Backend>(
+    lin: &Linear<B>,
+    x: Tensor<B, 3>,
+    qat: bool,
+    use_bf16: bool,
+    out_bf16: bool,
+) -> Tensor<B, 3> {
     let use_bf16 = use_bf16 && !qat;
+    let keep_bf16 = use_bf16 && out_bf16 && lin.bias.is_none();
     let [b, seq, d_in] = x.dims();
     let [_, d_out] = lin.weight.val().dims();
     let m = b * seq;
@@ -175,7 +187,8 @@ pub(crate) fn linear_forward_3d<B: Backend>(
                 xg.cast(FloatDType::BF16)
             };
             let w_bf = lin.weight.val().cast(FloatDType::BF16).unsqueeze::<3>();
-            let o = x_bf.matmul(w_bf).cast(FloatDType::F32);
+            let o = x_bf.matmul(w_bf);
+            let o = if keep_bf16 { o } else { o.cast(FloatDType::F32) };
             match &lin.bias {
                 Some(bias) => o + bias.val().unsqueeze::<2>().unsqueeze::<3>(),
                 None => o,
@@ -193,7 +206,8 @@ pub(crate) fn linear_forward_3d<B: Backend>(
         };
         out.reshape([b, seq, d_out])
     } else {
-        linear_forward_2d(lin, x.reshape([m, d_in]), qat, use_bf16).reshape([b, seq, d_out])
+        linear_forward_2d_impl(lin, x.reshape([m, d_in]), qat, use_bf16, out_bf16)
+            .reshape([b, seq, d_out])
     }
 }
 
@@ -427,14 +441,31 @@ pub(crate) fn linear_forward_2d<B: Backend>(
     qat: bool,
     use_bf16: bool,
 ) -> Tensor<B, 2> {
+    linear_forward_2d_impl(lin, x, qat, use_bf16, false)
+}
+
+#[inline]
+pub(crate) fn linear_forward_2d_impl<B: Backend>(
+    lin: &Linear<B>,
+    x: Tensor<B, 2>,
+    qat: bool,
+    use_bf16: bool,
+    out_bf16: bool,
+) -> Tensor<B, 2> {
     if use_bf16 && !qat {
+        let keep_bf16 = out_bf16 && lin.bias.is_none();
         let x_bf = if x.dtype() == DType::BF16 {
             x
         } else {
             x.cast(FloatDType::BF16)
         };
         let w_bf = lin.weight.val().cast(FloatDType::BF16);
-        let out = x_bf.matmul(w_bf).cast(FloatDType::F32);
+        let out = x_bf.matmul(w_bf);
+        let out = if keep_bf16 {
+            out
+        } else {
+            out.cast(FloatDType::F32)
+        };
         return match &lin.bias {
             Some(b) => out + b.val().unsqueeze(),
             None => out,
@@ -472,16 +503,16 @@ impl<B: Backend> V4RmsNorm<B> {
 
     pub fn forward(&self, x: Tensor<B, 3>) -> Tensor<B, 3> {
         let orig_dt = x.dtype();
-        if orig_dt == DType::F32 {
-            #[cfg(feature = "gpu-cuda")]
-            let (x, gamma) =
-                match crate::v4_cuda_kernels::try_fused_rmsnorm(x, self.gamma.val(), self.eps) {
-                    Ok(out) => return out,
-                    Err(inputs) => inputs,
-                };
-            #[cfg(not(feature = "gpu-cuda"))]
-            let gamma = self.gamma.val();
+        #[cfg(feature = "gpu-cuda")]
+        let (x, gamma) =
+            match crate::v4_cuda_kernels::try_fused_rmsnorm(x, self.gamma.val(), self.eps) {
+                Ok(out) => return out,
+                Err(inputs) => inputs,
+            };
+        #[cfg(not(feature = "gpu-cuda"))]
+        let gamma = self.gamma.val();
 
+        if orig_dt == DType::F32 {
             let [_, _, d] = x.dims();
             let ms = (x.clone() * x.clone()).mean_dim(2);
             let inv_rms = (ms + self.eps).sqrt().recip();
@@ -491,9 +522,119 @@ impl<B: Backend> V4RmsNorm<B> {
             let x_f32 = x.cast(FloatDType::F32);
             let ms = (x_f32.clone() * x_f32.clone()).mean_dim(2);
             let inv_rms = (ms + self.eps).sqrt().recip();
-            let gamma_f32 = self.gamma.val().cast(FloatDType::F32).reshape([1, 1, d]);
+            let gamma_f32 = gamma.cast(FloatDType::F32).reshape([1, 1, d]);
             (x_f32 * inv_rms * gamma_f32).cast(dtype_to_float_dtype(orig_dt))
         }
+    }
+}
+
+/// Fused (on CUDA) or generic residual-less `RMSNorm + [FiLM] + [Cast->BF16]`.
+/// `film_2d` (if `Some`) has shape `[B, 2*D]` (`[fg, fb]`).
+#[inline]
+pub(crate) fn apply_rmsnorm_film<B: Backend>(
+    norm: &V4RmsNorm<B>,
+    x: Tensor<B, 3>,
+    film_2d: Option<Tensor<B, 2>>,
+    out_bf16: bool,
+) -> Tensor<B, 3> {
+    #[cfg(feature = "gpu-cuda")]
+    let (x, film_2d) = match crate::v4_cuda_kernels::try_fused_rmsnorm_film(
+        x,
+        norm.gamma.val(),
+        norm.eps,
+        film_2d,
+        out_bf16,
+    ) {
+        Ok(out) => return out,
+        Err((x, _, film_2d)) => (x, film_2d),
+    };
+    #[cfg(not(feature = "gpu-cuda"))]
+    let _ = out_bf16;
+
+    let [b, _, d] = x.dims();
+    let mut h = norm.forward(x);
+    if let Some(fl) = film_2d {
+        let fg = fl.clone().slice([0..b, 0..d]).reshape([b, 1, d]);
+        let fb = fl.slice([0..b, d..2 * d]).reshape([b, 1, d]);
+        h = (fg + 1.0) * h + fb;
+    }
+    h
+}
+
+/// Fused (on CUDA) or generic `x_sum = x + res; y = [Cast]([FiLM](RMSNorm(x_sum)))`.
+/// Returns `(x_sum, y)` so Smolgen can read pre-`norm1` `h0 = x_sum[:, 0:1, :]`.
+#[inline]
+pub(crate) fn apply_res_rmsnorm_film<B: Backend>(
+    norm: &V4RmsNorm<B>,
+    x: Tensor<B, 3>,
+    res: Tensor<B, 3>,
+    film_2d: Option<Tensor<B, 2>>,
+    out_bf16: bool,
+) -> (Tensor<B, 3>, Tensor<B, 3>) {
+    #[cfg(feature = "gpu-cuda")]
+    let (x, res, film_2d) = match crate::v4_cuda_kernels::try_fused_res_rmsnorm_film(
+        x,
+        res,
+        norm.gamma.val(),
+        norm.eps,
+        film_2d,
+        out_bf16,
+    ) {
+        Ok(pair) => return pair,
+        Err((x, res, _, film_2d)) => (x, res, film_2d),
+    };
+    #[cfg(not(feature = "gpu-cuda"))]
+    let _ = out_bf16;
+
+    let res_aligned = if res.dtype() == x.dtype() {
+        res
+    } else {
+        res.cast(dtype_to_float_dtype(x.dtype()))
+    };
+    let x_sum = x + res_aligned;
+    let h = apply_rmsnorm_film(norm, x_sum.clone(), film_2d, false);
+    (x_sum, h)
+}
+
+/// Fused (on CUDA) or generic `final_norm(x + res)` (skips writing `x_sum` in inference).
+#[inline]
+pub(crate) fn apply_res_rmsnorm_only<B: Backend>(
+    norm: &V4RmsNorm<B>,
+    x: Tensor<B, 3>,
+    res: Tensor<B, 3>,
+) -> Tensor<B, 3> {
+    #[cfg(feature = "gpu-cuda")]
+    let (x, res) = match crate::v4_cuda_kernels::try_fused_res_rmsnorm_only(
+        x,
+        res,
+        norm.gamma.val(),
+        norm.eps,
+    ) {
+        Ok(out) => return out,
+        Err((x, res, _)) => (x, res),
+    };
+
+    let res_aligned = if res.dtype() == x.dtype() {
+        res
+    } else {
+        res.cast(dtype_to_float_dtype(x.dtype()))
+    };
+    norm.forward(x + res_aligned)
+}
+
+#[inline]
+pub(crate) fn can_fuse_res_out_bf16<B: Backend>(b: usize, n: usize, d: usize, use_bf16: bool) -> bool {
+    if !use_bf16 {
+        return false;
+    }
+    #[cfg(feature = "gpu-cuda")]
+    {
+        crate::v4_cuda_kernels::can_fused_res_rmsnorm_film::<B>(b, n, d)
+    }
+    #[cfg(not(feature = "gpu-cuda"))]
+    {
+        let _ = (b, n, d);
+        false
     }
 }
 
@@ -760,7 +901,7 @@ impl<B: Backend> V4TransformerBlock<B> {
     /// Factorized Smolgen forward: blends basis weights in bucket space (`[B, H, pb]`) before one
     /// batched GEMM `[B, N*N, pb] @ [B, pb, H]`, avoiding `[L, B, H, N, N]` materialization,
     /// 5D non-aligned slicing, and `N*N` gate backward reductions.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn forward_smolgen_factorized_with_qat(
         &self,
         x: Tensor<B, 3>,
@@ -811,18 +952,49 @@ impl<B: Backend> V4TransformerBlock<B> {
         use_bf16: bool,
     ) -> Tensor<B, 3> {
         let use_bf16 = use_bf16 && !qat;
+        let [b, _, d] = x.dims();
+        let (film_attn, film_ffn) = match film_layer {
+            Some(fl) => (
+                Some(fl.clone().slice([0..b, 0..2 * d])),
+                Some(fl.slice([0..b, 2 * d..4 * d])),
+            ),
+            None => (None, None),
+        };
+        let h1 = apply_rmsnorm_film(&self.norm1, x.clone(), film_attn, use_bf16);
+        let (x_mid, ffn) = self.forward_after_norm1_eff_pair_bias(
+            x,
+            h1,
+            n_heads,
+            d_ff,
+            eff_pair_bias,
+            pad_penalty,
+            film_ffn,
+            qat,
+            use_bf16,
+            false,
+        );
+        x_mid + ffn
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn forward_after_norm1_eff_pair_bias(
+        &self,
+        x: Tensor<B, 3>,
+        h: Tensor<B, 3>,
+        n_heads: usize,
+        d_ff: usize,
+        eff_pair_bias: Tensor<B, 4>,
+        pad_penalty: Tensor<B, 4>,
+        film_ffn: Option<Tensor<B, 2>>,
+        qat: bool,
+        use_bf16: bool,
+        ffn_out_bf16: bool,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
+        let use_bf16 = use_bf16 && !qat;
         let [b, n, d] = x.dims();
         let head_dim = d / n_heads;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
-
-        // 1. Pre-RMSNorm + optional Goal-FiLM -> Self-Attention with additive 2D pair_bias
-        let mut h = self.norm1.forward(x.clone());
-        if let Some(ref fl) = film_layer {
-            let fg = fl.clone().slice([0..b, 0..d]).reshape([b, 1, d]);
-            let fb = fl.clone().slice([0..b, d..2 * d]).reshape([b, 1, d]);
-            h = (fg + 1.0) * h + fb;
-        }
+        let keep_res_bf16 = can_fuse_res_out_bf16::<B>(b, n, d, use_bf16);
 
         let [q_raw, k_raw, v_raw] =
             linear_split_3d_impl::<B, 3>(&self.qkv, h, qat, use_bf16, use_bf16, d);
@@ -965,60 +1137,54 @@ impl<B: Backend> V4TransformerBlock<B> {
             };
             ctx
         };
-        let x = x + linear_forward_3d(&self.o_proj, ctx, qat, use_bf16);
+        let o_out = linear_forward_3d_impl(&self.o_proj, ctx, qat, use_bf16, keep_res_bf16);
 
-        // 2. Pre-RMSNorm + optional Goal-FiLM -> SwiGLU FFN
-        let mut h2 = self.norm2.forward(x.clone());
-        if let Some(fl) = film_layer {
-            let fg = fl.clone().slice([0..b, 2 * d..3 * d]).reshape([b, 1, d]);
-            let fb = fl.slice([0..b, 3 * d..4 * d]).reshape([b, 1, d]);
-            h2 = (fg + 1.0) * h2 + fb;
-        }
+        // 2. Fused ResidualAdd + Pre-RMSNorm + optional Goal-FiLM (+ Cast->BF16) -> SwiGLU FFN
+        let (x_mid, h2) = apply_res_rmsnorm_film(&self.norm2, x, o_out, film_ffn, use_bf16);
         let [gate, up] =
             linear_split_3d_impl::<B, 2>(&self.gate_up, h2, qat, use_bf16, use_bf16, d_ff);
         #[cfg(feature = "gpu-cuda")]
-        let swiglu = if !use_bf16 && gate.dtype() == DType::F32 {
-            match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
-                Ok(out) => out,
-                Err((g, u)) => silu(g) * u,
-            }
-        } else {
-            silu(gate) * up
+        let swiglu = match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
+            Ok(out) => out,
+            Err((g, u)) => silu(g) * u,
         };
         #[cfg(not(feature = "gpu-cuda"))]
         let swiglu = silu(gate) * up;
-        let ffn = linear_forward_3d(&self.down, swiglu, qat, use_bf16);
-        x + ffn
+        let ffn = linear_forward_3d_impl(
+            &self.down,
+            swiglu,
+            qat,
+            use_bf16,
+            ffn_out_bf16 && keep_res_bf16,
+        );
+        (x_mid, ffn)
     }
 
-    /// Wave 28 zero-materialization block forward: fuses static or Smolgen `w_eff: [1 or B, H, pb]`
-    /// + `pair_codes: [B, N, N]` directly inside FlashAttention (`N <= 64, hd == 32, pb <= 64`).
+    /// Wave 28 + Wave 31B zero-materialization block forward: fuses static or Smolgen
+    /// `w_eff: [1 or B, H, pb]` + `pair_codes: [B, N, N]` directly inside FlashAttention
+    /// (`N <= 64, hd == 32, pb <= 64`) and fuses sub-layer Residual+RMSNorm+FiLM+Cast & BF16 SwiGLU.
     #[cfg(feature = "gpu-cuda")]
     #[allow(clippy::too_many_arguments)]
-    fn forward_with_fused_pair_bias(
+    fn forward_after_norm1_fused_pair_bias(
         &self,
         x: Tensor<B, 3>,
+        h: Tensor<B, 3>,
         n_heads: usize,
         d_ff: usize,
         pair_codes: &Tensor<B, 3, Int>,
         w_eff: Tensor<B, 3>,
         is_tactical: bool,
         pad_penalty_2d: &Tensor<B, 2>,
-        film_layer: Option<Tensor<B, 2>>,
+        film_ffn: Option<Tensor<B, 2>>,
         qat: bool,
         use_bf16: bool,
-    ) -> Tensor<B, 3> {
+        ffn_out_bf16: bool,
+    ) -> (Tensor<B, 3>, Tensor<B, 3>) {
         let use_bf16 = use_bf16 && !qat;
-        let [b, _, d] = x.dims();
+        let [b, n, d] = x.dims();
         let head_dim = d / n_heads;
         let scale = 1.0f32 / (head_dim as f32).sqrt();
-
-        let mut h = self.norm1.forward(x.clone());
-        if let Some(ref fl) = film_layer {
-            let fg = fl.clone().slice([0..b, 0..d]).reshape([b, 1, d]);
-            let fb = fl.clone().slice([0..b, d..2 * d]).reshape([b, 1, d]);
-            h = (fg + 1.0) * h + fb;
-        }
+        let keep_res_bf16 = can_fuse_res_out_bf16::<B>(b, n, d, use_bf16);
 
         let [q_raw, k_raw, v_raw] =
             linear_split_3d_impl::<B, 3>(&self.qkv, h, qat, use_bf16, use_bf16, d);
@@ -1033,28 +1199,24 @@ impl<B: Backend> V4TransformerBlock<B> {
             n_heads,
             is_tactical,
         )
-        .ok()
-        .expect("forward_with_fused_pair_bias prevalidated by can_fused_flash_pair_bias");
-        let x = x + linear_forward_3d(&self.o_proj, ctx, qat, use_bf16);
+        .expect("forward_after_norm1_fused_pair_bias prevalidated by can_fused_flash_pair_bias");
+        let o_out = linear_forward_3d_impl(&self.o_proj, ctx, qat, use_bf16, keep_res_bf16);
 
-        let mut h2 = self.norm2.forward(x.clone());
-        if let Some(fl) = film_layer {
-            let fg = fl.clone().slice([0..b, 2 * d..3 * d]).reshape([b, 1, d]);
-            let fb = fl.slice([0..b, 3 * d..4 * d]).reshape([b, 1, d]);
-            h2 = (fg + 1.0) * h2 + fb;
-        }
+        let (x_mid, h2) = apply_res_rmsnorm_film(&self.norm2, x, o_out, film_ffn, use_bf16);
         let [gate, up] =
             linear_split_3d_impl::<B, 2>(&self.gate_up, h2, qat, use_bf16, use_bf16, d_ff);
-        let swiglu = if !use_bf16 && gate.dtype() == DType::F32 {
-            match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
-                Ok(out) => out,
-                Err((g, u)) => silu(g) * u,
-            }
-        } else {
-            silu(gate) * up
+        let swiglu = match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
+            Ok(out) => out,
+            Err((g, u)) => silu(g) * u,
         };
-        let ffn = linear_forward_3d(&self.down, swiglu, qat, use_bf16);
-        x + ffn
+        let ffn = linear_forward_3d_impl(
+            &self.down,
+            swiglu,
+            qat,
+            use_bf16,
+            ffn_out_bf16 && keep_res_bf16,
+        );
+        (x_mid, ffn)
     }
 
     /// Pre-Wave-17 3D packed-activation reference used by parity tests and before/after benchmarks.
@@ -1511,7 +1673,28 @@ impl<B: Backend> V4Model<B> {
             _ => None,
         };
 
+        let mut pending_ffn: Option<Tensor<B, 3>> = None;
+
         for (l_idx, layer) in self.layers.iter().enumerate() {
+            let (film_attn, film_ffn) = match &all_film {
+                Some(f) => {
+                    let start = l_idx * 4 * d;
+                    (
+                        Some(f.clone().slice([0..b, start..(start + 2 * d)])),
+                        Some(f.clone().slice([0..b, (start + 2 * d)..(start + 4 * d)])),
+                    )
+                }
+                None => (None, None),
+            };
+            let h1 = if let Some(prev_ffn) = pending_ffn.take() {
+                let (x_next, h) =
+                    apply_res_rmsnorm_film(&layer.norm1, x, prev_ffn, film_attn, use_bf16);
+                x = x_next;
+                h
+            } else {
+                apply_rmsnorm_film(&layer.norm1, x.clone(), film_attn, use_bf16)
+            };
+
             let w1_l = pt1.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
             let w_eff = match (&layer.smolgen_proj, &pt2) {
                 (Some(sg), Some(pt2_t)) => {
@@ -1531,25 +1714,28 @@ impl<B: Backend> V4Model<B> {
                 }
                 _ => w1_l,
             };
-            let film_l = all_film.as_ref().map(|f| {
-                let start = l_idx * 4 * d;
-                f.clone().slice([0..b, start..(start + 4 * d)])
-            });
-            x = layer.forward_with_fused_pair_bias(
+            let (x_mid, ffn_out) = layer.forward_after_norm1_fused_pair_bias(
                 x,
+                h1,
                 n_heads,
                 d_ff,
                 &pair_codes,
                 w_eff,
                 is_tactical,
                 &pad_penalty_2d,
-                film_l,
+                film_ffn,
                 self.qat,
                 use_bf16,
+                true,
             );
+            x = x_mid;
+            pending_ffn = Some(ffn_out);
         }
 
-        self.final_norm.forward(x)
+        match pending_ffn {
+            Some(ffn_last) => apply_res_rmsnorm_only(&self.final_norm, x, ffn_last),
+            None => self.final_norm.forward(x),
+        }
     }
 
     /// Factorized Smolgen trunk: computes untracked `[B, N*N, pb]` indicator once, then per layer
@@ -1590,28 +1776,60 @@ impl<B: Backend> V4Model<B> {
             _ => None,
         };
 
+        let mut pending_ffn: Option<Tensor<B, 3>> = None;
+
         for (l_idx, layer) in self.layers.iter().enumerate() {
+            let (film_attn, film_ffn) = match &all_film {
+                Some(f) => {
+                    let start = l_idx * 4 * d;
+                    (
+                        Some(f.clone().slice([0..b, start..(start + 2 * d)])),
+                        Some(f.clone().slice([0..b, (start + 2 * d)..(start + 4 * d)])),
+                    )
+                }
+                None => (None, None),
+            };
+            let h1 = if let Some(prev_ffn) = pending_ffn.take() {
+                let (x_next, h) =
+                    apply_res_rmsnorm_film(&layer.norm1, x, prev_ffn, film_attn, use_bf16);
+                x = x_next;
+                h
+            } else {
+                apply_rmsnorm_film(&layer.norm1, x.clone(), film_attn, use_bf16)
+            };
+
             let w1_l = pt1.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
             let w2_l = pt2.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
-            let film_l = all_film.as_ref().map(|f| {
-                let start = l_idx * 4 * d;
-                f.clone().slice([0..b, start..(start + 4 * d)])
-            });
-            x = layer.forward_smolgen_factorized_with_qat(
-                x,
+            let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
+            let eff_pair_bias = layer.smolgen_pair_bias_factorized_opts(
+                h0,
+                n,
                 n_heads,
-                d_ff,
                 &indicator,
                 w1_l,
                 w2_l,
+                use_bf16 && !self.qat,
+            );
+            let (x_mid, ffn_out) = layer.forward_after_norm1_eff_pair_bias(
+                x,
+                h1,
+                n_heads,
+                d_ff,
+                eff_pair_bias,
                 pad_penalty.clone(),
-                film_l,
+                film_ffn,
                 self.qat,
                 use_bf16,
+                true,
             );
+            x = x_mid;
+            pending_ffn = Some(ffn_out);
         }
 
-        self.final_norm.forward(x)
+        match pending_ffn {
+            Some(ffn_last) => apply_res_rmsnorm_only(&self.final_norm, x, ffn_last),
+            None => self.final_norm.forward(x),
+        }
     }
 
     pub(crate) fn forward_trunk_with_pair_biases(
@@ -1636,7 +1854,28 @@ impl<B: Backend> V4Model<B> {
             _ => None,
         };
 
+        let mut pending_ffn: Option<Tensor<B, 3>> = None;
+
         for (l_idx, layer) in self.layers.iter().enumerate() {
+            let (film_attn, film_ffn) = match &all_film {
+                Some(f) => {
+                    let start = l_idx * 4 * d;
+                    (
+                        Some(f.clone().slice([0..b, start..(start + 2 * d)])),
+                        Some(f.clone().slice([0..b, (start + 2 * d)..(start + 4 * d)])),
+                    )
+                }
+                None => (None, None),
+            };
+            let h1 = if let Some(prev_ffn) = pending_ffn.take() {
+                let (x_next, h) =
+                    apply_res_rmsnorm_film(&layer.norm1, x, prev_ffn, film_attn, use_bf16);
+                x = x_next;
+                h
+            } else {
+                apply_rmsnorm_film(&layer.norm1, x.clone(), film_attn, use_bf16)
+            };
+
             let pb_l = all_pair_bias
                 .clone()
                 .slice([l_idx..(l_idx + 1), 0..b, 0..n_heads, 0..n, 0..n])
@@ -1645,10 +1884,6 @@ impl<B: Backend> V4Model<B> {
                 pbd.clone()
                     .slice([l_idx..(l_idx + 1), 0..b, 0..n_heads, 0..n, 0..n])
                     .reshape([b, n_heads, n, n])
-            });
-            let film_l = all_film.as_ref().map(|f| {
-                let start = l_idx * 4 * d;
-                f.clone().slice([0..b, start..(start + 4 * d)])
             });
             let eff_pair_bias = match (&layer.smolgen_proj, pb_dyn_l) {
                 (Some(sg), Some(pb_dyn)) => {
@@ -1667,19 +1902,26 @@ impl<B: Backend> V4Model<B> {
                 }
                 _ => pb_l,
             };
-            x = layer.forward_with_eff_pair_bias_opts(
+            let (x_mid, ffn_out) = layer.forward_after_norm1_eff_pair_bias(
                 x,
+                h1,
                 n_heads,
                 d_ff,
                 eff_pair_bias,
                 pad_penalty.clone(),
-                film_l,
+                film_ffn,
                 self.qat,
                 use_bf16,
+                true,
             );
+            x = x_mid;
+            pending_ffn = Some(ffn_out);
         }
 
-        self.final_norm.forward(x)
+        match pending_ffn {
+            Some(ffn_last) => apply_res_rmsnorm_only(&self.final_norm, x, ffn_last),
+            None => self.final_norm.forward(x),
+        }
     }
 
     /// Training-only per-entity survival auxiliary head (`[B, N, d_model] -> [B, N, 3]` raw logits
