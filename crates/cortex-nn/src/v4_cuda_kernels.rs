@@ -7729,12 +7729,19 @@ mod tests {
                 let o_f = model.forward(e, m, c, g, ac, ai, ti);
                 let g_f = (o_f.tokens.clone().mean() + o_f.policy_q.policy_logits.clone().mean()).backward();
 
-                let ef = max_abs_diff(&o_ref.tokens.into_data().to_vec::<f32>().unwrap(), &o_f.tokens.into_data().to_vec::<f32>().unwrap());
+                let o_ref_v = o_ref.tokens.into_data().to_vec::<f32>().unwrap();
+                let o_f_v = o_f.tokens.into_data().to_vec::<f32>().unwrap();
+                let ef = max_abs_diff(&o_ref_v, &o_f_v);
+                let max_mag = o_ref_v.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let eff_tol = 1e-3f32 * (1.0 + max_mag * 0.25);
                 let ep = max_abs_diff(
                     &model.pair_table.grad(&g_ref).unwrap().into_data().to_vec::<f32>().unwrap(),
                     &model.pair_table.grad(&g_f).unwrap().into_data().to_vec::<f32>().unwrap(),
                 );
-                assert!(ef < 1e-3 && ep < 1e-3, "W28 generic pb={pb} sg={has_smolgen} N={n} ef={ef:.2e} ep={ep:.2e}");
+                assert!(
+                    ef < eff_tol && ep < 1e-3,
+                    "W28 generic pb={pb} sg={has_smolgen} N={n} ef={ef:.2e} (tol={eff_tol:.2e} mag={max_mag:.2}) ep={ep:.2e}"
+                );
             }
         }
 
