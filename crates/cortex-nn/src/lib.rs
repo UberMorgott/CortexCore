@@ -4670,10 +4670,12 @@ mod tests {
         };
 
         // Synchronized microbenchmark helper for gather_pair_biases (fwd+bwd, consumes grads).
+        type GatherPairFn<'a, B> =
+            dyn Fn(&V4Model<B>, Tensor<B, 3, Int>) -> (Tensor<B, 5>, Option<Tensor<B, 5>>) + 'a;
         let bench_gather = |model: &V4Model<B>,
                             pair_t: &Tensor<B, 3, Int>,
                             iters: usize,
-                            f: &dyn Fn(&V4Model<B>, Tensor<B, 3, Int>) -> (Tensor<B, 5>, Option<Tensor<B, 5>>)|
+                            f: &GatherPairFn<'_, B>|
          -> f64 {
             for _ in 0..4 {
                 let (p1, p2) = f(model, pair_t.clone());
