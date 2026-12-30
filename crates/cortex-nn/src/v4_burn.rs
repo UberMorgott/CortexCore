@@ -872,6 +872,22 @@ pub fn wgpu_flash_attn_switch() -> bool {
     crate::v4_wgpu_kernels::flash_attn_switch()
 }
 
+/// Runtime toggles for Wave 39A portable WGPU policy head (`gather`, `xattn`) and outside-trunk
+/// (`extract_row0` + `smolgen_blend`) kernels (parity & A/B benching).
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn set_wgpu_policy_switches(gather: bool, xattn: bool, row0_smolgen: bool) {
+    crate::v4_wgpu_kernels::set_policy_switches(gather, xattn, row0_smolgen);
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn wgpu_policy_switches() -> (bool, bool, bool) {
+    crate::v4_wgpu_kernels::policy_switches()
+}
+
 /// Fused (on CUDA/WGPU) or generic residual-less `RMSNorm + [FiLM] + [Cast->BF16]`.
 /// `film_2d` (if `Some`) has shape `[B, 2*D]` (`[fg, fb]`).
 #[inline]
@@ -1201,16 +1217,25 @@ impl<B: Backend> V4TransformerBlock<B> {
         // Algebraic identity: g1 * (I @ W1_l) + g2 * (I @ W2_l) == I @ (g1 * W1_l + g2 * W2_l).
         // smolgen_proj & gate math stay FP32.
         let ab = linear_forward_2d(sg, h0, false, false);
-        let alpha = ab
-            .clone()
-            .slice([0..b, 0..n_heads])
-            .reshape([b, n_heads, 1]);
-        let beta = ab
-            .slice([0..b, n_heads..2 * n_heads])
-            .reshape([b, n_heads, 1]);
-        let g1 = alpha.tanh() * 0.5 + 1.0;
-        let g2 = beta.tanh() * 0.5;
-        let w_eff = w1_l * g1 + w2_l * g2; // [b, n_heads, pb]
+        #[allow(unused_labels)]
+        let w_eff = 'smolgen_blend: {
+            #[cfg(feature = "gpu-wgpu")]
+            let (ab, w1_l, w2_l) =
+                match crate::v4_wgpu_kernels::try_wgpu_fused_smolgen_blend(ab, w1_l, w2_l) {
+                    Ok(we) => break 'smolgen_blend we,
+                    Err(args) => args,
+                };
+            let alpha = ab
+                .clone()
+                .slice([0..b, 0..n_heads])
+                .reshape([b, n_heads, 1]);
+            let beta = ab
+                .slice([0..b, n_heads..2 * n_heads])
+                .reshape([b, n_heads, 1]);
+            let g1 = alpha.tanh() * 0.5 + 1.0;
+            let g2 = beta.tanh() * 0.5;
+            w1_l * g1 + w2_l * g2
+        }; // [b, n_heads, pb]
 
         if n == 1 {
             // Avoid singleton-row (M=1 / backward K=1) 3D matmul in Burn 0.21 / CubeCL.
@@ -2060,6 +2085,10 @@ impl<B: Backend> V4Model<B> {
         if let Ok(h0) = crate::v4_policy_cuda::try_fused_extract_row0(x.clone()) {
             return h0;
         }
+        #[cfg(feature = "gpu-wgpu")]
+        if let Ok(h0) = crate::v4_wgpu_kernels::try_wgpu_fused_extract_row0(x.clone()) {
+            return h0;
+        }
         let [b, _, d] = x.dims();
         x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d])
     }
@@ -2312,16 +2341,21 @@ impl<B: Backend> V4Model<B> {
                     let w2_l = pt2_t.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
                     let h0 = Self::extract_row0(&x);
                     let ab = linear_forward_2d(sg, h0, false, false);
-                    let alpha = ab
-                        .clone()
-                        .slice([0..b, 0..n_heads])
-                        .reshape([b, n_heads, 1]);
-                    let beta = ab
-                        .slice([0..b, n_heads..2 * n_heads])
-                        .reshape([b, n_heads, 1]);
-                    let g1 = alpha.tanh() * 0.5 + 1.0;
-                    let g2 = beta.tanh() * 0.5;
-                    w1_l * g1 + w2_l * g2
+                    match crate::v4_wgpu_kernels::try_wgpu_fused_smolgen_blend(ab, w1_l, w2_l) {
+                        Ok(we) => we,
+                        Err((ab, w1_l, w2_l)) => {
+                            let alpha = ab
+                                .clone()
+                                .slice([0..b, 0..n_heads])
+                                .reshape([b, n_heads, 1]);
+                            let beta = ab
+                                .slice([0..b, n_heads..2 * n_heads])
+                                .reshape([b, n_heads, 1]);
+                            let g1 = alpha.tanh() * 0.5 + 1.0;
+                            let g2 = beta.tanh() * 0.5;
+                            w1_l * g1 + w2_l * g2
+                        }
+                    }
                 }
                 _ => w1_l,
             };
@@ -2654,36 +2688,24 @@ impl<B: Backend> V4Model<B> {
         );
         let act_e = linear_forward_3d(&self.act_proj, actions, self.qat, use_bf16);
 
-        #[cfg(feature = "gpu-cuda")]
-        let q_a = match crate::v4_policy_cuda::try_fused_gather_pair_add(
-            act_e, actor_e, target_e, actor_idx, target_idx,
-        ) {
-            Ok(q) => q,
-            Err((act_e, actor_e, target_e, actor_idx, target_idx)) => {
-                let n_range = Tensor::<B, 1, Int>::arange(0..n as i64, &device).reshape([1, 1, n]);
-                let actor_oh = ensure_backend_dtype(
-                    actor_idx.reshape([b, a, 1]).equal(n_range.clone()).float(),
-                );
-                let target_oh =
-                    ensure_backend_dtype(target_idx.reshape([b, a, 1]).equal(n_range).float());
-                let (g_actor, g_target) = if use_bf16 {
-                    (
-                        cubek_safe_matmul_3d_unfused(actor_oh.cast(FloatDType::BF16), actor_e)
-                            .cast(FloatDType::F32),
-                        cubek_safe_matmul_3d_unfused(target_oh.cast(FloatDType::BF16), target_e)
-                            .cast(FloatDType::F32),
-                    )
-                } else {
-                    (
-                        cubek_safe_matmul_3d_unfused(actor_oh, actor_e),
-                        cubek_safe_matmul_3d_unfused(target_oh, target_e),
-                    )
+        #[allow(unused_labels)]
+        let q_a = 'gather: {
+            #[cfg(feature = "gpu-cuda")]
+            let (act_e, actor_e, target_e, actor_idx, target_idx) =
+                match crate::v4_policy_cuda::try_fused_gather_pair_add(
+                    act_e, actor_e, target_e, actor_idx, target_idx,
+                ) {
+                    Ok(q) => break 'gather q,
+                    Err(args) => args,
                 };
-                act_e + g_actor + g_target
-            }
-        };
-        #[cfg(not(feature = "gpu-cuda"))]
-        let q_a = {
+            #[cfg(feature = "gpu-wgpu")]
+            let (act_e, actor_e, target_e, actor_idx, target_idx) =
+                match crate::v4_wgpu_kernels::try_wgpu_fused_gather_pair_add(
+                    act_e, actor_e, target_e, actor_idx, target_idx,
+                ) {
+                    Ok(q) => break 'gather q,
+                    Err(args) => args,
+                };
             let n_range = Tensor::<B, 1, Int>::arange(0..n as i64, &device).reshape([1, 1, n]);
             let actor_oh = ensure_backend_dtype(
                 actor_idx.reshape([b, a, 1]).equal(n_range.clone()).float(),
@@ -2708,136 +2730,104 @@ impl<B: Backend> V4Model<B> {
 
         let scale = 1.0f32 / (pol_head_dim as f32).sqrt();
 
-        #[cfg(feature = "gpu-cuda")]
-        let fused_ctx = crate::v4_policy_cuda::try_fused_policy_cross_attn(
-            q_a.clone(),
-            pol_k_raw,
-            pol_v_raw,
-            pad_penalty_2d,
-            scale,
-            n_pol_heads,
-        );
-
-        let ctx = {
+        #[allow(unused_labels)]
+        let ctx = 'xattn: {
             #[cfg(feature = "gpu-cuda")]
-            let fallback_inputs = match fused_ctx {
-                Ok(c) => Some(c),
-                Err((_, pol_k_raw, pol_v_raw, pad_penalty_2d)) => {
-                    let bh = b * n_pol_heads;
-                    let k_t = pol_k_raw
-                        .reshape([b, n, n_pol_heads, pol_head_dim])
-                        .swap_dims(1, 2)
-                        .reshape([bh, n, pol_head_dim])
-                        .swap_dims(1, 2);
-                    let v = pol_v_raw
-                        .reshape([b, n, n_pol_heads, pol_head_dim])
-                        .swap_dims(1, 2)
-                        .reshape([bh, n, pol_head_dim]);
-                    let c = if use_bf16 {
-                        let q_h = q_a
-                            .clone()
-                            .cast(FloatDType::BF16)
-                            .reshape([b, a, n_pol_heads, pol_head_dim])
-                            .swap_dims(1, 2)
-                            .reshape([bh, a, pol_head_dim]);
-                        let qk_f32 = cubek_safe_matmul_3d_unfused(q_h, k_t).cast(FloatDType::F32);
-                        let attn_f32 = match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
+            let (pol_k_raw, pol_v_raw, pad_penalty_2d) =
+                match crate::v4_policy_cuda::try_fused_policy_cross_attn(
+                    q_a.clone(),
+                    pol_k_raw,
+                    pol_v_raw,
+                    pad_penalty_2d,
+                    scale,
+                    n_pol_heads,
+                ) {
+                    Ok(c) => break 'xattn c,
+                    Err((_, k, v, p)) => (k, v, p),
+                };
+            #[cfg(feature = "gpu-wgpu")]
+            let (pol_k_raw, pol_v_raw, pad_penalty_2d) =
+                match crate::v4_wgpu_kernels::try_wgpu_fused_policy_cross_attn(
+                    q_a.clone(),
+                    pol_k_raw,
+                    pol_v_raw,
+                    pad_penalty_2d,
+                    scale,
+                    n_pol_heads,
+                ) {
+                    Ok(c) => break 'xattn c,
+                    Err((_, k, v, p)) => (k, v, p),
+                };
+            let bh = b * n_pol_heads;
+            let k_t = pol_k_raw
+                .reshape([b, n, n_pol_heads, pol_head_dim])
+                .swap_dims(1, 2)
+                .reshape([bh, n, pol_head_dim])
+                .swap_dims(1, 2);
+            let v = pol_v_raw
+                .reshape([b, n, n_pol_heads, pol_head_dim])
+                .swap_dims(1, 2)
+                .reshape([bh, n, pol_head_dim]);
+            if use_bf16 {
+                let q_h = q_a
+                    .clone()
+                    .cast(FloatDType::BF16)
+                    .reshape([b, a, n_pol_heads, pol_head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([bh, a, pol_head_dim]);
+                let qk_f32 = cubek_safe_matmul_3d_unfused(q_h, k_t).cast(FloatDType::F32);
+                #[allow(unused_labels)]
+                let attn_f32 = 'sm_bf16: {
+                    #[cfg(feature = "gpu-cuda")]
+                    let (qk_f32, pad_penalty_2d) =
+                        match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
                             qk_f32,
                             pad_penalty_2d,
                             scale,
                             n_pol_heads * a,
                         ) {
-                            Ok(p) => p,
-                            Err((qk, pad)) => {
-                                let scores = qk.reshape([b, n_pol_heads, a, n]) * scale
-                                    + pad.reshape([b, 1, 1, n]);
-                                softmax(scores, 3).reshape([bh, a, n])
-                            }
+                            Ok(p) => break 'sm_bf16 p,
+                            Err(args) => args,
                         };
-                        cubek_safe_matmul_3d_unfused(attn_f32.cast(FloatDType::BF16), v)
-                            .reshape([b, n_pol_heads, a, pol_head_dim])
-                            .swap_dims(1, 2)
-                            .reshape([b, a, d_pol])
-                    } else {
-                        let q_h = q_a
-                            .clone()
-                            .reshape([b, a, n_pol_heads, pol_head_dim])
-                            .swap_dims(1, 2)
-                            .reshape([bh, a, pol_head_dim]);
-                        let qk = cubek_safe_matmul_3d_unfused(q_h, k_t);
-                        let attn = if qk.dtype() == DType::F32 {
-                            match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
-                                qk,
-                                pad_penalty_2d,
-                                scale,
-                                n_pol_heads * a,
-                            ) {
-                                Ok(p) => p,
-                                Err((qk, pad)) => {
-                                    let scores = qk.reshape([b, n_pol_heads, a, n]) * scale
-                                        + pad.reshape([b, 1, 1, n]);
-                                    softmax_f32(scores, 3).reshape([bh, a, n])
-                                }
-                            }
-                        } else {
-                            let scores = qk.reshape([b, n_pol_heads, a, n]) * scale
-                                + pad_penalty_2d.reshape([b, 1, 1, n]);
-                            softmax_f32(scores, 3).reshape([bh, a, n])
-                        };
-                        cubek_safe_matmul_3d_unfused(attn, v)
-                            .reshape([b, n_pol_heads, a, pol_head_dim])
-                            .swap_dims(1, 2)
-                            .reshape([b, a, d_pol])
-                    };
-                    Some(c)
-                }
-            };
-            #[cfg(feature = "gpu-cuda")]
-            {
-                fallback_inputs.unwrap()
-            }
-            #[cfg(not(feature = "gpu-cuda"))]
-            {
-                let bh = b * n_pol_heads;
-                let k_t = pol_k_raw
-                    .reshape([b, n, n_pol_heads, pol_head_dim])
-                    .swap_dims(1, 2)
-                    .reshape([bh, n, pol_head_dim])
-                    .swap_dims(1, 2);
-                let v = pol_v_raw
-                    .reshape([b, n, n_pol_heads, pol_head_dim])
-                    .swap_dims(1, 2)
-                    .reshape([bh, n, pol_head_dim]);
-                if use_bf16 {
-                    let q_h = q_a
-                        .clone()
-                        .cast(FloatDType::BF16)
-                        .reshape([b, a, n_pol_heads, pol_head_dim])
-                        .swap_dims(1, 2)
-                        .reshape([bh, a, pol_head_dim]);
-                    let qk_f32 = cubek_safe_matmul_3d_unfused(q_h, k_t).cast(FloatDType::F32);
                     let scores = qk_f32.reshape([b, n_pol_heads, a, n]) * scale
                         + pad_penalty_2d.reshape([b, 1, 1, n]);
-                    let attn_f32 = softmax(scores, 3).reshape([bh, a, n]);
-                    cubek_safe_matmul_3d_unfused(attn_f32.cast(FloatDType::BF16), v)
-                        .reshape([b, n_pol_heads, a, pol_head_dim])
-                        .swap_dims(1, 2)
-                        .reshape([b, a, d_pol])
-                } else {
-                    let q_h = q_a
-                        .clone()
-                        .reshape([b, a, n_pol_heads, pol_head_dim])
-                        .swap_dims(1, 2)
-                        .reshape([bh, a, pol_head_dim]);
-                    let qk = cubek_safe_matmul_3d_unfused(q_h, k_t);
+                    softmax(scores, 3).reshape([bh, a, n])
+                };
+                cubek_safe_matmul_3d_unfused(attn_f32.cast(FloatDType::BF16), v)
+                    .reshape([b, n_pol_heads, a, pol_head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([b, a, d_pol])
+            } else {
+                let q_h = q_a
+                    .clone()
+                    .reshape([b, a, n_pol_heads, pol_head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([bh, a, pol_head_dim]);
+                let qk = cubek_safe_matmul_3d_unfused(q_h, k_t);
+                #[allow(unused_labels)]
+                let attn = 'sm_f32: {
+                    #[cfg(feature = "gpu-cuda")]
+                    let (qk, pad_penalty_2d) = if qk.dtype() == DType::F32 {
+                        match crate::v4_cuda_kernels::try_fused_scale_mask_softmax(
+                            qk,
+                            pad_penalty_2d,
+                            scale,
+                            n_pol_heads * a,
+                        ) {
+                            Ok(p) => break 'sm_f32 p,
+                            Err(args) => args,
+                        }
+                    } else {
+                        (qk, pad_penalty_2d)
+                    };
                     let scores = qk.reshape([b, n_pol_heads, a, n]) * scale
                         + pad_penalty_2d.reshape([b, 1, 1, n]);
-                    let attn = softmax_f32(scores, 3).reshape([bh, a, n]);
-                    cubek_safe_matmul_3d_unfused(attn, v)
-                        .reshape([b, n_pol_heads, a, pol_head_dim])
-                        .swap_dims(1, 2)
-                        .reshape([b, a, d_pol])
-                }
+                    softmax_f32(scores, 3).reshape([bh, a, n])
+                };
+                cubek_safe_matmul_3d_unfused(attn, v)
+                    .reshape([b, n_pol_heads, a, pol_head_dim])
+                    .swap_dims(1, 2)
+                    .reshape([b, a, d_pol])
             }
         };
 
