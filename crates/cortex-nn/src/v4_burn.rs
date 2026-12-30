@@ -964,6 +964,72 @@ impl<B: Backend> V4TransformerBlock<B> {
         x + ffn
     }
 
+    /// Wave 28 zero-materialization block forward: fuses static or Smolgen `w_eff: [1 or B, H, pb]`
+    /// + `pair_codes: [B, N, N]` directly inside FlashAttention (`N <= 64, hd == 32, pb <= 64`).
+    #[cfg(feature = "gpu-cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_fused_pair_bias(
+        &self,
+        x: Tensor<B, 3>,
+        n_heads: usize,
+        d_ff: usize,
+        pair_codes: &Tensor<B, 3, Int>,
+        w_eff: Tensor<B, 3>,
+        is_tactical: bool,
+        pad_penalty_2d: &Tensor<B, 2>,
+        film_layer: Option<Tensor<B, 2>>,
+        qat: bool,
+        use_bf16: bool,
+    ) -> Tensor<B, 3> {
+        let use_bf16 = use_bf16 && !qat;
+        let [b, _, d] = x.dims();
+        let head_dim = d / n_heads;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let mut h = self.norm1.forward(x.clone());
+        if let Some(ref fl) = film_layer {
+            let fg = fl.clone().slice([0..b, 0..d]).reshape([b, 1, d]);
+            let fb = fl.clone().slice([0..b, d..2 * d]).reshape([b, 1, d]);
+            h = (fg + 1.0) * h + fb;
+        }
+
+        let [q_raw, k_raw, v_raw] =
+            linear_split_3d_impl::<B, 3>(&self.qkv, h, qat, use_bf16, use_bf16, d);
+        let ctx = crate::v4_cuda_kernels::try_fused_flash_pair_bias_attn_bnhd(
+            q_raw,
+            k_raw,
+            v_raw,
+            pair_codes.clone(),
+            w_eff,
+            pad_penalty_2d.clone(),
+            scale,
+            n_heads,
+            is_tactical,
+        )
+        .ok()
+        .expect("forward_with_fused_pair_bias prevalidated by can_fused_flash_pair_bias");
+        let x = x + linear_forward_3d(&self.o_proj, ctx, qat, use_bf16);
+
+        let mut h2 = self.norm2.forward(x.clone());
+        if let Some(fl) = film_layer {
+            let fg = fl.clone().slice([0..b, 2 * d..3 * d]).reshape([b, 1, d]);
+            let fb = fl.slice([0..b, 3 * d..4 * d]).reshape([b, 1, d]);
+            h2 = (fg + 1.0) * h2 + fb;
+        }
+        let [gate, up] =
+            linear_split_3d_impl::<B, 2>(&self.gate_up, h2, qat, use_bf16, use_bf16, d_ff);
+        let swiglu = if !use_bf16 && gate.dtype() == DType::F32 {
+            match crate::v4_cuda_kernels::try_fused_swiglu(gate, up) {
+                Ok(out) => out,
+                Err((g, u)) => silu(g) * u,
+            }
+        } else {
+            silu(gate) * up
+        };
+        let ffn = linear_forward_3d(&self.down, swiglu, qat, use_bf16);
+        x + ffn
+    }
+
     /// Pre-Wave-17 3D packed-activation reference used by parity tests and before/after benchmarks.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -1346,6 +1412,29 @@ impl<B: Backend> V4Model<B> {
         let entities = ensure_backend_dtype(entities);
         let entity_mask = ensure_backend_dtype(entity_mask);
         let goal = goal.map(ensure_backend_dtype);
+
+        #[cfg(feature = "gpu-cuda")]
+        {
+            let [b, n, _] = entities.dims();
+            let head_dim = self.config.d_model / self.config.n_heads;
+            let use_bf16 = self.amp_bf16_active();
+            if crate::v4_cuda_kernels::can_fused_flash_pair_bias::<B>(
+                b,
+                n,
+                self.config.n_heads,
+                head_dim,
+                self.config.pair_buckets,
+                use_bf16,
+            ) {
+                return self.forward_trunk_fused_pair_bias(
+                    entities,
+                    entity_mask,
+                    pair_codes,
+                    goal,
+                );
+            }
+        }
+
         if let Some(ref pt_dyn) = self.pair_table_dyn {
             return self.forward_trunk_smolgen_factorized(
                 entities,
@@ -1363,6 +1452,77 @@ impl<B: Backend> V4Model<B> {
             all_pair_bias_dyn,
             goal,
         )
+    }
+
+    /// Wave 28 fused in-kernel PairBias trunk (`N <= 64, head_dim == 32, pb <= 64` on CUDA):
+    /// skips `build_pair_indicator`, `gather_pair_biases`, and `indicator @ w_eff`, keeping only
+    /// `[B, N, N]` `i32` `pair_codes` + per-layer `[1 or B, H, pb]` `w_eff` in SRAM/registers.
+    #[cfg(feature = "gpu-cuda")]
+    fn forward_trunk_fused_pair_bias(
+        &self,
+        entities: Tensor<B, 3>,
+        entity_mask: Tensor<B, 2>,
+        pair_codes: Tensor<B, 3, Int>,
+        goal: Option<Tensor<B, 2>>,
+    ) -> Tensor<B, 3> {
+        let [b, _, _] = entities.dims();
+        let d = self.config.d_model;
+        let n_heads = self.config.n_heads;
+        let d_ff = self.config.d_ff;
+        let pb = self.config.pair_buckets;
+        let is_tactical = pb == PAIR_BUCKETS_TACTICAL;
+        let use_bf16 = self.amp_bf16_active();
+
+        let pt1 = self.pair_table.val();
+        let pt2 = self.pair_table_dyn.as_ref().map(|p| p.val());
+
+        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
+        let pad_penalty_2d = (entity_mask.neg() + 1.0) * (-1e9f32);
+
+        let all_film = match (&self.film_proj, goal) {
+            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
+            _ => None,
+        };
+
+        for (l_idx, layer) in self.layers.iter().enumerate() {
+            let w1_l = pt1.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
+            let w_eff = match (&layer.smolgen_proj, &pt2) {
+                (Some(sg), Some(pt2_t)) => {
+                    let w2_l = pt2_t.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
+                    let h0 = x.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
+                    let ab = sg.forward(h0);
+                    let alpha = ab
+                        .clone()
+                        .slice([0..b, 0..n_heads])
+                        .reshape([b, n_heads, 1]);
+                    let beta = ab
+                        .slice([0..b, n_heads..2 * n_heads])
+                        .reshape([b, n_heads, 1]);
+                    let g1 = alpha.tanh() * 0.5 + 1.0;
+                    let g2 = beta.tanh() * 0.5;
+                    w1_l * g1 + w2_l * g2
+                }
+                _ => w1_l,
+            };
+            let film_l = all_film.as_ref().map(|f| {
+                let start = l_idx * 4 * d;
+                f.clone().slice([0..b, start..(start + 4 * d)])
+            });
+            x = layer.forward_with_fused_pair_bias(
+                x,
+                n_heads,
+                d_ff,
+                &pair_codes,
+                w_eff,
+                is_tactical,
+                &pad_penalty_2d,
+                film_l,
+                self.qat,
+                use_bf16,
+            );
+        }
+
+        self.final_norm.forward(x)
     }
 
     /// Factorized Smolgen trunk: computes untracked `[B, N*N, pb]` indicator once, then per layer
