@@ -251,9 +251,9 @@ impl<B: Backend> EntitySetSoftMoE<B> {
         let router_gates = softmax(linear_forward_2d(&self.router, router_in, false, false), 1);
         let mut h_moe =
             self.experts[0].forward(h.clone()) * router_gates.clone().slice([0..b, 0..1]);
-        for e_idx in 1..self.config.num_experts {
+        for (e_idx, expert) in self.experts.iter().enumerate().skip(1) {
             let g_e = router_gates.clone().slice([0..b, e_idx..(e_idx + 1)]);
-            h_moe = h_moe + self.experts[e_idx].forward(h.clone()) * g_e;
+            h_moe = h_moe + expert.forward(h.clone()) * g_e;
         }
         let state_embed = self.final_norm.forward(h_moe);
         (state_embed, router_gates)
@@ -607,7 +607,7 @@ pub fn compute_ranking_loss_with_centers<B: Backend>(
         .sum_dim(1)
         .reshape([total_rows]);
 
-    let pred_diff = pred_val.clone().slice([0..p]) - pred_val.slice([p..total_rows]);
+    let pred_diff = pred_val.clone().slice(0..p) - pred_val.slice(p..total_rows);
 
     let diff_err = (pred_diff.clone() - target_delta_val) / (value_scale * 0.04).max(1e-3);
     let ax = diff_err.abs();

@@ -1666,3 +1666,39 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | **`ISO-UNPERM bf16_dx N=16/32/64`** (min `µs`) | `21.8 / 33.5 / 55.8` (R1)<br>`21.5 / 34.0 / 55.7` (R2) | **`10.9 / 14.6 / 21.8`** (R1)<br>**`10.1 / 15.2 / 21.9`** (R2) | **`2.00–2.56×` min** (`1.10–1.95×` med) |
 | **`ISO-UNPERM f32+sh N=16/32/64`** (min `µs`) | `17.1 / 27.4 / 47.6` (R1)<br>`17.2 / 26.2 / 43.6` (R2) | **`14.0 / 22.6 / 45.0`** (R1)<br>**`13.2 / 19.7 / 43.2`** (R2) | **`1.01–1.33×` min** (`1.07–1.17×` med N=64) |
 | **`V4MoeModel INFER N=16/64`** (shared weights, med `ms`) | `33.57 / 22.13` (R1)<br>`12.39 / 26.01` (R2) | **`26.58 / 21.33`** (R1)<br>**`8.85 / 22.58`** (R2) | **`1.26–1.40×`** (`N=16`), **`1.04–1.15×`** (`N=64`) |
+
+
+---
+
+## 60. Wave 39A — Portable WGPU Policy Head (`gather_pair_add`, `policy_cross_attn`), Outside-Trunk (`extract_row0`, `smolgen_blend`), 38A Safety Fixes & Full Multi-Feature Clippy Zero-Warning Gate (`v4_wgpu_kernels.rs`, `v4_burn.rs`, `burn_model.rs`, `cross_vendor_parity.rs`)
+
+- **Goal**: Extend portable cross-vendor `gpu-wgpu` / Vulkan SPIR-V fusion beyond trunk FlashAttention into the policy head (`gather_pair_add`, `policy_cross_attn`) and outside-trunk (`extract_row0`, `smolgen_blend`), close Wave 38A numerical/grid safety edges, and eliminate the last 3 pre-existing Clippy warnings in `burn_model.rs`.
+- **Changes**:
+  - **Wave 38A safety fixes (`v4_wgpu_kernels.rs`)**: Aligned `acc * scale` order in `wgpu_flash_pair_attn_{fwd,bwd}_w39a_kernel`, bumped kernel/op names (`*_w39a_kernel`), flattened Stage-2 static `d_weff` reduction to 2D grid `(n_heads, pb, 1)` with `checked_mul` and `pb <= max_cnt_y` guard; wrapped test helper `init_wgpu_device()` in `OnceLock<WgpuDevice>`.
+  - **Part A1 (`try_wgpu_fused_gather_pair_add`, `try_wgpu_fused_policy_cross_attn`)**: Portable FP32 CubeCL kernels with 16 KiB WebGPU SMEM & storage-binding guards (`A/N=70` graceful fallback), bit-exact `0.00e0` gather fwd+bwd (incl. duplicate and negative/OOB indices), `xattn` `fwd=8.94e-8`, `fd=2.14e-5`.
+  - **Part A2 (`try_wgpu_fused_extract_row0`, `try_wgpu_fused_smolgen_blend`)**: Bit-exact `0.00e0` row-0 extraction with in-place `can_mut()` grad add, `smolgen_blend` `3.81e-6`, beating A1 on 41/48 Smolgen measurements with `0.0 MiB` VRAM overhead.
+  - **`burn_model.rs` cleanup**: Fixed last 3 pre-existing Clippy warnings (`enumerate().skip(1)`, `.slice(0..p)` / `.slice(p..total_rows)`).
+- **Adapter note**: Validated on `NVIDIA GeForce RTX 5070 Ti` (`Vulkan`, driver `617.14`, `cubecl_spirv::SpirvCompiler`) only — never implies AMD ROCm or CUDA compatibility; portable SPIR-V source awaits AMD RX 9070 XT validation.
+- **Parity**:
+  - Isolated: 38A 15-config (`fwd=1.49e-7 dqkv=2.45e-6 dweff=5.67e-5 FD=8.27e-5`), 38A stress (`fwd=2.09e-7`), 39A `gather` `0.00e0`, `xattn` `fwd=8.94e-8 FD=2.14e-5`, `row0` `0.00e0`, `smolgen_blend` `3.81e-6`.
+  - End-to-end `V4Model` A/N sweep `{1,15,16,31,32,63,64,70}` + 10-step `V4FusedAdamW` + EMA (`tactical_192x3`, static & Smolgen): vs WGPU-unfused `w10_mae <= 4.01e-9`, `ema10_mae <= 3.66e-9`; vs CPU `w10_mae <= 3.56e-7`, `ema10_mae <= 3.26e-7`.
+- **2-Run Synced Solo RTX 5070 Ti Vulkan Interleaved 3-Way A/B (`V4Model 192x3`, medians `R1 / R2` ms)**:
+
+| Mode | Shape `(B, N, A)` | W38A Base Train | **W39A A1+A2 Train** | **Train Speedup** | W38A Base Infer | **W39A A1+A2 Infer** | **Infer Speedup** |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `static` | `128, 16, 16` | `15.37 / 15.94` | **`11.02 / 11.47`** | **`1.39× / 1.39×`** | `4.06 / 3.50` | **`3.40 / 3.39`** | **`1.20× / 1.03×`** |
+| `static` | `512, 16, 16` | `44.52 / 43.26` | **`26.98 / 27.31`** | **`1.65× / 1.58×`** | `10.06 / 9.98` | **`7.45 / 7.57`** | **`1.35× / 1.32×`** |
+| `static` | `512, 16, 32` | `33.27 / 32.50` | **`20.73 / 20.57`** | **`1.60× / 1.58×`** | `10.09 / 8.04` | **`7.16 / 6.09`** | **`1.41× / 1.32×`** |
+| `static` | `512, 32, 16` | `56.09 / 47.59` | **`42.24 / 35.68`** | **`1.33× / 1.33×`** | `13.02 / 11.46` | **`9.54 / 9.45`** | **`1.37× / 1.21×`** |
+| `static` | `512, 64, 16` | `101.98 / 102.05` | **`86.04 / 86.56`** | **`1.19× / 1.18×`** | `20.74 / 19.48` | **`18.77 / 17.88`** | **`1.11× / 1.09×`** |
+| `static` | `512, 64, 32` | `72.71 / 72.91` | **`60.85 / 60.91`** | **`1.19× / 1.20×`** | `19.59 / 19.50` | **`17.53 / 17.31`** | **`1.12× / 1.13×`** |
+| `smolgen` | `128, 16, 32` | `13.58 / 13.45` | **`10.60 / 10.89`** | **`1.28× / 1.24×`** (`A2` `+15–23%`) | `4.63 / 5.51` | **`4.07 / 4.10`** | **`1.14× / 1.35×`** (`A2` `+29–30%`) |
+| `smolgen` | `512, 16, 16` | `32.42 / 32.51` | **`20.54 / 20.93`** | **`1.58× / 1.55×`** | `8.13 / 9.01` | **`6.33 / 6.46`** | **`1.28× / 1.39×`** |
+| `smolgen` | `512, 32, 16` | `48.03 / 48.15` | **`36.04 / 36.03`** | **`1.33× / 1.34×`** | `11.98 / 11.69` | **`9.81 / 9.61`** | **`1.22× / 1.22×`** |
+| `smolgen` | `512, 32, 32` | `48.94 / 48.64` | **`36.68 / 36.37`** | **`1.33× / 1.34×`** | `12.71 / 12.54` | **`9.69 / 9.84`** | **`1.31× / 1.27×`** |
+| `smolgen` | `512, 64, 16` | `73.29 / 73.78` | **`61.62 / 61.46`** | **`1.19× / 1.20×`** | `20.33 / 20.40` | **`17.53 / 17.94`** | **`1.16× / 1.14×`** |
+| `smolgen` | `512, 64, 32` | `75.38 / 126.92*` | **`62.10 / 96.12*`** | **`1.21× / 1.32×`** | `34.29 / 34.14` | **`30.33 / 29.28`** | **`1.13× / 1.17×`** |
+
+- **Separate-process CubeCL reserved VRAM (`B=512, N=64, A=16`, `V4Model 192x3`)**:
+  - `static`: `3,370.3 MiB → 2,120.7 MiB` (**`-1,249.6 MiB / -37.1%`**; cumulative vs pre-38A: `10.87 GiB → 2.12 GiB` = **`5.13×` lower**).
+  - `smolgen`: `3,362.4 MiB → 2,112.8 MiB` (**`-1,249.6 MiB / -37.2%`**; cumulative vs pre-38A: `14.87 GiB → 2.11 GiB` = **`7.04×` lower**).
