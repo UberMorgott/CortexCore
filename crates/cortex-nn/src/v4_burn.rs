@@ -77,13 +77,13 @@ fn choose_linear_groups(m: usize) -> usize {
 }
 
 #[inline]
-fn bf16_amp_supported<B: Backend>(device: &B::Device) -> bool {
+pub(crate) fn bf16_amp_supported<B: Backend>(device: &B::Device) -> bool {
     B::FloatElem::dtype() == DType::F32
         && B::dtype_usage(device, DType::BF16).contains(DTypeUsage::Accelerated)
 }
 
 #[inline]
-fn dtype_to_float_dtype(dt: DType) -> FloatDType {
+pub(crate) fn dtype_to_float_dtype(dt: DType) -> FloatDType {
     match dt {
         DType::F64 => FloatDType::F64,
         DType::F32 => FloatDType::F32,
@@ -95,7 +95,7 @@ fn dtype_to_float_dtype(dt: DType) -> FloatDType {
 }
 
 #[inline]
-fn backend_float_dtype<B: Backend>() -> DType {
+pub(crate) fn backend_float_dtype<B: Backend>() -> DType {
     B::FloatElem::dtype()
 }
 
@@ -103,7 +103,7 @@ fn backend_float_dtype<B: Backend>() -> DType {
 /// Guards `V4Model<Cuda<bf16, i32>>` against Burn 0.21's global `DeviceSettingsRegistry`
 /// locking `CudaDevice(0)` to `F32` when `Cuda<f32>` runs earlier in the same process.
 #[inline]
-fn ensure_backend_dtype<B: Backend, const D: usize>(x: Tensor<B, D>) -> Tensor<B, D> {
+pub(crate) fn ensure_backend_dtype<B: Backend, const D: usize>(x: Tensor<B, D>) -> Tensor<B, D> {
     let target = B::FloatElem::dtype();
     if x.dtype() == target {
         x
@@ -114,7 +114,7 @@ fn ensure_backend_dtype<B: Backend, const D: usize>(x: Tensor<B, D>) -> Tensor<B
 
 /// Initializes a `Linear<B>`, eagerly materializing its `Param`s (preventing lazy RNG
 /// divergence on `.clone()`) and matching `B::FloatElem`'s dtype even in mixed-dtype processes.
-fn init_linear<B: Backend>(cfg: LinearConfig, device: &B::Device) -> Linear<B> {
+pub(crate) fn init_linear<B: Backend>(cfg: LinearConfig, device: &B::Device) -> Linear<B> {
     let mut lin = cfg.init(device);
     let target = B::FloatElem::dtype();
     let w = lin.weight.val();
@@ -145,7 +145,7 @@ fn init_linear<B: Backend>(cfg: LinearConfig, device: &B::Device) -> Linear<B> {
 /// Softmax in FP32 when input is lower precision (e.g. pure `Cuda<bf16, i32>` inference),
 /// zero-cost no-op when already `DType::F32`.
 #[inline]
-fn softmax_f32<B: Backend, const D: usize>(x: Tensor<B, D>, dim: usize) -> Tensor<B, D> {
+pub(crate) fn softmax_f32<B: Backend, const D: usize>(x: Tensor<B, D>, dim: usize) -> Tensor<B, D> {
     let orig_dt = x.dtype();
     if orig_dt == DType::F32 {
         softmax(x, dim)
@@ -213,7 +213,7 @@ pub(crate) fn linear_split_3d<B: Backend, const K: usize>(
 }
 
 #[inline]
-fn linear_split_3d_impl<B: Backend, const K: usize>(
+pub(crate) fn linear_split_3d_impl<B: Backend, const K: usize>(
     lin: &Linear<B>,
     x: Tensor<B, 3>,
     qat: bool,
@@ -315,7 +315,7 @@ pub(crate) fn linear_multi_3d<B: Backend, const K: usize>(
 }
 
 #[inline]
-fn linear_multi_3d_impl<B: Backend, const K: usize>(
+pub(crate) fn linear_multi_3d_impl<B: Backend, const K: usize>(
     lins: [&Linear<B>; K],
     x: Tensor<B, 3>,
     qat: bool,
@@ -421,7 +421,7 @@ pub(crate) fn linear_forward_3d_legacy<B: Backend>(
 }
 
 #[inline]
-fn linear_forward_2d<B: Backend>(
+pub(crate) fn linear_forward_2d<B: Backend>(
     lin: &Linear<B>,
     x: Tensor<B, 2>,
     qat: bool,
@@ -708,25 +708,52 @@ impl<B: Backend> V4TransformerBlock<B> {
             };
             (w_eff * ind.swap_dims(1, 2)).reshape([b, n_heads, n, n])
         } else if use_bf16_gemm {
+            // Right-pad H to a multiple of 16 to avoid Burn 0.21 cubek-matmul unpadded N-dim
+            // corruption on fallback shapes (N>64 or disabled W28 with H=6).
+            let device = w_eff.device();
             let ind_bf = if indicator.dtype() == DType::BF16 {
                 indicator.clone()
             } else {
                 indicator.clone().cast(FloatDType::BF16)
             };
-            let w_bf = w_eff.swap_dims(1, 2).cast(FloatDType::BF16);
-            ind_bf
-                .matmul(w_bf)
-                .cast(FloatDType::F32)
+            let w_t = w_eff.swap_dims(1, 2);
+            let pad_h = n_heads.div_ceil(16) * 16;
+            let w_bf = if pad_h > n_heads {
+                let zeros =
+                    Tensor::<B, 3>::zeros([b, pb, pad_h - n_heads], (&device, w_t.dtype()));
+                Tensor::cat(vec![w_t, zeros], 2).cast(FloatDType::BF16)
+            } else {
+                w_t.cast(FloatDType::BF16)
+            };
+            let mut out = ind_bf.matmul(w_bf);
+            if pad_h > n_heads {
+                out = out.slice([0..b, 0..(n * n), 0..n_heads]);
+            }
+            out.cast(FloatDType::F32)
                 .swap_dims(1, 2)
                 .reshape([b, n_heads, n, n])
         } else {
-            // Unpadded [B, N*N, pb] @ [B, pb, H] avoids per-layer h_pad zeros + slice_assign
-            // backward overhead (measured 2.31x faster at N=32 and 1.44x faster at N=64 on RTX 5070 Ti).
-            indicator
-                .clone()
-                .matmul(w_eff.swap_dims(1, 2))
-                .swap_dims(1, 2)
-                .reshape([b, n_heads, n, n])
+            // Right-pad H to a multiple of 16 to avoid Burn 0.21 cubek-matmul unpadded N-dim
+            // corruption (3.24e-1 err at H=6 on N=32/N>64 fallback; N<=64 CUDA uses W28 kernel).
+            let device = w_eff.device();
+            let ind = if indicator.dtype() != w_eff.dtype() {
+                indicator.clone().cast(dtype_to_float_dtype(w_eff.dtype()))
+            } else {
+                indicator.clone()
+            };
+            let w_t = w_eff.swap_dims(1, 2);
+            let pad_h = n_heads.div_ceil(16) * 16;
+            let mut out = if pad_h > n_heads {
+                let zeros =
+                    Tensor::<B, 3>::zeros([b, pb, pad_h - n_heads], (&device, w_t.dtype()));
+                ind.matmul(Tensor::cat(vec![w_t, zeros], 2))
+            } else {
+                ind.matmul(w_t)
+            };
+            if pad_h > n_heads {
+                out = out.slice([0..b, 0..(n * n), 0..n_heads]);
+            }
+            out.swap_dims(1, 2).reshape([b, n_heads, n, n])
         }
     }
 
@@ -2436,7 +2463,7 @@ pub fn masked_t2_kl_loss<B: Backend>(
 /// (e.g. `b < 2` or `n == 1`). Capping at `256` matches the measured RTX 5070 Ti optimum for
 /// both static (`pad=32`) and Smolgen (`pad=48`) while avoiding the `g=512` Smolgen cliff.
 #[inline]
-fn choose_split_k_groups(b: usize, bnn: usize) -> usize {
+pub(crate) fn choose_split_k_groups(b: usize, bnn: usize) -> usize {
     const MAX_G: usize = 256;
     if b < 2 || bnn / b < 2 || !bnn.is_multiple_of(b) {
         return 1;
@@ -2454,7 +2481,7 @@ fn choose_split_k_groups(b: usize, bnn: usize) -> usize {
     1
 }
 
-fn build_tactical_pair_lut<B: Backend>(device: &B::Device) -> Tensor<B, 2> {
+pub(crate) fn build_tactical_pair_lut<B: Backend>(device: &B::Device) -> Tensor<B, 2> {
     let mut data = vec![0.0f32; PairBiasSpec::JOINT_COUNT * PAIR_BUCKETS_TACTICAL];
     for code in 0..PairBiasSpec::JOINT_COUNT {
         let row = &mut data[code * PAIR_BUCKETS_TACTICAL..(code + 1) * PAIR_BUCKETS_TACTICAL];
@@ -2474,7 +2501,7 @@ fn build_tactical_pair_lut<B: Backend>(device: &B::Device) -> Tensor<B, 2> {
     )
 }
 
-fn zero_init_linear<B: Backend>(d_in: usize, d_out: usize, device: &B::Device) -> Linear<B> {
+pub(crate) fn zero_init_linear<B: Backend>(d_in: usize, d_out: usize, device: &B::Device) -> Linear<B> {
     let mut lin = LinearConfig::new(d_in, d_out)
         .with_initializer(Initializer::Zeros)
         .init(device);

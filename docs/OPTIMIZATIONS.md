@@ -800,3 +800,40 @@ Synced RTX 5070 Ti (`sm_120`, 2 release runs, `AdCuda::sync` pre/post, grads con
 | **`B=512 smolgen N=16 / 32 / 64`** | `4.58 / 5.69 / 10.14 ms` | **`4.38 / 5.35 / 8.00 ms`** | **`1.05× / 1.06× / 1.27×`** | `117.0k / 95.8k / 64.0k` | — |
 | **`B=1024 static N=16 / 32 / 64`** | `5.04 / 8.45 / 19.32 ms` | **`4.98 / 7.49 / 14.83 ms`** | **`1.01–1.09× / 1.13–1.14× / 1.30×`** | `205.7k / 136.7k / 69.1k` | `N=64`: `3652 → 3394 MiB` (`-258 MiB`) |
 | **`B=1024 smolgen N=16 / 32 / 64`** | `5.44 / 8.53 / 19.02 ms` | **`5.23 / 7.71 / 14.96 ms`** | **`0.99–1.06× / 1.10–1.11× / 1.26–1.28×`** | `195.9k / 132.9k / 68.4k` | `N=64`: `3652 → 3396 MiB` (`-256 MiB`) |
+
+---
+
+## 30. Wave 31A — GPU/Burn Sparse MoE Acceleration (Wave 23B `BF16` AMP + Pure `Cuda<bf16>` + Wave 28 Fused `PairBias` FlashAttention) & `H=6` Smolgen Fallback `pad_h` Fix (`v4_moe_burn.rs`, `v4_burn.rs`)
+
+Ported Wave 23B (`amp_bf16`, `with_amp_bf16`/`set_amp_bf16`, `ensure_backend_dtype`, explicit `(device, backend_float_dtype::<B>())`, eager `init_linear`, `to_backend_model`, `cast_to_bf16_inference`, FP32 norms/FiLM/heads/softmax) and Wave 28 (`can_fused_flash_pair_bias`, `try_fused_flash_pair_bias_attn_bnhd`, `forward_trunk_fused_pair_bias`) into `V4MoeModel` / `V4MoeTransformerBlock` / `V4MoeFfn` while fixing Burn 0.21's unpadded `H=6` Smolgen fallback matmul bug in both `v4_burn.rs` and `v4_moe_burn.rs` (zero new dependencies, zero `.cbin` / `V4MoeConfig` changes):
+
+- **Sparse MoE `BF16`/`FP32` Precision Invariants (`v4_moe_burn.rs`)**:
+  - `V4MoeFfn::compute_routing_device` keeps router GEMM + bias, `sigmoid`, `routing_bias` (`DType::F32`), `select_top_k_mask_device`, `entity_mask` validity, `counts_dev`, `denom.clamp_min(1e-20f32)`, and `weights` strictly in `DType::F32` — promoting inputs/weights on pure `Cuda<bf16, i32>` so `counts_dev` stays exact above `256` (verified at odd count `307`) and `1e-20` never underflows.
+  - `V4MoeFfn::eval_experts_fused` runs `w_gates` / `w_ups` / `w_dns` GEMMs and `silu(gate) * up` in `BF16` under AMP-BF16 or pure `Cuda<bf16, i32>` (concatenating expert weights before a single cast, casting FP32 `weights_all` → `BF16` before combine multiply, and casting output `BF16` → `F32` in AMP-BF16; supports both `shared_d_ff == expert_d_ff` and `shared_d_ff != expert_d_ff`).
+  - Zero host syncs preserved across all device-resident paths (`v4_moe_forward_device_static_zero_host_sync_audit` extended to cover `forward_device_opts`, `smolgen_pair_bias_factorized`, `forward_with_fused_pair_bias`, and `forward_trunk_fused_pair_bias`).
+- **Burn 0.21 `cubek-matmul` `N > 64` Unpadded `H=6` Smolgen Fallback Bugfix (`v4_burn.rs`, `v4_moe_burn.rs`)**:
+  - Right-pads `w_eff.swap_dims(1, 2)` from `n_heads` to `pad_h = n_heads.div_ceil(16) * 16` before `indicator.matmul(...)` and slices `0..n_heads` after in both `V4TransformerBlock::smolgen_pair_bias_factorized_opts` and `V4MoeTransformerBlock::smolgen_pair_bias_factorized` (`N <= 64` CUDA uses Wave 28's fused in-kernel PairBias).
+  - Eliminated the `3.24e-1` numerical corruption bug: FP32 parity vs `CpuV4Net` / `CpuV4MoeNet` is now **`2.97e-4` / `3.45e-4`** at `N=32` forced fallback and **`2.60e-4` / `3.11e-4`** at `N=70` (`AMP-BF16` `2.61e-3..3.42e-2`, finite non-zero grads on `pair_table_dyn` & `smolgen_proj`).
+- **Verification**:
+  - `NdArray` `amp_bf16=true` fallback is bit-exact (`0.0` diff) vs FP32, `to_backend_model` roundtrip bit-exact, `N=70` Smolgen `< 1e-4` vs `CpuV4Net` / `CpuV4MoeNet`.
+  - CUDA (`--release --features gpu-cuda --lib -- --test-threads=1`): FP32+W28 `hl <= 3.72e-4, pol <= 2.98e-4`; AMP-BF16+W28 exact-route `hl <= 3.03e-3, pol <= 2.12e-3, q <= 2.04e-3` with finite non-zero FP32 grads on every block/router/expert/pair-table; pure `Cuda<bf16, i32>` exact-route `hl <= 6.02e-3, pol <= 3.15e-3`, exact odd `counts_dev = 307 > 256`; 5-step `V4FusedAdamW` + AMP-BF16 + W28 loss strictly decreases (`0.0978 → 0.0395` static, `0.1195 → 0.0197` Smolgen).
+
+Synced RTX 5070 Ti (`sm_120`, 2 warm release runs, `AdCuda::sync` / `Cuda::sync` pre/post, `V4MoeModel` `192×3, K=8, top_k=2, 128/128, 2.68M` params, `B=512, A=16`, separate-process `nvidia-smi` VRAM delta):
+
+| Training (`fwd+bwd+V4FusedAdamW`, R1 / R2) | Baseline `FP32+W24` | `FP32+W28` | **W31A `AMP-BF16+W28`** | Speedup (`Base → W31A`) | Peak `samp/s` | Separate-Process dVRAM (`Base → W31A`) |
+|---|---:|---:|---:|---:|---:|---|
+| **`static N=16`** | `22.00 / 30.66 ms` | `21.69 / 22.40 ms` | **`17.87 / 18.67 ms`** | **`1.23× / 1.64×`** | **`28,645`** | — |
+| **`static N=32`** | `35.82 / 37.23 ms` | `33.99 / 35.33 ms` | **`28.03 / 28.15 ms`** | **`1.28× / 1.32×`** | **`18,268`** | `3,221 → 1,639 MiB` (**`-1,582 MiB, -49%`**) |
+| **`static N=64`** | `70.48 / 72.06 ms` | `63.07 / 64.84 ms` | **`48.90 / 50.46 ms`** | **`1.44× / 1.43×`** | **`10,471`** | `4,984 → 3,345 MiB` (**`-1,639 MiB, -33%`**) |
+| **`smolgen N=16`** | `23.02 / 23.83 ms` | `22.40 / 23.07 ms` | **`19.17 / 19.52 ms`** | **`1.20× / 1.22×`** | **`26,704`** | — |
+| **`smolgen N=32`** | `37.36 / 37.73 ms` | `35.53 / 36.68 ms` | **`28.82 / 30.50 ms`** | **`1.30× / 1.24×`** | **`17,766`** | — |
+| **`smolgen N=64`** | `70.99 / 72.60 ms` | `64.21 / 65.87 ms` | **`50.86 / 52.31 ms`** | **`1.40× / 1.39×`** | **`10,067`** | `4,808 → 3,372 MiB` (**`-1,436 MiB, -30%`**) |
+
+| Pure Inference (`B=512, A=16`, R1 / R2) | `Cuda<f32>` + W24 | **W31A `Cuda<bf16>` + W28** | Speedup (R1 / R2) | Peak `samp/s` | Separate-Process dVRAM (`F32 → BF16`) |
+|---|---:|---:|---:|---:|---|
+| **`static N=16`** | `6.62 / 7.05 ms` | **`5.85 / 6.23 ms`** | **`1.13× / 1.13×`** | **`87,490`** | — |
+| **`static N=32`** | `10.53 / 10.68 ms` | **`7.57 / 7.78 ms`** | **`1.39× / 1.37×`** | **`67,621`** | — |
+| **`static N=64`** | `20.87 / 21.32 ms` | **`12.32 / 12.58 ms`** | **`1.69× / 1.69×`** | **`41,555`** | `1,872 → 1,570 MiB` (`-302 MiB`) |
+| **`smolgen N=16`** | `6.88 / 7.04 ms` | **`6.40 / 6.39 ms`** | **`1.08× / 1.10×`** | **`80,079`** | — |
+| **`smolgen N=32`** | `10.95 / 11.23 ms` | **`8.01 / 8.08 ms`** | **`1.37× / 1.39×`** | **`63,911`** | — |
+| **`smolgen N=64`** | `21.72 / 22.22 ms` | **`12.60 / 12.85 ms`** | **`1.72× / 1.73×`** | **`40,644`** | `1,569 → 1,571 MiB` (pool parity) |
