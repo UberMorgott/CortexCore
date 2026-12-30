@@ -1275,3 +1275,42 @@ Separate-process steady-state throughput & `nvidia-smi` VRAM delta (`B=512, N=64
 | **Pure-BF16 Infer `smolgen`** | `5.92 ms` (`86,494`) | **`5.44 ms` (`94,172`)** | **`1.09×` (`-0.48 ms`)** | `561 → 579 MiB` (Smolgen infer tax eliminated to **`+0.04 ms`** vs static) |
 
 *(Note: Although `try_fused_extract_row0` eliminates transient `[B, N, D]` zero-fill/slice-assign backward allocations in-place, CubeCL's steady-state VRAM pool high-water mark at `B=512 N=64` is governed by the 3-layer trunk `dW`/FFN buffers, so process-level `nvidia-smi` delta remains roughly pool-neutral.)*
+
+
+---
+
+## 44. Wave 37B — Zen-5 Narrow FP32 Head Microkernels (`8x/4x/2x/1x` × `{48, 32, 16}` in `simd.rs`)
+
+- **Goal**: Eliminate redundant multi-pass `K` traversals and `B=1` accumulator serialization in `simd.rs::avx512::gemm_packed64` for narrow FP32 output heads (`ItemForge 1344→32`, `CodeDungeon 64/128→48`, `V4 192→32/48`, `MoE Router 192→16`) with **0-ULP bit-exact parity**, **zero `.cbin` changes**, and **zero ZMM/GPR stack spills**.
+- **Kept — Part 1 (`crates/cortex-nn/src/simd.rs`)**:
+  - Replaced the per-16-column `while sub + 16 <= rem` remainder loop in `avx512::gemm_packed64` with three `#[inline(always)]` `#[target_feature(enable = "avx512f,fma")]` single-K-pass helpers: `gemm_packed_tail48` (`8x48 / 4x48 / 2x48 / 1x48`), `gemm_packed_tail32` (`8x32 / 4x32 / 2x32 / 1x32`), and `gemm_packed_tail16` (`8x16 / 4x16 / 2x16 / 1x16`), keeping the exact scalar `1..15`-col remainder and `O64` weight layout untouched.
+  - Reloading `b0..b2` outside the inner `K` loop in `8x48` keeps peak live ZMMs `<= 28 <= 32`; `8x` row blocking cuts weight traffic by 33% on `B=16` (`1344→32`: 2 passes vs 3 for `6x32` and 4 for `4x32`) and saturates Zen-5's 2× 512-bit FMA pipes on `8x16` (`{1to16}` embedded broadcasts).
+  - **Native release ASM audit** (`cargo rustc --release -p cortex-nn --lib -- --emit=asm`, `RUSTFLAGS="-C target-cpu=native"`): **`0` ZMM stack spills and `0` GPR stack spills across all `21` inner FMA loops** in `avx512::gemm_packed64`.
+- **Reverted — Part 2 (Compact `O16` MoE Router Packing in `v4_moe.rs`)**:
+  - Prototyped `[K, 16]` router packing for `K <= 16` (`48 KiB → 12 KiB` per layer, `-108 KiB` RAM on `192×3` MoE). Isolated `192→16` microbench beat `O64_8x16` by `1.62×` at `B=1` (`0.157→0.097 µs`) and `1.05×` at `B=64..256` (`5.75→5.48 µs`), **but** once Part 1's `8x16` tail already accelerated `O64 192→16` by `1.60×`, the remaining `O64 → O16` router savings (`0.09–0.80 µs` across 3 layers = `~0.12%` of total MoE latency) produced **zero measurable end-to-end gain** on 2-run `v4_wave30b_moe_batch_cpu_bench` and `v4_wave32a_w4_moe_and_delta_bench` (1T & 16T). Reverted per `AGENTS.md` (*No gain = revert*); `v4_moe.rs` remains untouched.
+- **Verification**:
+  - **0-ULP bit-exact parity** (`wave37b_gemm_packed64_narrow_bit_exact_parity`): PASS across all `1,568` combinations `M ∈ {1,2,3,4,5,7,16,64} × K ∈ {1,15,16,64,128,192,1344} × O ∈ {1,15,16,31,32,33,47,48,49,63,64,65,96,112} × (±bias)` against the pre-Wave-37B AVX-512 kernel.
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets` (all pass), `cargo test --release -p cortex-nn --test v4_zero_alloc` (**18/18 = 0 allocs**).
+
+2-run Zen-5 interleaved A/B microbench (`wave37b_narrow_fp32_head_bench`, `RUSTFLAGS="-C target-cpu=native"`, AMD Ryzen 7 9800X3D):
+
+| Shape | Batch `B` | Old med (R1 / R2) | New med (R1 / R2) | New min (R1 / R2) | Speedup (med / min) |
+|---|---:|---:|---:|---:|---:|
+| **`ItemForge 1344→32`** | `1` | `2.035 / 2.023 µs` | **`1.071 / 1.056 µs`** | `1.054 / 1.050 µs` | **`1.90–1.92×`** / `1.92×` |
+| **`ItemForge 1344→32`** | `16` | `8.274 / 8.248 µs` | **`4.692 / 4.739 µs`** | `4.393 / 4.228 µs` | **`1.74–1.76×`** / **`1.87–1.94×`** |
+| **`CodeDungeon 64→48`** | `1` | `0.091 / 0.091 µs` | **`0.058 / 0.058 µs`** | `0.057 / 0.058 µs` | **`1.55–1.56×`** / `1.55×` |
+| **`CodeDungeon 64→48`** | `64` | `2.008 / 2.006 µs` | **`1.241 / 1.240 µs`** | `1.235 / 1.235 µs` | **`1.62×`** / `1.60–1.61×` |
+| **`CodeDungeon 128→48`** | `1` | `0.207 / 0.205 µs` | **`0.107 / 0.107 µs`** | `0.107 / 0.107 µs` | **`1.92–1.93×`** / `1.92×` |
+| **`CodeDungeon 128→48`** | `64` | `4.404 / 4.362 µs` | **`2.486 / 2.418 µs`** | `2.420 / 2.411 µs` | **`1.77–1.80×`** / `1.81×` |
+| **`V4 192→32`** | `1 / 4 / 16 / 64` | `0.254 / 0.297 / 1.154 / 4.608 µs` | **`0.157 / 0.202 / 0.620 / 2.471 µs`** | `0.157 / 0.198 / 0.612 / 2.438 µs` | **`1.61–1.64× / 1.42–1.47× / 1.86–1.87× / 1.86–1.88×`** |
+| **`V4 192→48`** | `1 / 4 / 16 / 64` | `0.361 / 0.438 / 1.713 / 6.845 µs` | **`0.158 / 0.271 / 0.920 / 3.713 µs`** | `0.157 / 0.242 / 0.907 / 3.603 µs` | **`2.23–2.28× / 1.62–1.64× / 1.86× / 1.84–1.86×`** |
+| **`MoE Router 192→16`** | `16 / 64 / 256` | `0.581 / 2.293 / 9.105 µs` | **`0.372 / 1.435 / 5.604 µs`** | `0.362 / 1.409 / 5.575 µs` | **`1.50–1.56× / 1.60–1.61× / 1.61–1.62×`** |
+
+2-run end-to-end `wave36c_dense_factory_bench` impact (output heads remain FP32, so quantized `W8`/`W4G32` models gain directly):
+
+| Model / Batch | Mode | Before p50 (R1 / R2) | After p50 (R1 / R2) | Speedup (best-of-2 / avg) |
+|---|---|---:|---:|---:|
+| **`ItemForge 768→1344→32` `B=1`** | `W8` / `W4G32` | `10.52 / 9.33` \| `6.88 / 6.34 µs` | **`8.30 / 8.32`** \| **`5.44 / 6.72 µs`** | **`1.12–1.27×`** (`1.19×` avg) / **`1.16×`** best |
+| **`ItemForge 768→1344→32` `B=16`** | `W8` / `W4G32` | `44.05 / 41.17` \| `45.58 / 43.51 µs` | **`37.75 / 37.27`** \| **`39.41 / 40.11 µs`** | **`1.10–1.17×`** (`1.14×` avg) / **`1.10–1.12×`** |
+| **`CodeDungeon 96→64→48` `B=1`** | `W8` / `W4G32` | `0.801 / 0.570` \| `0.567 / 0.514 µs` | **`0.546 / 0.541`** \| **`0.461 / 0.461 µs`** | **`1.05–1.47×`** / **`1.11–1.23×`** |
+| **`CodeDungeon 96→128→48` `B=64`** | `FP32` / `W8` / `W4G32` | `110.9/105.3` \| `56.5/50.2` \| `59.8/54.0 µs` | **`101.8/102.3`** \| **`47.7/47.1`** \| **`51.5/50.7 µs`** | **`1.06×`** / **`1.13×`** / **`1.11×`** |
