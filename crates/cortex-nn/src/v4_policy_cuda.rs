@@ -3982,10 +3982,10 @@ mod tests {
                         }
                     }
                     let mut di = 0.0f64;
-                    for d in 0..hd {
+                    for (d, &o_val) in o_row.iter().enumerate().take(hd) {
                         let o_idx = (bi * a + i) * d_pol + hi * hd + d;
-                        out[o_idx] = o_row[d] as f32;
-                        di += o_row[d] * (dy[o_idx] as f64);
+                        out[o_idx] = o_val as f32;
+                        di += o_val * (dy[o_idx] as f64);
                     }
                     for j in 0..n {
                         let mut dp = 0.0f64;
@@ -4759,7 +4759,7 @@ mod tests {
             let sub_cfgs: &[(&str, bool)] = &[("r0_only", false), ("r0+sg_blend", true)];
             let mut models: Vec<V4Model<AdCuda>> = sub_cfgs.iter().map(|_| V4Model::<AdCuda>::new(cfg, &device).with_amp_bf16(true)).collect();
             let mut optims: Vec<V4FusedAdamW<AdCuda>> = sub_cfgs.iter().map(|_| V4FusedAdamW::new(V4FusedAdamWConfig::new().with_ema_decay(Some(0.995)))).collect();
-            let mut per_ms = vec![Vec::with_capacity(10); 2];
+            let mut per_ms: Vec<Vec<f64>> = (0..2).map(|_| Vec::with_capacity(10)).collect();
             for ci in 0..2 {
                 set_wave35c_mode(1);
                 set_wave35c_smolgen_blend(sub_cfgs[ci].1);

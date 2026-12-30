@@ -65,9 +65,77 @@ pub(crate) const W36A_DEFAULT_MODE: u8 = 3;
 #[cfg(test)]
 static WAVE36A_MODE: AtomicU8 = AtomicU8::new(W36A_DEFAULT_MODE);
 
+/// Bitmask for Wave 38B A/B toggles in `V4MoeModel` (Wave 35C outside-trunk & policy-head parity):
+/// - bit 0 (1): `try_fused_extract_row0` (value head & Smolgen `h0`)
+/// - bit 1 (2): `try_fused_smolgen_blend` (AMP-BF16 & pure-BF16)
+/// - bit 2 (4): `try_fused_gather_pair_add` (policy head dual-gather+add)
+/// - bit 3 (8): `try_fused_policy_cross_attn` (policy head rectangular cross-attn)
+pub(crate) const W38B_ROW0_BIT: u8 = 1;
+pub(crate) const W38B_SMOLGEN_BIT: u8 = 2;
+pub(crate) const W38B_GATHER_BIT: u8 = 4;
+pub(crate) const W38B_XATTN_BIT: u8 = 8;
+pub(crate) const W38B_ROW0_SMOLGEN_MASK: u8 = W38B_ROW0_BIT | W38B_SMOLGEN_BIT;
+pub(crate) const W38B_POLICY_MASK: u8 = W38B_GATHER_BIT | W38B_XATTN_BIT;
+pub(crate) const W38B_DEFAULT_MASK: u8 = W38B_ROW0_SMOLGEN_MASK | W38B_POLICY_MASK;
+#[cfg(test)]
+static WAVE38B_MASK: AtomicU8 = AtomicU8::new(W38B_DEFAULT_MASK);
+
 #[cfg(test)]
 pub(crate) fn set_wave36a_mode(mode: u8) {
     WAVE36A_MODE.store(mode & 3, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn set_wave38b_mask(mask: u8) {
+    WAVE38B_MASK.store(mask & 0xF, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn w38b_row0_enabled() -> bool {
+    #[cfg(test)]
+    {
+        (WAVE38B_MASK.load(Ordering::Relaxed) & W38B_ROW0_BIT) != 0
+    }
+    #[cfg(not(test))]
+    {
+        (W38B_DEFAULT_MASK & W38B_ROW0_BIT) != 0
+    }
+}
+
+#[inline]
+pub(crate) fn w38b_smolgen_blend_enabled() -> bool {
+    #[cfg(test)]
+    {
+        (WAVE38B_MASK.load(Ordering::Relaxed) & W38B_SMOLGEN_BIT) != 0
+    }
+    #[cfg(not(test))]
+    {
+        (W38B_DEFAULT_MASK & W38B_SMOLGEN_BIT) != 0
+    }
+}
+
+#[inline]
+pub(crate) fn w38b_gather_enabled() -> bool {
+    #[cfg(test)]
+    {
+        (WAVE38B_MASK.load(Ordering::Relaxed) & W38B_GATHER_BIT) != 0
+    }
+    #[cfg(not(test))]
+    {
+        (W38B_DEFAULT_MASK & W38B_GATHER_BIT) != 0
+    }
+}
+
+#[inline]
+pub(crate) fn w38b_xattn_enabled() -> bool {
+    #[cfg(test)]
+    {
+        (WAVE38B_MASK.load(Ordering::Relaxed) & W38B_XATTN_BIT) != 0
+    }
+    #[cfg(not(test))]
+    {
+        (W38B_DEFAULT_MASK & W38B_XATTN_BIT) != 0
+    }
 }
 
 #[inline]
