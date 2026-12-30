@@ -1641,3 +1641,28 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
   - **MoE constructor finiteness**: Added upfront `check_finite_slice` checks in `CpuV4MoeFfn::from_parts` and per-layer `routing_bias` / FFN dim checks in `CpuV4MoeNet::from_parts`, `CpuV4VnniMoeNet::from_parts`, and `CpuV4W4MoeNet::from_parts`.
   - **Fallible W4 FP16 scale-overflow conversion**: Added `try_from_concat4_f32`, `PackedW4Linear::try_from_f32`, `CpuV4W4Net::try_from_v4_net`, `CpuV4W4MoeFfn::try_from_fp32`, `CpuV4MoeFfn::try_to_w4`, `CpuV4W4MoeNet::try_from_fp32`, and `CpuV4MoeNet::try_to_w4`, routing all `Result`-returning W4 / W4-MoE constructors & loaders through fallible conversion (finite `1e6f32` scale overflow now returns `Err` / `InvalidData` with 0 panics).
 - **Verification**: `clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test -p cortex-nn --all-targets` (**78/78 PASS** incl. 3 new `wave41a_*` tests + 3 `#[should_panic]` tests), `v4_zero_alloc` (**19/19 = 0 allocs**), valid `.cbin` v5/v6 bytes & outputs bit-identical.
+
+
+---
+
+## 59. Wave 39D — CUDA 1-Warp Rectangular Policy Cross-Attention & Vectorized Sparse MoE Unpermute (`v4_policy_cuda.rs`, `v4_moe_cuda.rs`)
+
+- **Goal**: Reduce SMEM footprint & barrier overhead in CUDA rectangular policy cross-attention for `A <= 16` (`num_q_tiles == 1`), and vectorize Sparse MoE unpermute/add stores (`bf16x8` / `2x f32x4`) with bit-exact parity.
+- **Changes**:
+  - **Part D1 (`v4_policy_cuda.rs`)**: Added `policy_cross_attn_mma_fwd_1w_v8_w39d_kernel` (`CubeDim(32,1)`, single stride-40 `16x40` SMEM tile = `1.28 KiB` vs `10.24 KiB` at `N=64`, `sync_plane()` only, `bf16x8` K/V loads, `Vector<Q,Const<2>>` Q, `bf16x2` O) dispatched for `num_q_tiles == 1` (`A <= 16`). Backward untouched. *(Dropped slower `1w_v2` `bf16x2` K/V prototype.)*
+  - **Part D2 (`v4_moe_cuda.rs`)**: Added `moe_sparse_unpermute_add_bf16_w39d_kernel` (`Vector<bf16,Const<8>>` 128-bit store) and `moe_sparse_unpermute_add_f32_w39d_kernel` (`2x Vector<f32,Const<4>>`), preserving FP32 accumulation, ascending slot order, and `0xFFFF_FFFF` sentinel; scalar kernel retained `#[cfg(test)]` only.
+- **Parity & Gates**:
+  - `wave39d_rectangular_policy_cross_attn_parity` (36 edge shapes `A∈{1,7,15,16,17,32} × N∈{15,16,31,32,63,64}`, partial + all-masked): **BIT-EXACT** vs baseline on AMP fwd+bwd & pure-BF16.
+  - `wave39d_sparse_moe_unpermute_vec_parity` (`D∈{16,48,80,192,256,384}`, `top_k∈{1,2,3,8}`, `add_shared∈{F,T}`, BF16/F32, sentinels, ascending order, full `try_fused_moe_sparse_routed_bf16` fwd+bwd): **BIT-EXACT**.
+  - Existing `wave35c_` (2/2), `wave35d_` (2/2), `wave36a_` (2/2), `wave38b_` (1/1) ALL PASS; 0 Clippy warnings across workspace, `gpu-cuda` lib, and `burn-ndarray,gpu-cuda` all-targets.
+- **2-Run Synced Solo RTX 5070 Ti Interleaved A/B (`B=512, A=16, D=192`, `min / med`)**:
+
+| Workload | Baseline (`R1` \| `R2`) | **Wave 39D (`R1` \| `R2`)** | **Speedup** |
+|---|---:|---:|---:|
+| **`ISO-XATTN FWD N=16`** (`µs`) | `28.1/60.4` \| `26.9/51.0` | **`22.9/41.3`** \| **`20.3/40.0`** | **`1.28–1.46×` med** (`1.23–1.33×` min) |
+| **`ISO-XATTN FWD N=32`** (`µs`) | `47.4/128.6` \| `28.1/83.6` | **`48.5/79.0`** \| **`26.6/83.5`** | **`1.00–1.63×` med** (`1.06×` min R2) |
+| **`ISO-XATTN FWD N=64`** (`µs`) | `43.2/98.8` \| `40.9/130.8` | **`41.4/101.2`** \| **`33.4/158.4`** | **`1.04–1.22×` min** (WDDM jitter on med) |
+| **`ISO-UNPERM bf16+sh N=16/32/64`** (min `µs`) | `21.8 / 33.3 / 52.5` (R1)<br>`22.0 / 33.0 / 51.7` (R2) | **`11.9 / 15.7 / 23.2`** (R1)<br>**`12.5 / 15.8 / 22.6`** (R2) | **`1.76–2.29×` min** (`1.03–1.52×` med) |
+| **`ISO-UNPERM bf16_dx N=16/32/64`** (min `µs`) | `21.8 / 33.5 / 55.8` (R1)<br>`21.5 / 34.0 / 55.7` (R2) | **`10.9 / 14.6 / 21.8`** (R1)<br>**`10.1 / 15.2 / 21.9`** (R2) | **`2.00–2.56×` min** (`1.10–1.95×` med) |
+| **`ISO-UNPERM f32+sh N=16/32/64`** (min `µs`) | `17.1 / 27.4 / 47.6` (R1)<br>`17.2 / 26.2 / 43.6` (R2) | **`14.0 / 22.6 / 45.0`** (R1)<br>**`13.2 / 19.7 / 43.2`** (R2) | **`1.01–1.33×` min** (`1.07–1.17×` med N=64) |
+| **`V4MoeModel INFER N=16/64`** (shared weights, med `ms`) | `33.57 / 22.13` (R1)<br>`12.39 / 26.01` (R2) | **`26.58 / 21.33`** (R1)<br>**`8.85 / 22.58`** (R2) | **`1.26–1.40×`** (`N=16`), **`1.04–1.15×`** (`N=64`) |
