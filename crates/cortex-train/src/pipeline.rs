@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use cortex_env::{Env, Evaluator, FeatureEncoder, SplitMix64};
 use cortex_nn::{CpuNet, CpuScratch, SimdTier};
-use cortex_search::{BeamConfig, BeamScratch, BeamSearch, SearchResult};
+use cortex_search::{BeamConfig, BeamScratch, BeamSearch, RootActionStat, SearchResult};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +14,7 @@ pub const DEFAULT_PREFETCH_DEPTH: usize = 2;
 
 use crate::replay::{
     ReplayRing, SiblingPair, SiblingPairReplay, Transition, compute_td_lambda_targets,
-    rest_filter_prior_weight,
+    rest_filter_prior_weight, select_top_k_action_indices,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -181,6 +181,56 @@ where
     }
 }
 
+/// Caps `root_policy` to at most `max_recorded_actions` entries.
+///
+/// - When `root_policy.len() <= max_recorded_actions`: preserves exact action order, probabilities,
+///   and `prior_weight = 1.0` with zero sorting or renormalization.
+/// - When `root_policy.len() > max_recorded_actions`: deterministically retains the top-`cap`
+///   highest-probability actions (tie-break by lowest original index, emitted in ascending
+///   original-index order) and renormalizes retained probability mass to `1.0`. If `cap == 0`,
+///   or retained mass is `<= 1e-12` / non-finite / negative, zeroes retained probabilities and
+///   returns `prior_weight = 0.0` so zero-mass targets never corrupt policy loss.
+fn select_capped_root_policy<A: Clone>(
+    root_policy: &[RootActionStat<A>],
+    max_recorded_actions: usize,
+    act_out: &mut Vec<A>,
+    prob_scratch: &mut Vec<f32>,
+    idx_scratch: &mut Vec<usize>,
+) -> (Vec<f32>, f32) {
+    act_out.clear();
+    let n = root_policy.len();
+    if n <= max_recorded_actions {
+        act_out.extend(root_policy.iter().map(|r| r.action.clone()));
+        let probs: Vec<f32> = root_policy.iter().map(|r| r.prob).collect();
+        return (probs, 1.0);
+    }
+    if max_recorded_actions == 0 {
+        return (Vec::new(), 0.0);
+    }
+    prob_scratch.clear();
+    prob_scratch.extend(root_policy.iter().map(|r| r.prob));
+    let sum_opt = select_top_k_action_indices(prob_scratch, max_recorded_actions, idx_scratch);
+    let kept = &idx_scratch[..max_recorded_actions];
+    act_out.extend(kept.iter().map(|&i| root_policy[i].action.clone()));
+    if let Some(sum) = sum_opt {
+        let inv = 1.0 / sum;
+        let probs: Vec<f32> = kept
+            .iter()
+            .map(|&i| {
+                let p = root_policy[i].prob;
+                if p == 0.0 {
+                    0.0
+                } else {
+                    (p as f64 * inv) as f32
+                }
+            })
+            .collect();
+        (probs, 1.0)
+    } else {
+        (vec![0.0; max_recorded_actions], 0.0)
+    }
+}
+
 fn run_single_episode<E, F, V, Mk>(
     seed: u64,
     make_env: &Mk,
@@ -209,6 +259,8 @@ where
     let mut goal_buf = Vec::new();
     let mut act_buf = Vec::new();
     let mut act_list: Vec<E::Action> = Vec::new();
+    let mut root_prob_buf: Vec<f32> = Vec::new();
+    let mut top_idx_buf: Vec<usize> = Vec::new();
     let mut good_ent_buf = Vec::new();
     let mut bad_ent_buf = Vec::new();
     let mut tmp_goal_buf = Vec::new();
@@ -240,11 +292,19 @@ where
 
         let (actions, num_actions, root_probs, prior_weight) = if search_res.used_full_beam {
             full_beam_steps += 1;
-            let k = search_res.root_policy.len().min(sp_cfg.max_recorded_actions);
-            act_list.clear();
-            act_list.extend(search_res.root_policy[..k].iter().map(|r| r.action.clone()));
-            let probs: Vec<f32> = search_res.root_policy[..k].iter().map(|r| r.prob).collect();
-            encoder.encode_actions(&state, &act_list, &mut act_buf);
+            let (probs, pw) = select_capped_root_policy(
+                &search_res.root_policy,
+                sp_cfg.max_recorded_actions,
+                &mut act_list,
+                &mut root_prob_buf,
+                &mut top_idx_buf,
+            );
+            let k = act_list.len();
+            if k > 0 {
+                encoder.encode_actions(&state, &act_list, &mut act_buf);
+            } else {
+                act_buf.clear();
+            }
 
             // Extract best vs worst Depth-0 sibling pair for pairwise ranking loss L_rank.
             if search_res.siblings.len() >= 2 {
@@ -298,7 +358,7 @@ where
                     }
                 }
             }
-            (act_buf.clone(), k, probs, 1.0)
+            (act_buf.clone(), k, probs, pw)
         } else {
             fast_steps += 1;
             (Vec::new(), 0, Vec::new(), 0.0)
@@ -1202,5 +1262,259 @@ mod tests {
         assert_eq!(s1, s2);
         assert_ne!(s1, s3);
         assert_ne!(s1, s4);
+    }
+
+    #[test]
+    fn wave41b_pipeline_select_capped_root_policy_cases() {
+        use cortex_env::EvalScore;
+
+        let make_stats = |probs: &[f32]| -> Vec<RootActionStat<usize>> {
+            probs
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| RootActionStat {
+                    action: i,
+                    visits: 1,
+                    immediate_eval: EvalScore::scalar(i as f32),
+                    eval: EvalScore::scalar(i as f32),
+                    prob: p,
+                })
+                .collect()
+        };
+
+        let mut act_out = Vec::new();
+        let mut p_sc = Vec::new();
+        let mut i_sc = Vec::new();
+
+        // 1. 64 equal-prob actions capped at 32 -> retained sum == 1.0, actions 0..32.
+        let equal_stats = make_stats(&vec![1.0 / 64.0; 64]);
+        let (probs, pw) =
+            select_capped_root_policy(&equal_stats, 32, &mut act_out, &mut p_sc, &mut i_sc);
+        assert_eq!(pw, 1.0);
+        assert_eq!(act_out, (0..32).collect::<Vec<_>>());
+        assert_eq!(probs.len(), 32);
+        let sum: f32 = probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "expected sum 1.0, got {sum}");
+        assert!(probs.iter().all(|&p| (p - (1.0 / 32.0)).abs() < 1e-6));
+
+        // 2. Dominant last action at index 63 capped at 32 -> retained and aligned.
+        let mut dom_probs = vec![0.1f32 / 63.0; 64];
+        dom_probs[63] = 0.9;
+        let dom_stats = make_stats(&dom_probs);
+        let (probs, pw) =
+            select_capped_root_policy(&dom_stats, 32, &mut act_out, &mut p_sc, &mut i_sc);
+        assert_eq!(pw, 1.0);
+        assert_eq!(act_out.len(), 32);
+        assert_eq!(act_out[31], 63);
+        let sum: f32 = probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "expected sum 1.0, got {sum}");
+        let expected_sum = 0.9f64 + 31.0 * ((0.1f32 / 63.0) as f64);
+        assert!((probs[31] - (0.9f64 / expected_sum) as f32).abs() < 1e-6);
+
+        // 3. Ties -> deterministic lowest-index tie-break.
+        let tie_stats = make_stats(&[0.05, 0.25, 0.25, 0.25, 0.15, 0.05]);
+        let (probs, pw) =
+            select_capped_root_policy(&tie_stats, 2, &mut act_out, &mut p_sc, &mut i_sc);
+        assert_eq!(pw, 1.0);
+        assert_eq!(act_out, vec![1, 2]);
+        assert!((probs[0] - 0.5).abs() < 1e-6);
+        assert!((probs[1] - 0.5).abs() < 1e-6);
+
+        // 4. Zero-mass / subnormal / NaN / cap == 0 -> suppressed (prior_weight = 0.0).
+        for bad in [
+            vec![0.0; 64],
+            vec![1e-40; 64],
+            vec![1e-14; 64],
+            vec![f32::NAN; 64],
+            vec![f32::INFINITY; 64],
+        ] {
+            let stats = make_stats(&bad);
+            let (probs, pw) =
+                select_capped_root_policy(&stats, 32, &mut act_out, &mut p_sc, &mut i_sc);
+            assert_eq!(pw, 0.0);
+            assert_eq!(act_out.len(), 32);
+            assert!(probs.iter().all(|&p| p == 0.0));
+        }
+        let (probs_zero_cap, pw_zero_cap) =
+            select_capped_root_policy(&equal_stats, 0, &mut act_out, &mut p_sc, &mut i_sc);
+        assert_eq!(pw_zero_cap, 0.0);
+        assert!(act_out.is_empty());
+        assert!(probs_zero_cap.is_empty());
+
+        // 5. Empty & uncapped bitwise parity (no sorting or renormalization).
+        let empty_stats: Vec<RootActionStat<usize>> = Vec::new();
+        let (ep, epw) =
+            select_capped_root_policy(&empty_stats, 32, &mut act_out, &mut p_sc, &mut i_sc);
+        assert!(act_out.is_empty());
+        assert!(ep.is_empty());
+        assert_eq!(epw, 1.0);
+
+        let raw = [0.111_111_1_f32, 0.333_333_3_f32, 0.222_222_2_f32];
+        let uncapped = make_stats(&raw);
+        let (up, upw) =
+            select_capped_root_policy(&uncapped, 4, &mut act_out, &mut p_sc, &mut i_sc);
+        assert_eq!(upw, 1.0);
+        assert_eq!(act_out, vec![0, 1, 2]);
+        for (a, b) in up.iter().zip(&raw) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn wave41b_collect_rollouts_preserves_mass_and_dominant_last_action_under_cap() {
+        use cortex_env::{EvalScore, FeatureSchema, TerminalMetrics};
+
+        #[derive(Clone)]
+        struct WideActionEnv {
+            done: bool,
+            chosen: usize,
+        }
+        impl Env for WideActionEnv {
+            type Action = usize;
+            type Goal = ();
+            fn legal_actions_into(&self, out: &mut Vec<usize>) {
+                out.clear();
+                if !self.done {
+                    out.extend(0..64);
+                }
+            }
+            fn apply(&mut self, a: &usize) -> Result<(), &'static str> {
+                self.chosen = *a;
+                self.done = true;
+                Ok(())
+            }
+            fn is_terminal(&self) -> bool {
+                self.done
+            }
+            fn terminal_metrics(&self) -> TerminalMetrics {
+                TerminalMetrics {
+                    value: 0.5,
+                    score: 100.0,
+                    is_win: true,
+                    ..Default::default()
+                }
+            }
+            fn state_hash(&self) -> u64 {
+                ((self.done as u64) << 8) | (self.chosen as u64)
+            }
+            fn default_goal(&self) {}
+        }
+
+        struct WideEnc;
+        impl FeatureEncoder<WideActionEnv> for WideEnc {
+            fn schema(&self) -> FeatureSchema {
+                FeatureSchema::new("wide64", 2, 4, 2)
+            }
+            fn encode_state(
+                &self,
+                s: &WideActionEnv,
+                _g: &(),
+                e: &mut Vec<f32>,
+                g: &mut Vec<f32>,
+            ) -> usize {
+                e.clear();
+                e.extend_from_slice(&[s.chosen as f32, 1.0]);
+                g.clear();
+                g.extend_from_slice(&[1.0, 0.0]);
+                1
+            }
+            fn encode_actions(&self, _s: &WideActionEnv, acts: &[usize], out: &mut Vec<f32>) {
+                out.clear();
+                for &a in acts {
+                    out.extend_from_slice(&[
+                        a as f32,
+                        (a % 5) as f32 + 10.0,
+                        (a / 5) as f32 + 100.0,
+                        a as f32 * 0.1,
+                    ]);
+                }
+            }
+        }
+
+        struct WideEval {
+            dominant_last: bool,
+        }
+        impl Evaluator<WideActionEnv> for WideEval {
+            fn eval_state(&self, s: &WideActionEnv, _g: &()) -> EvalScore {
+                if self.dominant_last && s.done && s.chosen == 63 {
+                    EvalScore::scalar(10.0)
+                } else {
+                    EvalScore::scalar(0.0)
+                }
+            }
+            fn prior_actions(
+                &self,
+                _s: &WideActionEnv,
+                acts: &[usize],
+                _g: &(),
+                out: &mut Vec<f32>,
+            ) {
+                out.clear();
+                out.resize(acts.len(), 0.0);
+            }
+        }
+
+        let bcfg = BeamConfig {
+            width: 64,
+            depth: 1,
+            max_root_expand: 64,
+            child_branch: 64,
+            deep_width: 64,
+            deep_depth: 1,
+            policy_temp: 1.0,
+            sample_temp: 0.0,
+            playout_beam_prob: 1.0,
+            dirichlet_eps: 0.0,
+            ..BeamConfig::selfplay_fast()
+        };
+        let sp_cfg = SelfPlayConfig {
+            max_steps: 1,
+            max_recorded_actions: 32,
+            value_bins: 11,
+            ..Default::default()
+        };
+
+        // Case A: 64 equal-priority actions capped at 32 -> mass == 1.0 (not 0.5).
+        let equal_batch = collect_rollouts_parallel(
+            &[1],
+            &|_| WideActionEnv { done: false, chosen: 0 },
+            &WideEnc,
+            &WideEval { dominant_last: false },
+            &bcfg,
+            &sp_cfg,
+        );
+        assert_eq!(equal_batch.transitions.len(), 1);
+        let tr_eq = &equal_batch.transitions[0];
+        assert_eq!(tr_eq.num_actions, 32);
+        assert_eq!(tr_eq.prior_weight, 1.0);
+        let eq_sum: f32 = tr_eq.root_probs.iter().sum();
+        assert!((eq_sum - 1.0).abs() < 1e-5, "equal sum={eq_sum}");
+
+        // Case B: Dominant action 63 capped at 32 -> action 63 retained & aligned with its prob.
+        let dom_batch = collect_rollouts_parallel(
+            &[1],
+            &|_| WideActionEnv { done: false, chosen: 0 },
+            &WideEnc,
+            &WideEval { dominant_last: true },
+            &bcfg,
+            &sp_cfg,
+        );
+        assert_eq!(dom_batch.transitions.len(), 1);
+        let tr_dom = &dom_batch.transitions[0];
+        assert_eq!(tr_dom.num_actions, 32);
+        assert_eq!(tr_dom.prior_weight, 1.0);
+        let dom_sum: f32 = tr_dom.root_probs.iter().sum();
+        assert!((dom_sum - 1.0).abs() < 1e-5, "dom sum={dom_sum}");
+        let (max_slot, &max_p) = tr_dom
+            .root_probs
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert!(max_p > 0.99, "expected dominant prob > 0.99, got {max_p}");
+        assert_eq!(tr_dom.actions[max_slot * 4], 63.0);
+        assert_eq!(tr_dom.actions[max_slot * 4 + 1], (63 % 5) as f32 + 10.0);
+        assert_eq!(tr_dom.actions[max_slot * 4 + 2], (63 / 5) as f32 + 100.0);
+        assert_eq!(tr_dom.actions[max_slot * 4 + 3], 63.0 * 0.1);
     }
 }
