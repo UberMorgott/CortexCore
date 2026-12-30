@@ -835,6 +835,640 @@ mod wgpu_parity {
     fn cross_vendor_wgpu_tact192_g1_static_fp32_parity() {
         run_wgpu_case(case_tact192_g1());
     }
+
+    #[test]
+    #[ignore = "Wave 34A: 10-step V4FusedAdamW + EMA parity (NdArray vs WGPU fused vs WGPU fallback); run with --ignored --nocapture --test-threads=1"]
+    fn cross_vendor_wgpu_10step_fused_adamw_ema_parity() {
+        use std::collections::HashMap;
+
+        use burn_core::module::{AutodiffModule, Module, ModuleVisitor, ParamId};
+        use burn_core::tensor::backend::Backend;
+        use cortex_nn::{GradProvider, V4GpuEma, masked_t2_kl_loss};
+
+        type CpuB = Autodiff<NdArray<f32>>;
+        type WgpuB = Autodiff<Wgpu<f32, i32>>;
+
+        struct MapGradProvider<Inner: Backend> {
+            map: HashMap<ParamId, Tensor<Inner, 1>>,
+        }
+        impl<B: AutodiffBackend> GradProvider<B> for MapGradProvider<B::InnerBackend> {
+            fn take_grad<const D: usize>(
+                &mut self,
+                id: ParamId,
+                tensor: &Tensor<B, D>,
+            ) -> Option<Tensor<B::InnerBackend, D>> {
+                let dims = tensor.dims();
+                self.map.remove(&id).map(|g| g.reshape(dims))
+            }
+        }
+
+        struct CollectIds(Vec<ParamId>);
+        impl<B: AutodiffBackend> ModuleVisitor<B> for CollectIds {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+                self.0.push(param.id);
+            }
+        }
+
+        let hw = init_and_verify_real_wgpu_gpu();
+        let cpu_dev = burn_ndarray::NdArrayDevice::default();
+        let wgpu_dev = &hw.device;
+        let opt_cfg = V4FusedAdamWConfig::new()
+            .with_beta1(0.9)
+            .with_beta2(0.999)
+            .with_eps(1e-8)
+            .with_weight_decay(1e-4)
+            .with_max_grad_norm(Some(1.0))
+            .with_ema_decay(Some(0.99));
+        let lr = 5e-4f64;
+
+        // -----------------------------------------------------------------
+        // Part 1: Compact V4Model 10-step exact optimizer+EMA parity on
+        // shared gradients (NdArray vs WGPU fused vs WGPU fallback + V4GpuEma)
+        // AND live end-to-end 10-step convergence parity (NdArray vs WGPU).
+        // -----------------------------------------------------------------
+        {
+            let spec = case_compact_g2();
+            let cfg = spec.cfg;
+            let b_sz = 4usize;
+            let n_ent = 8usize;
+            let n_act = 8usize;
+            let init_flat = make_v4_net_with_active_film(cfg, 34_001).weights().to_vec();
+
+            let mut m_cpu = V4Model::<CpuB>::new(cfg, &cpu_dev)
+                .load_weights_from_flat(&init_flat, &cpu_dev)
+                .unwrap();
+            let mut m_wgpu_f = V4Model::<WgpuB>::new(cfg, wgpu_dev)
+                .load_weights_from_flat(&init_flat, wgpu_dev)
+                .unwrap();
+            let mut m_wgpu_u = V4Model::<WgpuB>::new(cfg, wgpu_dev)
+                .load_weights_from_flat(&init_flat, wgpu_dev)
+                .unwrap();
+            let mut ema_wgpu_ref = V4GpuEma::new(m_wgpu_u.valid());
+
+            let mut opt_cpu = opt_cfg.init::<CpuB>();
+            let mut opt_wgpu_f = opt_cfg.init::<WgpuB>().with_cubecl_fused(true);
+            let mut opt_wgpu_u = opt_cfg.init::<WgpuB>().with_cubecl_fused(false);
+
+            let mut ids_cpu = CollectIds(Vec::new());
+            let mut ids_wf = CollectIds(Vec::new());
+            let mut ids_wu = CollectIds(Vec::new());
+            m_cpu.visit(&mut ids_cpu);
+            m_wgpu_f.visit(&mut ids_wf);
+            m_wgpu_u.visit(&mut ids_wu);
+            assert_eq!(ids_cpu.0.len(), ids_wf.0.len());
+            assert_eq!(ids_cpu.0.len(), ids_wu.0.len());
+            let cpu_to_wf: HashMap<ParamId, ParamId> =
+                ids_cpu.0.iter().copied().zip(ids_wf.0.iter().copied()).collect();
+            let cpu_to_wu: HashMap<ParamId, ParamId> =
+                ids_cpu.0.iter().copied().zip(ids_wu.0.iter().copied()).collect();
+
+            let mut rng = SplitMix64::new(34_002);
+            let ent_v: Vec<f32> = (0..b_sz * n_ent * cfg.entity_dim)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.4)
+                .collect();
+            let mask_v = vec![1.0f32; b_sz * n_ent];
+            let pair_v: Vec<i32> = (0..b_sz * n_ent * n_ent)
+                .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                .collect();
+            let goal_v: Vec<f32> = (0..b_sz * cfg.goal_dim)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.4)
+                .collect();
+            let act_v: Vec<f32> = (0..b_sz * n_act * cfg.action_dim)
+                .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.4)
+                .collect();
+            let ai_v: Vec<i32> = (0..b_sz * n_act).map(|k| (k % n_ent) as i32).collect();
+            let ti_v: Vec<i32> = (0..b_sz * n_act).map(|k| ((k + 2) % n_ent) as i32).collect();
+            let t_pol_v: Vec<f32> = (0..b_sz * n_act)
+                .map(|_| rng.next_f32() * 2.0 - 1.0)
+                .collect();
+            let a_mask_v = vec![1.0f32; b_sz * n_act];
+
+            let ent_c = Tensor::<CpuB, 3>::from_data(
+                TensorData::new(ent_v.clone(), [b_sz, n_ent, cfg.entity_dim]),
+                &cpu_dev,
+            );
+            let mask_c = Tensor::<CpuB, 2>::from_data(
+                TensorData::new(mask_v.clone(), [b_sz, n_ent]),
+                &cpu_dev,
+            );
+            let pair_c = Tensor::<CpuB, 3, Int>::from_data(
+                TensorData::new(pair_v.clone(), [b_sz, n_ent, n_ent]),
+                &cpu_dev,
+            );
+            let goal_c = Tensor::<CpuB, 2>::from_data(
+                TensorData::new(goal_v.clone(), [b_sz, cfg.goal_dim]),
+                &cpu_dev,
+            );
+            let act_c = Tensor::<CpuB, 3>::from_data(
+                TensorData::new(act_v.clone(), [b_sz, n_act, cfg.action_dim]),
+                &cpu_dev,
+            );
+            let ai_c = Tensor::<CpuB, 2, Int>::from_data(
+                TensorData::new(ai_v.clone(), [b_sz, n_act]),
+                &cpu_dev,
+            );
+            let ti_c = Tensor::<CpuB, 2, Int>::from_data(
+                TensorData::new(ti_v.clone(), [b_sz, n_act]),
+                &cpu_dev,
+            );
+            let t_pol_c = Tensor::<CpuB, 2>::from_data(
+                TensorData::new(t_pol_v.clone(), [b_sz, n_act]),
+                &cpu_dev,
+            );
+            let a_mask_c = Tensor::<CpuB, 2>::from_data(
+                TensorData::new(a_mask_v.clone(), [b_sz, n_act]),
+                &cpu_dev,
+            );
+
+            for step in 0..10usize {
+                let o = m_cpu.forward(
+                    ent_c.clone(),
+                    mask_c.clone(),
+                    pair_c.clone(),
+                    Some(goal_c.clone()),
+                    act_c.clone(),
+                    ai_c.clone(),
+                    ti_c.clone(),
+                );
+                let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol_c.clone(), a_mask_c.clone(), 2.0)
+                    + o.value.hl_logits.powf_scalar(2.0).mean()
+                    + o.policy_q.sibling_q.powf_scalar(2.0).mean();
+                let mut grads = l.backward();
+
+                struct FanOutGrads<'a> {
+                    grads: &'a mut <CpuB as AutodiffBackend>::Gradients,
+                    cpu_to_wf: &'a HashMap<ParamId, ParamId>,
+                    cpu_to_wu: &'a HashMap<ParamId, ParamId>,
+                    wgpu_dev: &'a WgpuDevice,
+                    map_cpu: HashMap<ParamId, Tensor<NdArray<f32>, 1>>,
+                    map_wf: HashMap<ParamId, Tensor<Wgpu<f32, i32>, 1>>,
+                    map_wu: HashMap<ParamId, Tensor<Wgpu<f32, i32>, 1>>,
+                }
+                impl ModuleVisitor<CpuB> for FanOutGrads<'_> {
+                    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<CpuB, D>>) {
+                        if let Some(gt) = param.val().grad_remove(self.grads) {
+                            let len: usize = gt.dims().iter().product();
+                            let flat = gt.reshape([len]);
+                            let host = flat.clone().into_data().to_vec::<f32>().expect("f32 grad");
+                            let wf_t = Tensor::<Wgpu<f32, i32>, 1>::from_data(
+                                TensorData::new(host, [len]),
+                                self.wgpu_dev,
+                            );
+                            self.map_wu.insert(self.cpu_to_wu[&param.id], wf_t.clone());
+                            self.map_wf.insert(self.cpu_to_wf[&param.id], wf_t);
+                            self.map_cpu.insert(param.id, flat);
+                        }
+                    }
+                }
+                let mut fan = FanOutGrads {
+                    grads: &mut grads,
+                    cpu_to_wf: &cpu_to_wf,
+                    cpu_to_wu: &cpu_to_wu,
+                    wgpu_dev,
+                    map_cpu: HashMap::new(),
+                    map_wf: HashMap::new(),
+                    map_wu: HashMap::new(),
+                };
+                m_cpu.visit(&mut fan);
+
+                let mut gp_c = MapGradProvider { map: fan.map_cpu };
+                let mut gp_wf = MapGradProvider { map: fan.map_wf };
+                let mut gp_wu = MapGradProvider { map: fan.map_wu };
+                m_cpu = opt_cpu.step_with(lr, m_cpu, &mut gp_c);
+                m_wgpu_f = opt_wgpu_f.step_with(lr, m_wgpu_f, &mut gp_wf);
+                m_wgpu_u = opt_wgpu_u.step_with(lr, m_wgpu_u, &mut gp_wu);
+                ema_wgpu_ref.update(&m_wgpu_u.valid(), 0.99);
+
+                // Verify missing-grad survival_head step stays 0 (exercises `fused_ema_only_kernel`).
+                assert_eq!(opt_wgpu_f.param_step(m_wgpu_f.survival_head.weight.id), 0);
+                assert_eq!(opt_wgpu_f.ema_steps(), (step + 1) as u64);
+            }
+
+            let w_cpu = m_cpu.flatten_weights();
+            let w_wf = m_wgpu_f.flatten_weights();
+            let w_wu = m_wgpu_u.flatten_weights();
+            let e_cpu = opt_cpu.ema_weights_flat(&m_cpu);
+            let e_wf = opt_wgpu_f.ema_weights_flat(&m_wgpu_f);
+            let e_wu = ema_wgpu_ref.inner().flatten_weights();
+
+            let w_cpu_vs_wf = max_abs_diff(&w_cpu, &w_wf);
+            let e_cpu_vs_wf = max_abs_diff(&e_cpu, &e_wf);
+            let w_wf_vs_wu = max_abs_diff(&w_wf, &w_wu);
+            let e_wf_vs_wu = max_abs_diff(&e_wf, &e_wu);
+
+            eprintln!(
+                "[Wave34A WGPU 10-step compact parity] device=({})\n  NdArray vs WGPU-fused: w_max={w_cpu_vs_wf:.2e} | ema_max={e_cpu_vs_wf:.2e}\n  WGPU-fused vs WGPU-fallback: w_max={w_wf_vs_wu:.2e} | ema_max={e_wf_vs_wu:.2e}",
+                hw.adapter_desc
+            );
+            assert!(w_cpu_vs_wf < 1e-5, "NdArray vs WGPU-fused weight diff={w_cpu_vs_wf:.2e}");
+            assert!(e_cpu_vs_wf < 1e-5, "NdArray vs WGPU-fused ema diff={e_cpu_vs_wf:.2e}");
+            assert!(w_wf_vs_wu < 1e-6, "WGPU-fused vs fallback weight diff={w_wf_vs_wu:.2e}");
+            assert!(e_wf_vs_wu < 1e-6, "WGPU-fused vs fallback ema diff={e_wf_vs_wu:.2e}");
+        }
+
+        // -----------------------------------------------------------------
+        // Part 2: Full 1.57M tactical_192x3 10-step WGPU-fused vs WGPU-fallback
+        // + V4GpuEma parity (exercises both small<=4096 and large>4096 kernels,
+        // Stage-1/Stage-2 portable shared-mem norm reduction, and ema_only).
+        // -----------------------------------------------------------------
+        {
+            let cfg = V4Config::tactical_192x3().with_smolgen(false);
+            let mut m_f = V4Model::<WgpuB>::new(cfg, wgpu_dev);
+            let init_flat = m_f.flatten_weights();
+            let mut m_u = V4Model::<WgpuB>::new(cfg, wgpu_dev)
+                .load_weights_from_flat(&init_flat, wgpu_dev)
+                .unwrap();
+            let mut ema_u = V4GpuEma::new(m_u.valid());
+
+            let mut opt_f = opt_cfg.init::<WgpuB>().with_cubecl_fused(true);
+            let mut opt_u = opt_cfg.init::<WgpuB>().with_cubecl_fused(false);
+
+            let mut f_ids = CollectIds(Vec::new());
+            let mut u_ids = CollectIds(Vec::new());
+            m_f.visit(&mut f_ids);
+            m_u.visit(&mut u_ids);
+            let f_to_u: HashMap<ParamId, ParamId> =
+                f_ids.0.into_iter().zip(u_ids.0).collect();
+
+            let b = 4usize;
+            let n = 8usize;
+            let a = 8usize;
+            let mut rng = SplitMix64::new(34_192);
+            let ent = Tensor::<WgpuB, 3>::from_data(
+                TensorData::new(
+                    (0..b * n * cfg.entity_dim).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.4).collect::<Vec<_>>(),
+                    [b, n, cfg.entity_dim],
+                ),
+                wgpu_dev,
+            );
+            let mask = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![1.0f32; b * n], [b, n]), wgpu_dev);
+            let pairs = Tensor::<WgpuB, 3, Int>::from_data(
+                TensorData::new(
+                    (0..b * n * n).map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32).collect::<Vec<_>>(),
+                    [b, n, n],
+                ),
+                wgpu_dev,
+            );
+            let goal = Tensor::<WgpuB, 2>::from_data(
+                TensorData::new(
+                    (0..b * cfg.goal_dim).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.4).collect::<Vec<_>>(),
+                    [b, cfg.goal_dim],
+                ),
+                wgpu_dev,
+            );
+            let acts = Tensor::<WgpuB, 3>::from_data(
+                TensorData::new(
+                    (0..b * a * cfg.action_dim).map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.4).collect::<Vec<_>>(),
+                    [b, a, cfg.action_dim],
+                ),
+                wgpu_dev,
+            );
+            let ai = Tensor::<WgpuB, 2, Int>::from_data(
+                TensorData::new((0..b * a).map(|k| (k % n) as i32).collect::<Vec<_>>(), [b, a]),
+                wgpu_dev,
+            );
+            let ti = Tensor::<WgpuB, 2, Int>::from_data(
+                TensorData::new((0..b * a).map(|k| ((k + 2) % n) as i32).collect::<Vec<_>>(), [b, a]),
+                wgpu_dev,
+            );
+            let t_pol = Tensor::<WgpuB, 2>::from_data(
+                TensorData::new((0..b * a).map(|_| rng.next_f32() * 2.0 - 1.0).collect::<Vec<_>>(), [b, a]),
+                wgpu_dev,
+            );
+            let a_mask = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![1.0f32; b * a], [b, a]), wgpu_dev);
+
+            let mut losses = Vec::with_capacity(10);
+            for step in 0..10usize {
+                let o = m_f.forward(
+                    ent.clone(),
+                    mask.clone(),
+                    pairs.clone(),
+                    Some(goal.clone()),
+                    acts.clone(),
+                    ai.clone(),
+                    ti.clone(),
+                );
+                let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                    + o.value.hl_logits.powf_scalar(2.0).mean()
+                    + o.policy_q.sibling_q.powf_scalar(2.0).mean();
+                let lv = l.clone().into_data().to_vec::<f32>().unwrap()[0];
+                assert!(lv.is_finite(), "non-finite WGPU loss at step {step}: {lv}");
+                losses.push(lv);
+                let mut g = l.backward();
+
+                struct SplitWgpuGrads<'a> {
+                    grads: &'a mut <WgpuB as AutodiffBackend>::Gradients,
+                    f_to_u: &'a HashMap<ParamId, ParamId>,
+                    map_f: HashMap<ParamId, Tensor<Wgpu<f32, i32>, 1>>,
+                    map_u: HashMap<ParamId, Tensor<Wgpu<f32, i32>, 1>>,
+                }
+                impl ModuleVisitor<WgpuB> for SplitWgpuGrads<'_> {
+                    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<WgpuB, D>>) {
+                        if let Some(gt) = param.val().grad_remove(self.grads) {
+                            let len: usize = gt.dims().iter().product();
+                            let flat = gt.reshape([len]);
+                            self.map_u.insert(self.f_to_u[&param.id], flat.clone());
+                            self.map_f.insert(param.id, flat);
+                        }
+                    }
+                }
+                let mut split = SplitWgpuGrads {
+                    grads: &mut g,
+                    f_to_u: &f_to_u,
+                    map_f: HashMap::new(),
+                    map_u: HashMap::new(),
+                };
+                m_f.visit(&mut split);
+
+                let mut gp_f = MapGradProvider { map: split.map_f };
+                let mut gp_u = MapGradProvider { map: split.map_u };
+                m_f = opt_f.step_with(lr, m_f, &mut gp_f);
+                m_u = opt_u.step_with(lr, m_u, &mut gp_u);
+                ema_u.update(&m_u.valid(), 0.99);
+            }
+
+            assert!(
+                losses[9] < losses[0] * 0.5,
+                "WGPU 192x3 loss did not converge: {:.4} -> {:.4}",
+                losses[0],
+                losses[9]
+            );
+            assert_eq!(opt_f.param_step(m_f.survival_head.weight.id), 0);
+            assert_eq!(opt_f.param_step(m_f.enc_linear.weight.id), 10);
+            assert_eq!(opt_f.ema_steps(), 10);
+
+            let w_err = max_abs_diff(&m_f.flatten_weights(), &m_u.flatten_weights());
+            let e_err = max_abs_diff(&opt_f.ema_weights_flat(&m_f), &ema_u.inner().flatten_weights());
+            eprintln!(
+                "[Wave34A WGPU 10-step 192x3 parity] loss {:.4}->{:.4} | w_max={w_err:.2e} | ema_max={e_err:.2e} | note=WGPU/Vulkan only (never implies ROCm/CUDA)",
+                losses[0], losses[9]
+            );
+            assert!(w_err < 1e-6, "WGPU 192x3 fused vs fallback weight diff={w_err:.2e}");
+            assert!(e_err < 1e-6, "WGPU 192x3 fused vs fallback ema diff={e_err:.2e}");
+        }
+    }
+
+    #[test]
+    #[ignore = "Wave 34A: 2-run synced WGPU Vulkan SPIR-V V4Model A/B benchmark (unfused fallback vs fused CubeCL V4FusedAdamW); run with --ignored --nocapture --test-threads=1"]
+    fn cross_vendor_wgpu_v4_fused_adamw_ab_bench() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+
+        use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+        use burn_core::module::{Module, ModuleVisitor, ParamId};
+        use burn_core::tensor::backend::Backend;
+        use cortex_nn::{GradProvider, masked_t2_kl_loss};
+
+        type WgpuB = Autodiff<Wgpu<f32, i32>, NoCheckpointing>;
+
+        let hw = init_and_verify_real_wgpu_gpu();
+        let dev = &hw.device;
+        let cfg = V4Config::tactical_192x3().with_smolgen(false);
+        let opt_cfg = V4FusedAdamWConfig::new()
+            .with_weight_decay(1e-4)
+            .with_max_grad_norm(Some(1.0))
+            .with_ema_decay(Some(0.995));
+
+        eprintln!(
+            "[Wave34A WGPU A/B Bench] device=({}) | spirv_compiler={} | params={} | note=WGPU/Vulkan only (never implies ROCm/CUDA)",
+            hw.adapter_desc,
+            core::any::type_name::<burn_wgpu::VkSpirvCompiler>(),
+            cfg.param_count()
+        );
+
+        // -----------------------------------------------------------------
+        // Part 1: Isolated Optimizer + EMA Microbenchmark (2 runs, synced)
+        // -----------------------------------------------------------------
+        {
+            let b_s = 16usize;
+            let n_s = 16usize;
+            let a_s = 16usize;
+            let ent = Tensor::<WgpuB, 3>::from_data(
+                TensorData::new(vec![0.1f32; b_s * n_s * cfg.entity_dim], [b_s, n_s, cfg.entity_dim]),
+                dev,
+            );
+            let mask = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![1.0f32; b_s * n_s], [b_s, n_s]), dev);
+            let pairs = Tensor::<WgpuB, 3, Int>::from_data(
+                TensorData::new(vec![0i32; b_s * n_s * n_s], [b_s, n_s, n_s]),
+                dev,
+            );
+            let goal = Tensor::<WgpuB, 2>::from_data(
+                TensorData::new(vec![0.25f32; b_s * cfg.goal_dim], [b_s, cfg.goal_dim]),
+                dev,
+            );
+            let acts = Tensor::<WgpuB, 3>::from_data(
+                TensorData::new(vec![0.1f32; b_s * a_s * cfg.action_dim], [b_s, a_s, cfg.action_dim]),
+                dev,
+            );
+            let ai = Tensor::<WgpuB, 2, Int>::from_data(TensorData::new(vec![0i32; b_s * a_s], [b_s, a_s]), dev);
+            let ti = Tensor::<WgpuB, 2, Int>::from_data(TensorData::new(vec![1i32; b_s * a_s], [b_s, a_s]), dev);
+            let t_pol = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![0.05f32; b_s * a_s], [b_s, a_s]), dev);
+            let a_mask = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![1.0f32; b_s * a_s], [b_s, a_s]), dev);
+
+            let extract_grads = |m: &V4Model<WgpuB>| -> HashMap<ParamId, Tensor<Wgpu<f32, i32>, 1>> {
+                let o = m.forward(
+                    ent.clone(),
+                    mask.clone(),
+                    pairs.clone(),
+                    Some(goal.clone()),
+                    acts.clone(),
+                    ai.clone(),
+                    ti.clone(),
+                );
+                let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                    + o.value.hl_logits.mean()
+                    + o.policy_q.sibling_q.mean()
+                    + m.forward_survival(o.tokens).mean();
+                let mut g = l.backward();
+                struct Pull<'a> {
+                    grads: &'a mut <WgpuB as AutodiffBackend>::Gradients,
+                    out: HashMap<ParamId, Tensor<Wgpu<f32, i32>, 1>>,
+                }
+                impl ModuleVisitor<WgpuB> for Pull<'_> {
+                    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<WgpuB, D>>) {
+                        if let Some(gt) = param.val().grad_remove(self.grads) {
+                            let len: usize = gt.dims().iter().product();
+                            self.out.insert(param.id, gt.reshape([len]));
+                        }
+                    }
+                }
+                let mut pull = Pull {
+                    grads: &mut g,
+                    out: HashMap::new(),
+                };
+                m.visit(&mut pull);
+                pull.out
+            };
+
+            struct BorrowMapProvider<'a>(&'a HashMap<ParamId, Tensor<Wgpu<f32, i32>, 1>>);
+            impl GradProvider<WgpuB> for BorrowMapProvider<'_> {
+                fn take_grad<const D: usize>(
+                    &mut self,
+                    id: ParamId,
+                    tensor: &Tensor<WgpuB, D>,
+                ) -> Option<Tensor<Wgpu<f32, i32>, D>> {
+                    let dims = tensor.dims();
+                    self.0.get(&id).cloned().map(|g| g.reshape(dims))
+                }
+            }
+
+            let mut model_u = V4Model::<WgpuB>::new(cfg, dev);
+            let mut model_f = V4Model::<WgpuB>::new(cfg, dev);
+            let grads_u = extract_grads(&model_u);
+            let grads_f = extract_grads(&model_f);
+            let mut opt_u = opt_cfg.init::<WgpuB>().with_cubecl_fused(false);
+            let mut opt_f = opt_cfg.init::<WgpuB>().with_cubecl_fused(true);
+
+            for _ in 0..3 {
+                let mut pu = BorrowMapProvider(&grads_u);
+                model_u = opt_u.step_with(4e-4, model_u, &mut pu);
+                let mut pf = BorrowMapProvider(&grads_f);
+                model_f = opt_f.step_with(4e-4, model_f, &mut pf);
+            }
+            WgpuB::sync(dev).expect("sync warmup");
+
+            for run in 1..=2usize {
+                let rounds = 8usize;
+                let inner = 5usize;
+                let mut u_ms = Vec::with_capacity(rounds);
+                let mut f_ms = Vec::with_capacity(rounds);
+                for _ in 0..rounds {
+                    WgpuB::sync(dev).unwrap();
+                    let t0 = Instant::now();
+                    for _ in 0..inner {
+                        let mut pu = BorrowMapProvider(&grads_u);
+                        model_u = opt_u.step_with(4e-4, model_u, &mut pu);
+                    }
+                    WgpuB::sync(dev).unwrap();
+                    u_ms.push(t0.elapsed().as_secs_f64() * 1e3 / inner as f64);
+
+                    WgpuB::sync(dev).unwrap();
+                    let t1 = Instant::now();
+                    for _ in 0..inner {
+                        let mut pf = BorrowMapProvider(&grads_f);
+                        model_f = opt_f.step_with(4e-4, model_f, &mut pf);
+                    }
+                    WgpuB::sync(dev).unwrap();
+                    f_ms.push(t1.elapsed().as_secs_f64() * 1e3 / inner as f64);
+                }
+                u_ms.sort_by(|a, b| a.total_cmp(b));
+                f_ms.sort_by(|a, b| a.total_cmp(b));
+                eprintln!(
+                    "[Wave34A WGPU Isolated R{run} static_192x3 params={}] fallback(AdamW+Clip+EMA)={:.3}/{:.3}ms -> fused={:.3}/{:.3}ms (min {:.2}x, med {:.2}x, save {:.2}ms/step)",
+                    grads_f.len(),
+                    u_ms[0],
+                    u_ms[rounds / 2],
+                    f_ms[0],
+                    f_ms[rounds / 2],
+                    u_ms[0] / f_ms[0],
+                    u_ms[rounds / 2] / f_ms[rounds / 2],
+                    u_ms[rounds / 2] - f_ms[rounds / 2],
+                );
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // Part 2: Full Training Step A/B (`B=128, 512`, `N=16, 32`, `A=16`)
+        // -----------------------------------------------------------------
+        let ba = 16usize;
+        for &bs in &[128usize, 512] {
+            for &bn in &[16usize, 32] {
+                let mut rng = SplitMix64::new(34_500 + (bs as u64) * 31 + bn as u64);
+                let codes: Vec<i32> = (0..bs * bn * bn)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let pair_t = Tensor::<WgpuB, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), dev);
+                let ent_t = Tensor::<WgpuB, 3>::from_data(
+                    TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]),
+                    dev,
+                );
+                let mask_t = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), dev);
+                let goal_t = Tensor::<WgpuB, 2>::from_data(
+                    TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]),
+                    dev,
+                );
+                let act_t = Tensor::<WgpuB, 3>::from_data(
+                    TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]),
+                    dev,
+                );
+                let ai_t = Tensor::<WgpuB, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    dev,
+                );
+                let ti_t = Tensor::<WgpuB, 2, Int>::from_data(
+                    TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]),
+                    dev,
+                );
+                let t_pol = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), dev);
+                let a_mask = Tensor::<WgpuB, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), dev);
+
+                let mut model_u = V4Model::<WgpuB>::new(cfg, dev);
+                let mut opt_u = opt_cfg.init::<WgpuB>().with_cubecl_fused(false);
+                let mut model_f = V4Model::<WgpuB>::new(cfg, dev);
+                let mut opt_f = opt_cfg.init::<WgpuB>().with_cubecl_fused(true);
+
+                // Warmup 2 steps each
+                for _ in 0..2 {
+                    let ou = model_u.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                    let lu = masked_t2_kl_loss(ou.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                        + ou.value.hl_logits.mean()
+                        + ou.policy_q.sibling_q.mean();
+                    let gu = lu.backward();
+                    model_u = opt_u.step(4e-4, model_u, gu);
+
+                    let of = model_f.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                    let lf = masked_t2_kl_loss(of.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                        + of.value.hl_logits.mean()
+                        + of.policy_q.sibling_q.mean();
+                    let gf = lf.backward();
+                    model_f = opt_f.step(4e-4, model_f, gf);
+                }
+                WgpuB::sync(dev).expect("sync warmup");
+
+                for run in 1..=2usize {
+                    let rounds = 6usize;
+                    let mut u_ms = Vec::with_capacity(rounds);
+                    let mut f_ms = Vec::with_capacity(rounds);
+                    for _ in 0..rounds {
+                        WgpuB::sync(dev).unwrap();
+                        let t0 = Instant::now();
+                        let ou = model_u.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                        let lu = masked_t2_kl_loss(ou.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + ou.value.hl_logits.mean()
+                            + ou.policy_q.sibling_q.mean();
+                        let gu = lu.backward();
+                        model_u = opt_u.step(4e-4, model_u, gu);
+                        WgpuB::sync(dev).unwrap();
+                        u_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+
+                        WgpuB::sync(dev).unwrap();
+                        let t1 = Instant::now();
+                        let of = model_f.forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                        let lf = masked_t2_kl_loss(of.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + of.value.hl_logits.mean()
+                            + of.policy_q.sibling_q.mean();
+                        let gf = lf.backward();
+                        model_f = opt_f.step(4e-4, model_f, gf);
+                        WgpuB::sync(dev).unwrap();
+                        f_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+                    }
+                    u_ms.sort_by(|a, b| a.total_cmp(b));
+                    f_ms.sort_by(|a, b| a.total_cmp(b));
+                    let u_med = u_ms[rounds / 2];
+                    let f_med = f_ms[rounds / 2];
+                    let gain_pct = (u_med - f_med) / u_med * 100.0;
+                    let sps = (bs as f64) * 1000.0 / f_med;
+                    eprintln!(
+                        "[Wave34A WGPU Full R{run} B={bs:3} N={bn:2} A={ba}] fallback={:.2}/{:.2}ms -> fused={:.2}/{:.2}ms (gain={gain_pct:+.1}%, {:.2}x, {sps:.0} samples/s)",
+                        u_ms[0], u_med, f_ms[0], f_med, u_med / f_med
+                    );
+                }
+
+                // Sanity check finite weights after timed steps.
+                assert!(model_f.flatten_weights().iter().all(|x| x.is_finite()));
+            }
+        }
+    }
 }
 
 #[cfg(feature = "gpu-cuda")]

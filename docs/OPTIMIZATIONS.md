@@ -1009,3 +1009,30 @@ Zen-5 AMD Ryzen 7 9800X3D (`RUSTFLAGS="-C target-cpu=native"`, 2 interleaved rel
 | **CodeDungeon `1 × 128 → 48`** | `0.258 / 0.264 us` | **`0.093 / 0.093 us`** | **`2.76× / 2.84×`** | **`0.090 / 0.101 us`** | **`2.86× / 2.62×`** | `33.0 KB → 6.7 KB (4.90×) / 3.8 KB (8.58×)` | `0.00095 / 0.99998` \| `0.00962 / 0.99771` |
 | **CodeDungeon `64 × 128 → 48`** | `5.04 / 4.98 us` (`0.079 / 0.078 us/u`) | **`2.44 / 2.24 us`** (`0.038 / 0.035 us/u`) | **`2.07× / 2.23×`** | **`2.68 / 2.38 us`** (`0.042 / 0.037 us/u`) | **`1.88× / 2.09×`** | `33.0 KB → 6.7 KB (4.90×) / 3.8 KB (8.58×)` | `0.00113 / 0.99997` \| `0.00934 / 0.99780` |
 
+---
+
+### Wave 34A — Cross-Vendor `gpu-wgpu` Vulkan SPIR-V + Portable Wave32/Wave64-Safe CubeCL `V4FusedAdamW`
+
+- **Goal**: Enable native Vulkan SPIR-V compilation on `gpu-wgpu` (with automatic WGSL fallback on DX12/Metal) and generalize `V4FusedAdamW` (`crates/cortex-nn/src/v4_optim_cuda.rs`) from `CudaRuntime`-only to generic `R: CubeRuntime` (`CudaRuntime` + `WgpuRuntime`) with **zero Warp-32 assumptions** (safe on AMD Wave64, NVIDIA/AMD/Apple Wave32, and Intel Xe16).
+- **Changes**:
+  - `crates/cortex-nn/Cargo.toml`: Added internal `gpu-cubecl` feature (`cubecl`, `burn-cubecl`, `burn-fusion`, `burn-ir`, `burn-tensor`), stripped hardcoded `cuda` from `cubecl`'s default features so `gpu-wgpu` pulls `cubecl/wgpu` + `burn-wgpu/vulkan` (`cubecl-spirv 0.10.0`) with **zero `cubecl-cuda`**, **zero forbidden crates** (`burn-candle`/`burn-tch`/`burn-dataset`/`rusqlite`/`libsqlite3-sys`), and **100% zero-dep `default = []`**.
+  - `crates/cortex-nn/src/v4_optim_cuda.rs`: Generalized `FusedAdamWOp`, `FusedEmaOnlyOp`, `step_param_cube`, and `ema_only_cube` to `R: CubeRuntime`, dispatching `Cuda`, `Wgpu<f32, i32, u32>`, and `Vulkan` (`Wgpu<f32, i32, u8>`). Replaced all Wave32-assuming `CubeDim::new_2d(32, 8)` + `plane_sum` reductions (`block_sum_256_broadcast`, `block_sum_256_to_lane0`, `load_clip_scale_from_partials`) with uniform-control-flow `CubeDim::new_1d(256)` `SharedMemory<f32>` binary tree reductions (**0 `plane_sum` calls** — eliminates AMD Wave64 2× double-counting). Added per-instance `with_cubecl_fused` / `set_cubecl_fused` / `is_cubecl_fused` for clean A/B fallback comparison.
+  - `crates/cortex-nn/tests/cross_vendor_parity.rs`: Added `cross_vendor_wgpu_10step_fused_adamw_ema_parity` (`NdArray` vs `WGPU-fused` vs `WGPU-fallback` + `V4GpuEma`, plus 1.57M `tactical_192x3` 10-step convergence & missing-grad `fused_ema_only_kernel`) and `cross_vendor_wgpu_v4_fused_adamw_ab_bench` (2-run synced `B=128,512 × N=16,32` A/B benchmark).
+- **Verification**:
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p cortex-nn --features burn-ndarray v4_optim`, `RUSTFLAGS="-D warnings" cargo check -p cortex-nn --features burn-ndarray,gpu-wgpu,gpu-cuda --tests`.
+  - WGPU Vulkan SPIR-V parity (`NVIDIA GeForce RTX 5070 Ti`, Vulkan `driver="NVIDIA" driver_info="617.14"`, `cubecl_spirv::compiler::SpirvCompiler`): scalar tails/edge-cases `< 1e-6`, 10-step compact `NdArray` vs `WGPU-fused` `w_max=2.24e-8 / ema_max=1.19e-7`, 10-step 1.57M `tactical_192x3` `WGPU-fused` vs fallback `w_max=9.54e-7 / ema_max=8.34e-7` (loss `0.2084 → 0.0161`), `cross_vendor_wgpu_{compact_g2,tact192_g1}` **0 bit diffs across 2 fresh runs**. *(Note: WGPU/Vulkan parity validates WebGPU/Vulkan SPIR-V compute on the reported hardware adapter only and never implies ROCm or CUDA compatibility.)*
+  - CUDA zero-regression parity (`CudaDevice(0)`): `v4_optim_cuda_*` 10-step `w_max=2.24e-8 / ema_max=1.19e-7` (`smolgen=false/true`), `cross_vendor_cuda_*` **0 bit diffs repeatability**.
+
+Clean solo GPU 2-run synced A/B benchmarks (`NVIDIA GeForce RTX 5070 Ti`, `V4Model tactical_192x3`, `1,572,287` params, `A=16`, `clip=1.0`, `ema=0.995`):
+
+| Workload (`WGPU Vulkan SPIR-V` \| `CUDA` regression check) | Fallback min / med (R1 \| R2) | **Fused CubeCL min / med (R1 \| R2)** | **Med Speedup (R1 \| R2)** | Throughput |
+|---|---|---|---|---|
+| **WGPU Isolated `V4FusedAdamW` (41 params)** | `5.89 / 12.28 ms` \| `5.36 / 11.45 ms` | **`0.92 / 1.46 ms`** \| **`1.11 / 1.74 ms`** | **`8.41×`** \| **`6.57×`** | `-10.82 / -9.71 ms/step` |
+| **WGPU Full `B=128 N=16`** | `33.88 / 45.17 ms` \| `19.36 / 50.26 ms` | **`15.39 / 32.22 ms`** \| **`13.56 / 20.90 ms`** | **`1.40×`** \| **`2.41×`** | `3,972` \| `6,126 samples/s` |
+| **WGPU Full `B=128 N=32`** | `30.44 / 54.10 ms` \| `21.32 / 62.54 ms` | **`21.35 / 35.24 ms`** \| **`18.16 / 40.23 ms`** | **`1.54×`** \| **`1.55×`** | `3,632` \| `3,181 samples/s` |
+| **WGPU Full `B=512 N=16`** | `33.79 / 68.63 ms` \| `33.69 / 51.23 ms` | **`32.21 / 46.19 ms`** \| **`31.82 / 38.61 ms`** | **`1.49×`** \| **`1.33×`** | `11,085` \| `13,262 samples/s` |
+| **WGPU Full `B=512 N=32`** | `46.50 / 58.84 ms` \| `44.79 / 50.71 ms` | **`46.49 / 50.48 ms`** \| **`42.59 / 47.82 ms`** | **`1.17×`** \| **`1.06×`** | `10,142` \| `10,707 samples/s` |
+| **CUDA Regression Check Isolated `static` / `smolgen`** | `10.14 / 19.11 ms` \| `9.26 / 15.54 ms` | **`0.74 / 1.47 ms`** \| **`1.18 / 2.26 ms`** | **`12.97×`** \| **`6.88×`** | Zero regression |
+| **CUDA Regression Check Full `B=512 N=16/32/64 static`** | `30.02 / 44.09 / 49.66 ms` med | **`13.51 / 21.16 / 37.97 ms` med** | **`2.22× / 2.08× / 1.31×`** | Zero regression |
+
+
