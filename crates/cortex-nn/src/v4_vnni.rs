@@ -523,8 +523,16 @@ impl PackedI8Matrix {
                 }
                 let raw_scale = if max_abs > 1e-12 { max_abs / 7.0 } else { 0.0 };
                 let sh = f32_to_f16(raw_scale);
-                *s_slot = sh;
                 let eff_scale = f16_to_f32(sh);
+                if !eff_scale.is_finite() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "write_w4_group32_cols_from_packed: weight overflows FP16 group scale at out={o}, group={g}"
+                        ),
+                    ));
+                }
+                *s_slot = sh;
                 let inv_scale = if eff_scale > 0.0 { 1.0 / eff_scale } else { 0.0 };
 
                 let mut k = k0;
@@ -599,8 +607,16 @@ impl PackedI8Matrix {
                 }
                 let raw_scale = if max_abs > 1e-12 { max_abs / 7.0 } else { 0.0 };
                 let sh = f32_to_f16(raw_scale);
-                *s_slot = sh;
                 let eff_scale = f16_to_f32(sh);
+                if !eff_scale.is_finite() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "write_w4_group32_cols_from_packed: weight overflows FP16 group scale at out={o}, group={g}"
+                        ),
+                    ));
+                }
+                *s_slot = sh;
                 let inv_scale = if eff_scale > 0.0 { 1.0 / eff_scale } else { 0.0 };
 
                 let mut k = k0;
@@ -7939,6 +7955,12 @@ pub fn save_cbin_v5_compressed(
             ),
         ));
     }
+    if let Some(idx) = weights.iter().position(|v| !v.is_finite()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("v5 compressed weight at index {idx} is non-finite (NaN or Inf)"),
+        ));
+    }
     if let Some(parent) = path.as_ref().parent()
         && !parent.as_os_str().is_empty()
     {
@@ -8068,6 +8090,35 @@ pub fn save_cbin_v5_compressed(
     w.flush()
 }
 
+/// Reads `count` little-endian `f32` values from `r`, rejecting any `NaN` or `±Inf` with
+/// `io::ErrorKind::InvalidData`.
+pub(crate) fn read_finite_f32_vec<R: Read>(
+    r: &mut R,
+    count: usize,
+    label: &str,
+) -> io::Result<Vec<f32>> {
+    let byte_len = count.checked_mul(4).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label}: f32 byte length overflow"),
+        )
+    })?;
+    let mut raw = vec![0u8; byte_len];
+    r.read_exact(&mut raw)?;
+    let mut out = Vec::with_capacity(count);
+    for (idx, &chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+        let v = f32::from_le_bytes(chunk);
+        if !v.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{label}: non-finite f32 (NaN or Inf) at index {idx}"),
+            ));
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
 /// Loads a compressed `.cbin` v5 (`W8` or `W4Group32`) checkpoint straight into a single-copy
 /// `CpuV4VnniNet` (unpacking `W4Group32` directly into `W8/u7` packed panels and baking the
 /// 2,304-entry `PairBias` LUT at load time).
@@ -8098,14 +8149,9 @@ pub fn load_cbin_v5_vnni(
     let val_out = cfg.val_out_dim();
     let lh_pb = cfg.n_layers * cfg.n_heads * cfg.pair_buckets;
 
-    // 1. Read compact FP32 remainder.
+    // 1. Read compact FP32 remainder (rejecting NaN / ±Inf).
     let fp32_len = hdr.fp32_remainder_len as usize;
-    let mut raw_fp32 = vec![0u8; fp32_len * 4];
-    r.read_exact(&mut raw_fp32)?;
-    let mut fp32 = Vec::with_capacity(fp32_len);
-    for &chunk in raw_fp32.as_chunks::<4>().0 {
-        fp32.push(f32::from_le_bytes(chunk));
-    }
+    let fp32 = read_finite_f32_vec(&mut r, fp32_len, "v5 compressed FP32 remainder")?;
 
     let mut cur = 0usize;
     let take = |cur: &mut usize, len: usize| -> &[f32] {
@@ -9480,5 +9526,115 @@ mod wave32b_tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn wave41a_cbin_v5_rejects_non_finite_fp32_remainder() {
+        let cfg = V4Config::student_96x2().with_smolgen(true);
+        let fp = CpuV4Net::deterministic_init(cfg, 41_101).expect("fp init");
+        let tmp = std::env::temp_dir().join(format!(
+            "cortex_w41a_v5_rem_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let d = cfg.d_model;
+        let d_pol = cfg.d_pol;
+        let val_out = cfg.val_out_dim();
+        let lh_pb = cfg.n_layers * cfg.n_heads * cfg.pair_buckets;
+        let sg_out = 2 * cfg.n_heads;
+
+        // Compute exact f32 indices of distinct FP32 remainder sections.
+        let idx_pair_table = 0usize;
+        let idx_pair_table_dyn = lh_pb;
+        let idx_film_b = 2 * lh_pb;
+        let idx_layer0_norm1 = idx_film_b + cfg.film_out_dim();
+        let idx_layer0_norm2 = idx_layer0_norm1 + d;
+        let idx_layer0_sg_w = idx_layer0_norm2 + d;
+        let idx_layer0_sg_b = idx_layer0_sg_w + d * sg_out;
+        let after_layers =
+            idx_layer0_norm1 + cfg.n_layers * (2 * d + d * sg_out + sg_out);
+        let idx_final_norm = after_layers;
+        let idx_val_fc1_b = idx_final_norm + d;
+        let idx_val_fc2_w = idx_val_fc1_b + d;
+        let idx_val_fc2_b = idx_val_fc2_w + d * val_out;
+        let idx_act_b = idx_val_fc2_b + val_out;
+        let idx_pol_o_b = idx_act_b + d_pol;
+        let idx_pol_fc1_b = idx_pol_o_b + d_pol;
+        let idx_pol_fc2_w = idx_pol_fc1_b + d_pol;
+        let idx_pol_fc2_b = idx_pol_fc2_w + d_pol * 2;
+        let sample_indices = [
+            idx_pair_table,
+            idx_pair_table_dyn,
+            idx_film_b,
+            idx_layer0_norm1,
+            idx_layer0_norm2,
+            idx_layer0_sg_w,
+            idx_layer0_sg_b,
+            idx_final_norm,
+            idx_val_fc1_b,
+            idx_val_fc2_w,
+            idx_val_fc2_b,
+            idx_act_b,
+            idx_pol_o_b,
+            idx_pol_fc1_b,
+            idx_pol_fc2_w,
+            idx_pol_fc2_b,
+            idx_pol_fc2_b + 1,
+        ];
+
+        for (tag, fmt) in [("w8", CbinFormat::W8), ("w4", CbinFormat::W4Group32)] {
+            let valid_path = tmp.join(format!("valid_{tag}.cbin"));
+            save_cbin_v5_compressed(&valid_path, &cfg, fp.weights(), fmt)
+                .expect("save valid v5");
+            let valid_bytes = std::fs::read(&valid_path).expect("read valid bytes");
+
+            // Valid checkpoint loads cleanly and matches direct CpuV4VnniNet on W8.
+            let loaded_ok = load_cbin_v5_vnni(&valid_path, Some(cfg.schema_hash))
+                .expect("valid v5 load");
+            if fmt == CbinFormat::W8 {
+                let direct = CpuV4VnniNet::from_weights(cfg, fp.weights()).expect("direct vnni");
+                let mut sc_a = CpuV4VnniScratch::for_config(&cfg, 4, 2, 2);
+                let mut sc_b = CpuV4VnniScratch::for_config(&cfg, 4, 2, 2);
+                let entities = vec![0.25f32; 4 * cfg.entity_dim];
+                let mask = vec![1.0f32; 4];
+                let pair_codes = vec![0u32; 16];
+                let goal = vec![0.1f32; cfg.goal_dim];
+                loaded_ok.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_a);
+                direct.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_b);
+                assert_eq!(
+                    loaded_ok.forward_value(&mut sc_a).value_unit.to_bits(),
+                    direct.forward_value(&mut sc_b).value_unit.to_bits()
+                );
+            }
+
+            let mut cur = std::io::Cursor::new(valid_bytes.as_slice());
+            let hdr = read_cbin_v5_compressed_header_from(&mut cur).expect("hdr");
+            let rem_off = cur.position() as usize;
+            assert_eq!(idx_pol_fc2_b + 2, hdr.fp32_remainder_len as usize);
+
+            let bad_path = tmp.join(format!("corrupt_{tag}.cbin"));
+            for &f_idx in &sample_indices {
+                for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    let mut bytes = valid_bytes.clone();
+                    let off = rem_off + f_idx * 4;
+                    bytes[off..off + 4].copy_from_slice(&bad_val.to_le_bytes());
+                    std::fs::write(&bad_path, &bytes).expect("write corrupt v5");
+                    let err = load_cbin_v5_vnni(&bad_path, Some(cfg.schema_hash))
+                        .expect_err("non-finite v5 FP32 remainder must fail");
+                    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                }
+            }
+        }
+
+        // Non-finite weights in FP32 remainder must also be rejected upfront by save_cbin_v5_compressed.
+        let mut bad_w = fp.weights().to_vec();
+        bad_w[cfg.layout().pair_table.off] = f32::NAN;
+        let bad_save = tmp.join("bad_save.cbin");
+        let err = save_cbin_v5_compressed(&bad_save, &cfg, &bad_w, CbinFormat::W8)
+            .expect_err("save_cbin_v5_compressed must reject non-finite remainder");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -31,7 +31,7 @@ use crate::v4_cpu::{
     CpuV4Net, CpuV4Scratch, CpuV4Value, PackedSmolgen, PackedV4Weights, V4StateRef,
     decode_v4_value, next_batch_chunk_end, next_model_gen,
 };
-use crate::v4_vnni::{VnniBackend, active_vnni_backend};
+use crate::v4_vnni::{VnniBackend, active_vnni_backend, read_finite_f32_vec};
 #[cfg(test)]
 use crate::v4_vnni::{quantize_activations_u7, quantize_row_u7_with_extrema};
 
@@ -191,7 +191,8 @@ impl PackedW4Group32Matrix {
     }
 
     /// Quantizes row-major `[d_in, d_out]` FP32 weights directly into native `W4Group32` panels,
-    /// returning `Err` if lengths mismatch or any weight is `NaN` or `Inf`.
+    /// returning `Err` if lengths mismatch, any weight is `NaN`/`Inf`, or any per-32-group scale
+    /// overflows FP16 (`max_abs / 7.0 > 65504.0`).
     pub fn try_from_f32(src: &[f32], d_in: usize, d_out: usize) -> Result<Self, &'static str> {
         if src.len() != d_in.saturating_mul(d_out) {
             return Err("PackedW4Group32Matrix: weight slice length mismatch");
@@ -303,20 +304,25 @@ impl PackedW4Group32Matrix {
         });
     }
 
-    pub(crate) fn from_concat4_f32(
+    /// Fallibly quantizes and concatenates four `[d_in, d_out_part]` row-major FP32 matrices
+    /// along the output dimension, returning `Err` on dimension/length mismatch, non-finite
+    /// weights, or FP16 group-scale overflow.
+    pub fn try_from_concat4_f32(
         s0: &[f32],
         s1: &[f32],
         s2: &[f32],
         s3: &[f32],
         d_in: usize,
         d_out_part: usize,
-    ) -> Self {
-        debug_assert_eq!(d_out_part % 16, 0);
-        let m0 = Self::from_f32(s0, d_in, d_out_part);
-        let m1 = Self::from_f32(s1, d_in, d_out_part);
-        let m2 = Self::from_f32(s2, d_in, d_out_part);
-        let m3 = Self::from_f32(s3, d_in, d_out_part);
-        Self::concat4(&m0, &m1, &m2, &m3)
+    ) -> Result<Self, &'static str> {
+        if !d_out_part.is_multiple_of(16) {
+            return Err("PackedW4Group32Matrix: concat4 d_out_part must be a multiple of 16");
+        }
+        let m0 = Self::try_from_f32(s0, d_in, d_out_part)?;
+        let m1 = Self::try_from_f32(s1, d_in, d_out_part)?;
+        let m2 = Self::try_from_f32(s2, d_in, d_out_part)?;
+        let m3 = Self::try_from_f32(s3, d_in, d_out_part)?;
+        Ok(Self::concat4(&m0, &m1, &m2, &m3))
     }
 
     pub(crate) fn concat4(m0: &Self, m1: &Self, m2: &Self, m3: &Self) -> Self {
@@ -430,11 +436,22 @@ pub(crate) struct PackedW4Linear {
 }
 
 impl PackedW4Linear {
-    pub(crate) fn from_f32(w_src: &[f32], b_src: &[f32], d_in: usize, d_out: usize) -> Self {
-        Self {
-            w: PackedW4Group32Matrix::from_f32(w_src, d_in, d_out),
-            b: AlignedBuf::from_slice_padded(b_src),
+    pub(crate) fn try_from_f32(
+        w_src: &[f32],
+        b_src: &[f32],
+        d_in: usize,
+        d_out: usize,
+    ) -> Result<Self, &'static str> {
+        if b_src.len() != d_out {
+            return Err("PackedW4Linear: bias slice length mismatch");
         }
+        if b_src.iter().any(|&v| !v.is_finite()) {
+            return Err("PackedW4Linear: non-finite bias (NaN or Inf)");
+        }
+        Ok(Self {
+            w: PackedW4Group32Matrix::try_from_f32(w_src, d_in, d_out)?,
+            b: AlignedBuf::from_slice_padded(b_src),
+        })
     }
 
     #[inline]
@@ -5388,14 +5405,18 @@ fn bake_pair_luts(cfg: &V4Config, pair_table: &[f32], pair_table_dyn: Option<&[f
 }
 
 impl CpuV4W4Net {
+    /// Fallibly quantizes an FP32 `CpuV4Net` directly into native `W4Group32` panels, returning
+    /// `Err` if any weight is non-finite or overflows the FP16 per-32-group scale.
+    pub fn try_from_v4_net(base: &CpuV4Net) -> Result<Self, String> {
+        let cfg = *base.config();
+        let tier = base.tier();
+        Self::from_weights(cfg, base.weights()).map(|net| net.with_fp32_tier(tier))
+    }
+
     /// Quantizes an FP32 `CpuV4Net` directly into native `W4Group32` panels (bit-exact with
     /// saving `.cbin` v5 `W4Group32` and loading via `load_cbin_v5_w4_native`).
     pub fn from_v4_net(base: &CpuV4Net) -> Self {
-        let cfg = *base.config();
-        let tier = base.tier();
-        Self::from_weights(cfg, base.weights())
-            .expect("valid CpuV4Net weights")
-            .with_fp32_tier(tier)
+        Self::try_from_v4_net(base).expect("valid CpuV4Net weights")
     }
 
     /// Builds `CpuV4W4Net` directly from canonical flat FP32 weights.
@@ -5421,20 +5442,22 @@ impl CpuV4W4Net {
             .map(|sl| flat[sl.off..sl.off + sl.len].to_vec());
         let baked_pair_lut = bake_pair_luts(&config, &pair_table, pair_table_dyn.as_deref());
 
-        let q_mat = |sl: crate::v4_config::MatrixSlice| {
-            PackedW4Group32Matrix::from_f32(
+        let q_mat = |sl: crate::v4_config::MatrixSlice| -> Result<PackedW4Group32Matrix, String> {
+            PackedW4Group32Matrix::try_from_f32(
                 &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
                 sl.d_in,
                 sl.d_out,
             )
+            .map_err(String::from)
         };
-        let q_lin = |sl: crate::config::LinearSlice| {
-            PackedW4Linear::from_f32(
+        let q_lin = |sl: crate::config::LinearSlice| -> Result<PackedW4Linear, String> {
+            PackedW4Linear::try_from_f32(
                 &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
                 &flat[sl.b_off..sl.b_off + sl.d_out],
                 sl.d_in,
                 sl.d_out,
             )
+            .map_err(String::from)
         };
         let pack_vec = |sl: crate::v4_config::VecSlice| {
             AlignedBuf::from_slice_padded(&flat[sl.off..sl.off + sl.len])
@@ -5444,19 +5467,21 @@ impl CpuV4W4Net {
             .layers
             .iter()
             .enumerate()
-            .map(|(i, l)| W4LayerV4 {
-                norm1: pack_vec(l.norm1),
-                qkv: q_mat(l.qkv),
-                o_proj: q_mat(l.o_proj),
-                norm2: pack_vec(l.norm2),
-                gate_up: q_mat(l.gate_up),
-                down: q_mat(l.down),
-                smolgen: layout
-                    .smolgen_projs
-                    .get(i)
-                    .map(|&sl| PackedSmolgen::from_flat(sl, flat)),
+            .map(|(i, l)| -> Result<W4LayerV4, String> {
+                Ok(W4LayerV4 {
+                    norm1: pack_vec(l.norm1),
+                    qkv: q_mat(l.qkv)?,
+                    o_proj: q_mat(l.o_proj)?,
+                    norm2: pack_vec(l.norm2),
+                    gate_up: q_mat(l.gate_up)?,
+                    down: q_mat(l.down)?,
+                    smolgen: layout
+                        .smolgen_projs
+                        .get(i)
+                        .map(|&sl| PackedSmolgen::from_flat(sl, flat)),
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
         let val_out = config.val_out_dim();
         let val_out_pad = val_out.div_ceil(16) * 16;
@@ -5486,16 +5511,16 @@ impl CpuV4W4Net {
             pair_table,
             pair_table_dyn,
             baked_pair_lut,
-            enc_proj: q_mat(layout.enc_proj),
-            film_proj: layout.film_proj.map(q_lin),
+            enc_proj: q_mat(layout.enc_proj)?,
+            film_proj: layout.film_proj.map(q_lin).transpose()?,
             layers,
             final_norm: pack_vec(layout.final_norm),
-            val_fc1: q_lin(layout.val_fc1),
+            val_fc1: q_lin(layout.val_fc1)?,
             val_fc2_w_pad,
             val_fc2_b_pad,
             val_out_pad,
-            act_proj: q_lin(layout.act_proj),
-            pol_kvat: PackedW4Group32Matrix::from_concat4_f32(
+            act_proj: q_lin(layout.act_proj)?,
+            pol_kvat: PackedW4Group32Matrix::try_from_concat4_f32(
                 &flat[layout.pol_k.w_off..layout.pol_k.w_off + config.d_model * config.d_pol],
                 &flat[layout.pol_v.w_off..layout.pol_v.w_off + config.d_model * config.d_pol],
                 &flat[layout.actor_proj.w_off
@@ -5504,9 +5529,10 @@ impl CpuV4W4Net {
                     ..layout.target_proj.w_off + config.d_model * config.d_pol],
                 config.d_model,
                 config.d_pol,
-            ),
-            pol_o: q_lin(layout.pol_o),
-            pol_fc1: q_lin(layout.pol_fc1),
+            )
+            .map_err(String::from)?,
+            pol_o: q_lin(layout.pol_o)?,
+            pol_fc1: q_lin(layout.pol_fc1)?,
             pol_fc2_w0,
             pol_fc2_w1,
             pol_fc2_b,
@@ -8317,12 +8343,7 @@ pub fn load_cbin_v5_w4_native(
     let lh_pb = cfg.n_layers * cfg.n_heads * cfg.pair_buckets;
 
     let fp32_len = hdr.fp32_remainder_len as usize;
-    let mut raw_fp32 = vec![0u8; fp32_len * 4];
-    r.read_exact(&mut raw_fp32)?;
-    let mut fp32 = Vec::with_capacity(fp32_len);
-    for &chunk in raw_fp32.as_chunks::<4>().0 {
-        fp32.push(f32::from_le_bytes(chunk));
-    }
+    let fp32 = read_finite_f32_vec(&mut r, fp32_len, "v5 W4Group32 FP32 remainder")?;
 
     let mut cur = 0usize;
     let take = |cur: &mut usize, len: usize| -> &[f32] {
@@ -9209,5 +9230,133 @@ mod wave32c_w4_tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn wave41a_w4_rejects_non_finite_remainder_and_f16_scale_overflow() {
+        use crate::v4_vnni::save_cbin_v5_compressed;
+
+        let cfg = V4Config::student_96x2().with_smolgen(true);
+        let fp = CpuV4Net::deterministic_init(cfg, 41_201).expect("fp init");
+        let tmp = std::env::temp_dir().join(format!(
+            "cortex_w41a_w4_val_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 1. Valid .cbin v5 W4Group32 roundtrip stays bit-identical.
+        let valid_w4_path = tmp.join("valid_w4.cbin");
+        save_cbin_v5_compressed(&valid_w4_path, &cfg, fp.weights(), CbinFormat::W4Group32)
+            .expect("save valid v5 w4");
+        let valid_bytes = std::fs::read(&valid_w4_path).expect("read valid w4 bytes");
+        let loaded_ok = load_cbin_v5_w4_native(&valid_w4_path, Some(cfg.schema_hash))
+            .expect("load valid w4 native");
+        let direct = CpuV4W4Net::try_from_v4_net(&fp).expect("try_from_v4_net");
+        let mut sc_a = CpuV4W4Scratch::for_config(&cfg, 4, 2, 2);
+        let mut sc_b = CpuV4W4Scratch::for_config(&cfg, 4, 2, 2);
+        let entities = vec![0.25f32; 4 * cfg.entity_dim];
+        let mask = vec![1.0f32; 4];
+        let pair_codes = vec![0u32; 16];
+        let goal = vec![0.1f32; cfg.goal_dim];
+        loaded_ok.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_a);
+        direct.forward_trunk(&entities, &mask, &pair_codes, &goal, &mut sc_b);
+        assert_eq!(
+            loaded_ok.forward_value(&mut sc_a).value_unit.to_bits(),
+            direct.forward_value(&mut sc_b).value_unit.to_bits()
+        );
+
+        // 2. Corrupting any FP32 remainder section in .cbin v5 W4Group32 returns Err(InvalidData).
+        let mut cur = std::io::Cursor::new(valid_bytes.as_slice());
+        let hdr = read_cbin_v5_compressed_header_from(&mut cur).expect("hdr");
+        let rem_off = cur.position() as usize;
+        let d = cfg.d_model;
+        let d_pol = cfg.d_pol;
+        let val_out = cfg.val_out_dim();
+        let lh_pb = cfg.n_layers * cfg.n_heads * cfg.pair_buckets;
+        let sg_out = 2 * cfg.n_heads;
+        let idx_film_b = 2 * lh_pb;
+        let idx_l0_norm1 = idx_film_b + cfg.film_out_dim();
+        let idx_l0_sg_w = idx_l0_norm1 + 2 * d;
+        let idx_final_norm = idx_l0_norm1 + cfg.n_layers * (2 * d + d * sg_out + sg_out);
+        let idx_val_fc2_w = idx_final_norm + 2 * d;
+        let idx_pol_fc2_b = idx_val_fc2_w + d * val_out + val_out + 3 * d_pol + 2 * d_pol;
+        assert_eq!(idx_pol_fc2_b + 2, hdr.fp32_remainder_len as usize);
+
+        let bad_w4_path = tmp.join("corrupt_w4.cbin");
+        for f_idx in [
+            0usize,
+            lh_pb,
+            idx_film_b,
+            idx_l0_norm1,
+            idx_l0_sg_w,
+            idx_final_norm,
+            idx_val_fc2_w,
+            idx_pol_fc2_b,
+            idx_pol_fc2_b + 1,
+        ] {
+            for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut bytes = valid_bytes.clone();
+                let off = rem_off + f_idx * 4;
+                bytes[off..off + 4].copy_from_slice(&bad_val.to_le_bytes());
+                std::fs::write(&bad_w4_path, &bytes).expect("write corrupt w4");
+                let err = load_cbin_v5_w4_native(&bad_w4_path, Some(cfg.schema_hash))
+                    .expect_err("non-finite v5 W4 FP32 remainder must fail");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+
+        // 3. Finite 1e6f32 FP16 group-scale overflow in fallible W4 constructors & loaders -> Err, 0 panic!
+        let valid_part = vec![0.25f32; 32 * 16];
+        for bad_slot in 0..4 {
+            let mut parts = [
+                valid_part.clone(),
+                valid_part.clone(),
+                valid_part.clone(),
+                valid_part.clone(),
+            ];
+            parts[bad_slot][7] = 1e6f32;
+            assert!(
+                PackedW4Group32Matrix::try_from_concat4_f32(
+                    &parts[0], &parts[1], &parts[2], &parts[3], 32, 16,
+                )
+                .is_err()
+            );
+        }
+        let mut overflow_w = valid_part.clone();
+        overflow_w[3] = 1e6f32;
+        assert!(PackedW4Linear::try_from_f32(&overflow_w, &[0.0f32; 16], 32, 16).is_err());
+        assert!(PackedW4Linear::try_from_f32(&valid_part, &[f32::NAN; 16], 32, 16).is_err());
+
+        let layout = cfg.layout();
+        for &(name, off) in &[
+            ("enc_proj", layout.enc_proj.w_off),
+            ("film_proj", layout.film_proj.expect("film").w_off),
+            ("layer0.qkv", layout.layers[0].qkv.w_off),
+            ("layer0.gate_up", layout.layers[0].gate_up.w_off),
+            ("val_fc1", layout.val_fc1.w_off),
+            ("pol_k", layout.pol_k.w_off),
+            ("pol_o", layout.pol_o.w_off),
+        ] {
+            let mut w = fp.weights().to_vec();
+            w[off + 5] = 1e6f32;
+            assert!(
+                CpuV4W4Net::from_weights(cfg, &w).is_err(),
+                "CpuV4W4Net::from_weights must return Err on FP16 scale overflow in {name}"
+            );
+            let fp_big = CpuV4Net::from_weights(cfg, w).expect("valid FP32 net with 1e6");
+            assert!(
+                CpuV4W4Net::try_from_v4_net(&fp_big).is_err(),
+                "CpuV4W4Net::try_from_v4_net must return Err on FP16 scale overflow in {name}"
+            );
+            if name == "pol_k" {
+                let fp32_path = tmp.join("overflow_fp32_v4.cbin");
+                fp_big.save_cbin_v4(&fp32_path).expect("save fp32 v4");
+                let err = CpuV4W4Net::load_cbin_v4(&fp32_path, Some(cfg.schema_hash))
+                    .expect_err("CpuV4W4Net::load_cbin_v4 must return InvalidData on FP16 scale overflow");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
