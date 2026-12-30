@@ -48,6 +48,10 @@ use burn_wgpu::{Wgpu, WgpuRuntime};
 use cubecl::cuda::CudaRuntime;
 #[cfg(feature = "gpu-cubecl")]
 use cubecl::prelude::*;
+#[cfg(all(test, feature = "gpu-cubecl"))]
+use std::sync::atomic::{AtomicU32, Ordering};
+#[cfg(all(test, feature = "gpu-cuda"))]
+use std::sync::atomic::AtomicUsize;
 
 /// Numerical floor inside `sqrt(grad_norm_sq + CLIP_NORM_SQ_EPS)` for device-side L2 clipping.
 /// Prevents division by zero / NaN on all-zero gradients while staying identical to exact L2 norm
@@ -59,6 +63,72 @@ const CLIP_NORM_SQ_EPS: f32 = 1e-12;
 /// reuse).
 #[cfg(feature = "gpu-cubecl")]
 const SMALL_SINGLE_CTA_MAX_ELEMS: usize = 4096;
+
+/// Default CUDA grouped small-tensor arity (`G` tensors per launch, 1 CTA of 256 threads per
+/// tensor). Tuned & verified via Wave 36B RTX 5070 Ti A/B benchmarks.
+#[cfg(feature = "gpu-cuda")]
+const DEFAULT_CUDA_GROUPED_SMALL_ARITY: usize = 8;
+
+/// Default max scalar element count for CUDA grouped small-tensor launches.
+#[cfg(feature = "gpu-cuda")]
+const DEFAULT_CUDA_GROUPED_SMALL_MAX_ELEMS: usize = 65536;
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+static WAVE36B_CUDA_GROUP_ARITY: AtomicUsize =
+    AtomicUsize::new(DEFAULT_CUDA_GROUPED_SMALL_ARITY);
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+static WAVE36B_CUDA_GROUP_MAX_ELEMS: AtomicUsize =
+    AtomicUsize::new(DEFAULT_CUDA_GROUPED_SMALL_MAX_ELEMS);
+
+/// Test-only override for `client.properties().hardware.max_bindings` (`0` = use real hardware).
+#[cfg(all(test, feature = "gpu-cubecl"))]
+static WAVE36B_MAX_BINDINGS_OVERRIDE: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[inline]
+pub(crate) fn set_wave36b_adamw_group_size(group_size: usize) {
+    WAVE36B_CUDA_GROUP_ARITY.store(group_size, Ordering::Relaxed);
+}
+
+#[cfg(all(test, feature = "gpu-cuda"))]
+#[inline]
+pub(crate) fn set_wave36b_adamw_max_elems(max_elems: usize) {
+    WAVE36B_CUDA_GROUP_MAX_ELEMS.store(max_elems, Ordering::Relaxed);
+}
+
+#[cfg(all(test, feature = "gpu-cubecl"))]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn set_wave36b_max_bindings_override(max_bindings: u32) {
+    WAVE36B_MAX_BINDINGS_OVERRIDE.store(max_bindings, Ordering::Relaxed);
+}
+
+#[cfg(feature = "gpu-cuda")]
+#[inline]
+fn cuda_grouped_small_arity() -> usize {
+    #[cfg(test)]
+    {
+        WAVE36B_CUDA_GROUP_ARITY.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        DEFAULT_CUDA_GROUPED_SMALL_ARITY
+    }
+}
+
+#[cfg(feature = "gpu-cuda")]
+#[inline]
+fn cuda_grouped_small_max_elems() -> usize {
+    #[cfg(test)]
+    {
+        WAVE36B_CUDA_GROUP_MAX_ELEMS.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        DEFAULT_CUDA_GROUPED_SMALL_MAX_ELEMS
+    }
+}
 
 /// Max workgroups used in Stage-1 squared-norm reduction for large tensors (`<= 32` so Stage-2
 /// finishes in a portable 32-element shared-memory tree at the top of the fused AdamW kernel with
@@ -342,6 +412,15 @@ impl<B: AutodiffBackend> V4FusedAdamW<B> {
             self.ema_steps = self.ema_steps.saturating_add(1);
             decay.min((1.0 + self.ema_steps as f32) / (10.0 + self.ema_steps as f32))
         });
+
+        #[cfg(feature = "gpu-cuda")]
+        if self.use_cubecl_fused
+            && TypeId::of::<B::InnerBackend>() == TypeId::of::<Cuda>()
+            && cuda_grouped_small_arity() > 1
+        {
+            return self.step_with_cuda_grouped(lr, model, grads, ema_eff_decay);
+        }
+
         let mut mapper = FusedStepMapper {
             config: self.config,
             lr,
@@ -351,6 +430,393 @@ impl<B: AutodiffBackend> V4FusedAdamW<B> {
             grads,
         };
         model.map(&mut mapper)
+    }
+
+    /// Wave 36B: CUDA grouped small-tensor multi-CTA launch (`1` CTA of 256 threads per param,
+    /// `G` params per launch) using rank-erased `FusionTensor`s (zero `.reshape()` fusion ops)
+    /// while preserving exact missing-grad EMA-only behavior, per-param clipping, independent
+    /// `bc1`/`bc2` step counts, P0 non-finite/overflow guards, and `max_bindings` fallback safety.
+    #[cfg(feature = "gpu-cuda")]
+    fn step_with_cuda_grouped<M: AutodiffModule<B>, G: GradProvider<B>>(
+        &mut self,
+        lr: f64,
+        model: M,
+        grads: &mut G,
+        ema_eff_decay: Option<f32>,
+    ) -> M {
+        struct CollectedParam {
+            slot_idx: usize,
+            id: ParamId,
+            p_f: FusionTensor<FusionCubeRuntime<CudaRuntime>>,
+            g_f: FusionTensor<FusionCubeRuntime<CudaRuntime>>,
+            dims: Vec<usize>,
+        }
+
+        struct CollectGradsVisitor<'a, B: AutodiffBackend, G: GradProvider<B>> {
+            grads: &'a mut G,
+            total_params: usize,
+            collected: Vec<CollectedParam>,
+            _backend: core::marker::PhantomData<B>,
+        }
+
+        impl<B: AutodiffBackend, G: GradProvider<B>> ModuleVisitor<B>
+            for CollectGradsVisitor<'_, B, G>
+        {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+                let slot_idx = self.total_params;
+                self.total_params += 1;
+                let tensor = param.val();
+                if let Some(grad) = self.grads.take_grad(param.id, &tensor) {
+                    let p_c: Tensor<Cuda, D> = cubecl_impl::cast_exact(tensor.inner());
+                    let g_c: Tensor<Cuda, D> = cubecl_impl::cast_exact(grad);
+                    let dims = p_c.dims().to_vec();
+                    let p_f = p_c.into_primitive().tensor();
+                    let g_f = g_c.into_primitive().tensor();
+                    self.collected.push(CollectedParam {
+                        slot_idx,
+                        id: param.id,
+                        p_f,
+                        g_f,
+                        dims,
+                    });
+                }
+            }
+        }
+
+        let mut collector = CollectGradsVisitor {
+            grads,
+            total_params: 0,
+            collected: Vec::with_capacity(self.states.len().max(16)),
+            _backend: core::marker::PhantomData::<B>,
+        };
+        model.visit(&mut collector);
+
+        let group_arity = cuda_grouped_small_arity();
+        let max_grouped_elems = cuda_grouped_small_max_elems();
+        let has_ema = ema_eff_decay.is_some();
+
+        // Direct traversal-order table (zero HashMap alloc/hashing for updated params).
+        enum SlotAction {
+            Updated(ParamId, FusionTensor<FusionCubeRuntime<CudaRuntime>>),
+            BurnFallback(ParamId, FusionTensor<FusionCubeRuntime<CudaRuntime>>),
+        }
+        let mut slot_actions: Vec<Option<SlotAction>> =
+            (0..collector.total_params).map(|_| None).collect();
+
+        // Buckets keyed by `(device, vec_size, init_mv)` — at most 6 tiny entries per device.
+        let mut buckets: Vec<(
+            burn_cuda::CudaDevice,
+            VectorSize,
+            bool,
+            Vec<cubecl_impl::GroupedParamEntry>,
+        )> = Vec::new();
+
+        for entry in collector.collected {
+            let len: usize = entry.dims.iter().product();
+            let prev_state = self.states.remove(&entry.id);
+            let prev_step = prev_state.as_ref().map_or(0, |s| s.step);
+            let next_step = prev_step.saturating_add(1);
+            let (m_in, v_in, ema_in) = match prev_state {
+                Some(s) => (s.m, s.v, s.ema),
+                None => (None, None, None),
+            };
+            let scalars = StepScalars::new(&self.config, lr, next_step, ema_eff_decay);
+
+            let can_group = len > 0
+                && len <= max_grouped_elems
+                && entry.p_f.dtype == DType::F32
+                && entry.g_f.dtype == DType::F32
+                && m_in.as_ref().is_none_or(|t| t.dtype() == DType::F32)
+                && v_in.as_ref().is_none_or(|t| t.dtype() == DType::F32)
+                && ema_in.as_ref().is_none_or(|t| t.dtype() == DType::F32);
+
+            if can_group {
+                let device = entry.p_f.client.device().clone();
+                let vec_size = cubecl_impl::pick_vec_size_pub(len);
+                let init_mv = m_in.is_none() || v_in.is_none();
+                let m_f = m_in.map(|t| {
+                    let tc: Tensor<Cuda, 1> = cubecl_impl::cast_exact(t);
+                    tc.into_primitive().tensor()
+                });
+                let v_f = v_in.map(|t| {
+                    let tc: Tensor<Cuda, 1> = cubecl_impl::cast_exact(t);
+                    tc.into_primitive().tensor()
+                });
+                let ema_f = ema_in.map(|t| {
+                    let tc: Tensor<Cuda, 1> = cubecl_impl::cast_exact(t);
+                    tc.into_primitive().tensor()
+                });
+
+                let item = cubecl_impl::GroupedParamEntry {
+                    slot_idx: entry.slot_idx,
+                    id: entry.id,
+                    dims: entry.dims,
+                    next_step,
+                    p_f: entry.p_f,
+                    g_f: entry.g_f,
+                    m_f,
+                    v_f,
+                    ema_f,
+                    scalars,
+                };
+                if let Some(bucket) = buckets
+                    .iter_mut()
+                    .find(|(d, vs, imv, _)| *d == device && *vs == vec_size && *imv == init_mv)
+                {
+                    bucket.3.push(item);
+                } else {
+                    buckets.push((device, vec_size, init_mv, vec![item]));
+                }
+            } else {
+                match cubecl_impl::try_step_single_cuda_fusion(
+                    entry.p_f,
+                    entry.g_f,
+                    m_in,
+                    v_in,
+                    ema_in,
+                    scalars,
+                ) {
+                    Ok((p_out_f, m_out, v_out, ema_out)) => {
+                        self.states.insert(
+                            entry.id,
+                            ParamMomentState {
+                                step: next_step,
+                                dims: entry.dims,
+                                m: Some(m_out),
+                                v: Some(v_out),
+                                ema: ema_out,
+                            },
+                        );
+                        slot_actions[entry.slot_idx] = Some(SlotAction::Updated(entry.id, p_out_f));
+                    }
+                    Err((g_f, m_in, v_in, ema_in)) => {
+                        // Restore pre-step state so ApplyGroupedMapper executes rank-D Burn fallback.
+                        if prev_step > 0 || m_in.is_some() || v_in.is_some() || ema_in.is_some() {
+                            self.states.insert(
+                                entry.id,
+                                ParamMomentState {
+                                    step: prev_step,
+                                    dims: entry.dims,
+                                    m: m_in,
+                                    v: v_in,
+                                    ema: ema_in,
+                                },
+                            );
+                        }
+                        slot_actions[entry.slot_idx] = Some(SlotAction::BurnFallback(entry.id, g_f));
+                    }
+                }
+            }
+        }
+
+        let per_slot_bindings = if has_ema { 9u32 } else { 7u32 };
+        for (device, vec_size, init_mv, items) in buckets {
+            let max_bindings = cubecl_impl::effective_max_bindings::<CudaRuntime>(&device);
+            let max_group_by_bindings = (max_bindings / per_slot_bindings) as usize;
+            let eff_group = group_arity.min(max_group_by_bindings);
+
+            let mut iter = items.into_iter();
+            while iter.len() > 0 {
+                let rem = iter.len();
+                if eff_group >= 2 && rem >= 2 {
+                    let take = rem.min(eff_group);
+                    let mut chunk = Vec::with_capacity(take);
+                    for _ in 0..take {
+                        chunk.push(iter.next().unwrap());
+                    }
+                    let results = cubecl_impl::step_grouped_cuda(chunk, vec_size, init_mv);
+                    for res in results {
+                        self.states.insert(
+                            res.id,
+                            ParamMomentState {
+                                step: res.next_step,
+                                dims: res.dims,
+                                m: Some(cubecl_impl::cast_exact(res.m_out)),
+                                v: Some(cubecl_impl::cast_exact(res.v_out)),
+                                ema: res.ema_out.map(cubecl_impl::cast_exact),
+                            },
+                        );
+                        slot_actions[res.slot_idx] = Some(SlotAction::Updated(res.id, res.p_out_f));
+                    }
+                } else {
+                    let item = iter.next().unwrap();
+                    let m_in: Option<Tensor<B::InnerBackend, 1>> = item.m_f.map(|f| {
+                        cubecl_impl::cast_exact(Tensor::<Cuda, 1>::from_primitive(
+                            TensorPrimitive::Float(f),
+                        ))
+                    });
+                    let v_in: Option<Tensor<B::InnerBackend, 1>> = item.v_f.map(|f| {
+                        cubecl_impl::cast_exact(Tensor::<Cuda, 1>::from_primitive(
+                            TensorPrimitive::Float(f),
+                        ))
+                    });
+                    let ema_in: Option<Tensor<B::InnerBackend, 1>> = item.ema_f.map(|f| {
+                        cubecl_impl::cast_exact(Tensor::<Cuda, 1>::from_primitive(
+                            TensorPrimitive::Float(f),
+                        ))
+                    });
+                    let prev_step = item.next_step - 1;
+                    match cubecl_impl::try_step_single_cuda_fusion(
+                        item.p_f,
+                        item.g_f,
+                        m_in,
+                        v_in,
+                        ema_in,
+                        item.scalars,
+                    ) {
+                        Ok((p_out_f, m_out, v_out, ema_out)) => {
+                            self.states.insert(
+                                item.id,
+                                ParamMomentState {
+                                    step: item.next_step,
+                                    dims: item.dims,
+                                    m: Some(m_out),
+                                    v: Some(v_out),
+                                    ema: ema_out,
+                                },
+                            );
+                            slot_actions[item.slot_idx] =
+                                Some(SlotAction::Updated(item.id, p_out_f));
+                        }
+                        Err((g_f, m_in, v_in, ema_in)) => {
+                            if prev_step > 0 || m_in.is_some() || v_in.is_some() || ema_in.is_some()
+                            {
+                                self.states.insert(
+                                    item.id,
+                                    ParamMomentState {
+                                        step: prev_step,
+                                        dims: item.dims,
+                                        m: m_in,
+                                        v: v_in,
+                                        ema: ema_in,
+                                    },
+                                );
+                            }
+                            slot_actions[item.slot_idx] =
+                                Some(SlotAction::BurnFallback(item.id, g_f));
+                        }
+                    }
+                }
+            }
+        }
+
+        struct ApplyGroupedMapper<'a, B: AutodiffBackend> {
+            config: V4FusedAdamWConfig,
+            lr: f64,
+            ema_eff_decay: Option<f32>,
+            use_cubecl_fused: bool,
+            states: &'a mut HashMap<ParamId, ParamMomentState<B::InnerBackend>>,
+            slot_actions: &'a mut [Option<SlotAction>],
+            cursor: usize,
+        }
+
+        impl<B: AutodiffBackend> ModuleMapper<B> for ApplyGroupedMapper<'_, B> {
+            fn map_float<const D: usize>(
+                &mut self,
+                param: Param<Tensor<B, D>>,
+            ) -> Param<Tensor<B, D>> {
+                let slot_idx = self.cursor;
+                self.cursor += 1;
+                let (id, tensor, mapper) = param.consume();
+                let updated = match self.slot_actions[slot_idx].take() {
+                    Some(SlotAction::Updated(rec_id, p_out_f)) => {
+                        debug_assert_eq!(rec_id, id);
+                        let is_require_grad = tensor.is_require_grad();
+                        let p_out_c =
+                            Tensor::<Cuda, D>::from_primitive(TensorPrimitive::Float(p_out_f));
+                        let mut out_t = Tensor::<B, D>::from_inner(cubecl_impl::cast_exact(p_out_c));
+                        if is_require_grad {
+                            out_t = out_t.require_grad();
+                        }
+                        out_t
+                    }
+                    Some(SlotAction::BurnFallback(rec_id, g_f)) => {
+                        debug_assert_eq!(rec_id, id);
+                        let is_require_grad = tensor.is_require_grad();
+                        let inner_p = tensor.inner();
+                        let dims = inner_p.dims().to_vec();
+                        let g_c = Tensor::<Cuda, D>::from_primitive(TensorPrimitive::Float(g_f));
+                        let grad: Tensor<B::InnerBackend, D> = cubecl_impl::cast_exact(g_c);
+                        let prev_state = self.states.remove(&id);
+                        let prev_step = prev_state.as_ref().map_or(0, |s| s.step);
+                        let next_step = prev_step.saturating_add(1);
+                        let (m_in, v_in, ema_in) = match prev_state {
+                            Some(s) => (s.m, s.v, s.ema),
+                            None => (None, None, None),
+                        };
+                        let scalars = StepScalars::new(
+                            &self.config,
+                            self.lr,
+                            next_step,
+                            self.ema_eff_decay,
+                        );
+                        let (p_out, m_out, v_out, ema_out) =
+                            burn_fallback_step_param(inner_p, grad, m_in, v_in, ema_in, scalars);
+                        self.states.insert(
+                            id,
+                            ParamMomentState {
+                                step: next_step,
+                                dims,
+                                m: Some(m_out),
+                                v: Some(v_out),
+                                ema: ema_out,
+                            },
+                        );
+                        let mut out_t = Tensor::<B, D>::from_inner(p_out);
+                        if is_require_grad {
+                            out_t = out_t.require_grad();
+                        }
+                        out_t
+                    }
+                    None => {
+                        // Missing gradient: preserve `p`, `m`, `v`, `step`; still blend EMA toward `p`.
+                        if let Some(eff_decay) = self.ema_eff_decay {
+                            let inner_p = tensor.clone().inner();
+                            let dims = inner_p.dims().to_vec();
+                            let len: usize = dims.iter().product();
+                            if let Some(state) = self.states.get_mut(&id) {
+                                if let Some(ema_prev) = state.ema.take() {
+                                    state.ema = Some(dispatch_ema_only::<B::InnerBackend, D>(
+                                        ema_prev,
+                                        inner_p,
+                                        eff_decay,
+                                        self.use_cubecl_fused,
+                                    ));
+                                } else {
+                                    state.ema = Some(inner_p.reshape([len]));
+                                }
+                            } else {
+                                self.states.insert(
+                                    id,
+                                    ParamMomentState {
+                                        step: 0,
+                                        dims,
+                                        m: None,
+                                        v: None,
+                                        ema: Some(inner_p.reshape([len])),
+                                    },
+                                );
+                            }
+                        }
+                        tensor
+                    }
+                };
+                Param::from_mapped_value(id, updated, mapper)
+            }
+        }
+
+        let mut apply_mapper = ApplyGroupedMapper {
+            config: self.config,
+            lr,
+            ema_eff_decay,
+            use_cubecl_fused: self.use_cubecl_fused,
+            states: &mut self.states,
+            slot_actions: &mut slot_actions,
+            cursor: 0,
+        };
+        let mapped = model.map(&mut apply_mapper);
+        debug_assert_eq!(apply_mapper.cursor, slot_actions.len());
+        mapped
     }
 
     /// Hard-copies `model`'s current weights into the internal EMA shadow buffers while preserving
@@ -778,20 +1244,38 @@ fn dispatch_adamw_step<Inner: Backend, const D: usize>(
 ) {
     #[cfg(feature = "gpu-cubecl")]
     if use_cubecl_fused {
+        let len: usize = p.dims().iter().product();
+        let has_ema = scalars.ema_eff_decay.is_some();
+        let required_bindings = cubecl_impl::single_required_bindings(len, has_ema);
         #[cfg(feature = "gpu-cuda")]
-        if TypeId::of::<Inner>() == TypeId::of::<Cuda>() {
+        if TypeId::of::<Inner>() == TypeId::of::<Cuda>()
+            && cubecl_impl::has_bindings_for_tensor::<Inner, CudaRuntime, i32, u8, D>(
+                &p,
+                required_bindings,
+            )
+        {
             return cubecl_impl::step_param_cube::<Inner, CudaRuntime, i32, u8, D>(
                 p, grad, m_in, v_in, ema_in, scalars,
             );
         }
         #[cfg(feature = "gpu-wgpu")]
         {
-            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u32>>() {
+            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u32>>()
+                && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u32, D>(
+                    &p,
+                    required_bindings,
+                )
+            {
                 return cubecl_impl::step_param_cube::<Inner, WgpuRuntime, i32, u32, D>(
                     p, grad, m_in, v_in, ema_in, scalars,
                 );
             }
-            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u8>>() {
+            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u8>>()
+                && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u8, D>(
+                    &p,
+                    required_bindings,
+                )
+            {
                 return cubecl_impl::step_param_cube::<Inner, WgpuRuntime, i32, u8, D>(
                     p, grad, m_in, v_in, ema_in, scalars,
                 );
@@ -812,20 +1296,36 @@ fn dispatch_ema_only<Inner: Backend, const D: usize>(
 ) -> Tensor<Inner, 1> {
     #[cfg(feature = "gpu-cubecl")]
     if use_cubecl_fused {
+        const EMA_ONLY_BINDINGS: u32 = 3;
         #[cfg(feature = "gpu-cuda")]
-        if TypeId::of::<Inner>() == TypeId::of::<Cuda>() {
+        if TypeId::of::<Inner>() == TypeId::of::<Cuda>()
+            && cubecl_impl::has_bindings_for_tensor::<Inner, CudaRuntime, i32, u8, D>(
+                &p,
+                EMA_ONLY_BINDINGS,
+            )
+        {
             return cubecl_impl::ema_only_cube::<Inner, CudaRuntime, i32, u8, D>(
                 ema_in, p, eff_decay,
             );
         }
         #[cfg(feature = "gpu-wgpu")]
         {
-            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u32>>() {
+            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u32>>()
+                && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u32, D>(
+                    &p,
+                    EMA_ONLY_BINDINGS,
+                )
+            {
                 return cubecl_impl::ema_only_cube::<Inner, WgpuRuntime, i32, u32, D>(
                     ema_in, p, eff_decay,
                 );
             }
-            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u8>>() {
+            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u8>>()
+                && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u8, D>(
+                    &p,
+                    EMA_ONLY_BINDINGS,
+                )
+            {
                 return cubecl_impl::ema_only_cube::<Inner, WgpuRuntime, i32, u8, D>(
                     ema_in, p, eff_decay,
                 );
@@ -941,6 +1441,12 @@ mod cubecl_impl {
         }
     }
 
+    #[cfg(feature = "gpu-cuda")]
+    #[inline]
+    pub(super) fn cast_exact<Src: 'static, Dst: 'static>(v: Src) -> Dst {
+        try_cast(v).ok().unwrap()
+    }
+
     #[inline]
     fn pick_vec_size(len: usize) -> VectorSize {
         if len.is_multiple_of(4) {
@@ -950,6 +1456,60 @@ mod cubecl_impl {
         } else {
             1
         }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[inline]
+    pub(super) fn pick_vec_size_pub(len: usize) -> VectorSize {
+        pick_vec_size(len)
+    }
+
+    /// Required storage-buffer binding count for a single-parameter CubeCL AdamW kernel.
+    #[inline]
+    pub(super) fn single_required_bindings(len: usize, has_ema: bool) -> u32 {
+        if len <= SMALL_SINGLE_CTA_MAX_ELEMS {
+            if has_ema { 9 } else { 7 }
+        } else if has_ema {
+            10
+        } else {
+            8
+        }
+    }
+
+    /// Queries the CubeCL runtime's hardware `max_bindings` (with test override support).
+    #[inline]
+    pub(super) fn effective_max_bindings<R: CubeRuntime>(device: &R::Device) -> u32 {
+        #[cfg(test)]
+        {
+            let ov = WAVE36B_MAX_BINDINGS_OVERRIDE.load(Ordering::Relaxed);
+            if ov > 0 {
+                return ov;
+            }
+        }
+        R::client(device).properties().hardware.max_bindings
+    }
+
+    /// Returns `true` iff the tensor's CubeCL adapter supports at least `required` storage
+    /// bindings (guarding tight WGPU/Vulkan adapters so they cleanly fall back to Burn).
+    #[inline]
+    pub(super) fn has_bindings_for_tensor<
+        Inner: Backend,
+        R: CubeRuntime,
+        I: IntElement,
+        BT: BoolElement,
+        const D: usize,
+    >(
+        p: &Tensor<Inner, D>,
+        required: u32,
+    ) -> bool {
+        let Some(p_c) = (p as &dyn Any).downcast_ref::<Tensor<FusionCube<R, I, BT>, D>>() else {
+            return false;
+        };
+        if p_c.dtype() != DType::F32 {
+            return false;
+        }
+        let device = p_c.device();
+        effective_max_bindings::<R>(&device) >= required
     }
 
     /// Returns `true` iff `x` is finite (`exp != 0xFF`, i.e., neither `NaN` nor `±Inf`).
@@ -1776,6 +2336,489 @@ mod cubecl_impl {
         }
     }
 
+    /// 256-thread portable shared-memory bitwise-OR reduction using caller-owned SMEM.
+    #[cfg(feature = "gpu-cuda")]
+    #[cube]
+    fn block_or_256_broadcast_smem(smem: &mut SharedMemory<u32>, val: u32) -> u32 {
+        let tid = UNIT_POS_X as usize;
+        smem[tid] = val;
+        sync_cube();
+        #[unroll]
+        for shift in 0..7u32 {
+            let stride = comptime!(128usize >> shift);
+            if tid < stride {
+                smem[tid] = smem[tid] | smem[tid + stride];
+            }
+            sync_cube();
+        }
+        if tid == 0usize {
+            smem[0] = smem[0] | smem[1];
+        }
+        sync_cube();
+        smem[0]
+    }
+
+    /// 256-thread portable shared-memory binary tree sum using caller-owned SMEM.
+    #[cfg(feature = "gpu-cuda")]
+    #[cube]
+    fn block_sum_256_broadcast_smem(smem: &mut SharedMemory<f32>, val: f32) -> f32 {
+        let tid = UNIT_POS_X as usize;
+        smem[tid] = val;
+        sync_cube();
+        #[unroll]
+        for shift in 0..7u32 {
+            let stride = comptime!(128usize >> shift);
+            if tid < stride {
+                smem[tid] = smem[tid] + smem[tid + stride];
+            }
+            sync_cube();
+        }
+        if tid == 0usize {
+            smem[0] = smem[0] + smem[1];
+        }
+        sync_cube();
+        smem[0]
+    }
+
+    /// Wave 36B: Single-CTA AdamW slot body (no EMA) reusing caller-owned SMEM across grouped slots.
+    #[cfg(feature = "gpu-cuda")]
+    #[cube]
+    #[allow(clippy::too_many_arguments, clippy::assign_op_pattern)]
+    fn adamw_small_slot_body<N: Size>(
+        p_in: &Array<Vector<f32, N>>,
+        grad: &Array<Vector<f32, N>>,
+        m_in: &Array<Vector<f32, N>>,
+        v_in: &Array<Vector<f32, N>>,
+        p_out: &mut Array<Vector<f32, N>>,
+        m_out: &mut Array<Vector<f32, N>>,
+        v_out: &mut Array<Vector<f32, N>>,
+        smem_f32: &mut SharedMemory<f32>,
+        smem_u32: &mut SharedMemory<u32>,
+        beta1: f32,
+        one_minus_b1: f32,
+        beta2: f32,
+        one_minus_b2: f32,
+        step_size: f32,
+        inv_bc2: f32,
+        eps: f32,
+        wd_scale: f32,
+        max_norm: f32,
+        len_vec: usize,
+        #[comptime] has_clip: bool,
+        #[comptime] init_mv: bool,
+    ) {
+        let tid = UNIT_POS_X as usize;
+
+        let clip_scale = if comptime!(has_clip) {
+            let mut sq_vec = Vector::<f32, N>::new(0.0f32);
+            let mut local_bad = 0u32;
+            let mut i = tid;
+            while i < len_vec {
+                let g = grad[i];
+                local_bad = local_bad | vec_any_non_finite_u32(g);
+                sq_vec += g * g;
+                i += 256;
+            }
+            let any_bad = block_or_256_broadcast_smem(smem_u32, local_bad);
+            let norm_sq = block_sum_256_broadcast_smem(smem_f32, vec_sum_lanes(sq_vec));
+            let mut sc = f32::new(-1.0f32);
+            if any_bad == 0u32 {
+                sc = safe_clip_scale(norm_sq, max_norm);
+            }
+            sc
+        } else {
+            f32::new(1.0f32)
+        };
+
+        let zero_v = Vector::<f32, N>::new(0.0f32);
+        let clip_v = Vector::<f32, N>::new(clip_scale);
+        let b1_v = Vector::<f32, N>::new(beta1);
+        let omb1_v = Vector::<f32, N>::new(one_minus_b1);
+        let b2_v = Vector::<f32, N>::new(beta2);
+        let omb2_v = Vector::<f32, N>::new(one_minus_b2);
+        let step_v = Vector::<f32, N>::new(step_size);
+        let ibc2_v = Vector::<f32, N>::new(inv_bc2);
+        let eps_v = Vector::<f32, N>::new(eps);
+        let wd_v = Vector::<f32, N>::new(wd_scale);
+
+        if comptime!(has_clip) {
+            if clip_scale < 0.0f32 {
+                let mut i = tid;
+                while i < len_vec {
+                    p_out[i] = p_in[i];
+                    m_out[i] = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                    v_out[i] = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                    i += 256;
+                }
+            } else {
+                let mut i = tid;
+                while i < len_vec {
+                    let g = grad[i] * clip_v;
+                    let m_new = if comptime!(init_mv) {
+                        g * omb1_v
+                    } else {
+                        m_in[i] * b1_v + g * omb1_v
+                    };
+                    let v_new = if comptime!(init_mv) {
+                        g * g * omb2_v
+                    } else {
+                        v_in[i] * b2_v + g * g * omb2_v
+                    };
+                    let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    m_out[i] = m_new;
+                    v_out[i] = v_new;
+                    p_out[i] = p_new;
+                    i += 256;
+                }
+            }
+        } else {
+            let mut i = tid;
+            while i < len_vec {
+                let g_raw = grad[i];
+                if vec_all_safe_grad(g_raw) {
+                    let m_new = if comptime!(init_mv) {
+                        g_raw * omb1_v
+                    } else {
+                        m_in[i] * b1_v + g_raw * omb1_v
+                    };
+                    let v_new = if comptime!(init_mv) {
+                        g_raw * g_raw * omb2_v
+                    } else {
+                        v_in[i] * b2_v + g_raw * g_raw * omb2_v
+                    };
+                    let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    m_out[i] = m_new;
+                    v_out[i] = v_new;
+                    p_out[i] = p_new;
+                } else {
+                    let mut p_v = p_in[i];
+                    let mut m_v = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                    let mut v_v = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                    let vs = comptime!(g_raw.size());
+                    #[unroll]
+                    for k in 0..vs {
+                        let gk = g_raw[k];
+                        if is_safe_grad_f32(gk) {
+                            let mk = if comptime!(init_mv) {
+                                gk * one_minus_b1
+                            } else {
+                                m_v[k] * beta1 + gk * one_minus_b1
+                            };
+                            let vk = if comptime!(init_mv) {
+                                gk * gk * one_minus_b2
+                            } else {
+                                v_v[k] * beta2 + gk * gk * one_minus_b2
+                            };
+                            let dk = (vk * inv_bc2).sqrt() + eps;
+                            p_v[k] = p_v[k] * wd_scale - (mk * step_size) / dk;
+                            m_v[k] = mk;
+                            v_v[k] = vk;
+                        }
+                    }
+                    m_out[i] = m_v;
+                    v_out[i] = v_v;
+                    p_out[i] = p_v;
+                }
+                i += 256;
+            }
+        }
+    }
+
+    /// Wave 36B: Single-CTA AdamW+EMA slot body reusing caller-owned SMEM across grouped slots.
+    #[cfg(feature = "gpu-cuda")]
+    #[cube]
+    #[allow(clippy::too_many_arguments, clippy::assign_op_pattern)]
+    fn adamw_small_ema_slot_body<N: Size>(
+        p_in: &Array<Vector<f32, N>>,
+        grad: &Array<Vector<f32, N>>,
+        m_in: &Array<Vector<f32, N>>,
+        v_in: &Array<Vector<f32, N>>,
+        ema_in: &Array<Vector<f32, N>>,
+        p_out: &mut Array<Vector<f32, N>>,
+        m_out: &mut Array<Vector<f32, N>>,
+        v_out: &mut Array<Vector<f32, N>>,
+        ema_out: &mut Array<Vector<f32, N>>,
+        smem_f32: &mut SharedMemory<f32>,
+        smem_u32: &mut SharedMemory<u32>,
+        beta1: f32,
+        one_minus_b1: f32,
+        beta2: f32,
+        one_minus_b2: f32,
+        step_size: f32,
+        inv_bc2: f32,
+        eps: f32,
+        wd_scale: f32,
+        max_norm: f32,
+        ema_decay: f32,
+        ema_one_minus: f32,
+        len_vec: usize,
+        #[comptime] has_clip: bool,
+        #[comptime] init_mv: bool,
+    ) {
+        let tid = UNIT_POS_X as usize;
+
+        let clip_scale = if comptime!(has_clip) {
+            let mut sq_vec = Vector::<f32, N>::new(0.0f32);
+            let mut local_bad = 0u32;
+            let mut i = tid;
+            while i < len_vec {
+                let g = grad[i];
+                local_bad = local_bad | vec_any_non_finite_u32(g);
+                sq_vec += g * g;
+                i += 256;
+            }
+            let any_bad = block_or_256_broadcast_smem(smem_u32, local_bad);
+            let norm_sq = block_sum_256_broadcast_smem(smem_f32, vec_sum_lanes(sq_vec));
+            let mut sc = f32::new(-1.0f32);
+            if any_bad == 0u32 {
+                sc = safe_clip_scale(norm_sq, max_norm);
+            }
+            sc
+        } else {
+            f32::new(1.0f32)
+        };
+
+        let zero_v = Vector::<f32, N>::new(0.0f32);
+        let clip_v = Vector::<f32, N>::new(clip_scale);
+        let b1_v = Vector::<f32, N>::new(beta1);
+        let omb1_v = Vector::<f32, N>::new(one_minus_b1);
+        let b2_v = Vector::<f32, N>::new(beta2);
+        let omb2_v = Vector::<f32, N>::new(one_minus_b2);
+        let step_v = Vector::<f32, N>::new(step_size);
+        let ibc2_v = Vector::<f32, N>::new(inv_bc2);
+        let eps_v = Vector::<f32, N>::new(eps);
+        let wd_v = Vector::<f32, N>::new(wd_scale);
+        let ed_v = Vector::<f32, N>::new(ema_decay);
+        let eom_v = Vector::<f32, N>::new(ema_one_minus);
+
+        if comptime!(has_clip) {
+            if clip_scale < 0.0f32 {
+                let mut i = tid;
+                while i < len_vec {
+                    p_out[i] = p_in[i];
+                    m_out[i] = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                    v_out[i] = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                    ema_out[i] = ema_in[i];
+                    i += 256;
+                }
+            } else {
+                let mut i = tid;
+                while i < len_vec {
+                    let g = grad[i] * clip_v;
+                    let m_new = if comptime!(init_mv) {
+                        g * omb1_v
+                    } else {
+                        m_in[i] * b1_v + g * omb1_v
+                    };
+                    let v_new = if comptime!(init_mv) {
+                        g * g * omb2_v
+                    } else {
+                        v_in[i] * b2_v + g * g * omb2_v
+                    };
+                    let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let e_new = ema_in[i] * ed_v + p_new * eom_v;
+                    m_out[i] = m_new;
+                    v_out[i] = v_new;
+                    p_out[i] = p_new;
+                    ema_out[i] = e_new;
+                    i += 256;
+                }
+            }
+        } else {
+            let mut i = tid;
+            while i < len_vec {
+                let g_raw = grad[i];
+                if vec_all_safe_grad(g_raw) {
+                    let m_new = if comptime!(init_mv) {
+                        g_raw * omb1_v
+                    } else {
+                        m_in[i] * b1_v + g_raw * omb1_v
+                    };
+                    let v_new = if comptime!(init_mv) {
+                        g_raw * g_raw * omb2_v
+                    } else {
+                        v_in[i] * b2_v + g_raw * g_raw * omb2_v
+                    };
+                    let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let e_new = ema_in[i] * ed_v + p_new * eom_v;
+                    m_out[i] = m_new;
+                    v_out[i] = v_new;
+                    p_out[i] = p_new;
+                    ema_out[i] = e_new;
+                } else {
+                    let mut p_v = p_in[i];
+                    let mut m_v = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                    let mut v_v = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                    let mut e_v = ema_in[i];
+                    let vs = comptime!(g_raw.size());
+                    #[unroll]
+                    for k in 0..vs {
+                        let gk = g_raw[k];
+                        if is_safe_grad_f32(gk) {
+                            let mk = if comptime!(init_mv) {
+                                gk * one_minus_b1
+                            } else {
+                                m_v[k] * beta1 + gk * one_minus_b1
+                            };
+                            let vk = if comptime!(init_mv) {
+                                gk * gk * one_minus_b2
+                            } else {
+                                v_v[k] * beta2 + gk * gk * one_minus_b2
+                            };
+                            let dk = (vk * inv_bc2).sqrt() + eps;
+                            let pk = p_v[k] * wd_scale - (mk * step_size) / dk;
+                            p_v[k] = pk;
+                            m_v[k] = mk;
+                            v_v[k] = vk;
+                            e_v[k] = e_v[k] * ema_decay + pk * ema_one_minus;
+                        }
+                    }
+                    m_out[i] = m_v;
+                    v_out[i] = v_v;
+                    p_out[i] = p_v;
+                    ema_out[i] = e_v;
+                }
+                i += 256;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Kernel 1C / 1D (Wave 36B): Multi-Tensor Grouped Small-Tensor CUDA AdamW [+ EMA]
+    // Launches `G` CTAs (`CubeCount::Static(G, 1, 1)`), 1 CTA (256 threads) per parameter.
+    // Distinct `*_w36b_kernel` names avoid CubeCL 0.10.0 on-disk PTX cache collisions.
+    // ------------------------------------------------------------------------
+
+    #[cfg(feature = "gpu-cuda")]
+    #[cube(launch_unchecked)]
+    #[allow(clippy::too_many_arguments)]
+    fn fused_adamw_grouped_w36b_kernel<N: Size>(
+        p_ins: &Sequence<Array<Vector<f32, N>>>,
+        grads: &Sequence<Array<Vector<f32, N>>>,
+        m_ins: &Sequence<Array<Vector<f32, N>>>,
+        v_ins: &Sequence<Array<Vector<f32, N>>>,
+        p_outs: &mut Sequence<Array<Vector<f32, N>>>,
+        m_outs: &mut Sequence<Array<Vector<f32, N>>>,
+        v_outs: &mut Sequence<Array<Vector<f32, N>>>,
+        step_sizes: &Sequence<f32>,
+        inv_bc2s: &Sequence<f32>,
+        len_vecs: &Sequence<usize>,
+        beta1: f32,
+        one_minus_b1: f32,
+        beta2: f32,
+        one_minus_b2: f32,
+        eps: f32,
+        wd_scale: f32,
+        max_norm: f32,
+        #[comptime] num_slots: usize,
+        #[comptime] has_clip: bool,
+        #[comptime] init_mv: bool,
+    ) {
+        let cta = CUBE_POS_X as usize;
+        let mut smem_f32 = SharedMemory::<f32>::new(256usize);
+        let mut smem_u32 = SharedMemory::<u32>::new(256usize);
+        #[unroll]
+        for slot in 0usize..num_slots {
+            if cta == slot {
+                adamw_small_slot_body(
+                    p_ins.index(slot),
+                    grads.index(slot),
+                    m_ins.index(slot),
+                    v_ins.index(slot),
+                    p_outs.index_mut(slot),
+                    m_outs.index_mut(slot),
+                    v_outs.index_mut(slot),
+                    &mut smem_f32,
+                    &mut smem_u32,
+                    beta1,
+                    one_minus_b1,
+                    beta2,
+                    one_minus_b2,
+                    *step_sizes.index(slot),
+                    *inv_bc2s.index(slot),
+                    eps,
+                    wd_scale,
+                    max_norm,
+                    *len_vecs.index(slot),
+                    has_clip,
+                    init_mv,
+                );
+                terminate!();
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[cube(launch_unchecked)]
+    #[allow(clippy::too_many_arguments)]
+    fn fused_adamw_grouped_ema_w36b_kernel<N: Size>(
+        p_ins: &Sequence<Array<Vector<f32, N>>>,
+        grads: &Sequence<Array<Vector<f32, N>>>,
+        m_ins: &Sequence<Array<Vector<f32, N>>>,
+        v_ins: &Sequence<Array<Vector<f32, N>>>,
+        ema_ins: &Sequence<Array<Vector<f32, N>>>,
+        p_outs: &mut Sequence<Array<Vector<f32, N>>>,
+        m_outs: &mut Sequence<Array<Vector<f32, N>>>,
+        v_outs: &mut Sequence<Array<Vector<f32, N>>>,
+        ema_outs: &mut Sequence<Array<Vector<f32, N>>>,
+        step_sizes: &Sequence<f32>,
+        inv_bc2s: &Sequence<f32>,
+        len_vecs: &Sequence<usize>,
+        beta1: f32,
+        one_minus_b1: f32,
+        beta2: f32,
+        one_minus_b2: f32,
+        eps: f32,
+        wd_scale: f32,
+        max_norm: f32,
+        ema_decay: f32,
+        ema_one_minus: f32,
+        #[comptime] num_slots: usize,
+        #[comptime] has_clip: bool,
+        #[comptime] init_mv: bool,
+    ) {
+        let cta = CUBE_POS_X as usize;
+        let mut smem_f32 = SharedMemory::<f32>::new(256usize);
+        let mut smem_u32 = SharedMemory::<u32>::new(256usize);
+        #[unroll]
+        for slot in 0usize..num_slots {
+            if cta == slot {
+                adamw_small_ema_slot_body(
+                    p_ins.index(slot),
+                    grads.index(slot),
+                    m_ins.index(slot),
+                    v_ins.index(slot),
+                    ema_ins.index(slot),
+                    p_outs.index_mut(slot),
+                    m_outs.index_mut(slot),
+                    v_outs.index_mut(slot),
+                    ema_outs.index_mut(slot),
+                    &mut smem_f32,
+                    &mut smem_u32,
+                    beta1,
+                    one_minus_b1,
+                    beta2,
+                    one_minus_b2,
+                    *step_sizes.index(slot),
+                    *inv_bc2s.index(slot),
+                    eps,
+                    wd_scale,
+                    max_norm,
+                    ema_decay,
+                    ema_one_minus,
+                    *len_vecs.index(slot),
+                    has_clip,
+                    init_mv,
+                );
+                terminate!();
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Kernel 3: Standalone Fused EMA Update (used only when grad is None)
     // ------------------------------------------------------------------------
@@ -2265,6 +3308,511 @@ mod cubecl_impl {
         let out = client.register(streams, ir, op).pop().unwrap();
         let out_t = Tensor::<FusionCube<R, I, BT>, 1>::from_primitive(TensorPrimitive::Float(out));
         try_cast(out_t).ok().unwrap()
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(super) struct GroupedParamEntry {
+        pub slot_idx: usize,
+        pub id: ParamId,
+        pub dims: Vec<usize>,
+        pub next_step: u64,
+        pub p_f: FusionTensor<FusionCubeRuntime<CudaRuntime>>,
+        pub g_f: FusionTensor<FusionCubeRuntime<CudaRuntime>>,
+        pub m_f: Option<FusionTensor<FusionCubeRuntime<CudaRuntime>>>,
+        pub v_f: Option<FusionTensor<FusionCubeRuntime<CudaRuntime>>>,
+        pub ema_f: Option<FusionTensor<FusionCubeRuntime<CudaRuntime>>>,
+        pub scalars: StepScalars,
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(super) struct GroupedParamResult {
+        pub slot_idx: usize,
+        pub id: ParamId,
+        pub dims: Vec<usize>,
+        pub next_step: u64,
+        pub p_out_f: FusionTensor<FusionCubeRuntime<CudaRuntime>>,
+        pub m_out: Tensor<Cuda, 1>,
+        pub v_out: Tensor<Cuda, 1>,
+        pub ema_out: Option<Tensor<Cuda, 1>>,
+    }
+
+    /// Single-parameter CUDA step directly on rank-erased `FusionTensor`s (zero `.reshape()` ops),
+    /// returning `Err` if bindings or dtype require the generic Burn fallback.
+    #[cfg(feature = "gpu-cuda")]
+    #[allow(clippy::type_complexity)]
+    pub(super) fn try_step_single_cuda_fusion<Inner: Backend>(
+        p_f: FusionTensor<FusionCubeRuntime<CudaRuntime>>,
+        g_f: FusionTensor<FusionCubeRuntime<CudaRuntime>>,
+        m_in: Option<Tensor<Inner, 1>>,
+        v_in: Option<Tensor<Inner, 1>>,
+        ema_in: Option<Tensor<Inner, 1>>,
+        scalars: StepScalars,
+    ) -> Result<
+        (
+            FusionTensor<FusionCubeRuntime<CudaRuntime>>,
+            Tensor<Inner, 1>,
+            Tensor<Inner, 1>,
+            Option<Tensor<Inner, 1>>,
+        ),
+        (
+            FusionTensor<FusionCubeRuntime<CudaRuntime>>,
+            Option<Tensor<Inner, 1>>,
+            Option<Tensor<Inner, 1>>,
+            Option<Tensor<Inner, 1>>,
+        ),
+    > {
+        let p_shape = p_f.shape.clone();
+        let len = p_shape.num_elements();
+        let required = single_required_bindings(len, scalars.ema_eff_decay.is_some());
+        let device = p_f.client.device().clone();
+        if p_f.dtype != DType::F32
+            || g_f.dtype != DType::F32
+            || effective_max_bindings::<CudaRuntime>(&device) < required
+        {
+            return Err((g_f, m_in, v_in, ema_in));
+        }
+
+        let m_f = m_in.map(|t| {
+            let tc: Tensor<Cuda, 1> = cast_exact(t);
+            tc.into_primitive().tensor()
+        });
+        let v_f = v_in.map(|t| {
+            let tc: Tensor<Cuda, 1> = cast_exact(t);
+            tc.into_primitive().tensor()
+        });
+        let ema_f = ema_in.map(|t| {
+            let tc: Tensor<Cuda, 1> = cast_exact(t);
+            tc.into_primitive().tensor()
+        });
+
+        let client = p_f.client.clone();
+        let flat_shape = Shape::from([len]);
+        let mut streams = OperationStreams::default();
+        streams.tensor(&p_f);
+        streams.tensor(&g_f);
+        if let Some(ref mf) = m_f {
+            streams.tensor(mf);
+        }
+        if let Some(ref vf) = v_f {
+            streams.tensor(vf);
+        }
+        if let Some(ref ef) = ema_f {
+            streams.tensor(ef);
+        }
+
+        let p_ir = p_f.into_ir();
+        let g_ir = g_f.into_ir();
+        let m_ir = m_f.map(FusionTensor::into_ir);
+        let v_ir = v_f.map(FusionTensor::into_ir);
+        let ema_ir = ema_f.map(FusionTensor::into_ir);
+
+        let mut in_irs = Vec::with_capacity(5);
+        in_irs.push(p_ir.clone());
+        in_irs.push(g_ir.clone());
+        if let Some(ref ir) = m_ir {
+            in_irs.push(ir.clone());
+        }
+        if let Some(ref ir) = v_ir {
+            in_irs.push(ir.clone());
+        }
+        if let Some(ref ir) = ema_ir {
+            in_irs.push(ir.clone());
+        }
+
+        let p_out_ir = TensorIr::uninit(client.create_empty_handle(), p_shape, DType::F32);
+        let m_out_ir =
+            TensorIr::uninit(client.create_empty_handle(), flat_shape.clone(), DType::F32);
+        let v_out_ir =
+            TensorIr::uninit(client.create_empty_handle(), flat_shape.clone(), DType::F32);
+        let ema_out_ir = scalars
+            .ema_eff_decay
+            .map(|_| TensorIr::uninit(client.create_empty_handle(), flat_shape, DType::F32));
+
+        let mut out_irs = Vec::with_capacity(4);
+        out_irs.push(p_out_ir.clone());
+        out_irs.push(m_out_ir.clone());
+        out_irs.push(v_out_ir.clone());
+        if let Some(ref ir) = ema_out_ir {
+            out_irs.push(ir.clone());
+        }
+
+        let ir = OperationIr::Custom(CustomOpIr::new("v4_fused_adamw", &in_irs, &out_irs));
+        let op = FusedAdamWOp {
+            p_in: p_ir,
+            grad: g_ir,
+            m_in: m_ir,
+            v_in: v_ir,
+            ema_in: ema_ir,
+            p_out: p_out_ir,
+            m_out: m_out_ir,
+            v_out: v_out_ir,
+            ema_out: ema_out_ir,
+            scalars,
+        };
+
+        let mut outs = client.register(streams, ir, op).into_iter();
+        let p_out_f = outs.next().unwrap();
+        let m_out = Tensor::<Cuda, 1>::from_primitive(TensorPrimitive::Float(outs.next().unwrap()));
+        let v_out = Tensor::<Cuda, 1>::from_primitive(TensorPrimitive::Float(outs.next().unwrap()));
+        let ema_out = scalars.ema_eff_decay.map(|_| {
+            Tensor::<Cuda, 1>::from_primitive(TensorPrimitive::Float(outs.next().unwrap()))
+        });
+        Ok((
+            p_out_f,
+            cast_exact(m_out),
+            cast_exact(v_out),
+            ema_out.map(cast_exact),
+        ))
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[derive(Debug)]
+    struct GroupedSlotIr {
+        p_in: TensorIr,
+        grad: TensorIr,
+        m_in: Option<TensorIr>,
+        v_in: Option<TensorIr>,
+        ema_in: Option<TensorIr>,
+        p_out: TensorIr,
+        m_out: TensorIr,
+        v_out: TensorIr,
+        ema_out: Option<TensorIr>,
+        step_size: f32,
+        inv_bc2: f32,
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[derive(Debug)]
+    struct FusedAdamWGroupedOp {
+        slots: Vec<GroupedSlotIr>,
+        vec_size: VectorSize,
+        init_mv: bool,
+        beta1: f32,
+        one_minus_b1: f32,
+        beta2: f32,
+        one_minus_b2: f32,
+        eps: f32,
+        wd_scale: f32,
+        max_grad_norm: Option<f32>,
+        ema_eff_decay: Option<f32>,
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    impl Operation<FusionCubeRuntime<CudaRuntime>> for FusedAdamWGroupedOp {
+        fn execute(
+            &self,
+            handles: &mut HandleContainer<<InnerCube<CudaRuntime> as burn_ir::BackendIr>::Handle>,
+        ) {
+            let num_slots = self.slots.len();
+            let mut p_ins_args = Vec::with_capacity(num_slots);
+            let mut grads_args = Vec::with_capacity(num_slots);
+            let mut m_ins_args = Vec::with_capacity(num_slots);
+            let mut v_ins_args = Vec::with_capacity(num_slots);
+            let mut ema_ins_args = Vec::with_capacity(num_slots);
+            let mut p_outs_args = Vec::with_capacity(num_slots);
+            let mut m_outs_args = Vec::with_capacity(num_slots);
+            let mut v_outs_args = Vec::with_capacity(num_slots);
+            let mut ema_outs_args = Vec::with_capacity(num_slots);
+            let mut step_sizes_seq = SequenceArg::<CudaRuntime, f32>::new();
+            let mut inv_bc2s_seq = SequenceArg::<CudaRuntime, f32>::new();
+            let mut len_vecs_seq = SequenceArg::<CudaRuntime, usize>::new();
+
+            let mut out_tensors = Vec::with_capacity(num_slots);
+            let mut launch_client = None;
+
+            for slot in &self.slots {
+                let p_in =
+                    into_contiguous(handles.get_float_tensor::<InnerCube<CudaRuntime>>(&slot.p_in));
+                let grad =
+                    into_contiguous(handles.get_float_tensor::<InnerCube<CudaRuntime>>(&slot.grad));
+                let m_in = slot.m_in.as_ref().map(|ir| {
+                    into_contiguous(handles.get_float_tensor::<InnerCube<CudaRuntime>>(ir))
+                });
+                let v_in = slot.v_in.as_ref().map(|ir| {
+                    into_contiguous(handles.get_float_tensor::<InnerCube<CudaRuntime>>(ir))
+                });
+                let ema_in = slot.ema_in.as_ref().map(|ir| {
+                    into_contiguous(handles.get_float_tensor::<InnerCube<CudaRuntime>>(ir))
+                });
+
+                if launch_client.is_none() {
+                    launch_client = Some(p_in.client.clone());
+                }
+                let p_shape = slot.p_out.shape.clone();
+                let flat_shape = slot.m_out.shape.clone();
+                let len = p_shape.num_elements();
+                let len_vec = len / self.vec_size;
+
+                let p_out = empty_device_contiguous_dtype(
+                    p_in.client.clone(),
+                    p_in.device.clone(),
+                    p_shape,
+                    DType::F32,
+                );
+                let m_out = empty_device_contiguous_dtype(
+                    p_in.client.clone(),
+                    p_in.device.clone(),
+                    flat_shape.clone(),
+                    DType::F32,
+                );
+                let v_out = empty_device_contiguous_dtype(
+                    p_in.client.clone(),
+                    p_in.device.clone(),
+                    flat_shape.clone(),
+                    DType::F32,
+                );
+                let ema_out = slot.ema_out.as_ref().map(|_| {
+                    empty_device_contiguous_dtype(
+                        p_in.client.clone(),
+                        p_in.device.clone(),
+                        flat_shape,
+                        DType::F32,
+                    )
+                });
+
+                let m_ref = m_in.as_ref().unwrap_or(&grad);
+                let v_ref = v_in.as_ref().unwrap_or(&grad);
+                let ema_ref = ema_in.as_ref().unwrap_or(&p_in);
+
+                p_ins_args.push(p_in.clone().into_array_arg());
+                grads_args.push(grad.clone().into_array_arg());
+                m_ins_args.push(m_ref.clone().into_array_arg());
+                v_ins_args.push(v_ref.clone().into_array_arg());
+                if self.ema_eff_decay.is_some() {
+                    ema_ins_args.push(ema_ref.clone().into_array_arg());
+                }
+
+                p_outs_args.push(p_out.clone().into_array_arg());
+                m_outs_args.push(m_out.clone().into_array_arg());
+                v_outs_args.push(v_out.clone().into_array_arg());
+                if let Some(ref eo) = ema_out {
+                    ema_outs_args.push(eo.clone().into_array_arg());
+                }
+
+                step_sizes_seq.push(slot.step_size);
+                inv_bc2s_seq.push(slot.inv_bc2);
+                len_vecs_seq.push(len_vec);
+
+                out_tensors.push((p_out, m_out, v_out, ema_out));
+            }
+
+            if let Some(client) = launch_client {
+                let has_clip = self.max_grad_norm.is_some();
+                let max_norm = self.max_grad_norm.unwrap_or(0.0).max(0.0);
+                let cube_count = CubeCount::Static(num_slots as u32, 1, 1);
+                let cube_dim = CubeDim::new_1d(256);
+
+                if let Some(eff_decay) = self.ema_eff_decay {
+                    unsafe {
+                        fused_adamw_grouped_ema_w36b_kernel::launch_unchecked(
+                            &client,
+                            cube_count,
+                            cube_dim,
+                            self.vec_size,
+                            p_ins_args.into_iter().collect(),
+                            grads_args.into_iter().collect(),
+                            m_ins_args.into_iter().collect(),
+                            v_ins_args.into_iter().collect(),
+                            ema_ins_args.into_iter().collect(),
+                            p_outs_args.into_iter().collect(),
+                            m_outs_args.into_iter().collect(),
+                            v_outs_args.into_iter().collect(),
+                            ema_outs_args.into_iter().collect(),
+                            step_sizes_seq,
+                            inv_bc2s_seq,
+                            len_vecs_seq,
+                            self.beta1,
+                            self.one_minus_b1,
+                            self.beta2,
+                            self.one_minus_b2,
+                            self.eps,
+                            self.wd_scale,
+                            max_norm,
+                            eff_decay,
+                            1.0f32 - eff_decay,
+                            num_slots,
+                            has_clip,
+                            self.init_mv,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        fused_adamw_grouped_w36b_kernel::launch_unchecked(
+                            &client,
+                            cube_count,
+                            cube_dim,
+                            self.vec_size,
+                            p_ins_args.into_iter().collect(),
+                            grads_args.into_iter().collect(),
+                            m_ins_args.into_iter().collect(),
+                            v_ins_args.into_iter().collect(),
+                            p_outs_args.into_iter().collect(),
+                            m_outs_args.into_iter().collect(),
+                            v_outs_args.into_iter().collect(),
+                            step_sizes_seq,
+                            inv_bc2s_seq,
+                            len_vecs_seq,
+                            self.beta1,
+                            self.one_minus_b1,
+                            self.beta2,
+                            self.one_minus_b2,
+                            self.eps,
+                            self.wd_scale,
+                            max_norm,
+                            num_slots,
+                            has_clip,
+                            self.init_mv,
+                        );
+                    }
+                }
+            }
+
+            for (slot, (p_out, m_out, v_out, ema_out)) in self.slots.iter().zip(out_tensors) {
+                handles.register_float_tensor::<InnerCube<CudaRuntime>>(&slot.p_out.id, p_out);
+                handles.register_float_tensor::<InnerCube<CudaRuntime>>(&slot.m_out.id, m_out);
+                handles.register_float_tensor::<InnerCube<CudaRuntime>>(&slot.v_out.id, v_out);
+                if let (Some(ema_ir), Some(ema_t)) = (slot.ema_out.as_ref(), ema_out) {
+                    handles.register_float_tensor::<InnerCube<CudaRuntime>>(&ema_ir.id, ema_t);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    pub(super) fn step_grouped_cuda(
+        chunk: Vec<GroupedParamEntry>,
+        vec_size: VectorSize,
+        init_mv: bool,
+    ) -> Vec<GroupedParamResult> {
+        let num_slots = chunk.len();
+        debug_assert!(num_slots >= 2);
+        let first_s = chunk[0].scalars;
+        let has_ema = first_s.ema_eff_decay.is_some();
+
+        let mut streams = OperationStreams::default();
+        let mut in_irs = Vec::with_capacity(num_slots * if has_ema { 5 } else { 4 });
+        let mut out_irs = Vec::with_capacity(num_slots * if has_ema { 4 } else { 3 });
+        let mut slots = Vec::with_capacity(num_slots);
+        let mut meta = Vec::with_capacity(num_slots);
+        let mut client_opt = None;
+
+        for item in chunk {
+            let p_f = item.p_f;
+            let g_f = item.g_f;
+            let m_f = item.m_f;
+            let v_f = item.v_f;
+            let ema_f = item.ema_f;
+
+            let client = client_opt
+                .get_or_insert_with(|| p_f.client.clone())
+                .clone();
+            let p_shape = p_f.shape.clone();
+            let flat_shape = Shape::from([p_shape.num_elements()]);
+
+            streams.tensor(&p_f);
+            streams.tensor(&g_f);
+            if let Some(ref mf) = m_f {
+                streams.tensor(mf);
+            }
+            if let Some(ref vf) = v_f {
+                streams.tensor(vf);
+            }
+            if let Some(ref ef) = ema_f {
+                streams.tensor(ef);
+            }
+
+            let p_ir = p_f.into_ir();
+            let g_ir = g_f.into_ir();
+            let m_ir = m_f.map(FusionTensor::into_ir);
+            let v_ir = v_f.map(FusionTensor::into_ir);
+            let ema_ir = ema_f.map(FusionTensor::into_ir);
+
+            in_irs.push(p_ir.clone());
+            in_irs.push(g_ir.clone());
+            if let Some(ref ir) = m_ir {
+                in_irs.push(ir.clone());
+            }
+            if let Some(ref ir) = v_ir {
+                in_irs.push(ir.clone());
+            }
+            if let Some(ref ir) = ema_ir {
+                in_irs.push(ir.clone());
+            }
+
+            let p_out_ir = TensorIr::uninit(client.create_empty_handle(), p_shape, DType::F32);
+            let m_out_ir =
+                TensorIr::uninit(client.create_empty_handle(), flat_shape.clone(), DType::F32);
+            let v_out_ir =
+                TensorIr::uninit(client.create_empty_handle(), flat_shape.clone(), DType::F32);
+            let ema_out_ir = has_ema
+                .then(|| TensorIr::uninit(client.create_empty_handle(), flat_shape, DType::F32));
+
+            out_irs.push(p_out_ir.clone());
+            out_irs.push(m_out_ir.clone());
+            out_irs.push(v_out_ir.clone());
+            if let Some(ref ir) = ema_out_ir {
+                out_irs.push(ir.clone());
+            }
+
+            slots.push(GroupedSlotIr {
+                p_in: p_ir,
+                grad: g_ir,
+                m_in: m_ir,
+                v_in: v_ir,
+                ema_in: ema_ir,
+                p_out: p_out_ir,
+                m_out: m_out_ir,
+                v_out: v_out_ir,
+                ema_out: ema_out_ir,
+                step_size: item.scalars.step_size,
+                inv_bc2: item.scalars.inv_bc2,
+            });
+            meta.push((item.slot_idx, item.id, item.dims, item.next_step));
+        }
+
+        let client = client_opt.expect("non-empty grouped chunk");
+        let ir = OperationIr::Custom(CustomOpIr::new(
+            "v4_fused_adamw_grouped_w36b",
+            &in_irs,
+            &out_irs,
+        ));
+        let op = FusedAdamWGroupedOp {
+            slots,
+            vec_size,
+            init_mv,
+            beta1: first_s.beta1,
+            one_minus_b1: first_s.one_minus_b1,
+            beta2: first_s.beta2,
+            one_minus_b2: first_s.one_minus_b2,
+            eps: first_s.eps,
+            wd_scale: first_s.wd_scale,
+            max_grad_norm: first_s.max_grad_norm,
+            ema_eff_decay: first_s.ema_eff_decay,
+        };
+
+        let mut outs = client.register(streams, ir, op).into_iter();
+        let mut results = Vec::with_capacity(num_slots);
+        for (slot_idx, id, dims, next_step) in meta {
+            let p_out_f = outs.next().unwrap();
+            let m_out =
+                Tensor::<Cuda, 1>::from_primitive(TensorPrimitive::Float(outs.next().unwrap()));
+            let v_out =
+                Tensor::<Cuda, 1>::from_primitive(TensorPrimitive::Float(outs.next().unwrap()));
+            let ema_out = has_ema.then(|| {
+                Tensor::<Cuda, 1>::from_primitive(TensorPrimitive::Float(outs.next().unwrap()))
+            });
+            results.push(GroupedParamResult {
+                slot_idx,
+                id,
+                dims,
+                next_step,
+                p_out_f,
+                m_out,
+                v_out,
+                ema_out,
+            });
+        }
+        results
     }
 }
 
@@ -3545,6 +5093,733 @@ mod tests {
             eprintln!(
                 "[Wave27B VRAM mode={mode:7} smolgen_fp32 N={bn:2} B={bs}] pre={vram_pre} MiB | peak={peak} MiB | delta=+{delta} MiB"
             );
+        }
+
+        struct Wave36bOptimGuard;
+        impl Wave36bOptimGuard {
+            fn new() -> Self {
+                set_wave36b_adamw_group_size(DEFAULT_CUDA_GROUPED_SMALL_ARITY);
+                set_wave36b_adamw_max_elems(DEFAULT_CUDA_GROUPED_SMALL_MAX_ELEMS);
+                set_wave36b_max_bindings_override(0);
+                Self
+            }
+        }
+        impl Drop for Wave36bOptimGuard {
+            fn drop(&mut self) {
+                set_wave36b_adamw_group_size(DEFAULT_CUDA_GROUPED_SMALL_ARITY);
+                set_wave36b_adamw_max_elems(DEFAULT_CUDA_GROUPED_SMALL_MAX_ELEMS);
+                set_wave36b_max_bindings_override(0);
+            }
+        }
+
+        #[test]
+        fn v4_optim_cuda_binding_limit_guard_fallback() {
+            let _guard = Wave36bOptimGuard::new();
+            let device = CudaDevice::default();
+
+            // Verify real CUDA hardware reports >= 1024 bindings.
+            let hw_max = cubecl_impl::effective_max_bindings::<CudaRuntime>(&device);
+            assert!(hw_max >= 1024, "unexpected CUDA max_bindings={hw_max}");
+
+            // Simulate tight adapters:
+            //   6  -> below all single-tensor CubeCL kernels (7/8/9/10) -> clean Burn fallback
+            //   8  -> small no-EMA (7) fits CubeCL, EMA (9/10) falls back cleanly to Burn
+            //   10 -> single-tensor fits CubeCL, grouped (G>=2 needs >=14) falls back to G=1
+            for &limit in &[6u32, 8, 10] {
+                set_wave36b_max_bindings_override(limit);
+                verify_scalar_lengths_and_edge_cases::<AdCuda>(&device, 1e-6);
+            }
+            set_wave36b_max_bindings_override(0);
+        }
+
+        #[test]
+        fn v4_optim_cuda_grouped_parity_and_edge_cases() {
+            use crate::v4_moe_burn::V4MoeModel;
+
+            let _guard = Wave36bOptimGuard::new();
+            let device = CudaDevice::default();
+
+            // -----------------------------------------------------------------
+            // 1. Multi-param edge cases inside a single grouped launch:
+            //    mixed lengths (<=65536 & >65536, odd/even/4-aligned), frozen/thawed
+            //    (different per-param step counters -> distinct bc1/bc2 inside the same group!),
+            //    missing grad EMA-only, NaN/+Inf/-Inf/1e20/zero in one slot while siblings update,
+            //    and checkpoint export + load + resume.
+            // -----------------------------------------------------------------
+            #[derive(burn_core::module::Module, Debug)]
+            struct MultiGroupMod<B: Backend> {
+                p0: Param<Tensor<B, 1>>,
+                p1: Param<Tensor<B, 1>>,
+                p2: Param<Tensor<B, 1>>,
+                p3: Param<Tensor<B, 1>>,
+                p4: Param<Tensor<B, 1>>,
+                p5: Param<Tensor<B, 1>>,
+                p6: Param<Tensor<B, 1>>,
+                p7: Param<Tensor<B, 1>>,
+                p_odd: Param<Tensor<B, 1>>,
+                p_large: Param<Tensor<B, 1>>,
+                p_frozen: Param<Tensor<B, 1>>,
+            }
+
+            let make_mod = |seed: u64| -> MultiGroupMod<AdCuda> {
+                let mk = |n: usize, s: u64| {
+                    Param::from_tensor(
+                        Tensor::<AdCuda, 1>::from_data(TensorData::new(rand_vec(n, s, 0.4), [n]), &device)
+                            .require_grad(),
+                    )
+                };
+                MultiGroupMod {
+                    p0: mk(64, seed),
+                    p1: mk(192, seed + 1),
+                    p2: mk(512, seed + 2),
+                    p3: mk(1024, seed + 3),
+                    p4: mk(4096, seed + 4),
+                    p5: mk(8192, seed + 5),
+                    p6: mk(16384, seed + 6),
+                    p7: mk(36864, seed + 7),
+                    p_odd: mk(63, seed + 8),
+                    p_large: mk(80000, seed + 9),
+                    p_frozen: mk(128, seed + 10),
+                }
+            };
+
+            let collect_ids = |m: &MultiGroupMod<AdCuda>| -> Vec<(ParamId, usize)> {
+                struct V(Vec<(ParamId, usize)>);
+                impl ModuleVisitor<AdCuda> for V {
+                    fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<AdCuda, D>>) {
+                        self.0.push((p.id, p.val().dims().iter().product()));
+                    }
+                }
+                let mut v = V(Vec::new());
+                m.visit(&mut v);
+                v.0
+            };
+
+            let flatten_mod = |m: &MultiGroupMod<AdCuda>| -> Vec<f32> {
+                struct V(Vec<f32>);
+                impl ModuleVisitor<AdCuda> for V {
+                    fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<AdCuda, D>>) {
+                        let d = p.val().inner().into_data().to_vec::<f32>().unwrap();
+                        self.0.extend_from_slice(&d);
+                    }
+                }
+                let mut v = V(Vec::new());
+                m.visit(&mut v);
+                v.0
+            };
+
+            for &group_size in &[4usize, 8] {
+                for &clip_opt in &[Some(0.75f32), None] {
+                    for &ema_opt in &[Some(0.95f32), None] {
+                        let opt_cfg = V4FusedAdamWConfig::new()
+                            .with_weight_decay(1e-2)
+                            .with_max_grad_norm(clip_opt)
+                            .with_ema_decay(ema_opt);
+
+                        let mut m_g1 = make_mod(36_100);
+                        let mut m_gn = make_mod(36_100);
+                        let mut o_g1 = opt_cfg.init::<AdCuda>();
+                        let mut o_gn = opt_cfg.init::<AdCuda>();
+
+                        let ids_1 = collect_ids(&m_g1);
+                        let ids_n = collect_ids(&m_gn);
+                        assert_eq!(ids_1.len(), ids_n.len());
+
+                        for step in 1..=6u64 {
+                            let mut map1 = HashMap::new();
+                            let mut mapn = HashMap::new();
+                            for (slot_i, (&(id1, len), &(idn, _))) in
+                                ids_1.iter().zip(ids_n.iter()).enumerate()
+                            {
+                                // Slot 10 (`p_frozen`) is always missing grad.
+                                if slot_i == 10 {
+                                    continue;
+                                }
+                                // Slot 2 (`p2`) stays frozen for steps 1..=2, then thaws at step 3
+                                // so its `step` count differs from siblings inside the same group!
+                                if slot_i == 2 && step <= 2 {
+                                    continue;
+                                }
+                                let mut g = if step == 4 && slot_i == 1 {
+                                    vec![0.0f32; len]
+                                } else {
+                                    rand_vec(len, 36_200 * step + slot_i as u64, 0.5)
+                                };
+                                // Inject bad grads into ONE slot of the 8-slot group while all
+                                // other 7 slots in the same group have clean finite gradients!
+                                if step == 5 && slot_i == 3 {
+                                    g[7] = f32::NAN;
+                                }
+                                if step == 5 && slot_i == 5 {
+                                    g[0] = f32::INFINITY;
+                                }
+                                if step == 6 && slot_i == 4 {
+                                    g[len - 1] = f32::NEG_INFINITY;
+                                }
+                                if step == 6 && slot_i == 6 {
+                                    g[3] = 1e20f32;
+                                }
+                                let gt = Tensor::<Cuda, 1>::from_data(TensorData::new(g, [len]), &device);
+                                map1.insert(id1, gt.clone());
+                                mapn.insert(idn, gt);
+                            }
+
+                            set_wave36b_adamw_group_size(1);
+                            let mut gp1 = MapGradProvider::<Cuda> { map: map1 };
+                            m_g1 = o_g1.step_with(2e-3, m_g1, &mut gp1);
+
+                            set_wave36b_adamw_group_size(group_size);
+                            let mut gpn = MapGradProvider::<Cuda> { map: mapn };
+                            m_gn = o_gn.step_with(2e-3, m_gn, &mut gpn);
+                        }
+
+                        let w1 = flatten_mod(&m_g1);
+                        let wn = flatten_mod(&m_gn);
+                        let w_err = max_abs_diff(&w1, &wn);
+                        assert!(
+                            w_err < 1e-7,
+                            "G={group_size} clip={clip_opt:?} ema={ema_opt:?} edge weights diff={w_err:.2e}"
+                        );
+                        // Verify per-param step counters & frozen/thawed divergence
+                        assert_eq!(o_gn.param_step(m_gn.p2.id), 4);
+                        assert_eq!(o_gn.param_step(m_gn.p0.id), 6);
+                        assert_eq!(o_gn.param_step(m_gn.p_frozen.id), 0);
+
+                        if ema_opt.is_some() {
+                            // Compare EMA snapshots param-by-param
+                            for (&(id1, _), &(idn, _)) in ids_1.iter().zip(ids_n.iter()) {
+                                let s1 = o_g1.state_snapshot(id1).unwrap();
+                                let sn = o_gn.state_snapshot(idn).unwrap();
+                                assert_eq!(s1.step, sn.step);
+                                let ee = max_abs_diff(s1.ema.as_ref().unwrap(), sn.ema.as_ref().unwrap());
+                                assert!(ee < 1e-7, "G={group_size} ema diff={ee:.2e}");
+                            }
+                        }
+
+                        // Checkpoint export -> reload onto fresh optimizers -> 1 more grouped step
+                        let ckpt1 = o_g1.export_checkpoint(&m_g1);
+                        let ckptn = o_gn.export_checkpoint(&m_gn);
+                        let mut m_r1 = m_g1.clone();
+                        let mut m_rn = m_gn.clone();
+                        let mut o_r1 = opt_cfg.init::<AdCuda>();
+                        let mut o_rn = opt_cfg.init::<AdCuda>();
+                        o_r1.load_checkpoint(&m_r1, &ckpt1, &device).unwrap();
+                        o_rn.load_checkpoint(&m_rn, &ckptn, &device).unwrap();
+                        let mut map1 = HashMap::new();
+                        let mut mapn = HashMap::new();
+                        for (slot_i, (&(id1, len), &(idn, _))) in
+                            ids_1.iter().zip(ids_n.iter()).enumerate()
+                        {
+                            if slot_i == 10 {
+                                continue;
+                            }
+                            let gt = Tensor::<Cuda, 1>::from_data(
+                                TensorData::new(rand_vec(len, 36_900 + slot_i as u64, 0.3), [len]),
+                                &device,
+                            );
+                            map1.insert(id1, gt.clone());
+                            mapn.insert(idn, gt);
+                        }
+                        set_wave36b_adamw_group_size(1);
+                        m_r1 = o_r1.step_with(2e-3, m_r1, &mut MapGradProvider::<Cuda> { map: map1 });
+                        set_wave36b_adamw_group_size(group_size);
+                        m_rn = o_rn.step_with(2e-3, m_rn, &mut MapGradProvider::<Cuda> { map: mapn });
+                        let resume_err = max_abs_diff(&flatten_mod(&m_r1), &flatten_mod(&m_rn));
+                        assert!(
+                            resume_err < 1e-7,
+                            "G={group_size} checkpoint resume diff={resume_err:.2e}"
+                        );
+                    }
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // 2. 10-step full V4Model (`static` & `smolgen`) + V4MoeModel parity:
+            //    G=4 and G=8 vs G=1 on identical gradients (EMA on & off, clip on & off).
+            // -----------------------------------------------------------------
+            struct CollectIds(Vec<ParamId>);
+            impl ModuleVisitor<AdCuda> for CollectIds {
+                fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<AdCuda, D>>) {
+                    self.0.push(param.id);
+                }
+            }
+
+            for &smolgen in &[false, true] {
+                let cfg = V4Config::tactical_192x3().with_smolgen(smolgen);
+                let b = 4usize;
+                let n = 8usize;
+                let a = 8usize;
+                let ent = Tensor::<AdCuda, 3>::from_data(
+                    TensorData::new(rand_vec(b * n * cfg.entity_dim, 36_301, 0.4), [b, n, cfg.entity_dim]),
+                    &device,
+                );
+                let mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; b * n], [b, n]), &device);
+                let mut rng = SplitMix64::new(36_302);
+                let codes: Vec<i32> = (0..b * n * n)
+                    .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                    .collect();
+                let pairs = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes, [b, n, n]), &device);
+                let goal = Tensor::<AdCuda, 2>::from_data(
+                    TensorData::new(rand_vec(b * cfg.goal_dim, 36_303, 0.4), [b, cfg.goal_dim]),
+                    &device,
+                );
+                let acts = Tensor::<AdCuda, 3>::from_data(
+                    TensorData::new(rand_vec(b * a * cfg.action_dim, 36_304, 0.4), [b, a, cfg.action_dim]),
+                    &device,
+                );
+                let ai = Tensor::<AdCuda, 2, Int>::from_data(
+                    TensorData::new((0..b * a).map(|k| (k % n) as i32).collect::<Vec<_>>(), [b, a]),
+                    &device,
+                );
+                let ti = Tensor::<AdCuda, 2, Int>::from_data(
+                    TensorData::new((0..b * a).map(|k| ((k + 2) % n) as i32).collect::<Vec<_>>(), [b, a]),
+                    &device,
+                );
+                let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(rand_vec(b * a, 36_305, 1.0), [b, a]), &device);
+                let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; b * a], [b, a]), &device);
+
+                for &group_size in &[4usize, 8] {
+                    let opt_cfg = V4FusedAdamWConfig::new()
+                        .with_weight_decay(1e-4)
+                        .with_max_grad_norm(Some(1.0))
+                        .with_ema_decay(Some(0.99));
+
+                    let mut m_g1 = V4Model::<AdCuda>::new(cfg, &device);
+                    let init_flat = m_g1.flatten_weights();
+                    let mut m_gn = V4Model::<AdCuda>::new(cfg, &device)
+                        .load_weights_from_flat(&init_flat, &device)
+                        .unwrap();
+
+                    let mut f_ids = CollectIds(Vec::new());
+                    let mut n_ids = CollectIds(Vec::new());
+                    m_g1.visit(&mut f_ids);
+                    m_gn.visit(&mut n_ids);
+                    let id_map: HashMap<ParamId, ParamId> = f_ids.0.into_iter().zip(n_ids.0).collect();
+
+                    let mut o_g1 = opt_cfg.init::<AdCuda>();
+                    let mut o_gn = opt_cfg.init::<AdCuda>();
+
+                    for _ in 0..10 {
+                        let out = m_g1.forward(ent.clone(), mask.clone(), pairs.clone(), Some(goal.clone()), acts.clone(), ai.clone(), ti.clone());
+                        let loss = masked_t2_kl_loss(out.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                            + out.value.hl_logits.powf_scalar(2.0).mean()
+                            + out.policy_q.sibling_q.powf_scalar(2.0).mean();
+                        let mut grads = loss.backward();
+                        struct Split<'a> {
+                            grads: &'a mut <AdCuda as AutodiffBackend>::Gradients,
+                            id_map: &'a HashMap<ParamId, ParamId>,
+                            m1: HashMap<ParamId, Tensor<Cuda, 1>>,
+                            mn: HashMap<ParamId, Tensor<Cuda, 1>>,
+                        }
+                        impl ModuleVisitor<AdCuda> for Split<'_> {
+                            fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<AdCuda, D>>) {
+                                if let Some(gt) = p.val().grad_remove(self.grads) {
+                                    let len: usize = gt.dims().iter().product();
+                                    let flat = gt.reshape([len]);
+                                    self.mn.insert(self.id_map[&p.id], flat.clone());
+                                    self.m1.insert(p.id, flat);
+                                }
+                            }
+                        }
+                        let mut sp = Split {
+                            grads: &mut grads,
+                            id_map: &id_map,
+                            m1: HashMap::new(),
+                            mn: HashMap::new(),
+                        };
+                        m_g1.visit(&mut sp);
+
+                        set_wave36b_adamw_group_size(1);
+                        m_g1 = o_g1.step_with(5e-4, m_g1, &mut MapGradProvider::<Cuda> { map: sp.m1 });
+                        set_wave36b_adamw_group_size(group_size);
+                        m_gn = o_gn.step_with(5e-4, m_gn, &mut MapGradProvider::<Cuda> { map: sp.mn });
+                    }
+
+                    let w_err = max_abs_diff(&m_g1.flatten_weights(), &m_gn.flatten_weights());
+                    let e_err = max_abs_diff(&o_g1.ema_weights_flat(&m_g1), &o_gn.ema_weights_flat(&m_gn));
+                    assert_eq!(o_gn.param_step(m_gn.survival_head.weight.id), 0);
+                    assert_eq!(o_gn.param_step(m_gn.enc_linear.weight.id), 10);
+                    assert!(w_err < 1e-7, "V4Model smolgen={smolgen} G={group_size} w_err={w_err:.2e}");
+                    assert!(e_err < 1e-7, "V4Model smolgen={smolgen} G={group_size} e_err={e_err:.2e}");
+                }
+
+                // 10-step V4MoeModel parity (G=8 vs G=1 on identical grads)
+                let moe_cfg = cfg.with_moe(8, 2, 128, 128);
+                let opt_cfg = V4FusedAdamWConfig::new()
+                    .with_weight_decay(1e-4)
+                    .with_max_grad_norm(Some(1.0))
+                    .with_ema_decay(Some(0.99));
+
+                let mut moe_g1 = V4MoeModel::<AdCuda>::new(moe_cfg, &device).unwrap();
+                let mut moe_g8 = moe_g1.clone();
+                // Same ParamIds since cloned from identical model; separate optimizers
+                let mut om_g1 = opt_cfg.init::<AdCuda>();
+                let mut om_g8 = opt_cfg.init::<AdCuda>();
+
+                for _ in 0..10 {
+                    let (out, _) = moe_g1.forward_with_counts(ent.clone(), mask.clone(), pairs.clone(), Some(goal.clone()), acts.clone(), ai.clone(), ti.clone());
+                    let loss = masked_t2_kl_loss(out.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                        + out.value.hl_logits.powf_scalar(2.0).mean()
+                        + out.policy_q.sibling_q.powf_scalar(2.0).mean();
+                    let mut grads = loss.backward();
+                    struct PullMoe<'a> {
+                        grads: &'a mut <AdCuda as AutodiffBackend>::Gradients,
+                        m1: HashMap<ParamId, Tensor<Cuda, 1>>,
+                        m8: HashMap<ParamId, Tensor<Cuda, 1>>,
+                    }
+                    impl ModuleVisitor<AdCuda> for PullMoe<'_> {
+                        fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<AdCuda, D>>) {
+                            if let Some(gt) = p.val().grad_remove(self.grads) {
+                                let len: usize = gt.dims().iter().product();
+                                let flat = gt.reshape([len]);
+                                self.m8.insert(p.id, flat.clone());
+                                self.m1.insert(p.id, flat);
+                            }
+                        }
+                    }
+                    let mut pm = PullMoe {
+                        grads: &mut grads,
+                        m1: HashMap::new(),
+                        m8: HashMap::new(),
+                    };
+                    moe_g1.visit(&mut pm);
+
+                    set_wave36b_adamw_group_size(1);
+                    moe_g1 = om_g1.step_with(5e-4, moe_g1, &mut MapGradProvider::<Cuda> { map: pm.m1 });
+                    set_wave36b_adamw_group_size(8);
+                    moe_g8 = om_g8.step_with(5e-4, moe_g8, &mut MapGradProvider::<Cuda> { map: pm.m8 });
+                }
+
+                // Compare all MoE params & EMA
+                struct FlatAll(Vec<f32>);
+                impl ModuleVisitor<AdCuda> for FlatAll {
+                    fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<AdCuda, D>>) {
+                        self.0.extend_from_slice(&p.val().inner().into_data().to_vec::<f32>().unwrap());
+                    }
+                }
+                let mut f1 = FlatAll(Vec::new());
+                let mut f8 = FlatAll(Vec::new());
+                moe_g1.visit(&mut f1);
+                moe_g8.visit(&mut f8);
+                let moe_w_err = max_abs_diff(&f1.0, &f8.0);
+                assert!(moe_w_err < 1e-7, "V4MoeModel smolgen={smolgen} G=8 w_err={moe_w_err:.2e}");
+            }
+            eprintln!("[Wave36B Grouped AdamW parity] G=4 & G=8 vs G=1: V4Model + V4MoeModel + frozen/thawed + NaN/Inf/1e20 + ckpt resume ALL < 1e-7 PASS");
+        }
+
+        #[ignore = "Wave 36B RTX 5070 Ti synchronized A/B benchmark for Grouped V4FusedAdamW (G=1 vs G=4 vs G=8)"]
+        #[test]
+        fn v4_wave36b_cuda_grouped_adamw_ab_bench() {
+            use crate::v4_moe_burn::V4MoeModel;
+
+            let _guard = Wave36bOptimGuard::new();
+            let device = CudaDevice::default();
+
+            struct BorrowMapProvider<'a>(&'a HashMap<ParamId, Tensor<Cuda, 1>>);
+            impl GradProvider<AdCuda> for BorrowMapProvider<'_> {
+                fn take_grad<const D: usize>(
+                    &mut self,
+                    id: ParamId,
+                    tensor: &Tensor<AdCuda, D>,
+                ) -> Option<Tensor<Cuda, D>> {
+                    let dims = tensor.dims();
+                    self.0.get(&id).cloned().map(|g| g.reshape(dims))
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // Part 1: Isolated V4FusedAdamW (G=1 vs G=4 vs G=8 x max_elems {4096, 16384, 65536})
+            // -----------------------------------------------------------------
+            let iso_modes: &[(&str, usize, usize)] = &[
+                ("G1", 1, 65536),
+                ("G4_4k", 4, 4096),
+                ("G4_16k", 4, 16384),
+                ("G4_64k", 4, 65536),
+                ("G8_4k", 8, 4096),
+                ("G8_16k", 8, 16384),
+                ("G8_64k", 8, 65536),
+            ];
+
+            for &(tag, smolgen, is_moe) in &[
+                ("V4_static", false, false),
+                ("V4_smolgen", true, false),
+                ("MoE_static", false, true),
+                ("MoE_smolgen", true, true),
+            ] {
+                let cfg = V4Config::tactical_192x3().with_smolgen(smolgen);
+                let b_s = 16usize;
+                let n_s = 16usize;
+                let a_s = 16usize;
+                let ent = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; b_s * n_s * cfg.entity_dim], [b_s, n_s, cfg.entity_dim]), &device);
+                let mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; b_s * n_s], [b_s, n_s]), &device);
+                let pairs = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(vec![0i32; b_s * n_s * n_s], [b_s, n_s, n_s]), &device);
+                let goal = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.25f32; b_s * cfg.goal_dim], [b_s, cfg.goal_dim]), &device);
+                let acts = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; b_s * a_s * cfg.action_dim], [b_s, a_s, cfg.action_dim]), &device);
+                let ai = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new(vec![0i32; b_s * a_s], [b_s, a_s]), &device);
+                let ti = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new(vec![1i32; b_s * a_s], [b_s, a_s]), &device);
+                let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.05f32; b_s * a_s], [b_s, a_s]), &device);
+                let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; b_s * a_s], [b_s, a_s]), &device);
+
+                let opt_cfg = V4FusedAdamWConfig::new()
+                    .with_weight_decay(1e-4)
+                    .with_max_grad_norm(Some(1.0))
+                    .with_ema_decay(Some(0.995));
+
+                if !is_moe {
+                    let base_m = V4Model::<AdCuda>::new(cfg, &device);
+                    let o = base_m.forward(ent.clone(), mask.clone(), pairs.clone(), Some(goal.clone()), acts.clone(), ai.clone(), ti.clone());
+                    let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                        + o.value.hl_logits.mean()
+                        + o.policy_q.sibling_q.mean()
+                        + base_m.forward_survival(o.tokens).mean();
+                    let mut g = l.backward();
+                    struct Pull<'a>(&'a mut <AdCuda as AutodiffBackend>::Gradients, HashMap<ParamId, Tensor<Cuda, 1>>);
+                    impl ModuleVisitor<AdCuda> for Pull<'_> {
+                        fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<AdCuda, D>>) {
+                            if let Some(gt) = p.val().grad_remove(self.0) {
+                                let len: usize = gt.dims().iter().product();
+                                self.1.insert(p.id, gt.reshape([len]));
+                            }
+                        }
+                    }
+                    let mut pull = Pull(&mut g, HashMap::new());
+                    base_m.visit(&mut pull);
+                    let grad_tpl = pull.1;
+                    let n_params = grad_tpl.len();
+
+                    let mut models: Vec<V4Model<AdCuda>> = iso_modes.iter().map(|_| base_m.clone()).collect();
+                    let mut optims: Vec<V4FusedAdamW<AdCuda>> = iso_modes.iter().map(|_| opt_cfg.init::<AdCuda>()).collect();
+                    for (mi, &(_, gs, me)) in iso_modes.iter().enumerate() {
+                        set_wave36b_adamw_group_size(gs);
+                        set_wave36b_adamw_max_elems(me);
+                        for _ in 0..3 {
+                            let m = models[mi].clone();
+                            models[mi] = optims[mi].step_with(4e-4, m, &mut BorrowMapProvider(&grad_tpl));
+                        }
+                    }
+                    AdCuda::sync(&device).unwrap();
+
+                    let rounds = 10usize;
+                    let inner = 10usize;
+                    let mut times: Vec<Vec<f64>> = vec![Vec::with_capacity(rounds); iso_modes.len()];
+                    for _ in 0..rounds {
+                        for (mi, &(_, gs, me)) in iso_modes.iter().enumerate() {
+                            set_wave36b_adamw_group_size(gs);
+                            set_wave36b_adamw_max_elems(me);
+                            AdCuda::sync(&device).unwrap();
+                            let t0 = Instant::now();
+                            for _ in 0..inner {
+                                let m = models[mi].clone();
+                                models[mi] = optims[mi].step_with(4e-4, m, &mut BorrowMapProvider(&grad_tpl));
+                            }
+                            AdCuda::sync(&device).unwrap();
+                            times[mi].push(t0.elapsed().as_secs_f64() * 1e3 / inner as f64);
+                        }
+                    }
+                    let mut line = format!("[W36B ISO {tag:11} p={n_params:2}]");
+                    let mut base_med = 1.0f64;
+                    for (mi, &(name, _, _)) in iso_modes.iter().enumerate() {
+                        times[mi].sort_by(|a, b| a.total_cmp(b));
+                        let med = times[mi][rounds / 2];
+                        if mi == 0 {
+                            base_med = med;
+                        }
+                        let _ = write!(line, " {name}={:.3}/{med:.3}ms({:.2}x)", times[mi][0], base_med / med);
+                    }
+                    eprintln!("{line}");
+                } else {
+                    let moe_cfg = cfg.with_moe(8, 2, 128, 128);
+                    let base_m = V4MoeModel::<AdCuda>::new(moe_cfg, &device).unwrap();
+                    let (o, _) = base_m.forward_with_counts(ent.clone(), mask.clone(), pairs.clone(), Some(goal.clone()), acts.clone(), ai.clone(), ti.clone());
+                    let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                        + o.value.hl_logits.mean()
+                        + o.policy_q.sibling_q.mean();
+                    let mut g = l.backward();
+                    struct Pull<'a>(&'a mut <AdCuda as AutodiffBackend>::Gradients, HashMap<ParamId, Tensor<Cuda, 1>>);
+                    impl ModuleVisitor<AdCuda> for Pull<'_> {
+                        fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<AdCuda, D>>) {
+                            if let Some(gt) = p.val().grad_remove(self.0) {
+                                let len: usize = gt.dims().iter().product();
+                                self.1.insert(p.id, gt.reshape([len]));
+                            }
+                        }
+                    }
+                    let mut pull = Pull(&mut g, HashMap::new());
+                    base_m.visit(&mut pull);
+                    let grad_tpl = pull.1;
+                    let n_params = grad_tpl.len();
+
+                    let mut models: Vec<V4MoeModel<AdCuda>> = iso_modes.iter().map(|_| base_m.clone()).collect();
+                    let mut optims: Vec<V4FusedAdamW<AdCuda>> = iso_modes.iter().map(|_| opt_cfg.init::<AdCuda>()).collect();
+                    for (mi, &(_, gs, me)) in iso_modes.iter().enumerate() {
+                        set_wave36b_adamw_group_size(gs);
+                        set_wave36b_adamw_max_elems(me);
+                        for _ in 0..3 {
+                            let m = models[mi].clone();
+                            models[mi] = optims[mi].step_with(4e-4, m, &mut BorrowMapProvider(&grad_tpl));
+                        }
+                    }
+                    AdCuda::sync(&device).unwrap();
+
+                    let rounds = 10usize;
+                    let inner = 10usize;
+                    let mut times: Vec<Vec<f64>> = vec![Vec::with_capacity(rounds); iso_modes.len()];
+                    for _ in 0..rounds {
+                        for (mi, &(_, gs, me)) in iso_modes.iter().enumerate() {
+                            set_wave36b_adamw_group_size(gs);
+                            set_wave36b_adamw_max_elems(me);
+                            AdCuda::sync(&device).unwrap();
+                            let t0 = Instant::now();
+                            for _ in 0..inner {
+                                let m = models[mi].clone();
+                                models[mi] = optims[mi].step_with(4e-4, m, &mut BorrowMapProvider(&grad_tpl));
+                            }
+                            AdCuda::sync(&device).unwrap();
+                            times[mi].push(t0.elapsed().as_secs_f64() * 1e3 / inner as f64);
+                        }
+                    }
+                    let mut line = format!("[W36B ISO {tag:11} p={n_params:2}]");
+                    let mut base_med = 1.0f64;
+                    for (mi, &(name, _, _)) in iso_modes.iter().enumerate() {
+                        times[mi].sort_by(|a, b| a.total_cmp(b));
+                        let med = times[mi][rounds / 2];
+                        if mi == 0 {
+                            base_med = med;
+                        }
+                        let _ = write!(line, " {name}={:.3}/{med:.3}ms({:.2}x)", times[mi][0], base_med / med);
+                    }
+                    eprintln!("{line}");
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // Part 2: Full Training Step A/B (G=1 vs G=4 vs G=8, AMP-BF16, B=512, N=16/32/64)
+            // -----------------------------------------------------------------
+            let bs = 512usize;
+            let ba = 16usize;
+            let full_modes: &[(&str, usize, usize)] = &[
+                ("G1", 1, 65536),
+                ("G4", 4, 65536),
+                ("G8", 8, 65536),
+            ];
+            let opt_cfg = V4FusedAdamWConfig::new()
+                .with_weight_decay(1e-4)
+                .with_max_grad_norm(Some(1.0))
+                .with_ema_decay(Some(0.995));
+
+            for &(tag, smolgen, is_moe) in &[
+                ("V4_static", false, false),
+                ("V4_smolgen", true, false),
+                ("MoE_static", false, true),
+                ("MoE_smolgen", true, true),
+            ] {
+                let cfg = V4Config::tactical_192x3().with_smolgen(smolgen);
+                for &bn in &[16usize, 32, 64] {
+                    let mut rng = SplitMix64::new(36_700 + bn as u64 + u64::from(smolgen) * 31);
+                    let codes: Vec<i32> = (0..bs * bn * bn)
+                        .map(|_| (rng.next_u64() % PAIR_JOINT_COUNT_TACTICAL as u64) as i32)
+                        .collect();
+                    let pair_t = Tensor::<AdCuda, 3, Int>::from_data(TensorData::new(codes, [bs, bn, bn]), &device);
+                    let ent_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * bn * cfg.entity_dim], [bs, bn, cfg.entity_dim]), &device);
+                    let mask_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * bn], [bs, bn]), &device);
+                    let goal_t = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.25f32; bs * cfg.goal_dim], [bs, cfg.goal_dim]), &device);
+                    let act_t = Tensor::<AdCuda, 3>::from_data(TensorData::new(vec![0.1f32; bs * ba * cfg.action_dim], [bs, ba, cfg.action_dim]), &device);
+                    let ai_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| (k % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                    let ti_t = Tensor::<AdCuda, 2, Int>::from_data(TensorData::new((0..bs * ba).map(|k| ((k + 3) % bn) as i32).collect::<Vec<_>>(), [bs, ba]), &device);
+                    let t_pol = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![0.05f32; bs * ba], [bs, ba]), &device);
+                    let a_mask = Tensor::<AdCuda, 2>::from_data(TensorData::new(vec![1.0f32; bs * ba], [bs, ba]), &device);
+
+                    let rounds = if bn >= 64 { 6usize } else { 8usize };
+                    let mut times: Vec<Vec<f64>> = vec![Vec::with_capacity(rounds); full_modes.len()];
+
+                    if !is_moe {
+                        let mut models: Vec<V4Model<AdCuda>> = full_modes.iter().map(|_| V4Model::<AdCuda>::new(cfg, &device).with_amp_bf16(true)).collect();
+                        let mut optims: Vec<V4FusedAdamW<AdCuda>> = full_modes.iter().map(|_| opt_cfg.init::<AdCuda>()).collect();
+                        for (mi, &(_, gs, me)) in full_modes.iter().enumerate() {
+                            set_wave36b_adamw_group_size(gs);
+                            set_wave36b_adamw_max_elems(me);
+                            for _ in 0..2 {
+                                let o = models[mi].forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                                let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                                    + o.value.hl_logits.mean()
+                                    + o.policy_q.sibling_q.mean();
+                                let g = l.backward();
+                                let m = models[mi].clone();
+                                models[mi] = optims[mi].step(4e-4, m, g);
+                            }
+                        }
+                        AdCuda::sync(&device).unwrap();
+                        for _ in 0..rounds {
+                            for (mi, &(_, gs, me)) in full_modes.iter().enumerate() {
+                                set_wave36b_adamw_group_size(gs);
+                                set_wave36b_adamw_max_elems(me);
+                                AdCuda::sync(&device).unwrap();
+                                let t0 = Instant::now();
+                                let o = models[mi].forward(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                                let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                                    + o.value.hl_logits.mean()
+                                    + o.policy_q.sibling_q.mean();
+                                let g = l.backward();
+                                let m = models[mi].clone();
+                                models[mi] = optims[mi].step(4e-4, m, g);
+                                AdCuda::sync(&device).unwrap();
+                                times[mi].push(t0.elapsed().as_secs_f64() * 1e3);
+                            }
+                        }
+                    } else {
+                        let moe_cfg = cfg.with_moe(8, 2, 128, 128);
+                        let mut models: Vec<V4MoeModel<AdCuda>> = full_modes.iter().map(|_| V4MoeModel::<AdCuda>::new(moe_cfg, &device).unwrap().with_amp_bf16(true)).collect();
+                        let mut optims: Vec<V4FusedAdamW<AdCuda>> = full_modes.iter().map(|_| opt_cfg.init::<AdCuda>()).collect();
+                        for (mi, &(_, gs, me)) in full_modes.iter().enumerate() {
+                            set_wave36b_adamw_group_size(gs);
+                            set_wave36b_adamw_max_elems(me);
+                            for _ in 0..2 {
+                                let (o, lc) = models[mi].forward_with_counts(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                                let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                                    + o.value.hl_logits.mean()
+                                    + o.policy_q.sibling_q.mean();
+                                let g = l.backward();
+                                let m = models[mi].clone();
+                                let mut next = optims[mi].step(4e-4, m, g);
+                                next.apply_routing_bias_updates_device(&lc);
+                                models[mi] = next;
+                            }
+                        }
+                        AdCuda::sync(&device).unwrap();
+                        for _ in 0..rounds {
+                            for (mi, &(_, gs, me)) in full_modes.iter().enumerate() {
+                                set_wave36b_adamw_group_size(gs);
+                                set_wave36b_adamw_max_elems(me);
+                                AdCuda::sync(&device).unwrap();
+                                let t0 = Instant::now();
+                                let (o, lc) = models[mi].forward_with_counts(ent_t.clone(), mask_t.clone(), pair_t.clone(), Some(goal_t.clone()), act_t.clone(), ai_t.clone(), ti_t.clone());
+                                let l = masked_t2_kl_loss(o.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
+                                    + o.value.hl_logits.mean()
+                                    + o.policy_q.sibling_q.mean();
+                                let g = l.backward();
+                                let m = models[mi].clone();
+                                let mut next = optims[mi].step(4e-4, m, g);
+                                next.apply_routing_bias_updates_device(&lc);
+                                models[mi] = next;
+                                AdCuda::sync(&device).unwrap();
+                                times[mi].push(t0.elapsed().as_secs_f64() * 1e3);
+                            }
+                        }
+                    }
+
+                    let mut line = format!("[W36B FULL {tag:11} N={bn:2} B={bs}]");
+                    let mut base_med = 1.0f64;
+                    for (mi, &(name, _, _)) in full_modes.iter().enumerate() {
+                        times[mi].sort_by(|a, b| a.total_cmp(b));
+                        let med = times[mi][rounds / 2];
+                        if mi == 0 {
+                            base_med = med;
+                        }
+                        let _ = write!(line, " {name}={:5.2}/{med:5.2}ms({:.2}x)", times[mi][0], base_med / med);
+                    }
+                    eprintln!("{line}");
+                }
+            }
         }
     }
 }
