@@ -1307,3 +1307,34 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs, `B=512, A=16`
 | **B2 Micro `pb=64` generic `N=64` (`2w` cap)** | `h1_s`: `1.98 \| 1.91 ms` | **`h4_v2`: `1.61 \| 1.59 ms`** (min `1.16`) | **`1.23× \| 1.20×`** | **KEPT (`<=44.25 KiB`)** |
 | **B2 Full `V4_static N=32 / 64` (G1 fixed)** | `h1_s`: `11.78\|11.71` / `22.17\|21.50 ms` | **`h4_v2`: `11.56\|11.25` / `19.33\|19.26 ms`** | **`1.02–1.04×` / `1.15–1.12×`** (`-2.2..-2.8 ms`) | **KEPT** |
 | **B2 Full `V4_smolgen N=32 / 64` (G1 fixed)** | `h1_s`: `12.89\|12.98` / `22.17\|22.01 ms` | **`h4_v2`: `12.40\|12.15` / `21.14\|21.16 ms`** | **`1.04–1.07×` / `1.05–1.04×`** | **KEPT** |
+
+---
+
+## 45. Wave 37C — MCTS & Gumbel Chance Backup Locality & Zero-Redundant-Hash (`cortex-search`)
+
+- **Problem**: Profiling & audit of `crates/cortex-search/src/mcts.rs` (shared by `StochasticMcts::search_into` and `GumbelSearch::search_chance_with_scratch`) exposed four avoidable hot-path costs per simulation:
+  1. `create_chance_node` computed `state_hash()` twice for every fresh exact outcome, and `step_sampled_outcome` hashed temporary tail states even when `!check_cycle` (`budget.is_some() && action_cost > 0.0`).
+  2. `select_exact_outcome` and `recompute_chance_q` walked exact outcomes via `o.next_outcome` linked pointer chasing despite exact outcomes being allocated consecutively in `chance_outcomes`.
+  3. Sampled `recompute_chance_q` scanned the entire outcome linked list twice (first to sum `sample_count` + tail counts, then to accumulate expected value).
+  4. Decision backup unconditionally rescanned all sibling edges (`O(A)`) on every backup step to recompute `child_visits`, `min_q`, `max_q`, and `bellman_value`.
+- **Changes (`crates/cortex-search/src/mcts.rs`)** — **all 4 parts kept**, `DecisionSlot` & `ChanceNodeSlot` const-asserted `<= 64 B` (1 cache line):
+  1. **Zero duplicate hashing**: widened preallocated `scratch_fresh_outcomes: Vec<(NodeId, u64)>` (0 steady-state allocs) to carry each fresh outcome's hash into `DecisionSlot::new`; gated tail-bucket `state_hash()` inside `if check_cycle`.
+  2. **Contiguous exact-outcome iteration**: iterate `&self.chance_outcomes[first..first + count]` in `select_exact_outcome` and dedicated `recompute_exact_chance_q` (checking `o.child_decision != NONE_ID` first; verified 32-byte linear stride with hoisted slice check in Zen-5 ASM), guarded by a debug contiguity invariant assertion; sampled nodes retain linked traversal.
+  3. **O(1) sampled chance denominator**: `recompute_sampled_chance_q` uses `ch.visits as f64` directly when `0 < ch.visits < u32::MAX` (exact in `f64` for all `u32`), with `#[cold] #[inline(never)] sampled_total_weight_fallback` for zero/saturation and `debug_assert_eq!` proving `ch.visits == sum(sample_count) + tail_visits + tail_self_loops` across all sampled tests.
+  4. **Incremental decision backup extrema & visits**: maintains `child_visits = prev.saturating_add(1)` and `(min_q, max_q, bellman_value)` incrementally on first-visit, unchanged-Q, sole-visited-child, and non-inward updates; outlines `#[cold] #[inline(never)] rescan_decision_extrema` strictly for inward extremum moves or non-finite / signed-zero edge cases (`debug_assert_eq!` verifies exact `to_bits()` parity against full scan on every backup).
+- **Verification**:
+  - Bit-exact `to_bits()` differential parity across 17 golden `a11392f` scenarios (exact SSP oracle, wide exact, sampled cap + tail catastrophes, cycles, self-loops, zero-mass, `budget ∈ {None, 0, 1, 50, 200}`, explicit `step_simulation` final RNG state) + hash-call count test + non-finite/signed-zero edge-case test.
+  - Zero steady-state heap allocations in `--release`: `search_zero_alloc` (4/4 PASS, 0 allocs) & `zero_alloc_hot_search` (1/1 PASS, 0 allocs).
+  - Full workspace gates: `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` & `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets` PASS.
+
+2-run Zen-5 (`AMD Ryzen 7 9800X3D`, `RUSTFLAGS="-C target-cpu=native"`) before (`a11392f`) vs after (`Wave 37C`) benchmarks:
+
+| Workload | Baseline R1 \| R2 (`med` / `min`) | Wave 37C R1 \| R2 (`med` / `min`) | **Speedup (`med` / `min`)** |
+|---|---:|---:|---:|
+| **Wave14 MCTS Exact (`512 sims`, 16A×8O)** | `146.72 \| 136.71 us` | **`104.07 \| 120.90 us`** | **`1.26×`** |
+| **Wave14 MCTS Craft SSP (`600 sims`)** | `34.37 \| 30.23 us` | **`27.86 \| 27.86 us`** | **`1.16×`** |
+| **Deep Exact MCTS (`1024 sims`, 16A×8O, d=6)** | `307.98 \| 286.26` (`min 273.91`) | **`230.11 \| 241.99`** (`min 228.05`) | **`1.26×` / `1.20×`** |
+| **Sampled MCTS `budget=None` (`1024 sims`, 16A×24O cap=12)** | `163.43 \| 158.69` (`min 155.24`) | **`135.11 \| 134.40`** (`min 132.32`) | **`1.20×` / `1.17×`** |
+| **Sampled MCTS `budget=50` (`1024 sims`, 16A×24O cap=12)** | `177.15 \| 178.47` (`min 168.53`) | **`146.33 \| 147.04`** (`min 144.48`) | **`1.21×` / `1.17×`** |
+| **Gumbel Exact (`B=512`, 16A×8O)** | `110.21 \| 120.25` (`min 106.71`) | **`94.37 \| 94.22`** (`min 89.78`) | **`1.22×` / `1.19×`** |
+| **Gumbel Sampled `budget=50` (`B=512`, 16A×24O cap=12)** | `63.46 \| 64.56` (`min 62.48`) | **`54.08 \| 56.61`** (`min 52.96`) | **`1.16×` / `1.18×`** |
