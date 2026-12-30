@@ -1959,9 +1959,598 @@ pub(crate) mod avx512 {
         }
     }
 
+    /// Specialized narrow-head 48-col AVX-512 microkernel (`8x48`, `4x48`, `2x48`, `1x48`).
+    /// Single K-pass reusing each input broadcast across all 3 ZMM output vectors (`<= 28` ZMMs,
+    /// zero spills), preserving ascending K order and bias initialization (0-ULP bit-exact).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn gemm_packed_tail48(
+        n: usize,
+        d_in: usize,
+        d_out: usize,
+        inputs: *const f32,
+        panel_ptr: *const f32,
+        bp: *const f32,
+        out_col: *mut f32,
+    ) {
+        unsafe {
+            if n == 1 {
+                let mut c0 = _mm512_loadu_ps(bp);
+                let mut c1 = _mm512_loadu_ps(bp.add(16));
+                let mut c2 = _mm512_loadu_ps(bp.add(32));
+                let mut wp = panel_ptr;
+                for i in 0..d_in {
+                    let xv = _mm512_set1_ps(*inputs.add(i));
+                    c0 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp), c0);
+                    c1 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(16)), c1);
+                    c2 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(32)), c2);
+                    wp = wp.add(64);
+                }
+                _mm512_storeu_ps(out_col, c0);
+                _mm512_storeu_ps(out_col.add(16), c1);
+                _mm512_storeu_ps(out_col.add(32), c2);
+                return;
+            }
+            let mut row = 0usize;
+            while row + 8 <= n {
+                let b0 = _mm512_loadu_ps(bp);
+                let b1 = _mm512_loadu_ps(bp.add(16));
+                let b2 = _mm512_loadu_ps(bp.add(32));
+                let (mut c00, mut c01, mut c02) = (b0, b1, b2);
+                let (mut c10, mut c11, mut c12) = (b0, b1, b2);
+                let (mut c20, mut c21, mut c22) = (b0, b1, b2);
+                let (mut c30, mut c31, mut c32) = (b0, b1, b2);
+                let (mut c40, mut c41, mut c42) = (b0, b1, b2);
+                let (mut c50, mut c51, mut c52) = (b0, b1, b2);
+                let (mut c60, mut c61, mut c62) = (b0, b1, b2);
+                let (mut c70, mut c71, mut c72) = (b0, b1, b2);
+
+                let x0p = inputs.add(row * d_in);
+                let x1p = x0p.add(d_in);
+                let x2p = x1p.add(d_in);
+                let x3p = x2p.add(d_in);
+                let x4p = x3p.add(d_in);
+                let x5p = x4p.add(d_in);
+                let x6p = x5p.add(d_in);
+                let x7p = x6p.add(d_in);
+                let mut wp = panel_ptr;
+
+                for i in 0..d_in {
+                    let w0 = _mm512_loadu_ps(wp);
+                    let w1 = _mm512_loadu_ps(wp.add(16));
+                    let w2 = _mm512_loadu_ps(wp.add(32));
+
+                    let x0 = _mm512_set1_ps(*x0p.add(i));
+                    c00 = _mm512_fmadd_ps(x0, w0, c00);
+                    c01 = _mm512_fmadd_ps(x0, w1, c01);
+                    c02 = _mm512_fmadd_ps(x0, w2, c02);
+
+                    let x1 = _mm512_set1_ps(*x1p.add(i));
+                    c10 = _mm512_fmadd_ps(x1, w0, c10);
+                    c11 = _mm512_fmadd_ps(x1, w1, c11);
+                    c12 = _mm512_fmadd_ps(x1, w2, c12);
+
+                    let x2 = _mm512_set1_ps(*x2p.add(i));
+                    c20 = _mm512_fmadd_ps(x2, w0, c20);
+                    c21 = _mm512_fmadd_ps(x2, w1, c21);
+                    c22 = _mm512_fmadd_ps(x2, w2, c22);
+
+                    let x3 = _mm512_set1_ps(*x3p.add(i));
+                    c30 = _mm512_fmadd_ps(x3, w0, c30);
+                    c31 = _mm512_fmadd_ps(x3, w1, c31);
+                    c32 = _mm512_fmadd_ps(x3, w2, c32);
+
+                    let x4 = _mm512_set1_ps(*x4p.add(i));
+                    c40 = _mm512_fmadd_ps(x4, w0, c40);
+                    c41 = _mm512_fmadd_ps(x4, w1, c41);
+                    c42 = _mm512_fmadd_ps(x4, w2, c42);
+
+                    let x5 = _mm512_set1_ps(*x5p.add(i));
+                    c50 = _mm512_fmadd_ps(x5, w0, c50);
+                    c51 = _mm512_fmadd_ps(x5, w1, c51);
+                    c52 = _mm512_fmadd_ps(x5, w2, c52);
+
+                    let x6 = _mm512_set1_ps(*x6p.add(i));
+                    c60 = _mm512_fmadd_ps(x6, w0, c60);
+                    c61 = _mm512_fmadd_ps(x6, w1, c61);
+                    c62 = _mm512_fmadd_ps(x6, w2, c62);
+
+                    let x7 = _mm512_set1_ps(*x7p.add(i));
+                    c70 = _mm512_fmadd_ps(x7, w0, c70);
+                    c71 = _mm512_fmadd_ps(x7, w1, c71);
+                    c72 = _mm512_fmadd_ps(x7, w2, c72);
+
+                    wp = wp.add(64);
+                }
+
+                let o0 = out_col.add(row * d_out);
+                _mm512_storeu_ps(o0, c00);
+                _mm512_storeu_ps(o0.add(16), c01);
+                _mm512_storeu_ps(o0.add(32), c02);
+                let o1 = o0.add(d_out);
+                _mm512_storeu_ps(o1, c10);
+                _mm512_storeu_ps(o1.add(16), c11);
+                _mm512_storeu_ps(o1.add(32), c12);
+                let o2 = o1.add(d_out);
+                _mm512_storeu_ps(o2, c20);
+                _mm512_storeu_ps(o2.add(16), c21);
+                _mm512_storeu_ps(o2.add(32), c22);
+                let o3 = o2.add(d_out);
+                _mm512_storeu_ps(o3, c30);
+                _mm512_storeu_ps(o3.add(16), c31);
+                _mm512_storeu_ps(o3.add(32), c32);
+                let o4 = o3.add(d_out);
+                _mm512_storeu_ps(o4, c40);
+                _mm512_storeu_ps(o4.add(16), c41);
+                _mm512_storeu_ps(o4.add(32), c42);
+                let o5 = o4.add(d_out);
+                _mm512_storeu_ps(o5, c50);
+                _mm512_storeu_ps(o5.add(16), c51);
+                _mm512_storeu_ps(o5.add(32), c52);
+                let o6 = o5.add(d_out);
+                _mm512_storeu_ps(o6, c60);
+                _mm512_storeu_ps(o6.add(16), c61);
+                _mm512_storeu_ps(o6.add(32), c62);
+                let o7 = o6.add(d_out);
+                _mm512_storeu_ps(o7, c70);
+                _mm512_storeu_ps(o7.add(16), c71);
+                _mm512_storeu_ps(o7.add(32), c72);
+                row += 8;
+            }
+            let b0 = _mm512_loadu_ps(bp);
+            let b1 = _mm512_loadu_ps(bp.add(16));
+            let b2 = _mm512_loadu_ps(bp.add(32));
+            if row + 4 <= n {
+                let (mut c00, mut c01, mut c02) = (b0, b1, b2);
+                let (mut c10, mut c11, mut c12) = (b0, b1, b2);
+                let (mut c20, mut c21, mut c22) = (b0, b1, b2);
+                let (mut c30, mut c31, mut c32) = (b0, b1, b2);
+
+                let x0p = inputs.add(row * d_in);
+                let x1p = x0p.add(d_in);
+                let x2p = x1p.add(d_in);
+                let x3p = x2p.add(d_in);
+                let mut wp = panel_ptr;
+
+                for i in 0..d_in {
+                    let w0 = _mm512_loadu_ps(wp);
+                    let w1 = _mm512_loadu_ps(wp.add(16));
+                    let w2 = _mm512_loadu_ps(wp.add(32));
+
+                    let x0 = _mm512_set1_ps(*x0p.add(i));
+                    c00 = _mm512_fmadd_ps(x0, w0, c00);
+                    c01 = _mm512_fmadd_ps(x0, w1, c01);
+                    c02 = _mm512_fmadd_ps(x0, w2, c02);
+
+                    let x1 = _mm512_set1_ps(*x1p.add(i));
+                    c10 = _mm512_fmadd_ps(x1, w0, c10);
+                    c11 = _mm512_fmadd_ps(x1, w1, c11);
+                    c12 = _mm512_fmadd_ps(x1, w2, c12);
+
+                    let x2 = _mm512_set1_ps(*x2p.add(i));
+                    c20 = _mm512_fmadd_ps(x2, w0, c20);
+                    c21 = _mm512_fmadd_ps(x2, w1, c21);
+                    c22 = _mm512_fmadd_ps(x2, w2, c22);
+
+                    let x3 = _mm512_set1_ps(*x3p.add(i));
+                    c30 = _mm512_fmadd_ps(x3, w0, c30);
+                    c31 = _mm512_fmadd_ps(x3, w1, c31);
+                    c32 = _mm512_fmadd_ps(x3, w2, c32);
+
+                    wp = wp.add(64);
+                }
+
+                let o0 = out_col.add(row * d_out);
+                _mm512_storeu_ps(o0, c00);
+                _mm512_storeu_ps(o0.add(16), c01);
+                _mm512_storeu_ps(o0.add(32), c02);
+                let o1 = o0.add(d_out);
+                _mm512_storeu_ps(o1, c10);
+                _mm512_storeu_ps(o1.add(16), c11);
+                _mm512_storeu_ps(o1.add(32), c12);
+                let o2 = o1.add(d_out);
+                _mm512_storeu_ps(o2, c20);
+                _mm512_storeu_ps(o2.add(16), c21);
+                _mm512_storeu_ps(o2.add(32), c22);
+                let o3 = o2.add(d_out);
+                _mm512_storeu_ps(o3, c30);
+                _mm512_storeu_ps(o3.add(16), c31);
+                _mm512_storeu_ps(o3.add(32), c32);
+                row += 4;
+            }
+            if row + 2 <= n {
+                let (mut c00, mut c01, mut c02) = (b0, b1, b2);
+                let (mut c10, mut c11, mut c12) = (b0, b1, b2);
+
+                let x0p = inputs.add(row * d_in);
+                let x1p = x0p.add(d_in);
+                let mut wp = panel_ptr;
+
+                for i in 0..d_in {
+                    let w0 = _mm512_loadu_ps(wp);
+                    let w1 = _mm512_loadu_ps(wp.add(16));
+                    let w2 = _mm512_loadu_ps(wp.add(32));
+
+                    let x0 = _mm512_set1_ps(*x0p.add(i));
+                    c00 = _mm512_fmadd_ps(x0, w0, c00);
+                    c01 = _mm512_fmadd_ps(x0, w1, c01);
+                    c02 = _mm512_fmadd_ps(x0, w2, c02);
+
+                    let x1 = _mm512_set1_ps(*x1p.add(i));
+                    c10 = _mm512_fmadd_ps(x1, w0, c10);
+                    c11 = _mm512_fmadd_ps(x1, w1, c11);
+                    c12 = _mm512_fmadd_ps(x1, w2, c12);
+
+                    wp = wp.add(64);
+                }
+
+                let o0 = out_col.add(row * d_out);
+                _mm512_storeu_ps(o0, c00);
+                _mm512_storeu_ps(o0.add(16), c01);
+                _mm512_storeu_ps(o0.add(32), c02);
+                let o1 = o0.add(d_out);
+                _mm512_storeu_ps(o1, c10);
+                _mm512_storeu_ps(o1.add(16), c11);
+                _mm512_storeu_ps(o1.add(32), c12);
+                row += 2;
+            }
+            if row < n {
+                let (mut c0, mut c1, mut c2) = (b0, b1, b2);
+                let xp = inputs.add(row * d_in);
+                let mut wp = panel_ptr;
+                for i in 0..d_in {
+                    let xv = _mm512_set1_ps(*xp.add(i));
+                    c0 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp), c0);
+                    c1 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(16)), c1);
+                    c2 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(32)), c2);
+                    wp = wp.add(64);
+                }
+                let op = out_col.add(row * d_out);
+                _mm512_storeu_ps(op, c0);
+                _mm512_storeu_ps(op.add(16), c1);
+                _mm512_storeu_ps(op.add(32), c2);
+            }
+        }
+    }
+
+    /// Specialized narrow-head 32-col AVX-512 microkernel (`8x32`, `4x32`, `2x32`, `1x32`).
+    /// Single K-pass reusing each input broadcast across both ZMM output vectors (`<= 19` ZMMs,
+    /// zero spills), preserving ascending K order and bias initialization (0-ULP bit-exact).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn gemm_packed_tail32(
+        n: usize,
+        d_in: usize,
+        d_out: usize,
+        inputs: *const f32,
+        panel_ptr: *const f32,
+        bp: *const f32,
+        out_col: *mut f32,
+    ) {
+        unsafe {
+            let b0 = _mm512_loadu_ps(bp);
+            let b1 = _mm512_loadu_ps(bp.add(16));
+            if n == 1 {
+                let (mut c0, mut c1) = (b0, b1);
+                let mut wp = panel_ptr;
+                for i in 0..d_in {
+                    let xv = _mm512_set1_ps(*inputs.add(i));
+                    c0 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp), c0);
+                    c1 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(16)), c1);
+                    wp = wp.add(64);
+                }
+                _mm512_storeu_ps(out_col, c0);
+                _mm512_storeu_ps(out_col.add(16), c1);
+                return;
+            }
+            let mut row = 0usize;
+            while row + 8 <= n {
+                let (mut c00, mut c01) = (b0, b1);
+                let (mut c10, mut c11) = (b0, b1);
+                let (mut c20, mut c21) = (b0, b1);
+                let (mut c30, mut c31) = (b0, b1);
+                let (mut c40, mut c41) = (b0, b1);
+                let (mut c50, mut c51) = (b0, b1);
+                let (mut c60, mut c61) = (b0, b1);
+                let (mut c70, mut c71) = (b0, b1);
+
+                let x0p = inputs.add(row * d_in);
+                let x1p = x0p.add(d_in);
+                let x2p = x1p.add(d_in);
+                let x3p = x2p.add(d_in);
+                let x4p = x3p.add(d_in);
+                let x5p = x4p.add(d_in);
+                let x6p = x5p.add(d_in);
+                let x7p = x6p.add(d_in);
+                let mut wp = panel_ptr;
+
+                for i in 0..d_in {
+                    let w0 = _mm512_loadu_ps(wp);
+                    let w1 = _mm512_loadu_ps(wp.add(16));
+
+                    let x0 = _mm512_set1_ps(*x0p.add(i));
+                    c00 = _mm512_fmadd_ps(x0, w0, c00);
+                    c01 = _mm512_fmadd_ps(x0, w1, c01);
+
+                    let x1 = _mm512_set1_ps(*x1p.add(i));
+                    c10 = _mm512_fmadd_ps(x1, w0, c10);
+                    c11 = _mm512_fmadd_ps(x1, w1, c11);
+
+                    let x2 = _mm512_set1_ps(*x2p.add(i));
+                    c20 = _mm512_fmadd_ps(x2, w0, c20);
+                    c21 = _mm512_fmadd_ps(x2, w1, c21);
+
+                    let x3 = _mm512_set1_ps(*x3p.add(i));
+                    c30 = _mm512_fmadd_ps(x3, w0, c30);
+                    c31 = _mm512_fmadd_ps(x3, w1, c31);
+
+                    let x4 = _mm512_set1_ps(*x4p.add(i));
+                    c40 = _mm512_fmadd_ps(x4, w0, c40);
+                    c41 = _mm512_fmadd_ps(x4, w1, c41);
+
+                    let x5 = _mm512_set1_ps(*x5p.add(i));
+                    c50 = _mm512_fmadd_ps(x5, w0, c50);
+                    c51 = _mm512_fmadd_ps(x5, w1, c51);
+
+                    let x6 = _mm512_set1_ps(*x6p.add(i));
+                    c60 = _mm512_fmadd_ps(x6, w0, c60);
+                    c61 = _mm512_fmadd_ps(x6, w1, c61);
+
+                    let x7 = _mm512_set1_ps(*x7p.add(i));
+                    c70 = _mm512_fmadd_ps(x7, w0, c70);
+                    c71 = _mm512_fmadd_ps(x7, w1, c71);
+
+                    wp = wp.add(64);
+                }
+
+                let o0 = out_col.add(row * d_out);
+                _mm512_storeu_ps(o0, c00);
+                _mm512_storeu_ps(o0.add(16), c01);
+                let o1 = o0.add(d_out);
+                _mm512_storeu_ps(o1, c10);
+                _mm512_storeu_ps(o1.add(16), c11);
+                let o2 = o1.add(d_out);
+                _mm512_storeu_ps(o2, c20);
+                _mm512_storeu_ps(o2.add(16), c21);
+                let o3 = o2.add(d_out);
+                _mm512_storeu_ps(o3, c30);
+                _mm512_storeu_ps(o3.add(16), c31);
+                let o4 = o3.add(d_out);
+                _mm512_storeu_ps(o4, c40);
+                _mm512_storeu_ps(o4.add(16), c41);
+                let o5 = o4.add(d_out);
+                _mm512_storeu_ps(o5, c50);
+                _mm512_storeu_ps(o5.add(16), c51);
+                let o6 = o5.add(d_out);
+                _mm512_storeu_ps(o6, c60);
+                _mm512_storeu_ps(o6.add(16), c61);
+                let o7 = o6.add(d_out);
+                _mm512_storeu_ps(o7, c70);
+                _mm512_storeu_ps(o7.add(16), c71);
+                row += 8;
+            }
+            if row + 4 <= n {
+                let (mut c00, mut c01) = (b0, b1);
+                let (mut c10, mut c11) = (b0, b1);
+                let (mut c20, mut c21) = (b0, b1);
+                let (mut c30, mut c31) = (b0, b1);
+
+                let x0p = inputs.add(row * d_in);
+                let x1p = x0p.add(d_in);
+                let x2p = x1p.add(d_in);
+                let x3p = x2p.add(d_in);
+                let mut wp = panel_ptr;
+
+                for i in 0..d_in {
+                    let w0 = _mm512_loadu_ps(wp);
+                    let w1 = _mm512_loadu_ps(wp.add(16));
+
+                    let x0 = _mm512_set1_ps(*x0p.add(i));
+                    c00 = _mm512_fmadd_ps(x0, w0, c00);
+                    c01 = _mm512_fmadd_ps(x0, w1, c01);
+
+                    let x1 = _mm512_set1_ps(*x1p.add(i));
+                    c10 = _mm512_fmadd_ps(x1, w0, c10);
+                    c11 = _mm512_fmadd_ps(x1, w1, c11);
+
+                    let x2 = _mm512_set1_ps(*x2p.add(i));
+                    c20 = _mm512_fmadd_ps(x2, w0, c20);
+                    c21 = _mm512_fmadd_ps(x2, w1, c21);
+
+                    let x3 = _mm512_set1_ps(*x3p.add(i));
+                    c30 = _mm512_fmadd_ps(x3, w0, c30);
+                    c31 = _mm512_fmadd_ps(x3, w1, c31);
+
+                    wp = wp.add(64);
+                }
+
+                let o0 = out_col.add(row * d_out);
+                _mm512_storeu_ps(o0, c00);
+                _mm512_storeu_ps(o0.add(16), c01);
+                let o1 = o0.add(d_out);
+                _mm512_storeu_ps(o1, c10);
+                _mm512_storeu_ps(o1.add(16), c11);
+                let o2 = o1.add(d_out);
+                _mm512_storeu_ps(o2, c20);
+                _mm512_storeu_ps(o2.add(16), c21);
+                let o3 = o2.add(d_out);
+                _mm512_storeu_ps(o3, c30);
+                _mm512_storeu_ps(o3.add(16), c31);
+                row += 4;
+            }
+            if row + 2 <= n {
+                let (mut c00, mut c01) = (b0, b1);
+                let (mut c10, mut c11) = (b0, b1);
+
+                let x0p = inputs.add(row * d_in);
+                let x1p = x0p.add(d_in);
+                let mut wp = panel_ptr;
+
+                for i in 0..d_in {
+                    let w0 = _mm512_loadu_ps(wp);
+                    let w1 = _mm512_loadu_ps(wp.add(16));
+
+                    let x0 = _mm512_set1_ps(*x0p.add(i));
+                    c00 = _mm512_fmadd_ps(x0, w0, c00);
+                    c01 = _mm512_fmadd_ps(x0, w1, c01);
+
+                    let x1 = _mm512_set1_ps(*x1p.add(i));
+                    c10 = _mm512_fmadd_ps(x1, w0, c10);
+                    c11 = _mm512_fmadd_ps(x1, w1, c11);
+
+                    wp = wp.add(64);
+                }
+
+                let o0 = out_col.add(row * d_out);
+                _mm512_storeu_ps(o0, c00);
+                _mm512_storeu_ps(o0.add(16), c01);
+                let o1 = o0.add(d_out);
+                _mm512_storeu_ps(o1, c10);
+                _mm512_storeu_ps(o1.add(16), c11);
+                row += 2;
+            }
+            if row < n {
+                let (mut c0, mut c1) = (b0, b1);
+                let xp = inputs.add(row * d_in);
+                let mut wp = panel_ptr;
+                for i in 0..d_in {
+                    let xv = _mm512_set1_ps(*xp.add(i));
+                    c0 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp), c0);
+                    c1 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(16)), c1);
+                    wp = wp.add(64);
+                }
+                let op = out_col.add(row * d_out);
+                _mm512_storeu_ps(op, c0);
+                _mm512_storeu_ps(op.add(16), c1);
+            }
+        }
+    }
+
+    /// Specialized narrow-head 16-col AVX-512 microkernel (`8x16`, `4x16`, `2x16`, `1x16`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn gemm_packed_tail16(
+        n: usize,
+        d_in: usize,
+        d_out: usize,
+        inputs: *const f32,
+        panel_ptr: *const f32,
+        bp: *const f32,
+        out_col: *mut f32,
+    ) {
+        unsafe {
+            let b0 = _mm512_loadu_ps(bp);
+            if n == 1 {
+                let mut c0 = b0;
+                let mut wp = panel_ptr;
+                for i in 0..d_in {
+                    c0 = _mm512_fmadd_ps(_mm512_set1_ps(*inputs.add(i)), _mm512_loadu_ps(wp), c0);
+                    wp = wp.add(64);
+                }
+                _mm512_storeu_ps(out_col, c0);
+                return;
+            }
+            let mut row = 0usize;
+            while row + 8 <= n {
+                let (mut c0, mut c1, mut c2, mut c3) = (b0, b0, b0, b0);
+                let (mut c4, mut c5, mut c6, mut c7) = (b0, b0, b0, b0);
+                let x0p = inputs.add(row * d_in);
+                let x1p = x0p.add(d_in);
+                let x2p = x1p.add(d_in);
+                let x3p = x2p.add(d_in);
+                let x4p = x3p.add(d_in);
+                let x5p = x4p.add(d_in);
+                let x6p = x5p.add(d_in);
+                let x7p = x6p.add(d_in);
+                let mut wp = panel_ptr;
+                for i in 0..d_in {
+                    let w0 = _mm512_loadu_ps(wp);
+                    c0 = _mm512_fmadd_ps(_mm512_set1_ps(*x0p.add(i)), w0, c0);
+                    c1 = _mm512_fmadd_ps(_mm512_set1_ps(*x1p.add(i)), w0, c1);
+                    c2 = _mm512_fmadd_ps(_mm512_set1_ps(*x2p.add(i)), w0, c2);
+                    c3 = _mm512_fmadd_ps(_mm512_set1_ps(*x3p.add(i)), w0, c3);
+                    c4 = _mm512_fmadd_ps(_mm512_set1_ps(*x4p.add(i)), w0, c4);
+                    c5 = _mm512_fmadd_ps(_mm512_set1_ps(*x5p.add(i)), w0, c5);
+                    c6 = _mm512_fmadd_ps(_mm512_set1_ps(*x6p.add(i)), w0, c6);
+                    c7 = _mm512_fmadd_ps(_mm512_set1_ps(*x7p.add(i)), w0, c7);
+                    wp = wp.add(64);
+                }
+                let o0 = out_col.add(row * d_out);
+                _mm512_storeu_ps(o0, c0);
+                let o1 = o0.add(d_out);
+                _mm512_storeu_ps(o1, c1);
+                let o2 = o1.add(d_out);
+                _mm512_storeu_ps(o2, c2);
+                let o3 = o2.add(d_out);
+                _mm512_storeu_ps(o3, c3);
+                let o4 = o3.add(d_out);
+                _mm512_storeu_ps(o4, c4);
+                let o5 = o4.add(d_out);
+                _mm512_storeu_ps(o5, c5);
+                let o6 = o5.add(d_out);
+                _mm512_storeu_ps(o6, c6);
+                let o7 = o6.add(d_out);
+                _mm512_storeu_ps(o7, c7);
+                row += 8;
+            }
+            if row + 4 <= n {
+                let (mut c0, mut c1, mut c2, mut c3) = (b0, b0, b0, b0);
+                let x0p = inputs.add(row * d_in);
+                let x1p = x0p.add(d_in);
+                let x2p = x1p.add(d_in);
+                let x3p = x2p.add(d_in);
+                let mut wp = panel_ptr;
+                for i in 0..d_in {
+                    let w0 = _mm512_loadu_ps(wp);
+                    c0 = _mm512_fmadd_ps(_mm512_set1_ps(*x0p.add(i)), w0, c0);
+                    c1 = _mm512_fmadd_ps(_mm512_set1_ps(*x1p.add(i)), w0, c1);
+                    c2 = _mm512_fmadd_ps(_mm512_set1_ps(*x2p.add(i)), w0, c2);
+                    c3 = _mm512_fmadd_ps(_mm512_set1_ps(*x3p.add(i)), w0, c3);
+                    wp = wp.add(64);
+                }
+                let o0 = out_col.add(row * d_out);
+                _mm512_storeu_ps(o0, c0);
+                _mm512_storeu_ps(o0.add(d_out), c1);
+                _mm512_storeu_ps(o0.add(2 * d_out), c2);
+                _mm512_storeu_ps(o0.add(3 * d_out), c3);
+                row += 4;
+            }
+            if row + 2 <= n {
+                let (mut c0, mut c1) = (b0, b0);
+                let x0p = inputs.add(row * d_in);
+                let x1p = x0p.add(d_in);
+                let mut wp = panel_ptr;
+                for i in 0..d_in {
+                    let w0 = _mm512_loadu_ps(wp);
+                    c0 = _mm512_fmadd_ps(_mm512_set1_ps(*x0p.add(i)), w0, c0);
+                    c1 = _mm512_fmadd_ps(_mm512_set1_ps(*x1p.add(i)), w0, c1);
+                    wp = wp.add(64);
+                }
+                let o0 = out_col.add(row * d_out);
+                _mm512_storeu_ps(o0, c0);
+                _mm512_storeu_ps(o0.add(d_out), c1);
+                row += 2;
+            }
+            if row < n {
+                let mut c0 = b0;
+                let xp = inputs.add(row * d_in);
+                let mut wp = panel_ptr;
+                for i in 0..d_in {
+                    c0 = _mm512_fmadd_ps(_mm512_set1_ps(*xp.add(i)), _mm512_loadu_ps(wp), c0);
+                    wp = wp.add(64);
+                }
+                _mm512_storeu_ps(out_col.add(row * d_out), c0);
+            }
+        }
+    }
+
     /// 6x64 register-blocked AVX-512 GEMM over contiguous `[O/64, K, 64]` weight panels
     /// (24 ZMM accumulators + 4 weight + 1 broadcast = 29 ZMMs, zero spills, +64 sequential
-    /// weight stride, with 4x64 / 2x64 / 1x64 row tails and n==1 1x128 GEMV fast path).
+    /// weight stride, with 4x64 / 2x64 / 1x64 row tails, n==1 1x128 GEMV fast path, and
+    /// specialized single-K-pass 48/32/16 narrow-head microkernels).
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,fma")]
     pub(crate) unsafe fn gemm_packed64(
@@ -2257,49 +2846,20 @@ pub(crate) mod avx512 {
                 let rem = d_out - col;
                 let panel_base = panel * panel_elems;
                 let panel_ptr = w_packed.as_ptr().add(panel_base);
-                let mut sub = 0usize;
-                while sub + 16 <= rem {
-                    let b0 = _mm512_loadu_ps(b.as_ptr().add(col + sub));
-                    let mut row = 0usize;
-                    while row + 4 <= n {
-                        let (mut c0, mut c1, mut c2, mut c3) = (b0, b0, b0, b0);
-                        let x0p = inputs.as_ptr().add(row * d_in);
-                        let x1p = x0p.add(d_in);
-                        let x2p = x1p.add(d_in);
-                        let x3p = x2p.add(d_in);
-                        let mut wp = panel_ptr.add(sub);
-                        for i in 0..d_in {
-                            let w0 = _mm512_loadu_ps(wp);
-                            c0 = _mm512_fmadd_ps(_mm512_set1_ps(*x0p.add(i)), w0, c0);
-                            c1 = _mm512_fmadd_ps(_mm512_set1_ps(*x1p.add(i)), w0, c1);
-                            c2 = _mm512_fmadd_ps(_mm512_set1_ps(*x2p.add(i)), w0, c2);
-                            c3 = _mm512_fmadd_ps(_mm512_set1_ps(*x3p.add(i)), w0, c3);
-                            wp = wp.add(64);
-                        }
-                        let o0 = out.as_mut_ptr().add(row * d_out + col + sub);
-                        _mm512_storeu_ps(o0, c0);
-                        _mm512_storeu_ps(o0.add(d_out), c1);
-                        _mm512_storeu_ps(o0.add(2 * d_out), c2);
-                        _mm512_storeu_ps(o0.add(3 * d_out), c3);
-                        row += 4;
-                    }
-                    while row < n {
-                        let mut c0 = b0;
-                        let xp = inputs.as_ptr().add(row * d_in);
-                        let mut wp = panel_ptr.add(sub);
-                        for i in 0..d_in {
-                            c0 = _mm512_fmadd_ps(
-                                _mm512_set1_ps(*xp.add(i)),
-                                _mm512_loadu_ps(wp),
-                                c0,
-                            );
-                            wp = wp.add(64);
-                        }
-                        _mm512_storeu_ps(out.as_mut_ptr().add(row * d_out + col + sub), c0);
-                        row += 1;
-                    }
-                    sub += 16;
-                }
+                let bp = b.as_ptr().add(col);
+                let out_col = out.as_mut_ptr().add(col);
+                let sub = if rem >= 48 {
+                    gemm_packed_tail48(n, d_in, d_out, inputs.as_ptr(), panel_ptr, bp, out_col);
+                    48
+                } else if rem >= 32 {
+                    gemm_packed_tail32(n, d_in, d_out, inputs.as_ptr(), panel_ptr, bp, out_col);
+                    32
+                } else if rem >= 16 {
+                    gemm_packed_tail16(n, d_in, d_out, inputs.as_ptr(), panel_ptr, bp, out_col);
+                    16
+                } else {
+                    0
+                };
                 if sub < rem {
                     for row in 0..n {
                         let x_row = &inputs[row * d_in..(row + 1) * d_in];
@@ -8121,6 +8681,292 @@ mod wave32b_simd_tests {
                     t_vpermd[0], t_vpermd[rounds / 2],
                     t_gather[0] / t_vpermd[0],
                     t_gather[rounds / 2] / t_vpermd[rounds / 2],
+                );
+            }
+        }
+    }
+
+    /// Exact pre-Wave-37B `avx512::gemm_packed64` remainder loop kept solely in test builds
+    /// for strict 0-ULP bit-exact parity verification and interleaved Zen-5 A/B microbenchmarking.
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn ref_old_avx512_gemm_packed64(
+        n: usize,
+        d_in: usize,
+        d_out: usize,
+        inputs: &[f32],
+        w_packed: &[f32],
+        b: &[f32],
+        out: &mut [f32],
+    ) {
+        use core::arch::x86_64::*;
+        let panel_elems = d_in * 64;
+        unsafe {
+            let full_panels = d_out / 64;
+            let col = full_panels * 64;
+            if col > 0 {
+                // Full 64-col panels are identical; reuse production kernel for the prefix when O >= 64
+                // by evaluating full panels into out via the exact same 64-col loop.
+                for p in 0..full_panels {
+                    let c_off = p * 64;
+                    let panel_ptr = w_packed.as_ptr().add(p * panel_elems);
+                    let bp = b.as_ptr().add(c_off);
+                    let b0 = _mm512_loadu_ps(bp);
+                    let b1 = _mm512_loadu_ps(bp.add(16));
+                    let b2 = _mm512_loadu_ps(bp.add(32));
+                    let b3 = _mm512_loadu_ps(bp.add(48));
+                    for row in 0..n {
+                        let (mut c0, mut c1, mut c2, mut c3) = (b0, b1, b2, b3);
+                        let xp = inputs.as_ptr().add(row * d_in);
+                        let mut wp = panel_ptr;
+                        for i in 0..d_in {
+                            let xv = _mm512_set1_ps(*xp.add(i));
+                            c0 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp), c0);
+                            c1 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(16)), c1);
+                            c2 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(32)), c2);
+                            c3 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(48)), c3);
+                            wp = wp.add(64);
+                        }
+                        let op = out.as_mut_ptr().add(row * d_out + c_off);
+                        _mm512_storeu_ps(op, c0);
+                        _mm512_storeu_ps(op.add(16), c1);
+                        _mm512_storeu_ps(op.add(32), c2);
+                        _mm512_storeu_ps(op.add(48), c3);
+                    }
+                }
+            }
+            if col < d_out {
+                let rem = d_out - col;
+                let panel_base = full_panels * panel_elems;
+                let panel_ptr = w_packed.as_ptr().add(panel_base);
+                let mut sub = 0usize;
+                while sub + 16 <= rem {
+                    let b0 = _mm512_loadu_ps(b.as_ptr().add(col + sub));
+                    let mut row = 0usize;
+                    while row + 4 <= n {
+                        let (mut c0, mut c1, mut c2, mut c3) = (b0, b0, b0, b0);
+                        let x0p = inputs.as_ptr().add(row * d_in);
+                        let x1p = x0p.add(d_in);
+                        let x2p = x1p.add(d_in);
+                        let x3p = x2p.add(d_in);
+                        let mut wp = panel_ptr.add(sub);
+                        for i in 0..d_in {
+                            let w0 = _mm512_loadu_ps(wp);
+                            c0 = _mm512_fmadd_ps(_mm512_set1_ps(*x0p.add(i)), w0, c0);
+                            c1 = _mm512_fmadd_ps(_mm512_set1_ps(*x1p.add(i)), w0, c1);
+                            c2 = _mm512_fmadd_ps(_mm512_set1_ps(*x2p.add(i)), w0, c2);
+                            c3 = _mm512_fmadd_ps(_mm512_set1_ps(*x3p.add(i)), w0, c3);
+                            wp = wp.add(64);
+                        }
+                        let o0 = out.as_mut_ptr().add(row * d_out + col + sub);
+                        _mm512_storeu_ps(o0, c0);
+                        _mm512_storeu_ps(o0.add(d_out), c1);
+                        _mm512_storeu_ps(o0.add(2 * d_out), c2);
+                        _mm512_storeu_ps(o0.add(3 * d_out), c3);
+                        row += 4;
+                    }
+                    while row < n {
+                        let mut c0 = b0;
+                        let xp = inputs.as_ptr().add(row * d_in);
+                        let mut wp = panel_ptr.add(sub);
+                        for i in 0..d_in {
+                            c0 = _mm512_fmadd_ps(
+                                _mm512_set1_ps(*xp.add(i)),
+                                _mm512_loadu_ps(wp),
+                                c0,
+                            );
+                            wp = wp.add(64);
+                        }
+                        _mm512_storeu_ps(out.as_mut_ptr().add(row * d_out + col + sub), c0);
+                        row += 1;
+                    }
+                    sub += 16;
+                }
+                if sub < rem {
+                    for row in 0..n {
+                        let x_row = &inputs[row * d_in..(row + 1) * d_in];
+                        let o_row = &mut out[row * d_out + col..row * d_out + d_out];
+                        o_row[sub..rem].copy_from_slice(&b[col + sub..d_out]);
+                        for (i, &xi) in x_row.iter().enumerate() {
+                            let wp = &w_packed[panel_base + i * 64..];
+                            for j in sub..rem {
+                                o_row[j] = xi.mul_add(wp[j], o_row[j]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave37b_gemm_packed64_narrow_bit_exact_parity() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if active_tier() != SimdTier::Avx512 {
+                return;
+            }
+            let mut rng = SplitMix64::new(0x37B0_0001);
+            let ms = [1usize, 2, 3, 4, 5, 7, 16, 64];
+            let ks = [1usize, 15, 16, 64, 128, 192, 1344];
+            let os = [1usize, 15, 16, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 112];
+
+            // Pre-generate large random pools once so debug runs stay fast.
+            let max_m = *ms.iter().max().unwrap();
+            let max_k = *ks.iter().max().unwrap();
+            let max_o = *os.iter().max().unwrap();
+            let x_pool: Vec<f32> = (0..max_m * max_k).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let w_pool: Vec<f32> = (0..max_k * max_o).map(|_| rng.next_f32() * 0.5 - 0.25).collect();
+            let b_nonzero: Vec<f32> = (0..max_o).map(|_| rng.next_f32() * 0.4 - 0.2).collect();
+            let b_zero = vec![0.0f32; max_o];
+
+            let mut w_packed_buf = vec![0.0f32; pack_o64_len(max_k, max_o)];
+            let mut out_old = vec![0.0f32; max_m * max_o];
+            let mut out_new = vec![0.0f32; max_m * max_o];
+
+            for &k in &ks {
+                for &o in &os {
+                    let wp_len = pack_o64_len(k, o);
+                    pack_matrix_o64_into(&w_pool[..k * o], k, o, &mut w_packed_buf[..wp_len]);
+                    for &m in &ms {
+                        let x = &x_pool[..m * k];
+                        for (has_bias, b_src) in [(false, &b_zero[..o]), (true, &b_nonzero[..o])] {
+                            out_old[..m * o].fill(f32::NAN);
+                            out_new[..m * o].fill(f32::NAN);
+                            unsafe {
+                                ref_old_avx512_gemm_packed64(
+                                    m,
+                                    k,
+                                    o,
+                                    x,
+                                    &w_packed_buf[..wp_len],
+                                    b_src,
+                                    &mut out_old[..m * o],
+                                );
+                                avx512::gemm_packed64(
+                                    m,
+                                    k,
+                                    o,
+                                    x,
+                                    &w_packed_buf[..wp_len],
+                                    b_src,
+                                    &mut out_new[..m * o],
+                                );
+                            }
+                            for idx in 0..m * o {
+                                assert_eq!(
+                                    out_old[idx].to_bits(),
+                                    out_new[idx].to_bits(),
+                                    "0-ULP parity mismatch at M={m} K={k} O={o} bias={has_bias} idx={idx}: old={} new={}",
+                                    out_old[idx],
+                                    out_new[idx],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Wave 37B Zen-5 interleaved A/B narrow FP32 head microbench: RUSTFLAGS='-C target-cpu=native' cargo test --release -p cortex-nn wave37b_narrow_fp32_head_bench -- --ignored --nocapture"]
+    fn wave37b_narrow_fp32_head_bench() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if active_tier() != SimdTier::Avx512 {
+                eprintln!("skip: requires AVX-512");
+                return;
+            }
+            let mut rng = SplitMix64::new(0x37B0_AB01);
+            let cases: &[(&str, usize, usize, usize, usize)] = &[
+                ("ItemForge_1344x32", 1, 1344, 32, 4000),
+                ("ItemForge_1344x32", 16, 1344, 32, 600),
+                ("CodeDungeon_64x48", 1, 64, 48, 30000),
+                ("CodeDungeon_64x48", 64, 64, 48, 1500),
+                ("CodeDungeon_128x48", 1, 128, 48, 20000),
+                ("CodeDungeon_128x48", 64, 128, 48, 1000),
+                ("V4_192x32", 1, 192, 32, 20000),
+                ("V4_192x32", 4, 192, 32, 8000),
+                ("V4_192x32", 16, 192, 32, 3000),
+                ("V4_192x32", 64, 192, 32, 800),
+                ("V4_192x48", 1, 192, 48, 20000),
+                ("V4_192x48", 4, 192, 48, 8000),
+                ("V4_192x48", 16, 192, 48, 2500),
+                ("V4_192x48", 64, 192, 48, 700),
+                ("MoE_Router_192x16", 1, 192, 16, 30000),
+                ("MoE_Router_192x16", 16, 192, 16, 5000),
+                ("MoE_Router_192x16", 64, 192, 16, 1500),
+                ("MoE_Router_192x16", 256, 192, 16, 400),
+            ];
+
+            eprintln!("\n=== Wave 37B Interleaved A/B: old vs new avx512::gemm_packed64 ===");
+            let rounds = 15usize;
+            for &(label, m, k, o, iters) in cases {
+                let x: Vec<f32> = (0..m * k).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let w: Vec<f32> = (0..k * o).map(|_| rng.next_f32() * 0.5 - 0.25).collect();
+                let b: Vec<f32> = (0..o).map(|_| rng.next_f32() * 0.4 - 0.2).collect();
+                let wp = pack_matrix_o64(&w, k, o);
+                let mut out_a = vec![0.0f32; m * o];
+                let mut out_b = vec![0.0f32; m * o];
+
+                // Verify 0-ULP bit-exact parity before timing.
+                unsafe {
+                    ref_old_avx512_gemm_packed64(m, k, o, &x, wp.as_slice(), &b, &mut out_a);
+                    avx512::gemm_packed64(m, k, o, &x, wp.as_slice(), &b, &mut out_b);
+                }
+                for (i, (&va, &vb)) in out_a.iter().zip(&out_b).enumerate() {
+                    assert_eq!(va.to_bits(), vb.to_bits(), "mismatch at {label} B={m} idx={i}");
+                }
+
+                let mut t_old = Vec::with_capacity(rounds);
+                let mut t_new = Vec::with_capacity(rounds);
+                for _ in 0..rounds {
+                    let ta = Instant::now();
+                    for _ in 0..iters {
+                        unsafe {
+                            ref_old_avx512_gemm_packed64(
+                                m,
+                                k,
+                                o,
+                                black_box(&x),
+                                black_box(wp.as_slice()),
+                                black_box(&b),
+                                black_box(&mut out_a),
+                            );
+                        }
+                        black_box(out_a[0]);
+                    }
+                    t_old.push(ta.elapsed().as_secs_f64() * 1e6 / iters as f64);
+
+                    let tb = Instant::now();
+                    for _ in 0..iters {
+                        unsafe {
+                            avx512::gemm_packed64(
+                                m,
+                                k,
+                                o,
+                                black_box(&x),
+                                black_box(wp.as_slice()),
+                                black_box(&b),
+                                black_box(&mut out_b),
+                            );
+                        }
+                        black_box(out_b[0]);
+                    }
+                    t_new.push(tb.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                }
+                t_old.sort_by(f64::total_cmp);
+                t_new.sort_by(f64::total_cmp);
+                let old_min = t_old[0];
+                let old_med = t_old[rounds / 2];
+                let new_min = t_new[0];
+                let new_med = t_new[rounds / 2];
+                eprintln!(
+                    "  {label:20} B={m:3} | old={old_med:7.3}us (min {old_min:7.3}) -> new={new_med:7.3}us (min {new_min:7.3}) | med={:5.2}x min={:5.2}x",
+                    old_med / new_med,
+                    old_min / new_min,
                 );
             }
         }
