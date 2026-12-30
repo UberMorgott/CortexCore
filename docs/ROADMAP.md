@@ -1,56 +1,75 @@
-# CortexCore — Universal Neural-Factory & Compression Master Blueprint
+# CortexCore — Universal Compact Neural-Model Factory Blueprint
 
-`CortexCore` is a forward-only (zero legacy compat baggage), zero-Python **Rust + Burn CUDA + portable SIMD** neural-search factory for building, accelerating, and maximally compressing *specialized* models across distinct domains. Keep **exactly 4 crates** (`cortex-env`, `cortex-nn`, `cortex-search`, `cortex-train`) — zero generic over-abstraction.
+`CortexCore` is a zero-Python **Rust + Burn + portable SIMD + multi-vendor GPU** factory for building, training, compressing, and serving **specialized, compact neural models across distinct domains** — not an RL tactical/crafting engine only.
 
-## 1. Universal 4-Crate Contract (Zero-Alloc Hot Loops)
+We keep the existing **4-crate architecture** (`cortex-env`, `cortex-nn`, `cortex-search`, `cortex-train`) as far as justified, adding small reusable primitives only where real consumers prove a need — **no premature universal abstract framework, no rewrites of working code, and no forcing every domain into one model family or one weight format**.
 
-| Crate | Core Responsibility & Upgrades |
-|---|---|
-| **`cortex-env`** | Static-dispatch traits (`Action: Copy`, required `legal_actions_into` with caller-owned buffers, fixed-array `TerminalMetrics`). Streamed zero-alloc `ChanceEnv` (`type Outcome: Copy`, `outcomes_into -> Exact\|Sampled`, `sample`, `apply_outcome`) + reversible `apply -> Undo / undo` for tree search. `ParityEnv` Sim-to-Real oracle. |
-| **`cortex-search`** | Beam, `Gumbel Sequential Halving + Mctx Completed-Q`, PUCT, and probability-weighted chance-node backup (never maximize over chance; fix `mcts.rs:728-785` outcome-cap bug with aggregate tail node). Flat SoA edge/state arenas (`0` steady-state heap allocs). Risk-sensitive planning via remaining-budget state identity + failure-probability backup. `SliceFailureTracker` regret mining. |
-| **`cortex-nn`** | Domain-agnostic Entity/Token Transformer + generic `pair_buckets`/LUT (tactical `PairCode` semantics live in consumers, not core) + variable-`N` `Smolgen` + action cross-attention + configurable value/policy/Q/training-only aux heads. Shared canonical layout across Burn CUDA and portable CPU SIMD. |
-| **`cortex-train`** | Replay, Reanalyse, 1-step-lag Async CPU\|\|GPU pipeline, `LoadBalancer`, fixed-shape `InferServer` (`B256 x N32/64`), automated Distillation + QAT + Compression Pareto runner, and paired-seed promotion gates. |
+---
 
-**Consumer domains** (all simulators, grammars, renderers, rewards live in consumer repos):
-- **Tactical games** (Phoenix Point, Code Dungeon): variable-`N` entity graph + spatial relations + `ParityEnv`.
-- **Stochastic combinatorial planning** (PoE crafting trees): item/mod tokens + weighted `ChanceEnv` transitions + budget-in-state `P(success within budget)` + exact DP verification on small graphs.
-- **Procedural synthesis (`.kkrieger`-style)**: typed-hole AST stack `Env` + grammar-legal productions + batched GPU terminal scorer (`score_batch(&[E], &mut [f32])`) + external continuous constant fitting + supervised random-program bootstrap before RL.
+## 1. Core vs. Consumer Boundary
 
-## 2. Extreme Compression Stack ("Max Brains, Min Bytes, Any CPU")
+| Layer | Owns | Does NOT Own |
+|---|---|---|
+| **`CortexCore` (4 crates)** | Reusable model families & layers (`V4` Entity/Graph Transformer, Sparse MoE, and consumer-driven dense/SimBa/FiLM or temporal/conv/attention blocks when needed); pluggable encoders/conditions/decoders/objectives; supervised / self-supervised / distillation / RL training loops; portable CPU SIMD (`default=[]`, 0-ULP `W8/u7` & native `W4Group32`), `burn-ndarray` reference, `gpu-wgpu` (AMD/NVIDIA) & `gpu-cuda` (NVIDIA); versioned schema-hashed `.cbin` artifacts; zero-alloc inference, batching, calibration, pruning, and perf telemetry. | Consumer recipes/grammars, deterministic compilers/procedural renderers/physics, datasets, proprietary assets/weights, gameplay rules, reward functions. |
+| **Consumer Projects** | Domain state/action/recipe representations, deterministic renderers & gameplay-affecting physics, simulators, datasets, asset pipelines, reward/loss specs, and domain-specific integration harnesses (`PhoenixPoint`, `poe`, `Aegis`, `CodeDungeon`, `ItemForge`, future creative/simulation apps). | Low-level SIMD/CUDA kernels, quantized weight packing, `.cbin` binary codecs, generic replay/distillation/optimizer primitives. |
 
-Order of operations (every stage gated on **paired-seed task strength at equal wall-clock with CI**, p95 latency, disk bytes, and resident RAM — never cosine alone):
+---
 
-1. **Oversized Teacher + Training-Only Aux Heads (`0 B / 0 ms` at serving)**
-   - Train high-capacity teacher with masked dense auxiliary heads (unit survival, craft cost/success, intermediate geometry); strip completely on export.
-2. **Teacher → Dense Student Distillation Ladder** *(primary source of 3–5× size & speed wins)*
-   - Distill `192×3 → 160×2 → 128×2 → 96×2` (hardware-aligned `head_dim=32`) using masked `T²·KL` policy + `HL-Gauss` value + sibling-Q ranking on **student-visited states + `SliceFailureTracker` hard cases**.
-   - Apply structured Taylor channel pruning only if the dense student ladder misses a target budget.
-3. **One Universal Integer Artifact for EVERY CPU: `W8 / u7` QAT + `W4`-on-Disk**
-   - **`u7` activations (`0..127`) × symmetric `i8` weights**: avoids AVX2 `vpmaddubsw` 16-bit saturation (`127*127*2 = 32,258 <= 32,767`), producing **bit-identical `i32` accumulators** across **AVX-512 VNNI → AVX-VNNI (256-bit) → plain AVX2 → Scalar**!
-   - PTQ first; apply **QAT (STE with exact deployment rounding/clipping, teacher distillation still ON)** wherever PTQ drops below gate.
-   - **Single resident weight representation** (do NOT keep duplicate FP32 `CpuV4Net` copy in RAM; bake LUT at load, do not ship 166 KB LUT on disk).
-   - **W4 group-32 on DISK ONLY**, unpacked to W8/u7 panels at load time (fast load, zero slow W4 runtime kernels):
-     * `192×3` (1.57M): full FP32 `6.3 MB` → hybrid W8 `~2.3 MB` → full W8 `<= 1.6 MB` → W4-group32 disk **`~1.0 MB`**.
-     * Distilled `128×2` student: **`~0.35–0.55 MB`** on disk!
-4. **Explicitly Skip (Academic Hype / Low ROI at 0.3–2M scale)**
-   - Skip `zstd`/entropy coding on W8 (near-Gaussian weights ≈ 7+ bits, `<10%` gain), unstructured sparsity, ternary/1-bit, W4 runtime compute kernels, MoE, and low-rank SVD on already-small matrices.
+## 2. Verified Capabilities Today (`main @ c4c3a69`, Waves 1–32C)
 
-## 3. Post-Wave-7 Milestones
+All numbers below are hardware-measured on AMD Ryzen 7 9800X3D (Zen-5 `AVX-512F+VNNI`) and NVIDIA RTX 5070 Ti (`sm_120`, Burn 0.21.0 / CubeCL 0.10.0), zero Burn umbrella crate (`0` CVEs):
 
-- **Wave-8 — Native Compressed Deployment (`.cbin` v5 + QAT + Universal `u7` SIMD) — DONE (`45e83b3`)**:
-  * Quantized `.cbin` v5 (`W8` & `W4Group32` disk payload, LUT baked at load, schema hash check) + single-resident `CpuV4VnniNet` (duplicate FP32 copy removed).
-  * Universal `W8/u7` SIMD across `Scalar == AVX2 == AVX-VNNI == AVX-512 VNNI` with **bit-exact `i32` accumulators (`max_diff == 0.0`)** and `W8/u7` QAT STE in `v4_burn.rs` (`max_diff = 2.98e-7`, `pol_cos = 1.000000`).
-  * Verified `192×3` release sizes & speed: **`W8 = 1.584 MiB` (`1,661,004 B`, `3.89×`)**, **`W4Group32 = 0.901 MiB` (`944,844 B`, `6.83×`)**, resident `1,867,272 B` (`1.87 MB`), Zen-5 AVX-512 VNNI **`108.1 µs`** (`20.16×` vs Scalar, `2.12×` vs AVX-512 FP32 at `N=16, A=16`).
-- **Wave-9 — Universal Zero-Alloc Search & Chance Core — DONE (`913848f`)**:
-  * Zero-alloc `ChanceEnv`, `ReversibleEnv`, `BatchTerminalScorer`, flat SoA `MctsArena` + aggregate tail bucket fix (`mcts.rs`), and stochastic `GumbelSearch::search_chance`.
-  * Verified: **`0` steady-state heap allocations** across 50 stochastic searches (`search_zero_alloc.rs`); exact match against 4-stage crafting MDP DP (`|err| < 1e-5`); tactical parity preserved.
-- **Wave-10A — Compact Student Ladder, `for_domain`, & Pareto Compression Primitives — DONE (`9a01512` + follow-up primitives)**:
-  * Hardware-aligned student presets (`160×2` `W4 = 457 KB`, `128×2` `W4 = 320 KB`, `96×2` `W4 = 194 KB`) and domain-agnostic `V4Config::for_domain` (crafting `291 KB`, procedural AST `174 KB`).
-  * `distill.rs` (`DistillConfig`, `DistillLadderSpec`, `masked_t2_kl_loss`, `CalibrationMetrics` + `compute_calibration_metrics`, CI-gated `ParetoFrontier`), plus universal training/inference primitives (`V4GpuEma`, `DirtyPairCache`, `SliceFailureEntry` snapshot/restore, `effective_lr_cosine_with_rewarm`, `can_overlap_next_iter`, `deterministic_iter_seed`).
+1. **`cortex-nn` (`default = []`: zero Burn/CUDA/wgpu/rayon deps — only `cortex-env` + `serde`)**:
+   - **V4 Entity/Graph Transformer (`CpuV4Net`, `CpuV4VnniNet`, `CpuV4W4Net`, `V4Model<B>`)**: domain-agnostic `V4Config::for_domain`, generic `PairBias` (`pair_buckets <= 16` hits Wave 32B 3-cycle AVX-512 `vpermps` `1.15–1.71×`), Smolgen, Goal-FiLM, Wave 22 final-layer `H[0]` value pruning, `Layer0DeltaCache` (`1.08–1.33×`), `TrunkCache`, thin C-ABI (`ffi.rs`).
+   - **Universal Integer CPU Runtime (0-ULP bit-exact across `AVX-512 VNNI == AVX-VNNI == AVX2 == Scalar`, `f16c` runtime guard)**:
+     - `W8/u7` (`192×3`: `1.66 MB` disk / `1.87 MB` RAM, `64.4 µs` single / `5.27 µs/state` 16T batched = `190k s/s`).
+     - Native `W4Group32` (`192×3`: `945 KB` disk / `1.17 MB` RAM fitting Zen-5 1 MiB L2; `96×2`: `194 KB` disk / `270 KB` RAM, `8.76 µs` with `Layer0DeltaCache`).
+   - **Full-Trunk DeepSeek-V3 Sparse MoE (`V4MoeModel<B>`, `CpuV4MoeNet`, `CpuV4VnniMoeNet`, `CpuV4W4MoeNet`, `.cbin` v6 `CORTEXM6`)**: `2.68M` params (`1.71×` Dense capacity at `0.75×` active FFN MACs), `194–202k s/s` 16T VNNI (beating `1.57M` Dense), `1.88 MiB` W4 RAM / `1.51 MiB` disk, `Layer0DeltaCache`, zero-host-sync GPU training (`17.9 / 28.0 / 48.9 ms` @ `B=512 N=16/32/64`, `-30..49%` VRAM).
+   - **NVIDIA CUDA Acceleration (`gpu-cuda`)**: custom CubeCL `#[cube]` kernels for fused `V4RmsNorm`, `SwiGLU`, `scale_[bias]_mask_softmax`, Wave 24/28 XOR-swizzled Fused-PairBias FlashAttention (`N <= 64, head_dim == 32, pb <= 64`, FP32/BF16 I/O, `<= 48.0 KB` SMEM), `V4FusedAdamW` (`8–11×` faster optimizer + fused EMA), Blackwell `AMP-BF16` & pure `Cuda<bf16, i32>` inference (`25.39 ms/step` / `20.2k s/s` @ `B=512 N=64`, `-4.05 GiB` VRAM @ `B=1024`; `205.7k s/s` pure BF16 inference; verified live in PhoenixPoint PPNN v4.3 at `23.5 ms/step, 3.3 GiB VRAM` and PoE2 CUDA smoke).
+2. **`cortex-env` & `cortex-search`**: zero-alloc `Env`, `ChanceEnv`, `ReversibleEnv`, `ParityEnv`, flat-arena `BeamSearch`, `StochasticMcts` (exact/sampled chance nodes + NaN-safe root softmax), `GumbelSearch`, `CascadeEvaluator` (`1.93–2.92×` draft→teacher batch cascade), `SliceFailureTracker`.
+3. **`cortex-train`**: zero-alloc `ReplayRing` (Wave 32B zero-overscan `1.75–2.00×`), `BatchedInferServer` (`3.41M req/s` lock-free), `DistillConfig` / `ParetoFrontier` CI gates, Wave 25A Taylor FFN pruning, 1-step-lag overlapped pipeline.
+4. **Cross-Domain Proof Already Validated**:
+   - **Tactical RL (`PhoenixPoint`)**: V4 `192×3` Smolgen + `AMP-BF16` + Wave 28 + `V4FusedAdamW` live in production training.
+   - **Stochastic Combinatorial Planning (`PoE2`)**: V4 crafting MDP with `ChanceEnv`, `StochasticMcts`, zero CVEs, verified CUDA BF16 smoke (`100%` W8 top-1 agreement on 10k states).
+   - **Code-Graph Neural Triage & Fail-Fast Ordering (`Aegis` Tier-2)**: `96×2` (`185 KB` W4 `.cbin` v5, `27.5 µs` median Zen-5) beating linear baseline with paired 95% CI > 0 on chronological (`n=383`) and unseen held-out repo (`n=45`) splits.
 
-## 4. Remaining Work
+---
 
-- **Automated End-to-End Distillation / QAT / Pareto Sweep Runner**: Orchestrate Teacher → Student ladder (`192×3 → 160×2 → 128×2 → 96×2`) → QAT STE → `.cbin` v5 export → paired-seed CI evaluation and Pareto report generation in one reproducible command.
-- **Optional Structured Taylor Channel Pruning**: Add only if the dense student ladder misses a strict size/latency target.
-- **Consumer Domain Pilots**: Run full stochastic crafting MDP and typed-hole AST procedural synthesis pilots in their respective consumer repos.
-- **Decouple `PairBiasSpec` from `cortex-nn`**: Move tactical 32-bucket bit-unpacking helpers out of `cortex-nn` into tactical consumers so `cortex-nn` handles purely generic `0..pair_buckets` pair codes.
+## 3. Staged Expansion Roadmap (Consumer-Driven)
+
+No domain capability is claimed as working until built, tested, and measured against the validation bar in §4.
+
+### Stage 1 — Active Core Acceleration, Cross-Vendor GPU & First Non-Transformer Primitive
+1. **Wave 31B (`Fused-Elemwise-CUDA`)**: Dual-dtype `BF16/F32` `SwiGLU` (+ MoE weighted-SwiGLU) and fused `[ResidualAdd] + RMSNorm + [FiLM] + [Cast->BF16]` CubeCL kernels accelerating both `V4Model` and `V4MoeModel` (`AMP-BF16` + pure `Cuda<bf16>`).
+2. **Cross-Vendor GPU Parity & Portable CubeCL (`gpu-wgpu` AMD/NVIDIA + `gpu-cuda` NVIDIA + `burn-ndarray` CPU ref)**:
+   - Shared opt-in parity fixture (`case_idx=0` `compact_g2_static_fp32`, then `case_idx=4`) comparing `Autodiff<NdArray<f32>>` vs real hardware `gpu-wgpu` (with actual adapter assertion, zero CPU/WARP fallback, separate NVIDIA `gpu-wgpu` vs `gpu-cuda` runs, and **never** inferring ROCm/CUDA compatibility from a WGPU compile).
+   - Enable `burn-wgpu/vulkan` (SPIR-V) and port backend-agnostic CubeCL kernels (`V4FusedAdamW`, `SwiGLU`, `RMSNorm`) over `R: CubeRuntime` with strict Wave32/Wave64 & SMEM capability guards (preventing silent Wave64 reduction bugs on AMD GPUs).
+3. **First Non-Transformer Proof of Generality — Shared `DenseMlp` / `SimBaFilmNet` Primitive** *(coordinate with `CodeDungeon` & `ItemForge` first; build only where requirements genuinely align)*:
+   - Target real consumers: `CodeDungeon` 60 Hz continuous humanoid motion controller (`~15–60K` params, `H=64..128 × 2..3`, continuous pose regression + contact logits, `cd-godot` zero-alloc CPU) and `ItemForge` frozen-base/recipe dense MLP (`768→1344→32`, `batch=1` GEMV).
+   - Reuse existing verified `PackedI8Matrix` (`W8/u7`), `PackedW4Group32Matrix` (`W4Group32` `1×64` GEMV), Burn 0.21 supervised/distill objectives (`MSE`/`Huber`/`BCE`), and a clean versioned `.cbin` header without entity-attention overhead.
+
+### Stage 2 — Optional Visual-Only Physics Surrogate Pilot
+- **Scope**: Compact learned surrogate for **visual-only** surface waves / contact disturbances (water/sand/cloth visuals) driven by deterministic input state.
+- **Hard invariant**: All gameplay-affecting physics (density, drag, collisions, hitboxes, deterministic simulation) remain 100% deterministic in the consumer engine; the neural surrogate affects rendering only.
+- Add small convolutional / recurrent / temporal blocks to `cortex-nn` only when this pilot demonstrates a clear layout and quality/speed advantage over deterministic approximations.
+
+### Stage 3 — Long-Term Multi-Modal Horizons *(Not Immediate Implementation)*
+- **Typed Procedural 3D Recipe Generation** (items, characters, rigs, environments): typed parameter/AST synthesis paired with consumer deterministic procedural compilers & renderers.
+- **Learned Material / Texture / Image Synthesis**: compact domain-specialized generators/decoders (e.g. stylized low-poly/material maps) trained strictly on authorized/original data.
+- **Audio / Music / Video Generation** *(long-term research horizon only — no immediate implementation and no unauthorized third-party model/data acquisition)*: modular temporal/diffusion/flow-matching building blocks only once earlier stages are mature and authorized original datasets exist.
+
+---
+
+## 4. Mandatory Validation Gate (Every Domain & Model Family)
+Every new model family, backend, or consumer pilot must pass and log measured evidence in `benchmarks/experiments.jsonl` & `docs/OPTIMIZATIONS.md`:
+1. **Quality & Robustness**: paired-seed/bootstrap CI against strong non-neural / linear / deterministic baselines on held-out real task splits (no synthetic-only claims).
+2. **Memory Footprint**: exact on-disk `.cbin` bytes and resident RAM bytes (W8 & W4 where applicable).
+3. **End-to-End Latency**: `p50` and `p95` single/batch inference and full decision/frame latency on target CPU/GPU with **0 steady-state heap allocations** (`#[global_allocator]` counting test in `--release`).
+4. **Offline Training Cost**: synced wall-clock `ms/step`, peak VRAM delta, and total convergence budget.
+5. **Portability & Cross-Vendor Parity**: `default=[]` zero-dep CPU fallback (0-ULP `VnniBackend` parity, `f16c` safe) + verified `NdArray` vs AMD `gpu-wgpu` vs NVIDIA `gpu-wgpu`/`gpu-cuda` tolerances.
+
+---
+
+## 5. Research Decisions & Rejected Directions
+- **MatFormer / Nested Elastic FFN (`arXiv:2310.07707`, Gemma 3n)**: **REJECTED** for `~1.57M` (`tactical_192x3`) models — FFN is only `42–48%` of Zen-5 VNNI latency, capping `25%`-promo cascades at `1.11–1.19×` vs existing `1.93–2.03×` `CascadeEvaluator` (`student_96x2` costs only `264 KiB` W4 RAM), while breaking `PackedI8Matrix`/`PackedW4Group32Matrix` zero-point sums and `V4FusedAdamW` weight decay. Full analysis and revisit criteria (`L >= 8–12, >= 20–50M` params) in [RESEARCH_MATFORMER.md](RESEARCH_MATFORMER.md).
+- **Other ASM/A/B-proven drops**: documented per-wave in [OPTIMIZATIONS.md](OPTIMIZATIONS.md) (do not retry without new hardware/algorithmic justification).
