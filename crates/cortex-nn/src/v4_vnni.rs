@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
+use crate::config::LAYER_NORM_EPS;
 use crate::layer0_delta_cache::Layer0DeltaCache;
 use crate::simd::{self, AlignedBuf, SimdTier};
 use crate::v4_config::{
@@ -1242,6 +1243,156 @@ pub(crate) fn rms_norm_film_batch_fp32_and_u7(
 
 /// Batched L1-fused SwiGLU -> `u7` quantization over `n` rows (`d_ff % 16 == 0`), dispatching ONCE
 /// on `(fp32_tier, backend)` with 100% bit-exactness across all `VnniBackend`s.
+/// Quantizes `n` rows `x[n, d]` (`d % 16 == 0`) into `out_u7[n, d]` using precomputed per-row
+/// raw `(min, max)` stored in `(out_mins[..n], out_scales[..n])`, overwriting `(out_scales, out_mins)`
+/// with canonical `(scale, x_min)`. Single dispatch on `backend`; eliminates the min/max scan pass.
+#[inline]
+pub(crate) fn quantize_batch_u7_known_extrema(
+    backend: VnniBackend,
+    n: usize,
+    d: usize,
+    x: &[f32],
+    out_u7: &mut [u8],
+    out_scales: &mut [f32],
+    out_mins: &mut [f32],
+) {
+    debug_assert_eq!(d % 16, 0);
+    debug_assert!(x.len() >= n * d && out_u7.len() >= n * d && out_scales.len() >= n && out_mins.len() >= n);
+    if n == 0 || d == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match backend {
+        VnniBackend::Avx512Vnni => unsafe {
+            fused_u7_batch::avx512_vnni_quantize_batch_known_extrema(n, d, x, out_u7, out_scales, out_mins)
+        },
+        VnniBackend::AvxVnni | VnniBackend::Avx2 => unsafe {
+            fused_u7_batch::avx2_quantize_batch_known_extrema(n, d, x, out_u7, out_scales, out_mins)
+        },
+        VnniBackend::Scalar => {
+            for i in 0..n {
+                let (mn, mx) = (out_mins[i], out_scales[i]);
+                let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+                out_scales[i] = scale;
+                out_mins[i] = x_min;
+                let dst = &mut out_u7[i * d..(i + 1) * d];
+                if inv_scale == 0.0 {
+                    dst.fill(0);
+                } else {
+                    scalar_u7::quantize_row_u7_known_scale(d, d, &x[i * d..(i + 1) * d], x_min, inv_scale, dst);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = backend;
+        for i in 0..n {
+            let (mn, mx) = (out_mins[i], out_scales[i]);
+            let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+            out_scales[i] = scale;
+            out_mins[i] = x_min;
+            let dst = &mut out_u7[i * d..(i + 1) * d];
+            if inv_scale == 0.0 {
+                dst.fill(0);
+            } else {
+                scalar_u7::quantize_row_u7_known_scale(d, d, &x[i * d..(i + 1) * d], x_min, inv_scale, dst);
+            }
+        }
+    }
+}
+
+/// Out-of-place `LayerNorm -> u7` quantization over `n` rows reading immutable `x` directly.
+///
+/// - For `n == 1` on Zen-5 (`Avx512` + `Avx512Vnni`) with `d in {64, 96, 128}`: single-pass
+///   register-resident kernel (zero `buf_out` traffic).
+/// - For `n >= 2` (or general `d % 16 == 0`): 2-stage ROB-optimal fusion (out-of-place LayerNorm +
+///   extrema into `buf_out`, followed by Pass-2-only quantization — zero residual copy, zero
+///   min/max rescan, full out-of-order overlap across rows).
+/// - Bit-exact across all 4 `VnniBackend`s and vs unfused `layer_norm_inplace` + `quantize_activations_u7`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn layer_norm_batch_u7(
+    tier: SimdTier,
+    backend: VnniBackend,
+    n: usize,
+    d: usize,
+    d_pad4: usize,
+    x: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+    buf_out: &mut [f32],
+    out_u7: &mut [u8],
+    out_scales: &mut [f32],
+    out_mins: &mut [f32],
+) {
+    debug_assert!(d > 0);
+    debug_assert!(x.len() >= n * d && gamma.len() >= d && beta.len() >= d && buf_out.len() >= n * d);
+    debug_assert!(out_u7.len() >= n * d_pad4 && out_scales.len() >= n && out_mins.len() >= n);
+    if n == 0 {
+        return;
+    }
+    if !d.is_multiple_of(16) {
+        let row_buf = &mut buf_out[..d];
+        for i in 0..n {
+            let (mn, mx) = simd::scalar::layer_norm_row_out_with_minmax(
+                &x[i * d..(i + 1) * d],
+                gamma,
+                beta,
+                row_buf,
+            );
+            quantize_row_u7_with_extrema(
+                backend,
+                d,
+                d_pad4,
+                row_buf,
+                mn,
+                mx,
+                &mut out_u7[i * d_pad4..(i + 1) * d_pad4],
+                &mut out_scales[i],
+                &mut out_mins[i],
+            );
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if n == 1 && tier == SimdTier::Avx512 && backend == VnniBackend::Avx512Vnni {
+        match d {
+            64 => unsafe {
+                fused_u7_batch::avx512_vnni_layer_norm_reg::<4>(
+                    1, x, gamma, beta, out_u7, out_scales, out_mins,
+                );
+                return;
+            },
+            96 => unsafe {
+                fused_u7_batch::avx512_vnni_layer_norm_reg::<6>(
+                    1, x, gamma, beta, out_u7, out_scales, out_mins,
+                );
+                return;
+            },
+            128 => unsafe {
+                fused_u7_batch::avx512_vnni_layer_norm_reg::<8>(
+                    1, x, gamma, beta, out_u7, out_scales, out_mins,
+                );
+                return;
+            },
+            _ => {}
+        }
+    }
+    simd::layer_norm_batch_out_with_minmax(
+        tier,
+        n,
+        d,
+        x,
+        gamma,
+        beta,
+        buf_out,
+        out_mins,
+        out_scales,
+    );
+    quantize_batch_u7_known_extrema(backend, n, d, buf_out, out_u7, out_scales, out_mins);
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn swiglu_batch_u7(
@@ -1971,6 +2122,242 @@ mod fused_u7_batch {
                         d_ff,
                         d_ff_pad4,
                         row_buf.as_ptr(),
+                        x_min,
+                        inv_scale,
+                        dp,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Single-pass register-resident AVX-512 LayerNorm -> `u7` for `d = N_ZMM * 16`
+    /// (`N_ZMM in {4, 6, 8}` => `d in {64, 96, 128}`): zero `call`s inside the loop (inline SIMD
+    /// zero-fill on degenerate rows, upfront bounds checks), zero residual copy, zero `row_buf`
+    /// L1 round-trip, and bit-exact `layer_norm_inplace` mean/var/affine order.
+    #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+    #[target_feature(enable = "avx512f,fma,avx512bw,avx512vl,avx512vnni")]
+    pub(super) unsafe fn avx512_vnni_layer_norm_reg<const N_ZMM: usize>(
+        n: usize,
+        x: &[f32],
+        gamma: &[f32],
+        beta: &[f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        const { assert!(N_ZMM == 4 || N_ZMM == 6 || N_ZMM == 8) };
+        let d = N_ZMM * 16;
+        assert!(
+            x.len() >= n * d
+                && gamma.len() >= d
+                && beta.len() >= d
+                && out_u7.len() >= n * d
+                && out_scales.len() >= n
+                && out_mins.len() >= n
+        );
+        let inv_d = 1.0 / d as f32;
+        let gp = gamma.as_ptr();
+        let bp = beta.as_ptr();
+        let scales_p = out_scales.as_mut_ptr();
+        let mins_p = out_mins.as_mut_ptr();
+        let z = _mm512_setzero_ps();
+        let v127 = _mm512_set1_ps(127.0);
+        let z16 = _mm_setzero_si128();
+        unsafe {
+            for i in 0..n {
+                let xp = x.as_ptr().add(i * d);
+                let mut r = [z; N_ZMM];
+                let mut sum = z;
+                for k in 0..N_ZMM {
+                    let v = _mm512_loadu_ps(xp.add(k * 16));
+                    r[k] = v;
+                    sum = _mm512_add_ps(sum, v);
+                }
+                let mv = _mm512_set1_ps(_mm512_reduce_add_ps(sum) * inv_d);
+                let mut sq = z;
+                for k in 0..N_ZMM {
+                    let diff = _mm512_sub_ps(r[k], mv);
+                    r[k] = diff;
+                    sq = _mm512_fmadd_ps(diff, diff, sq);
+                }
+                let inv_std = _mm512_set1_ps(1.0 / (_mm512_reduce_add_ps(sq) * inv_d + LAYER_NORM_EPS).sqrt());
+
+                let mut nan_mask: u16 = 0;
+                for k in 0..N_ZMM {
+                    let off = k * 16;
+                    let norm = _mm512_mul_ps(r[k], inv_std);
+                    let v = _mm512_fmadd_ps(norm, _mm512_loadu_ps(gp.add(off)), _mm512_loadu_ps(bp.add(off)));
+                    r[k] = v;
+                    nan_mask |= _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(v, v);
+                }
+
+                let (mn, mx) = if nan_mask != 0 {
+                    (f32::NAN, f32::NAN)
+                } else {
+                    let (mut vmin0, mut vmin1, mut vmin2, mut vmin3) = (r[0], r[1], r[2], r[3]);
+                    let (mut vmax0, mut vmax1, mut vmax2, mut vmax3) = (r[0], r[1], r[2], r[3]);
+                    let mut k = 4usize;
+                    while k + 4 <= N_ZMM {
+                        vmin0 = _mm512_min_ps(vmin0, r[k]);
+                        vmax0 = _mm512_max_ps(vmax0, r[k]);
+                        vmin1 = _mm512_min_ps(vmin1, r[k + 1]);
+                        vmax1 = _mm512_max_ps(vmax1, r[k + 1]);
+                        vmin2 = _mm512_min_ps(vmin2, r[k + 2]);
+                        vmax2 = _mm512_max_ps(vmax2, r[k + 2]);
+                        vmin3 = _mm512_min_ps(vmin3, r[k + 3]);
+                        vmax3 = _mm512_max_ps(vmax3, r[k + 3]);
+                        k += 4;
+                    }
+                    while k < N_ZMM {
+                        vmin0 = _mm512_min_ps(vmin0, r[k]);
+                        vmax0 = _mm512_max_ps(vmax0, r[k]);
+                        k += 1;
+                    }
+                    let vmin = _mm512_min_ps(
+                        _mm512_min_ps(vmin0, vmin1),
+                        _mm512_min_ps(vmin2, vmin3),
+                    );
+                    let vmax = _mm512_max_ps(
+                        _mm512_max_ps(vmax0, vmax1),
+                        _mm512_max_ps(vmax2, vmax3),
+                    );
+                    (_mm512_reduce_min_ps(vmin), _mm512_reduce_max_ps(vmax))
+                };
+
+                let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+                *scales_p.add(i) = scale;
+                *mins_p.add(i) = x_min;
+                let dp = out_u7.as_mut_ptr().add(i * d);
+                if inv_scale == 0.0 {
+                    for k in 0..N_ZMM {
+                        _mm_storeu_si128(dp.add(k * 16).cast::<__m128i>(), z16);
+                    }
+                } else {
+                    let vmin = _mm512_set1_ps(x_min);
+                    let vinv = _mm512_set1_ps(inv_scale);
+                    for k in 0..N_ZMM {
+                        let qf = _mm512_min_ps(
+                            _mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps(r[k], vmin), vinv), z),
+                            v127,
+                        );
+                        _mm_storeu_si128(
+                            dp.add(k * 16).cast::<__m128i>(),
+                            _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pass-2-only AVX-512 `u7` quantization over `n` rows (`d % 16 == 0`) using precomputed
+    /// `(min, max)` in `(out_mins[..n], out_scales[..n])`. Zero `call`s in loop, zero spills.
+    #[target_feature(enable = "avx512f,fma,avx512bw,avx512vl,avx512vnni")]
+    pub(super) unsafe fn avx512_vnni_quantize_batch_known_extrema(
+        n: usize,
+        d: usize,
+        x: &[f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        assert!(
+            d.is_multiple_of(16)
+                && x.len() >= n * d
+                && out_u7.len() >= n * d
+                && out_scales.len() >= n
+                && out_mins.len() >= n
+        );
+        let xp_base = x.as_ptr();
+        let dp_base = out_u7.as_mut_ptr();
+        let scales_p = out_scales.as_mut_ptr();
+        let mins_p = out_mins.as_mut_ptr();
+        let z = _mm512_setzero_ps();
+        let v127 = _mm512_set1_ps(127.0);
+        let z16 = _mm_setzero_si128();
+        unsafe {
+            for i in 0..n {
+                let mn = *mins_p.add(i);
+                let mx = *scales_p.add(i);
+                let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+                *scales_p.add(i) = scale;
+                *mins_p.add(i) = x_min;
+                let dp = dp_base.add(i * d);
+                if inv_scale == 0.0 {
+                    let mut j = 0usize;
+                    while j < d {
+                        _mm_storeu_si128(dp.add(j).cast::<__m128i>(), z16);
+                        j += 16;
+                    }
+                } else {
+                    let xp = xp_base.add(i * d);
+                    let vmin = _mm512_set1_ps(x_min);
+                    let vinv = _mm512_set1_ps(inv_scale);
+                    let mut j = 0usize;
+                    while j + 64 <= d {
+                        let qf0 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(xp.add(j)), vmin), vinv), z), v127);
+                        let qf1 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(xp.add(j + 16)), vmin), vinv), z), v127);
+                        let qf2 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(xp.add(j + 32)), vmin), vinv), z), v127);
+                        let qf3 = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(xp.add(j + 48)), vmin), vinv), z), v127);
+                        _mm_storeu_si128(dp.add(j).cast::<__m128i>(), _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf0)));
+                        _mm_storeu_si128(dp.add(j + 16).cast::<__m128i>(), _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf1)));
+                        _mm_storeu_si128(dp.add(j + 32).cast::<__m128i>(), _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf2)));
+                        _mm_storeu_si128(dp.add(j + 48).cast::<__m128i>(), _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf3)));
+                        j += 64;
+                    }
+                    while j < d {
+                        let qf = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(xp.add(j)), vmin), vinv), z), v127);
+                        _mm_storeu_si128(dp.add(j).cast::<__m128i>(), _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf)));
+                        j += 16;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pass-2-only AVX2 `u7` quantization over `n` rows (`d % 16 == 0`) using precomputed
+    /// `(min, max)` in `(out_mins[..n], out_scales[..n])`.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn avx2_quantize_batch_known_extrema(
+        n: usize,
+        d: usize,
+        x: &[f32],
+        out_u7: &mut [u8],
+        out_scales: &mut [f32],
+        out_mins: &mut [f32],
+    ) {
+        assert!(
+            d.is_multiple_of(16)
+                && x.len() >= n * d
+                && out_u7.len() >= n * d
+                && out_scales.len() >= n
+                && out_mins.len() >= n
+        );
+        let xp_base = x.as_ptr();
+        let dp_base = out_u7.as_mut_ptr();
+        let scales_p = out_scales.as_mut_ptr();
+        let mins_p = out_mins.as_mut_ptr();
+        let z16 = _mm_setzero_si128();
+        unsafe {
+            for i in 0..n {
+                let mn = *mins_p.add(i);
+                let mx = *scales_p.add(i);
+                let (scale, x_min, inv_scale) = prepare_u7_quant(mn, mx);
+                *scales_p.add(i) = scale;
+                *mins_p.add(i) = x_min;
+                let dp = dp_base.add(i * d);
+                if inv_scale == 0.0 {
+                    let mut j = 0usize;
+                    while j < d {
+                        _mm_storeu_si128(dp.add(j).cast::<__m128i>(), z16);
+                        j += 16;
+                    }
+                } else {
+                    avx2_u7::quantize_row_u7_known_scale_inline(
+                        d,
+                        d,
+                        xp_base.add(i * d),
                         x_min,
                         inv_scale,
                         dp,

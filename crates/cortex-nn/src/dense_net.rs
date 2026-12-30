@@ -443,6 +443,38 @@ fn gelu_inplace_any(tier: SimdTier, buf: &mut [f32]) {
 }
 
 #[inline]
+fn layer_norm_batch_out_any(
+    tier: SimdTier,
+    rows: usize,
+    d: usize,
+    x: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+    out: &mut [f32],
+) {
+    if d.is_multiple_of(16) {
+        simd::layer_norm_batch_out(tier, rows, d, x, gamma, beta, out);
+        return;
+    }
+    let df = d as f32;
+    for r in 0..rows {
+        let xr = &x[r * d..(r + 1) * d];
+        let or = &mut out[r * d..(r + 1) * d];
+        let mean = xr.iter().sum::<f32>() / df;
+        let var = xr.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / df;
+        let inv_std = 1.0 / (var + LAYER_NORM_EPS).sqrt();
+        for (((dst, &xv), &g), &b) in or
+            .iter_mut()
+            .zip(xr.iter())
+            .zip(gamma.iter())
+            .zip(beta.iter())
+        {
+            *dst = (xv - mean) * inv_std * g + b;
+        }
+    }
+}
+
+#[inline]
 fn layer_norm_row_inplace(tier: SimdTier, row: &mut [f32], gamma: &[f32], beta: &[f32]) {
     if row.len().is_multiple_of(16) {
         simd::layer_norm_inplace(tier, row, gamma, beta);
@@ -663,6 +695,33 @@ impl BodyLinear {
                     l.forward_add_residual_with_backend(x, rows, q_sc, out, backend);
                 }
             }
+        }
+    }
+
+    #[inline]
+    fn forward_prequant(
+        &self,
+        backend: VnniBackend,
+        rows: usize,
+        q_sc: &QuantLinearScratch,
+        out: &mut [f32],
+    ) {
+        match self {
+            Self::W8(l) => {
+                if backend == l.backend() {
+                    l.forward_prequant(rows, q_sc, out);
+                } else {
+                    l.forward_prequant_with_backend(rows, q_sc, out, backend);
+                }
+            }
+            Self::W4(l) => {
+                if backend == l.backend() {
+                    l.forward_prequant(rows, q_sc, out);
+                } else {
+                    l.forward_prequant_with_backend(rows, q_sc, out, backend);
+                }
+            }
+            Self::Fp32(_) => unreachable!("forward_prequant called on FP32 BodyLinear"),
         }
     }
 
@@ -1230,23 +1289,63 @@ impl CpuDenseNet {
                 }
 
                 for blk in &sb.blocks {
-                    sc.buf_b[..rh].copy_from_slice(&sc.buf_a[..rh]);
-                    for r in 0..rows {
-                        layer_norm_row_inplace(
-                            tier,
-                            &mut sc.buf_b[r * h..(r + 1) * h],
-                            &blk.norm.gamma,
-                            &blk.norm.beta,
-                        );
+                    match self.quant_mode {
+                        DenseQuantMode::Fp32 => {
+                            layer_norm_batch_out_any(
+                                tier,
+                                rows,
+                                h,
+                                &sc.buf_a[..rh],
+                                &blk.norm.gamma,
+                                &blk.norm.beta,
+                                &mut sc.buf_b[..rh],
+                            );
+                            blk.fc1.forward(
+                                tier,
+                                backend,
+                                &sc.buf_b[..rh],
+                                rows,
+                                &mut sc.quant,
+                                &mut sc.wide[..rwide],
+                            );
+                        }
+                        DenseQuantMode::W8 => {
+                            sc.quant.layer_norm_quantize_w8_with_backend(
+                                tier,
+                                backend,
+                                &sc.buf_a[..rh],
+                                &blk.norm.gamma,
+                                &blk.norm.beta,
+                                rows,
+                                h,
+                                &mut sc.buf_b[..rh],
+                            );
+                            blk.fc1.forward_prequant(
+                                backend,
+                                rows,
+                                &sc.quant,
+                                &mut sc.wide[..rwide],
+                            );
+                        }
+                        DenseQuantMode::W4Group32 => {
+                            sc.quant.layer_norm_quantize_w4_with_backend(
+                                tier,
+                                backend,
+                                &sc.buf_a[..rh],
+                                &blk.norm.gamma,
+                                &blk.norm.beta,
+                                rows,
+                                h,
+                                &mut sc.buf_b[..rh],
+                            );
+                            blk.fc1.forward_prequant(
+                                backend,
+                                rows,
+                                &sc.quant,
+                                &mut sc.wide[..rwide],
+                            );
+                        }
                     }
-                    blk.fc1.forward(
-                        tier,
-                        backend,
-                        &sc.buf_b[..rh],
-                        rows,
-                        &mut sc.quant,
-                        &mut sc.wide[..rwide],
-                    );
                     gelu_inplace_any(tier, &mut sc.wide[..rwide]);
                     blk.fc2.forward_add_residual(
                         tier,
@@ -2010,6 +2109,720 @@ mod tests {
                     net.ram_bytes(),
                     cbin.len()
                 );
+            }
+        }
+    }
+
+    fn supported_tiers() -> Vec<SimdTier> {
+        let mut out = vec![SimdTier::Scalar];
+        match active_tier() {
+            SimdTier::Avx512 => {
+                out.push(SimdTier::Avx2);
+                out.push(SimdTier::Avx512);
+            }
+            SimdTier::Avx2 => out.push(SimdTier::Avx2),
+            SimdTier::Scalar => {}
+        }
+        out
+    }
+
+    /// Pre-Wave-38D unfused reference forward pass (exact copy_from_slice + inplace LN +
+    /// unfused GELU + separate quantize) for 0-ULP old-vs-new parity & interleaved A/B timing.
+    fn forward_into_unfused_ref(
+        net: &CpuDenseNet,
+        x: &[f32],
+        cond: Option<&[f32]>,
+        rows: usize,
+        sc: &mut CpuDenseScratch,
+        out: &mut [f32],
+    ) {
+        if rows == 0 {
+            return;
+        }
+        let cfg = &net.config;
+        let tier = net.fp32_tier;
+        let backend = net.backend;
+        let h = cfg.hidden_dim;
+        let rh = rows * h;
+        let need_x = rows * cfg.input_dim;
+        let need_out = rows * cfg.output_dim;
+
+        match &net.body {
+            CpuDenseBody::MlpGelu { layers } => {
+                layers[0].forward(
+                    tier,
+                    backend,
+                    &x[..need_x],
+                    rows,
+                    &mut sc.quant,
+                    &mut sc.buf_a[..rh],
+                );
+                gelu_inplace_any(tier, &mut sc.buf_a[..rh]);
+                for layer in &layers[1..] {
+                    layer.forward(
+                        tier,
+                        backend,
+                        &sc.buf_a[..rh],
+                        rows,
+                        &mut sc.quant,
+                        &mut sc.buf_b[..rh],
+                    );
+                    gelu_inplace_any(tier, &mut sc.buf_b[..rh]);
+                    core::mem::swap(&mut sc.buf_a, &mut sc.buf_b);
+                }
+                net.head
+                    .forward(tier, &sc.buf_a[..rh], rows, &mut out[..need_out]);
+            }
+            CpuDenseBody::SimBaFilm(sb) => {
+                let wide = h * 2;
+                let rwide = rows * wide;
+                sb.in_proj.forward(
+                    tier,
+                    backend,
+                    &x[..need_x],
+                    rows,
+                    &mut sc.quant,
+                    &mut sc.buf_a[..rh],
+                );
+                if let (Some(film_lin), Some(c)) = (&sb.film_linear, cond) {
+                    let need_c = rows * cfg.cond_dim;
+                    film_lin.forward(tier, &c[..need_c], rows, &mut sc.wide[..rwide]);
+                    for r in 0..rows {
+                        film_apply_row(
+                            tier,
+                            &mut sc.buf_a[r * h..(r + 1) * h],
+                            &sc.wide[r * wide..(r + 1) * wide],
+                        );
+                    }
+                }
+                for blk in &sb.blocks {
+                    sc.buf_b[..rh].copy_from_slice(&sc.buf_a[..rh]);
+                    for r in 0..rows {
+                        layer_norm_row_inplace(
+                            tier,
+                            &mut sc.buf_b[r * h..(r + 1) * h],
+                            &blk.norm.gamma,
+                            &blk.norm.beta,
+                        );
+                    }
+                    blk.fc1.forward(
+                        tier,
+                        backend,
+                        &sc.buf_b[..rh],
+                        rows,
+                        &mut sc.quant,
+                        &mut sc.wide[..rwide],
+                    );
+                    gelu_inplace_any(tier, &mut sc.wide[..rwide]);
+                    blk.fc2.forward_add_residual(
+                        tier,
+                        backend,
+                        &sc.wide[..rwide],
+                        rows,
+                        &mut sc.quant,
+                        &mut sc.buf_b[..rh],
+                        &mut sc.buf_a[..rh],
+                    );
+                }
+                for r in 0..rows {
+                    layer_norm_row_inplace(
+                        tier,
+                        &mut sc.buf_a[r * h..(r + 1) * h],
+                        &sb.final_norm.gamma,
+                        &sb.final_norm.beta,
+                    );
+                }
+                net.head
+                    .forward(tier, &sc.buf_a[..rh], rows, &mut out[..need_out]);
+            }
+        }
+    }
+
+    #[test]
+    fn wave38d_old_vs_new_bitwise_parity_all_tiers_backends_and_edges() {
+        let cfgs = [
+            DenseConfig {
+                arch: DenseArch::SimBaFilm,
+                input_dim: 96,
+                hidden_dim: 64,
+                output_dim: 48,
+                cond_dim: 16,
+                blocks: 2,
+                schema_hash: DenseConfig::compute_schema_hash("w38d_cd64", 1),
+            },
+            DenseConfig {
+                arch: DenseArch::SimBaFilm,
+                input_dim: 96,
+                hidden_dim: 96,
+                output_dim: 48,
+                cond_dim: 16,
+                blocks: 2,
+                schema_hash: DenseConfig::compute_schema_hash("w38d_cd96", 1),
+            },
+            DenseConfig {
+                arch: DenseArch::SimBaFilm,
+                input_dim: 96,
+                hidden_dim: 128,
+                output_dim: 48,
+                cond_dim: 16,
+                blocks: 3,
+                schema_hash: DenseConfig::compute_schema_hash("w38d_cd128", 1),
+            },
+            DenseConfig {
+                arch: DenseArch::SimBaFilm,
+                input_dim: 64,
+                hidden_dim: 192,
+                output_dim: 32,
+                cond_dim: 0,
+                blocks: 2,
+                schema_hash: DenseConfig::compute_schema_hash("w38d_cd192", 1),
+            },
+            DenseConfig {
+                arch: DenseArch::SimBaFilm,
+                input_dim: 48,
+                hidden_dim: 48,
+                output_dim: 16,
+                cond_dim: 8,
+                blocks: 2,
+                schema_hash: DenseConfig::compute_schema_hash("w38d_cd48", 1),
+            },
+            DenseConfig {
+                arch: DenseArch::SimBaFilm,
+                input_dim: 17,
+                hidden_dim: 19,
+                output_dim: 11,
+                cond_dim: 5,
+                blocks: 2,
+                schema_hash: DenseConfig::compute_schema_hash("w38d_odd", 1),
+            },
+            DenseConfig {
+                arch: DenseArch::MlpGelu,
+                input_dim: 64,
+                hidden_dim: 64,
+                output_dim: 16,
+                cond_dim: 0,
+                blocks: 3,
+                schema_hash: DenseConfig::compute_schema_hash("w38d_mlp64", 1),
+            },
+            DenseConfig {
+                arch: DenseArch::MlpGelu,
+                input_dim: 96,
+                hidden_dim: 128,
+                output_dim: 32,
+                cond_dim: 0,
+                blocks: 3,
+                schema_hash: DenseConfig::compute_schema_hash("w38d_mlp128", 1),
+            },
+            DenseConfig {
+                arch: DenseArch::MlpGelu,
+                input_dim: 64,
+                hidden_dim: 256,
+                output_dim: 16,
+                cond_dim: 0,
+                blocks: 2,
+                schema_hash: DenseConfig::compute_schema_hash("w38d_mlp256", 1),
+            },
+            DenseConfig {
+                arch: DenseArch::MlpGelu,
+                input_dim: 13,
+                hidden_dim: 19,
+                output_dim: 7,
+                cond_dim: 0,
+                blocks: 2,
+                schema_hash: DenseConfig::compute_schema_hash("w38d_mlp_odd", 1),
+            },
+        ];
+
+        let tiers = supported_tiers();
+        let backends = supported_backends();
+        let mut rng = SplitMix64::new(38_001);
+
+        for (ci, cfg) in cfgs.iter().enumerate() {
+            let fp32 = CpuDenseNet::deterministic_init(*cfg, DenseQuantMode::Fp32, 38_100 + ci as u64)
+                .unwrap();
+            let flat = fp32.to_fp32_weights().unwrap();
+            let w8 = CpuDenseNet::from_fp32_weights(*cfg, DenseQuantMode::W8, &flat).unwrap();
+            let w4 =
+                CpuDenseNet::from_fp32_weights(*cfg, DenseQuantMode::W4Group32, &flat).unwrap();
+
+            for &rows in &[0usize, 1, 4, 16] {
+                let x = gen_vec(&mut rng, rows * cfg.input_dim, 1.25);
+                let cond_vec = (cfg.cond_dim > 0).then(|| gen_vec(&mut rng, rows * cfg.cond_dim, 1.0));
+                let cond = cond_vec.as_deref();
+
+                for (qname, base_net) in [("FP32", &fp32), ("W8", &w8), ("W4", &w4)] {
+                    let mut sc_new = base_net.scratch(16);
+                    let mut sc_old = base_net.scratch(16);
+
+                    for &tier in &tiers {
+                        let be_list: &[VnniBackend] = if qname == "FP32" {
+                            &[VnniBackend::Scalar]
+                        } else {
+                            &backends
+                        };
+                        let mut scalar_ref_bits: Option<Vec<u32>> = None;
+                        for &be in be_list {
+                            let net = base_net.clone().with_fp32_tier(tier).with_backend(be);
+                            let mut out_new = vec![0.0f32; rows * cfg.output_dim];
+                            let mut out_old = vec![0.0f32; rows * cfg.output_dim];
+                            net.forward_into(&x, cond, rows, &mut sc_new, &mut out_new)
+                                .unwrap();
+                            forward_into_unfused_ref(&net, &x, cond, rows, &mut sc_old, &mut out_old);
+
+                            for i in 0..out_new.len() {
+                                assert_eq!(
+                                    out_new[i].to_bits(),
+                                    out_old[i].to_bits(),
+                                    "old vs new 0-ULP mismatch cfg[{ci}] {qname} tier={tier:?} be={be:?} rows={rows} idx={i}: new={} old={}",
+                                    out_new[i],
+                                    out_old[i]
+                                );
+                            }
+                            if qname != "FP32" {
+                                let bits: Vec<u32> = out_new.iter().map(|v| v.to_bits()).collect();
+                                if let Some(ref ref_bits) = scalar_ref_bits {
+                                    assert_eq!(
+                                        &bits, ref_bits,
+                                        "cross-backend 0-ULP mismatch cfg[{ci}] {qname} tier={tier:?} be={be:?} rows={rows}"
+                                    );
+                                } else {
+                                    scalar_ref_bits = Some(bits);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Edge-case direct kernel parity: constant rows, negative zeros, 1e-12 threshold, NaN/Inf.
+        let edge_dims = [19usize, 48, 64, 96, 128, 192, 256];
+        for &d in &edge_dims {
+            let mut rows_data: Vec<Vec<f32>> = vec![
+                vec![0.0f32; d],
+                vec![-0.0f32; d],
+                vec![3.25f32; d],
+                (0..d).map(|j| if j % 2 == 0 { -0.0f32 } else { 0.0f32 }).collect(),
+                // Below 1e-12 range threshold
+                (0..d).map(|j| 1.0 + (j as f32) * 1e-15).collect(),
+                // Just above 1e-12 range threshold
+                (0..d).map(|j| if j == 0 { 0.0 } else { 2e-12 }).collect(),
+                // NaN & Inf edge cases
+                {
+                    let mut v = gen_vec(&mut rng, d, 1.0);
+                    v[d / 2] = f32::NAN;
+                    v
+                },
+                {
+                    let mut v = gen_vec(&mut rng, d, 1.0);
+                    v[0] = f32::INFINITY;
+                    v
+                },
+                {
+                    let mut v = gen_vec(&mut rng, d, 1.0);
+                    v[d - 1] = f32::NEG_INFINITY;
+                    v
+                },
+            ];
+            let n = rows_data.len();
+            let x_flat: Vec<f32> = rows_data.drain(..).flatten().collect();
+            let gamma = vec![1.0f32; d];
+            let beta = vec![0.0f32; d];
+            let mut buf_out = vec![0.0f32; n * d];
+
+            // Test LayerNorm -> u7 (W8) & LayerNorm -> u7 + neg_gsum (W4) vs unfused reference.
+            let mut sc_fused = QuantLinearScratch::for_dims(n, d);
+            let mut sc_old = QuantLinearScratch::for_dims(n, d);
+            let w = gen_vec(&mut rng, d * 32, 0.2);
+            let b = gen_vec(&mut rng, 32, 0.05);
+            let l_w8 = QuantLinearW8::from_f32_row_major(&w, Some(&b), d, 32);
+            let l_w4 = QuantLinearW4::from_f32_row_major(&w, Some(&b), d, 32);
+
+            for &tier in &tiers {
+                let mut ln_unfused = x_flat.clone();
+                for r in 0..n {
+                    layer_norm_row_inplace(
+                        tier,
+                        &mut ln_unfused[r * d..(r + 1) * d],
+                        &gamma,
+                        &beta,
+                    );
+                }
+
+                let mut ref_w8_out = vec![0.0f32; n * 32];
+                let mut ref_w4_out = vec![0.0f32; n * 32];
+                l_w8.forward_with_backend(
+                    &ln_unfused,
+                    n,
+                    &mut sc_old,
+                    &mut ref_w8_out,
+                    VnniBackend::Scalar,
+                );
+                l_w4.forward_with_backend(
+                    &ln_unfused,
+                    n,
+                    &mut sc_old,
+                    &mut ref_w4_out,
+                    VnniBackend::Scalar,
+                );
+
+                for &be in &backends {
+                    sc_fused.layer_norm_quantize_w8_with_backend(
+                        tier,
+                        be,
+                        &x_flat,
+                        &gamma,
+                        &beta,
+                        n,
+                        d,
+                        &mut buf_out,
+                    );
+                    let mut got_w8 = vec![0.0f32; n * 32];
+                    l_w8.forward_prequant_with_backend(n, &sc_fused, &mut got_w8, be);
+                    for i in 0..got_w8.len() {
+                        assert_eq!(
+                            got_w8[i].to_bits(),
+                            ref_w8_out[i].to_bits(),
+                            "LN->W8 edge mismatch d={d} tier={tier:?} be={be:?} idx={i}: {} vs {}",
+                            got_w8[i],
+                            ref_w8_out[i]
+                        );
+                    }
+
+                    sc_fused.layer_norm_quantize_w4_with_backend(
+                        tier,
+                        be,
+                        &x_flat,
+                        &gamma,
+                        &beta,
+                        n,
+                        d,
+                        &mut buf_out,
+                    );
+                    let mut got_w4 = vec![0.0f32; n * 32];
+                    l_w4.forward_prequant_with_backend(n, &sc_fused, &mut got_w4, be);
+                    for i in 0..got_w4.len() {
+                        assert_eq!(
+                            got_w4[i].to_bits(),
+                            ref_w4_out[i].to_bits(),
+                            "LN->W4 edge mismatch d={d} tier={tier:?} be={be:?} idx={i}: {} vs {}",
+                            got_w4[i],
+                            ref_w4_out[i]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[ignore]
+    #[test]
+    fn wave38d_dense_fuse_ab_bench() {
+        let mut rng = SplitMix64::new(38_2026);
+        eprintln!(
+            "[Wave 38D Zen-5 Interleaved A/B Bench] fp32_tier={:?} vnni_backend={:?}",
+            active_tier(),
+            active_vnni_backend()
+        );
+
+        let pct = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+
+        // 1. CodeDungeon SimBaFilm 96->64->48 (b=2) and 96->128->48 (b=3), B=1,4,16,64 (1T) + D1 vs D1+D2 ablation.
+        let cd_configs = [
+            (
+                "SimBa_96x64x48_b2",
+                DenseConfig {
+                    arch: DenseArch::SimBaFilm,
+                    input_dim: 96,
+                    hidden_dim: 64,
+                    output_dim: 48,
+                    cond_dim: 16,
+                    blocks: 2,
+                    schema_hash: DenseConfig::compute_schema_hash("cd_motion", 1),
+                },
+            ),
+            (
+                "SimBa_96x128x48_b3",
+                DenseConfig {
+                    arch: DenseArch::SimBaFilm,
+                    input_dim: 96,
+                    hidden_dim: 128,
+                    output_dim: 48,
+                    cond_dim: 16,
+                    blocks: 3,
+                    schema_hash: DenseConfig::compute_schema_hash("cd_motion", 2),
+                },
+            ),
+        ];
+
+        for (name, cfg) in cd_configs {
+            let fp32 = CpuDenseNet::deterministic_init(cfg, DenseQuantMode::Fp32, 38_100).unwrap();
+            let flat = fp32.to_fp32_weights().unwrap();
+            let w8 = CpuDenseNet::from_fp32_weights(cfg, DenseQuantMode::W8, &flat).unwrap();
+            let w4 =
+                CpuDenseNet::from_fp32_weights(cfg, DenseQuantMode::W4Group32, &flat).unwrap();
+
+            for &rows in &[1usize, 4, 16, 64] {
+                let x = gen_vec(&mut rng, rows * cfg.input_dim, 1.0);
+                let cond = gen_vec(&mut rng, rows * cfg.cond_dim, 1.0);
+                let inner = match rows {
+                    1 => 200,
+                    4 => 100,
+                    16 => 40,
+                    _ => 15,
+                };
+                let samples = 41usize;
+
+                for (qname, net) in [("FP32", &fp32), ("W8", &w8), ("W4G32", &w4)] {
+                    let mut sc_old = net.scratch(rows);
+                    let mut sc_new = net.scratch(rows);
+                    let mut out_old = vec![0.0f32; rows * cfg.output_dim];
+                    let mut out_new = vec![0.0f32; rows * cfg.output_dim];
+
+                    for _ in 0..32 {
+                        forward_into_unfused_ref(
+                            net,
+                            black_box(&x),
+                            Some(black_box(&cond)),
+                            rows,
+                            &mut sc_old,
+                            black_box(&mut out_old),
+                        );
+                        net.forward_into(
+                            black_box(&x),
+                            Some(black_box(&cond)),
+                            rows,
+                            &mut sc_new,
+                            black_box(&mut out_new),
+                        )
+                        .unwrap();
+                    }
+                    assert_eq!(
+                        out_new.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        out_old.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    );
+
+                    let mut t_old = Vec::with_capacity(samples);
+                    let mut t_new = Vec::with_capacity(samples);
+                    for _ in 0..samples {
+                        let t0 = Instant::now();
+                        for _ in 0..inner {
+                            forward_into_unfused_ref(
+                                net,
+                                black_box(&x),
+                                Some(black_box(&cond)),
+                                rows,
+                                &mut sc_old,
+                                black_box(&mut out_old),
+                            );
+                        }
+                        t_old.push(t0.elapsed().as_secs_f64() * 1e6 / inner as f64);
+
+                        let t1 = Instant::now();
+                        for _ in 0..inner {
+                            net.forward_into(
+                                black_box(&x),
+                                Some(black_box(&cond)),
+                                rows,
+                                &mut sc_new,
+                                black_box(&mut out_new),
+                            )
+                            .unwrap();
+                        }
+                        t_new.push(t1.elapsed().as_secs_f64() * 1e6 / inner as f64);
+                    }
+                    let p_old = pct(&mut t_old);
+                    let p_new = pct(&mut t_new);
+                    eprintln!(
+                        "1T {name:18} B={rows:2} {qname:5} | old={p_old:7.3}us new={p_new:7.3}us ({:.3}x)",
+                        p_old / p_new,
+                    );
+                }
+            }
+
+            // 16T throughput scaling on B=16 and B=64 (independent scratch per thread, shared model).
+            let threads = 16usize;
+            for &rows in &[16usize, 64] {
+                let x = gen_vec(&mut rng, rows * cfg.input_dim, 1.0);
+                let cond = gen_vec(&mut rng, rows * cfg.cond_dim, 1.0);
+                let iters_per_thread = if rows == 16 { 400 } else { 150 };
+                let samples = 9usize;
+
+                for (qname, net) in [("FP32", &fp32), ("W8", &w8), ("W4G32", &w4)] {
+                    let mut t_old = Vec::with_capacity(samples);
+                    let mut t_new = Vec::with_capacity(samples);
+                    for _ in 0..samples {
+                        let t0 = Instant::now();
+                        std::thread::scope(|s| {
+                            for _ in 0..threads {
+                                s.spawn(|| {
+                                    let mut sc = net.scratch(rows);
+                                    let mut out = vec![0.0f32; rows * cfg.output_dim];
+                                    for _ in 0..iters_per_thread {
+                                        forward_into_unfused_ref(
+                                            net,
+                                            black_box(&x),
+                                            Some(black_box(&cond)),
+                                            rows,
+                                            &mut sc,
+                                            black_box(&mut out),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                        t_old.push(
+                            t0.elapsed().as_secs_f64() * 1e6
+                                / (threads * iters_per_thread) as f64,
+                        );
+
+                        let t1 = Instant::now();
+                        std::thread::scope(|s| {
+                            for _ in 0..threads {
+                                s.spawn(|| {
+                                    let mut sc = net.scratch(rows);
+                                    let mut out = vec![0.0f32; rows * cfg.output_dim];
+                                    for _ in 0..iters_per_thread {
+                                        net.forward_into(
+                                            black_box(&x),
+                                            Some(black_box(&cond)),
+                                            rows,
+                                            &mut sc,
+                                            black_box(&mut out),
+                                        )
+                                        .unwrap();
+                                    }
+                                });
+                            }
+                        });
+                        t_new.push(
+                            t1.elapsed().as_secs_f64() * 1e6
+                                / (threads * iters_per_thread) as f64,
+                        );
+                    }
+                    let p_old = pct(&mut t_old);
+                    let p_new = pct(&mut t_new);
+                    eprintln!(
+                        "16T {name:17} B={rows:2} {qname:5} | old={p_old:7.3}us/call new={p_new:7.3}us/call ({:.3}x)",
+                        p_old / p_new
+                    );
+                }
+            }
+        }
+
+        // 2. ItemForge DenseMlp 768->1344->32 (b=1) and DeepMlp 96->128->48 (b=3), B=1 and B=16.
+        let mlp_configs = [
+            (
+                "ItemForge_768x1344",
+                DenseConfig {
+                    arch: DenseArch::MlpGelu,
+                    input_dim: 768,
+                    hidden_dim: 1344,
+                    output_dim: 32,
+                    cond_dim: 0,
+                    blocks: 1,
+                    schema_hash: DenseConfig::compute_schema_hash("itemforge_recipe", 1),
+                },
+            ),
+            (
+                "DeepMlp_96x128_b3",
+                DenseConfig {
+                    arch: DenseArch::MlpGelu,
+                    input_dim: 96,
+                    hidden_dim: 128,
+                    output_dim: 48,
+                    cond_dim: 0,
+                    blocks: 3,
+                    schema_hash: DenseConfig::compute_schema_hash("deep_mlp", 1),
+                },
+            ),
+        ];
+
+        for (name, cfg) in mlp_configs {
+            let fp32 = CpuDenseNet::deterministic_init(cfg, DenseQuantMode::Fp32, 38_200).unwrap();
+            let flat = fp32.to_fp32_weights().unwrap();
+            let w8 = CpuDenseNet::from_fp32_weights(cfg, DenseQuantMode::W8, &flat).unwrap();
+            let w4 =
+                CpuDenseNet::from_fp32_weights(cfg, DenseQuantMode::W4Group32, &flat).unwrap();
+
+            for &rows in &[1usize, 16] {
+                let x = gen_vec(&mut rng, rows * cfg.input_dim, 1.0);
+                let inner = if cfg.hidden_dim > 512 {
+                    if rows == 1 { 40 } else { 10 }
+                } else if rows == 1 {
+                    200
+                } else {
+                    40
+                };
+                let samples = 41usize;
+
+                for (qname, net) in [("FP32", &fp32), ("W8", &w8), ("W4G32", &w4)] {
+                    let mut sc_old = net.scratch(rows);
+                    let mut sc_new = net.scratch(rows);
+                    let mut out_old = vec![0.0f32; rows * cfg.output_dim];
+                    let mut out_new = vec![0.0f32; rows * cfg.output_dim];
+                    for _ in 0..20 {
+                        forward_into_unfused_ref(
+                            net,
+                            black_box(&x),
+                            None,
+                            rows,
+                            &mut sc_old,
+                            black_box(&mut out_old),
+                        );
+                        net.forward_into(
+                            black_box(&x),
+                            None,
+                            rows,
+                            &mut sc_new,
+                            black_box(&mut out_new),
+                        )
+                        .unwrap();
+                    }
+                    assert_eq!(
+                        out_new.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        out_old.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    );
+
+                    let mut t_old = Vec::with_capacity(samples);
+                    let mut t_new = Vec::with_capacity(samples);
+                    for _ in 0..samples {
+                        let t0 = Instant::now();
+                        for _ in 0..inner {
+                            forward_into_unfused_ref(
+                                net,
+                                black_box(&x),
+                                None,
+                                rows,
+                                &mut sc_old,
+                                black_box(&mut out_old),
+                            );
+                        }
+                        t_old.push(t0.elapsed().as_secs_f64() * 1e6 / inner as f64);
+
+                        let t1 = Instant::now();
+                        for _ in 0..inner {
+                            net.forward_into(
+                                black_box(&x),
+                                None,
+                                rows,
+                                &mut sc_new,
+                                black_box(&mut out_new),
+                            )
+                            .unwrap();
+                        }
+                        t_new.push(t1.elapsed().as_secs_f64() * 1e6 / inner as f64);
+                    }
+                    let p_old = pct(&mut t_old);
+                    let p_new = pct(&mut t_new);
+                    eprintln!(
+                        "1T {name:18} B={rows:2} {qname:5} | old={p_old:7.3}us new={p_new:7.3}us ({:.3}x)",
+                        p_old / p_new
+                    );
+                }
             }
         }
     }

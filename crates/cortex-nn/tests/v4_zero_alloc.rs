@@ -1804,6 +1804,18 @@ fn cpu_dense_net_mlp_and_simba_film_zero_heap_allocations() {
             },
         ),
         (
+            "Deep_MlpGelu_96x128x48_b3",
+            DenseConfig {
+                arch: DenseArch::MlpGelu,
+                input_dim: 96,
+                hidden_dim: 128,
+                output_dim: 48,
+                cond_dim: 0,
+                blocks: 3,
+                schema_hash: DenseConfig::compute_schema_hash("deep_mlp_zero_alloc", 1),
+            },
+        ),
+        (
             "CodeDungeon_SimBaFilm_96x128x48_c16_b3",
             DenseConfig {
                 arch: DenseArch::SimBaFilm,

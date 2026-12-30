@@ -10,13 +10,14 @@
 
 use std::io::{self, Read, Write};
 
+use crate::simd::SimdTier;
 use crate::v4_config::f16_to_f32;
 use crate::v4_vnni::{
     PackedI8Matrix, VnniBackend, active_vnni_backend, gemm_w8u7, gemm_w8u7_add_residual,
-    has_avx2_u7, has_avx512_vnni, has_avx_vnni, quantize_activations_u7,
+    has_avx2_u7, has_avx512_vnni, has_avx_vnni, layer_norm_batch_u7, quantize_activations_u7,
 };
 use crate::v4_w4_vnni::{
-    PackedW4Group32Matrix, gemm_w4u7_add_residual_gsum, gemm_w4u7_gsum,
+    PackedW4Group32Matrix, gemm_w4u7_add_residual_gsum, gemm_w4u7_gsum, layer_norm_batch_u7_gsum,
     quantize_activations_u7_gsum,
 };
 
@@ -255,6 +256,95 @@ impl QuantLinearScratch {
             rows,
             in_dim,
             &x[..need_x],
+            &mut self.x_u7,
+            &mut self.x_scale,
+            &mut self.x_min,
+            &mut self.x_neg_gsum,
+        );
+    }
+
+    /// Fused out-of-place `LayerNorm -> u7` quantization directly into `W8` scratch.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn layer_norm_quantize_w8_with_backend(
+        &mut self,
+        tier: SimdTier,
+        backend: VnniBackend,
+        x: &[f32],
+        gamma: &[f32],
+        beta: &[f32],
+        rows: usize,
+        in_dim: usize,
+        buf_out: &mut [f32],
+    ) {
+        assert_backend_supported(backend);
+        assert!(in_dim > 0, "QuantLinearScratch::layer_norm_quantize_w8: in_dim must be > 0");
+        let need_x = rows
+            .checked_mul(in_dim)
+            .expect("QuantLinearScratch::layer_norm_quantize_w8: rows * in_dim overflow");
+        assert!(x.len() >= need_x && buf_out.len() >= need_x && gamma.len() >= in_dim && beta.len() >= in_dim);
+        self.quant_rows = rows;
+        self.quant_in_dim = in_dim;
+        self.quant_mode = QuantScratchMode::W8;
+        if rows == 0 {
+            return;
+        }
+        self.ensure_capacity(rows, in_dim);
+        let d_pad4 = in_dim.div_ceil(4) * 4;
+        layer_norm_batch_u7(
+            tier,
+            backend,
+            rows,
+            in_dim,
+            d_pad4,
+            &x[..need_x],
+            &gamma[..in_dim],
+            &beta[..in_dim],
+            &mut buf_out[..need_x],
+            &mut self.x_u7,
+            &mut self.x_scale,
+            &mut self.x_min,
+        );
+    }
+
+    /// Fused out-of-place `LayerNorm -> u7 + neg_gsum` quantization directly into `W4` scratch.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn layer_norm_quantize_w4_with_backend(
+        &mut self,
+        tier: SimdTier,
+        backend: VnniBackend,
+        x: &[f32],
+        gamma: &[f32],
+        beta: &[f32],
+        rows: usize,
+        in_dim: usize,
+        buf_out: &mut [f32],
+    ) {
+        assert_backend_supported(backend);
+        assert!(in_dim > 0, "QuantLinearScratch::layer_norm_quantize_w4: in_dim must be > 0");
+        let need_x = rows
+            .checked_mul(in_dim)
+            .expect("QuantLinearScratch::layer_norm_quantize_w4: rows * in_dim overflow");
+        assert!(x.len() >= need_x && buf_out.len() >= need_x && gamma.len() >= in_dim && beta.len() >= in_dim);
+        self.quant_rows = rows;
+        self.quant_in_dim = in_dim;
+        self.quant_mode = QuantScratchMode::W4;
+        if rows == 0 {
+            return;
+        }
+        self.ensure_capacity(rows, in_dim);
+        let d_pad32 = in_dim.div_ceil(32) * 32;
+        layer_norm_batch_u7_gsum(
+            tier,
+            backend,
+            rows,
+            in_dim,
+            d_pad32,
+            &x[..need_x],
+            &gamma[..in_dim],
+            &beta[..in_dim],
+            &mut buf_out[..need_x],
             &mut self.x_u7,
             &mut self.x_scale,
             &mut self.x_min,
