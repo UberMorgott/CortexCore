@@ -371,8 +371,13 @@ impl PackedI8Matrix {
             + (self.w_scale.as_slice().len() + self.w_sum_scaled.as_slice().len()) * 4
     }
 
+    #[inline]
+    pub(crate) fn w_scale_slice(&self) -> &[f32] {
+        &self.w_scale.as_slice()[..self.d_out]
+    }
+
     /// Writes `d_out` `f32` scales followed by `[d_out, d_in]` column-major `i8` weights.
-    fn write_w8<W: Write>(&self, w: &mut W) -> io::Result<()> {
+    pub(crate) fn write_w8<W: Write>(&self, w: &mut W) -> io::Result<()> {
         self.write_w8_cols(w, 0, self.d_out)
     }
 
@@ -398,7 +403,7 @@ impl PackedI8Matrix {
     }
 
     /// Reads `W8` (`d_out` `f32` scales + `[d_out, d_in]` `i8`) straight into packed panels.
-    fn read_w8<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> io::Result<Self> {
+    pub(crate) fn read_w8<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> io::Result<Self> {
         let mut mat = Self::alloc(d_in, d_out);
         let mut raw_scales = vec![0u8; d_out * 4];
         r.read_exact(&mut raw_scales)?;

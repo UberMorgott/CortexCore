@@ -6,13 +6,14 @@ use std::cell::Cell;
 
 use cortex_env::SplitMix64;
 use cortex_nn::{
-    CbinFormat, CpuV4BatchScratch, CpuV4MoeFfn, CpuV4MoeNet, CpuV4MoeNetBatchScratch,
-    CpuV4MoeNetScratch, CpuV4MoeScratch, CpuV4Net, CpuV4Scratch, CpuV4Value,
-    CpuV4VnniBatchScratch, CpuV4VnniMoeNetBatchScratch, CpuV4VnniMoeNetScratch, CpuV4VnniNet,
-    CpuV4VnniScratch, CpuV4W4BatchScratch, CpuV4W4MoeNetBatchScratch, CpuV4W4MoeNetScratch,
-    CpuV4W4MoeScratch, CpuV4W4Scratch, Layer0DeltaCache, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS,
-    PairBiasSpec, QuantLinearScratch, QuantLinearW4, QuantLinearW8, V4Config, V4StateRef,
-    load_cbin_v5_vnni, load_cbin_v5_w4_native,
+    CbinFormat, CpuDenseNet, CpuV4BatchScratch, CpuV4MoeFfn, CpuV4MoeNet,
+    CpuV4MoeNetBatchScratch, CpuV4MoeNetScratch, CpuV4MoeScratch, CpuV4Net, CpuV4Scratch,
+    CpuV4Value, CpuV4VnniBatchScratch, CpuV4VnniMoeNetBatchScratch, CpuV4VnniMoeNetScratch,
+    CpuV4VnniNet, CpuV4VnniScratch, CpuV4W4BatchScratch, CpuV4W4MoeNetBatchScratch,
+    CpuV4W4MoeNetScratch, CpuV4W4MoeScratch, CpuV4W4Scratch, DenseArch, DenseConfig,
+    DenseQuantMode, Layer0DeltaCache, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS, PairBiasSpec,
+    QuantLinearScratch, QuantLinearW4, QuantLinearW8, V4Config, V4StateRef, load_cbin_v5_vnni,
+    load_cbin_v5_w4_native,
 };
 
 struct CountingAlloc;
@@ -1782,5 +1783,101 @@ fn quant_linear_w8_and_w4_zero_heap_allocations() {
             allocs, 0,
             "expected 0 heap allocations in QuantLinearW8/W4 hot path ({name}), observed {allocs}"
         );
+    }
+}
+
+#[test]
+fn cpu_dense_net_mlp_and_simba_film_zero_heap_allocations() {
+    use std::hint::black_box;
+
+    let cases: &[(&str, DenseConfig)] = &[
+        (
+            "ItemForge_MlpGelu_768x1344x32",
+            DenseConfig {
+                arch: DenseArch::MlpGelu,
+                input_dim: 768,
+                hidden_dim: 1344,
+                output_dim: 32,
+                cond_dim: 0,
+                blocks: 1,
+                schema_hash: DenseConfig::compute_schema_hash("itemforge_zero_alloc", 1),
+            },
+        ),
+        (
+            "CodeDungeon_SimBaFilm_96x128x48_c16_b3",
+            DenseConfig {
+                arch: DenseArch::SimBaFilm,
+                input_dim: 96,
+                hidden_dim: 128,
+                output_dim: 48,
+                cond_dim: 16,
+                blocks: 3,
+                schema_hash: DenseConfig::compute_schema_hash("codedungeon_zero_alloc", 1),
+            },
+        ),
+    ];
+
+    let mut rng = SplitMix64::new(36_099);
+    for &(name, cfg) in cases {
+        let x64: Vec<f32> = (0..64 * cfg.input_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let c64: Option<Vec<f32>> = if cfg.cond_dim > 0 {
+            Some(
+                (0..64 * cfg.cond_dim)
+                    .map(|_| rng.next_f32() * 2.0 - 1.0)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let mut out64 = vec![0.0f32; 64 * cfg.output_dim];
+
+        for quant in [
+            DenseQuantMode::Fp32,
+            DenseQuantMode::W8,
+            DenseQuantMode::W4Group32,
+        ] {
+            let net = CpuDenseNet::deterministic_init(cfg, quant, 36_111).expect("init dense");
+            let mut scratch = net.scratch(64);
+
+            // Warm up rows=1 and rows=64 before enabling allocation tracking.
+            net.forward_into(&x64, c64.as_deref(), 1, &mut scratch, &mut out64)
+                .expect("warmup b1");
+            net.forward_into(&x64, c64.as_deref(), 64, &mut scratch, &mut out64)
+                .expect("warmup b64");
+
+            ALLOC_COUNT.with(|count| count.set(Some(0)));
+
+            let mut sink = 0.0f32;
+            for _ in 0..8 {
+                net.forward_into(
+                    black_box(&x64),
+                    c64.as_deref().map(black_box),
+                    1,
+                    &mut scratch,
+                    black_box(&mut out64),
+                )
+                .expect("b1");
+                sink += black_box(out64[0]);
+
+                net.forward_into(
+                    black_box(&x64),
+                    c64.as_deref().map(black_box),
+                    64,
+                    &mut scratch,
+                    black_box(&mut out64),
+                )
+                .expect("b64");
+                sink += black_box(out64[64 * cfg.output_dim - 1]);
+            }
+
+            let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+            assert!(sink.is_finite());
+            assert_eq!(
+                allocs, 0,
+                "expected 0 heap allocations in CpuDenseNet ({name}, {quant:?}), observed {allocs}"
+            );
+        }
     }
 }

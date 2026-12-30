@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod cpu_net;
+pub mod dense_net;
 pub mod dense_quant;
 pub mod dirty_pair_cache;
 pub mod ffi;
@@ -20,6 +21,9 @@ pub mod v4_w4_vnni;
 
 #[cfg(feature = "burn-backend")]
 pub mod burn_model;
+
+#[cfg(feature = "burn-backend")]
+pub mod dense_burn;
 
 #[cfg(feature = "burn-backend")]
 pub mod v4_burn;
@@ -45,6 +49,11 @@ pub use config::{
     read_cbin_header, save_cbin, save_cbin_with_options,
 };
 pub use cpu_net::{CpuNet, CpuScratch, CpuValueDecoded};
+pub use dense_net::{
+    CBIN_DENSE_HEADER_BYTES, CBIN_DENSE_MAGIC, CBIN_DENSE_VERSION, CpuDenseNet, CpuDenseScratch,
+    DenseArch, DenseCbinHeader, DenseConfig, DenseQuantMode, parse_dense_cbin_header,
+    read_dense_cbin_header,
+};
 pub use dense_quant::{QuantLinearScratch, QuantLinearW4, QuantLinearW8};
 pub use dirty_pair_cache::{DirtyPairCache, DirtyPairCacheStats};
 pub use layer0_delta_cache::{Layer0DeltaCache, Layer0DeltaCacheStats};
@@ -104,6 +113,9 @@ pub use burn_model::{
     compute_multitask_losses, compute_ranking_loss, compute_ranking_loss_with_centers,
     hl_bin_centers_tensor,
 };
+
+#[cfg(feature = "burn-backend")]
+pub use dense_burn::{DenseMlp, SimBaFilmNet};
 
 #[cfg(feature = "burn-backend")]
 pub use v4_burn::{

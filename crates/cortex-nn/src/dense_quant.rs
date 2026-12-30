@@ -8,6 +8,9 @@
 //!   identical outputs for both `QuantLinearW8` and `QuantLinearW4`.
 //! - Steady-state inference performs **0 heap allocations** when reusing `QuantLinearScratch`.
 
+use std::io::{self, Read, Write};
+
+use crate::v4_config::f16_to_f32;
 use crate::v4_vnni::{
     PackedI8Matrix, VnniBackend, active_vnni_backend, gemm_w8u7, gemm_w8u7_add_residual,
     has_avx2_u7, has_avx512_vnni, has_avx_vnni, quantize_activations_u7,
@@ -320,6 +323,42 @@ impl QuantLinearW8 {
         self.bias.as_deref()
     }
 
+    #[inline]
+    pub(crate) fn has_all_finite_scales(&self) -> bool {
+        self.weights.w_scale_slice().iter().all(|s| s.is_finite())
+    }
+
+    pub(crate) fn write_w8_weights<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        self.weights.write_w8(w)
+    }
+
+    #[inline]
+    pub(crate) fn with_bias(mut self, bias: Box<[f32]>) -> Self {
+        debug_assert_eq!(bias.len(), self.weights.d_out);
+        self.bias = Some(bias);
+        self
+    }
+
+    pub(crate) fn read_w8<R: Read>(
+        r: &mut R,
+        in_dim: usize,
+        out_dim: usize,
+        bias: Option<Box<[f32]>>,
+    ) -> io::Result<Self> {
+        let weights = PackedI8Matrix::read_w8(r, in_dim, out_dim)?;
+        if !weights.w_scale_slice().iter().all(|s| s.is_finite()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-finite W8 scale in checkpoint",
+            ));
+        }
+        Ok(Self {
+            weights,
+            bias,
+            backend: active_vnni_backend(),
+        })
+    }
+
     /// Resident heap bytes held by packed weights, scales, zero-point terms, and optional bias.
     #[inline]
     pub fn ram_bytes(&self) -> usize {
@@ -567,6 +606,96 @@ impl QuantLinearW4 {
     #[inline]
     pub fn bias(&self) -> Option<&[f32]> {
         self.bias.as_deref()
+    }
+
+    pub(crate) fn has_all_finite_scales(&self) -> bool {
+        let d_out = self.weights.d_out();
+        let n_groups = self.weights.n_groups();
+        let sc = self.weights.group_scales_f16.as_slice();
+        for o in 0..d_out {
+            let ob = o / 16;
+            let lane = o % 16;
+            for g in 0..n_groups {
+                let sh = sc[(ob * n_groups + g) * 16 + lane];
+                if !f16_to_f32(sh).is_finite() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Writes `W4Group32` (`d_out * n_groups` LE `f16` scales + `d_out * ceil(d_in/2)` nibbles)
+    /// in canonical `.cbin` v5 format so [`Self::read_w4_group32`] roundtrips bit-identically.
+    pub(crate) fn write_w4_group32_weights<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        let d_in = self.weights.d_in();
+        let d_out = self.weights.d_out();
+        let n_groups = self.weights.n_groups();
+        let sc = self.weights.group_scales_f16.as_slice();
+        for o in 0..d_out {
+            let ob = o / 16;
+            let lane = o % 16;
+            for g in 0..n_groups {
+                let sh = sc[(ob * n_groups + g) * 16 + lane];
+                w.write_all(&sh.to_le_bytes())?;
+            }
+        }
+        let nibbles = self.weights.nibbles.as_slice();
+        let packed_col_bytes = d_in.div_ceil(2);
+        let mut col = vec![0u8; packed_col_bytes];
+        for o in 0..d_out {
+            let ob = o / 16;
+            let lane = o % 16;
+            col.fill(0x77);
+            for k in 0..d_in {
+                let g = k / 32;
+                let rem = k % 32;
+                let p = rem / 8;
+                let within8 = rem % 8;
+                let kb = within8 & 3;
+                let byte = nibbles[(ob * n_groups + g) * 256 + p * 64 + lane * 4 + kb];
+                let nib8 = if within8 >= 4 { byte >> 4 } else { byte & 0x0F };
+                let q = (nib8 as i8) - 8;
+                debug_assert!((-7..=7).contains(&q));
+                let disk_nib = (q + 7) as u8;
+                let slot = &mut col[k / 2];
+                if (k & 1) == 0 {
+                    *slot = (*slot & 0xF0) | (disk_nib & 0x0F);
+                } else {
+                    *slot = (*slot & 0x0F) | ((disk_nib & 0x0F) << 4);
+                }
+            }
+            w.write_all(&col)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn with_bias(mut self, bias: Box<[f32]>) -> Self {
+        debug_assert_eq!(bias.len(), self.weights.d_out());
+        self.bias = Some(bias);
+        self
+    }
+
+    pub(crate) fn read_w4_group32<R: Read>(
+        r: &mut R,
+        in_dim: usize,
+        out_dim: usize,
+        bias: Option<Box<[f32]>>,
+    ) -> io::Result<Self> {
+        let weights = PackedW4Group32Matrix::read_cbin_v5_w4_group32(r, in_dim, out_dim)?;
+        let out = Self {
+            weights,
+            bias,
+            backend: active_vnni_backend(),
+        };
+        if !out.has_all_finite_scales() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-finite or overflowed FP16 W4Group32 scale in checkpoint",
+            ));
+        }
+        Ok(out)
     }
 
     /// Resident heap bytes held by packed nibbles, `f16` group scales, zero-point terms, and bias.
