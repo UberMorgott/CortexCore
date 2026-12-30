@@ -800,3 +800,37 @@ Synced RTX 5070 Ti (`sm_120`, 2 release runs, `AdCuda::sync` pre/post, grads con
 | **`B=512 smolgen N=16 / 32 / 64`** | `4.58 / 5.69 / 10.14 ms` | **`4.38 / 5.35 / 8.00 ms`** | **`1.05× / 1.06× / 1.27×`** | `117.0k / 95.8k / 64.0k` | — |
 | **`B=1024 static N=16 / 32 / 64`** | `5.04 / 8.45 / 19.32 ms` | **`4.98 / 7.49 / 14.83 ms`** | **`1.01–1.09× / 1.13–1.14× / 1.30×`** | `205.7k / 136.7k / 69.1k` | `N=64`: `3652 → 3394 MiB` (`-258 MiB`) |
 | **`B=1024 smolgen N=16 / 32 / 64`** | `5.44 / 8.53 / 19.02 ms` | **`5.23 / 7.71 / 14.96 ms`** | **`0.99–1.06× / 1.10–1.11× / 1.26–1.28×`** | `195.9k / 132.9k / 68.4k` | `N=64`: `3652 → 3396 MiB` (`-256 MiB`) |
+
+
+### Wave 32A: Native `W4Group32` Sparse MoE + `Layer0DeltaCache` on All 3 MoE Nets (CPU-Only)
+- **What changed**:
+  - **Native `W4Group32 / u7` Sparse MoE** (`crates/cortex-nn/src/v4_moe.rs`, re-exported in `lib.rs`): added `CpuV4W4MoeFfn`, `CpuV4W4MoeNet`, `CpuV4W4MoeScratch`, `CpuV4W4MoeNetScratch`, and `CpuV4W4MoeNetBatchScratch` reusing `pub(crate)` primitives from `v4_w4_vnni.rs` (`PackedW4Linear`, `PackedW4Group32Matrix`, `gemm_w4u7_*_gsum`, `quantize_activations_u7_gsum`, `rms_norm*_u7_gsum`, `swiglu_batch_u7_gsum`). Quantizes MoE FFN inputs to `(u7, scale, min, neg_gsum_x8)` once per layer, shares them across the shared expert and all routed experts (zero-copy fast path for `cnt == 1`), accumulates routed experts in strictly ascending `0..K` order, and compounds with Wave 22 final-layer `H[0]` pruning (`eval_value_only`, `eval_batch`), `forward_trunk_batch`, and `seed_keyed_trunk_slot`.
+  - **Native `.cbin` v6 W4 Full-Model Serialization**: added `CBIN_V6_MOE_NET_FLAG_W4G32` (`1 << 1`) on `CORTEXM6` (`save_cbin_v6_w4_moe_net` / `load_cbin_v6_w4_moe_net` / `CpuV4W4MoeNet::load_cbin_v6` auto-detect), 100% backwards-compatible with existing FP32/VNNI `CORTEXM6` checkpoints, with strict schema hash, payload-size, flag cross-rejection, trailing-byte rejection, and byte-identical roundtrip.
+  - **Exact `Layer0DeltaCache` on All 3 MoE Nets**: added `forward_trunk_incremental` and `eval_value_incremental` to `CpuV4MoeNet`, `CpuV4VnniMoeNet`, and `CpuV4W4MoeNet` reusing `layer0_delta_cache::Layer0DeltaCache`, compounding with Wave 22 final-layer `H[0]` pruning.
+- **Verification**:
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace --all-targets`: 0 warnings, all unit & integration tests green.
+  - **0 ULP bit-exact** parity across all 4 `VnniBackend`s (`Scalar == AVX2 == AVX-VNNI == AVX512-VNNI`) on `CpuV4W4MoeFfn`, `CpuV4W4MoeNet` (single, `eval_value_only`, `forward_trunk_batch`, `eval_batch` incl. rollover, `seed_keyed_trunk_slot`, `.cbin` v6 W4 reload), and `Layer0DeltaCache` (`CpuV4VnniMoeNet` & `CpuV4W4MoeNet`; `<1e-5` on FP32 `CpuV4MoeNet`) across `L=1,2,3 × static/Smolgen × ±FiLM`.
+  - `RUSTFLAGS="-C target-cpu=native -D warnings" cargo test --release -p cortex-nn --test v4_zero_alloc -- --test-threads=1`: **16/16 passed = 0 steady-state heap allocations**.
+
+Zen-5 AVX-512 VNNI 2-run interleaved release benchmarks (`RUSTFLAGS="-C target-cpu=native"`, `v4_wave32a_w4_moe_and_delta_bench`, `192×3` MoE `K=8 top-2 128/128` = `2,682,839` params = `1.71×` dense `1,572,287` params):
+
+| Footprint & Accuracy (64 states, `N=32, A=16`) | Dense W8 (`CpuV4VnniNet`) | MoE W8 (`CpuV4VnniMoeNet`) | **MoE W4 (`CpuV4W4MoeNet`)** | Ratio / Delta |
+|---|---:|---:|---:|---|
+| **Resident RAM** | `1,867,272 B` | `3,186,216 B` | **`1,974,696 B`** (`1,591,424 B` mats) | **`1.61×` smaller vs MoE W8** (`1.06×` Dense W8 for `1.71×` params) |
+| **On-Disk `.cbin` v6** | — | `10,731,676 B` (FP32) | **`1,585,596 B`** (`W4G32`) | **`6.77×` compression** |
+| **Quant Accuracy vs FP32 MoE** | — | `val_mae=0.00028`, `pol_cos=0.99913` | **`val_mae=0.00137`, `pol_cos=0.98605`** | `tok_mae=0.10614` vs `0.01977` |
+
+| Throughput (`eval_batch`, `M=256`, R1 / R2 `us/state`) | Dense W8 | MoE W8 | **MoE W4** | Peak MoE W4 `states/s` | W4 vs MoE W8 |
+|---|---:|---:|---:|---:|---:|
+| **`N=16×B=16` (1T)** | `44.22 / 54.23` | `47.23 / 54.69` | **`55.87 / 58.97`** | `17,900` | `0.85–0.93×` |
+| **`N=32×B=8` (1T)** | `142.57 / 110.94` | `130.05 / 111.86` | **`117.60 / 119.33`** | `8,503` | `0.94–1.11×` |
+| **`N=64×B=4` (1T)** | `226.88 / 222.61` | `230.15 / 210.63` | **`213.64 / 243.77`** | `4,681` | `0.86–1.08×` |
+| **`N=16×B=16` (16T)** | `5.44 / 7.29` | `5.31 / 6.98` | **`6.01 / 7.89`** | **`166,272`** | `0.88×` (`0.90–0.92×` Dense W8) |
+| **`N=32×B=8` (16T)** | `11.59 / 14.74` | `10.54 / 14.85` | **`12.34 / 16.19`** | **`81,038`** | `0.85–0.92×` (`0.91–0.94×` Dense W8) |
+| **`N=64×B=4` (16T)** | `41.81 / 32.11` | `41.59 / 31.68` | **`44.61 / 33.89`** | **`29,508`** | `0.93×` (`0.94–0.95×` Dense W8) |
+
+| `Layer0DeltaCache` (`eval_value_incremental` vs `eval_value_only`, R1 / R2 `us/state`) | Full | `k=1` dirty | `k=2` dirty | `k=4` dirty | Best Speedup |
+|---|---:|---:|---:|---:|---:|
+| **`N=16` FP32 / W8 / W4 MoE (R2)** | `136.26 / 51.75 / 51.02` | **`119.08 / 47.13 / 46.57`** | `126.39 / 48.33 / 48.06` | `128.05 / 48.79 / 48.82` | **`1.14× / 1.10× / 1.10×`** (`1.21×` W4 R1) |
+| **`N=32` FP32 / W8 / W4 MoE (R2)** | `238.06 / 96.83 / 105.36` | `226.35 / 98.84 / 97.19` | `227.29 / 89.44 / 95.63` | `228.54 / 88.57 / 92.17` | **`1.13× / 1.15× / 1.14×`** (R1–R2) |
+| **`N=64` FP32 / W8 / W4 MoE (R2)** | `470.96 / 198.24 / 211.72` | **`419.70 / 185.09 / 195.87`** | `424.51 / 187.45 / 198.66` | `421.18 / 186.30 / 196.71` | **`1.17× / 1.26× / 1.23×`** (R1–R2) |

@@ -9,9 +9,9 @@ use cortex_nn::{
     CbinFormat, CpuV4BatchScratch, CpuV4MoeFfn, CpuV4MoeNet, CpuV4MoeNetBatchScratch,
     CpuV4MoeNetScratch, CpuV4MoeScratch, CpuV4Net, CpuV4Scratch, CpuV4Value,
     CpuV4VnniBatchScratch, CpuV4VnniMoeNetBatchScratch, CpuV4VnniMoeNetScratch, CpuV4VnniNet,
-    CpuV4VnniScratch, CpuV4W4BatchScratch, CpuV4W4Scratch, Layer0DeltaCache, MAX_V4_AUX_PROBS,
-    MAX_V4_AUX_SCALARS, PairBiasSpec, V4Config, V4StateRef, load_cbin_v5_vnni,
-    load_cbin_v5_w4_native,
+    CpuV4VnniScratch, CpuV4W4BatchScratch, CpuV4W4MoeNetBatchScratch, CpuV4W4MoeNetScratch,
+    CpuV4W4MoeScratch, CpuV4W4Scratch, Layer0DeltaCache, MAX_V4_AUX_PROBS, MAX_V4_AUX_SCALARS,
+    PairBiasSpec, V4Config, V4StateRef, load_cbin_v5_vnni, load_cbin_v5_w4_native,
 };
 
 struct CountingAlloc;
@@ -1457,6 +1457,251 @@ fn cpu_v4_moe_net_and_vnni_batch_eval_zero_heap_allocations() {
         assert_eq!(
             allocs, 0,
             "expected 0 heap allocations in batched CpuV4MoeNet/CpuV4VnniMoeNet (smolgen={has_smolgen}), observed {allocs}"
+        );
+    }
+}
+
+#[test]
+fn cpu_v4_w4_moe_ffn_and_net_zero_heap_allocations() {
+    for &has_smolgen in &[false, true] {
+        let base = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+        let cfg = base.with_moe(8, 2, 128, 128);
+        let fp32 = CpuV4MoeNet::deterministic_init(cfg, 32_001 + has_smolgen as u64)
+            .expect("init moe w4");
+        let net_w4 = fp32.to_w4();
+        let ffn_w4 = fp32.layer_ffn(0).to_w4();
+
+        // Mixed N_i with 10 states > max_batch=4 to prove multi-chunk rollover performs 0 allocs!
+        let ns = [12usize, 16, 24, 32, 16, 20, 32, 12, 28, 16];
+        let a = 16usize;
+        let mut rng = SplitMix64::new(32_010 + has_smolgen as u64);
+        type OwnedV4State = (Vec<f32>, Vec<f32>, Vec<u32>, Vec<f32>);
+        let owned: Vec<OwnedV4State> = ns
+            .iter()
+            .map(|&n| {
+                let ent = (0..n * base.entity_dim)
+                    .map(|_| rng.next_f32() * 2.0 - 1.0)
+                    .collect();
+                let mut mask = vec![1.0f32; n];
+                mask[n - 1] = 0.0;
+                let pairs = (0..n * n).map(|k| (k % 2304) as u32).collect();
+                let goal = (0..base.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+                (ent, mask, pairs, goal)
+            })
+            .collect();
+        let refs: Vec<V4StateRef<'_>> = owned
+            .iter()
+            .map(|(ent, mask, pairs, goal)| V4StateRef {
+                entities_flat: ent,
+                entity_mask: mask,
+                pair_codes: pairs,
+                goal,
+            })
+            .collect();
+        let actions: Vec<f32> = (0..a * base.action_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let actor_idx: Vec<i16> = (0..a).map(|i| (i % 11) as i16).collect();
+        let target_idx: Vec<i16> = (0..a).map(|i| ((i + 3) % 11) as i16).collect();
+
+        let ffn_x: Vec<f32> = (0..64 * base.d_model)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let ffn_mask = vec![1.0f32; 64];
+        let mut ffn_out = vec![0.0f32; 64 * base.d_model];
+        let mut ffn_cnt = vec![0u64; cfg.num_routed_experts];
+        let mut ffn_sc = CpuV4W4MoeScratch::for_config(&cfg, 64);
+
+        let mut sc = CpuV4W4MoeNetScratch::for_config(&cfg, 32, a, 8);
+        let mut bsc = CpuV4W4MoeNetBatchScratch::for_net(&net_w4, 4, 32);
+        let mut out_pol = vec![0.0f32; a];
+        let mut out_q = vec![0.0f32; a];
+        let mut out = vec![
+            CpuV4Value {
+                value_unit: 0.0,
+                aux_probs: [0.0; MAX_V4_AUX_PROBS],
+                aux_probs_len: 0,
+                aux_scalars: [0.0; MAX_V4_AUX_SCALARS],
+                aux_scalars_len: 0,
+            };
+            refs.len()
+        ];
+
+        // Warmup all paths once before enabling allocation tracking.
+        ffn_w4.forward(&ffn_x, Some(&ffn_mask), &mut ffn_out, Some(&mut ffn_cnt), &mut ffn_sc);
+        net_w4.forward_trunk(
+            refs[3].entities_flat,
+            refs[3].entity_mask,
+            refs[3].pair_codes,
+            refs[3].goal,
+            &mut sc,
+        );
+        let _ = net_w4.forward_value(&mut sc);
+        net_w4.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc, &mut out_pol, &mut out_q);
+        let _ = net_w4.eval_value_only(
+            refs[3].entities_flat,
+            refs[3].entity_mask,
+            refs[3].pair_codes,
+            refs[3].goal,
+            &mut sc,
+        );
+        net_w4.eval_batch(&refs, &mut bsc, &mut out);
+        net_w4.forward_trunk_batch(&refs[..4], &mut bsc);
+
+        ALLOC_COUNT.with(|count| count.set(Some(0)));
+
+        let mut sink = 0.0f32;
+        for iter in 0..4u64 {
+            ffn_w4.forward(&ffn_x, Some(&ffn_mask), &mut ffn_out, Some(&mut ffn_cnt), &mut ffn_sc);
+            let vo = net_w4.eval_value_only(
+                refs[3].entities_flat,
+                refs[3].entity_mask,
+                refs[3].pair_codes,
+                refs[3].goal,
+                &mut sc,
+            );
+            net_w4.forward_trunk(
+                refs[3].entities_flat,
+                refs[3].entity_mask,
+                refs[3].pair_codes,
+                refs[3].goal,
+                &mut sc,
+            );
+            let v1 = net_w4.forward_value(&mut sc);
+            let (p1, q1) = net_w4.forward_policy_q(&actions, &actor_idx, &target_idx, &mut sc);
+            sink += p1[0] + q1[0];
+            let _ = net_w4.forward_trunk_cached(
+                iter % 4,
+                32,
+                refs[3].entities_flat,
+                refs[3].entity_mask,
+                refs[3].pair_codes,
+                refs[3].goal,
+                &mut sc,
+            );
+            net_w4.eval_batch(&refs, &mut bsc, &mut out);
+            net_w4.forward_trunk_batch(&refs[..4], &mut bsc);
+            net_w4.seed_keyed_trunk_slot(
+                &mut sc,
+                100 + iter,
+                32,
+                refs[3].entity_mask.len(),
+                bsc.state_tokens(3),
+                refs[3].entity_mask,
+            );
+            let v2 = net_w4.forward_value(&mut sc);
+            net_w4.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc, &mut out_pol, &mut out_q);
+            sink += ffn_out[0] + vo.value_unit + v1.value_unit + v2.value_unit + out[0].value_unit + out_pol[a - 1] + out_q[a - 1];
+        }
+
+        let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+        assert!(sink.is_finite());
+        assert_eq!(
+            allocs, 0,
+            "expected 0 heap allocations in CpuV4W4MoeFfn/CpuV4W4MoeNet (smolgen={has_smolgen}), observed {allocs}"
+        );
+    }
+}
+
+#[test]
+fn cpu_v4_moe_all_three_l0_delta_incremental_zero_heap_allocations() {
+    for &has_smolgen in &[false, true] {
+        let base = V4Config::tactical_192x3().with_smolgen(has_smolgen);
+        let cfg = base.with_moe(8, 2, 128, 128);
+        let net_fp32 = CpuV4MoeNet::deterministic_init(cfg, 32_100 + has_smolgen as u64)
+            .expect("init moe delta");
+        let net_vnni = net_fp32.to_vnni();
+        let net_w4 = net_fp32.to_w4();
+
+        let n = 32usize;
+        let a = 16usize;
+        let mut rng = SplitMix64::new(32_110 + has_smolgen as u64);
+        let mut entities: Vec<f32> = (0..n * base.entity_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let mut mask = vec![1.0f32; n];
+        mask[n - 1] = 0.0;
+        let pair_codes: Vec<u32> = (0..n * n).map(|k| (k % 2304) as u32).collect();
+        let goal: Vec<f32> = (0..base.goal_dim).map(|_| rng.next_f32() - 0.5).collect();
+        let actions: Vec<f32> = (0..a * base.action_dim)
+            .map(|_| rng.next_f32() * 2.0 - 1.0)
+            .collect();
+        let actor_idx: Vec<i16> = (0..a).map(|i| (i % (n - 1)) as i16).collect();
+        let target_idx: Vec<i16> = (0..a).map(|i| ((i + 3) % (n - 1)) as i16).collect();
+        let mut sigs: Vec<u64> = (0..n as u64).collect();
+
+        let mut sc_fp = CpuV4MoeNetScratch::for_config(&cfg, n, a, 4);
+        let mut sc_vn = CpuV4VnniMoeNetScratch::for_config(&cfg, n, a, 4);
+        let mut sc_w4 = CpuV4W4MoeNetScratch::for_config(&cfg, n, a, 4);
+        let mut df: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&base, n);
+        let mut dv: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&base, n);
+        let mut dw: Layer0DeltaCache<u64> = Layer0DeltaCache::new(&base, n);
+        let mut out_pol = vec![0.0f32; a];
+        let mut out_q = vec![0.0f32; a];
+
+        // Warmup all 3 MoE nets
+        net_fp32.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 1, &sigs, &mut df, &mut sc_fp);
+        let _ = net_fp32.forward_value(&mut sc_fp);
+        net_fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+        let _ = net_fp32.eval_value_incremental(&entities, &mask, &pair_codes, &goal, 1, &sigs, &mut df, &mut sc_fp);
+
+        net_vnni.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 1, &sigs, &mut dv, &mut sc_vn);
+        let _ = net_vnni.forward_value(&mut sc_vn);
+        net_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+        let _ = net_vnni.eval_value_incremental(&entities, &mask, &pair_codes, &goal, 1, &sigs, &mut dv, &mut sc_vn);
+
+        net_w4.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, 1, &sigs, &mut dw, &mut sc_w4);
+        let _ = net_w4.forward_value(&mut sc_w4);
+        net_w4.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_w4, &mut out_pol, &mut out_q);
+        let _ = net_w4.eval_value_incremental(&entities, &mask, &pair_codes, &goal, 1, &sigs, &mut dw, &mut sc_w4);
+
+        ALLOC_COUNT.with(|count| count.set(Some(0)));
+
+        let mut sink = 0.0f32;
+        for iter in 0..8u64 {
+            let goal_hash = if iter == 4 { 2 } else { 1 };
+            match iter % 4 {
+                0 => {}
+                1 => {
+                    sigs[3] = sigs[3].wrapping_add(1);
+                    entities[3 * base.entity_dim] += 0.01;
+                }
+                2 => {
+                    sigs[0] = sigs[0].wrapping_add(1);
+                    sigs[7] = sigs[7].wrapping_add(1);
+                    entities[0] -= 0.01;
+                    entities[7 * base.entity_dim] += 0.01;
+                }
+                _ => {
+                    for s in &mut sigs {
+                        *s = s.wrapping_add(10);
+                    }
+                }
+            }
+
+            net_fp32.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, goal_hash, &sigs, &mut df, &mut sc_fp);
+            let vf = net_fp32.forward_value(&mut sc_fp);
+            net_fp32.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_fp, &mut out_pol, &mut out_q);
+            let vfo = net_fp32.eval_value_incremental(&entities, &mask, &pair_codes, &goal, goal_hash, &sigs, &mut df, &mut sc_fp);
+
+            net_vnni.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, goal_hash, &sigs, &mut dv, &mut sc_vn);
+            let vv = net_vnni.forward_value(&mut sc_vn);
+            net_vnni.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_vn, &mut out_pol, &mut out_q);
+            let vvo = net_vnni.eval_value_incremental(&entities, &mask, &pair_codes, &goal, goal_hash, &sigs, &mut dv, &mut sc_vn);
+
+            net_w4.forward_trunk_incremental(&entities, &mask, &pair_codes, &goal, goal_hash, &sigs, &mut dw, &mut sc_w4);
+            let vw = net_w4.forward_value(&mut sc_w4);
+            net_w4.forward_policy_q_into(&actions, &actor_idx, &target_idx, &mut sc_w4, &mut out_pol, &mut out_q);
+            let vwo = net_w4.eval_value_incremental(&entities, &mask, &pair_codes, &goal, goal_hash, &sigs, &mut dw, &mut sc_w4);
+
+            sink += vf.value_unit + vfo.value_unit + vv.value_unit + vvo.value_unit + vw.value_unit + vwo.value_unit + out_pol[0] + out_q[a - 1];
+        }
+
+        let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+        assert!(sink.is_finite());
+        assert_eq!(
+            allocs, 0,
+            "expected 0 heap allocations in Layer0DeltaCache incremental hot path on all 3 MoE nets (smolgen={has_smolgen}), observed {allocs}"
         );
     }
 }
