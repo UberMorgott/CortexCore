@@ -1,9 +1,14 @@
-//! Wave 27B: Fused CubeCL `#[cube]` CUDA Optimizer (`Per-Param GradNorm Clip + AdamW + Optional EMA`)
-//! with generic Burn fallback for `NdArray`/`Wgpu` backends.
+//! Wave 27B / Wave 34A: Fused CubeCL `#[cube]` Optimizer (`Per-Param GradNorm Clip + AdamW +
+//! Optional EMA`) generic over `R: CubeRuntime` (`CudaRuntime` under `gpu-cuda` and `WgpuRuntime`
+//! Vulkan SPIR-V / WGSL under `gpu-wgpu`), with generic Burn fallback for `NdArray` / other
+//! backends.
 //!
-//! Dispatched via zero-overhead `TypeId::of::<B::InnerBackend>()` for `Cuda`, submitting
-//! asynchronous `burn-fusion` `OperationIr::Custom` ops with zero host-syncs per step
-//! (including device-side gradient clipping scale computation).
+//! Dispatched via zero-overhead `TypeId::of::<B::InnerBackend>()` for `Cuda` and `Wgpu`
+//! (`Wgpu<f32, i32, u32>` and `Vulkan<f32, i32>` = `Wgpu<f32, i32, u8>`), submitting asynchronous
+//! `burn-fusion` `OperationIr::Custom` ops with zero host-syncs per step (including device-side
+//! gradient clipping scale computation). All block/partial reductions use portable shared-memory
+//! binary trees with zero `plane_sum` intrinsics so results are exact on AMD Wave64, NVIDIA/AMD/
+//! Apple Wave32, and Intel Xe16.
 
 use std::collections::HashMap;
 
@@ -14,34 +19,34 @@ use burn_core::tensor::{Tensor, TensorData, Transaction};
 use crate::v4_burn::V4Model;
 use crate::v4_cpu::CpuV4Net;
 
-#[cfg(feature = "gpu-cuda")]
+#[cfg(feature = "gpu-cubecl")]
 use core::any::{Any, TypeId};
-#[cfg(all(test, feature = "gpu-cuda"))]
-use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(feature = "gpu-cuda")]
+#[cfg(feature = "gpu-cubecl")]
 use burn_core::tensor::TensorPrimitive;
-#[cfg(feature = "gpu-cuda")]
-use burn_cubecl::CubeBackend;
-#[cfg(feature = "gpu-cuda")]
+#[cfg(feature = "gpu-cubecl")]
 use burn_cubecl::fusion::FusionCubeRuntime;
-#[cfg(feature = "gpu-cuda")]
+#[cfg(feature = "gpu-cubecl")]
 use burn_cubecl::kernel::into_contiguous;
-#[cfg(feature = "gpu-cuda")]
+#[cfg(feature = "gpu-cubecl")]
 use burn_cubecl::ops::numeric::empty_device_contiguous_dtype;
+#[cfg(feature = "gpu-cubecl")]
+use burn_cubecl::{BoolElement, CubeBackend, CubeRuntime, IntElement};
 #[cfg(feature = "gpu-cuda")]
 use burn_cuda::Cuda;
-#[cfg(feature = "gpu-cuda")]
-use burn_fusion::FusionTensor;
-#[cfg(feature = "gpu-cuda")]
+#[cfg(feature = "gpu-cubecl")]
+use burn_fusion::{Fusion, FusionTensor};
+#[cfg(feature = "gpu-cubecl")]
 use burn_fusion::stream::{Operation, OperationStreams};
-#[cfg(feature = "gpu-cuda")]
+#[cfg(feature = "gpu-cubecl")]
 use burn_ir::{CustomOpIr, HandleContainer, OperationIr, TensorIr};
-#[cfg(feature = "gpu-cuda")]
+#[cfg(feature = "gpu-cubecl")]
 use burn_tensor::{DType, Shape};
+#[cfg(feature = "gpu-wgpu")]
+use burn_wgpu::{Wgpu, WgpuRuntime};
 #[cfg(feature = "gpu-cuda")]
 use cubecl::cuda::CudaRuntime;
-#[cfg(feature = "gpu-cuda")]
+#[cfg(feature = "gpu-cubecl")]
 use cubecl::prelude::*;
 
 /// Numerical floor inside `sqrt(grad_norm_sq + CLIP_NORM_SQ_EPS)` for device-side L2 clipping.
@@ -50,13 +55,15 @@ use cubecl::prelude::*;
 const CLIP_NORM_SQ_EPS: f32 = 1e-12;
 
 /// Threshold (in scalar elements) below which per-param L2 clipping + AdamW + EMA executes in a
-/// single 256-thread CTA (`1` kernel launch, `0` intermediate buffers, L1-resident gradient reuse).
-#[cfg(feature = "gpu-cuda")]
+/// single 256-thread workgroup (`1` kernel launch, `0` intermediate buffers, L1-resident gradient
+/// reuse).
+#[cfg(feature = "gpu-cubecl")]
 const SMALL_SINGLE_CTA_MAX_ELEMS: usize = 4096;
 
-/// Max CTAs used in Stage-1 squared-norm reduction for large tensors (`<= 32` so Stage-2 finishes
-/// in a single warp `plane_sum` at the top of the fused AdamW kernel with no extra kernel launch).
-#[cfg(feature = "gpu-cuda")]
+/// Max workgroups used in Stage-1 squared-norm reduction for large tensors (`<= 32` so Stage-2
+/// finishes in a portable 32-element shared-memory tree at the top of the fused AdamW kernel with
+/// no extra kernel launch).
+#[cfg(feature = "gpu-cubecl")]
 const MAX_NORM_PARTIAL_BLOCKS: usize = 32;
 
 /// Configuration for [`V4FusedAdamW`].
@@ -235,15 +242,17 @@ impl StepScalars {
 
 /// Fused Per-Param L2 GradNorm Clip + Decoupled AdamW + Optional Polyak EMA optimizer.
 ///
-/// On `Autodiff<Cuda, _>` (when compiled with `--features gpu-cuda`), dispatches custom
-/// 128-bit `Vector<f32, 4>` CubeCL `#[cube]` CUDA kernels via `burn-fusion` `OperationIr::Custom`
-/// with zero GPU->CPU syncs. On all other backends (`NdArray`, `Wgpu`, etc.), executes the exact
-/// same mathematical update using generic Burn tensor operations.
+/// On `Autodiff<Cuda, _>` (`--features gpu-cuda`) and `Autodiff<Wgpu, _>` / `Autodiff<Vulkan, _>`
+/// (`--features gpu-wgpu`), dispatches custom 128-bit `Vector<f32, 4>` CubeCL `#[cube]` kernels
+/// via `burn-fusion` `OperationIr::Custom` with zero GPU->CPU syncs and portable Wave32/Wave64-safe
+/// shared-memory reductions. On all other backends (`NdArray`, etc.), executes the exact same
+/// mathematical update using generic Burn tensor operations.
 #[derive(Debug, Clone)]
 pub struct V4FusedAdamW<B: AutodiffBackend> {
     config: V4FusedAdamWConfig,
     states: HashMap<ParamId, ParamMomentState<B::InnerBackend>>,
     ema_steps: u64,
+    use_cubecl_fused: bool,
 }
 
 impl<B: AutodiffBackend> V4FusedAdamW<B> {
@@ -252,7 +261,28 @@ impl<B: AutodiffBackend> V4FusedAdamW<B> {
             config,
             states: HashMap::new(),
             ema_steps: 0,
+            use_cubecl_fused: true,
         }
+    }
+
+    /// Enables or disables custom CubeCL fused optimizer kernels on this instance (defaults to
+    /// `true`). Setting `false` forces the generic Burn fallback for parity checks and A/B benches.
+    #[inline]
+    pub fn with_cubecl_fused(mut self, enabled: bool) -> Self {
+        self.use_cubecl_fused = enabled;
+        self
+    }
+
+    /// Toggles custom CubeCL fused optimizer kernels at runtime (defaults to `true`).
+    #[inline]
+    pub fn set_cubecl_fused(&mut self, enabled: bool) {
+        self.use_cubecl_fused = enabled;
+    }
+
+    /// Returns whether custom CubeCL fused optimizer kernels are enabled on this instance.
+    #[inline]
+    pub fn is_cubecl_fused(&self) -> bool {
+        self.use_cubecl_fused
     }
 
     #[inline]
@@ -311,6 +341,7 @@ impl<B: AutodiffBackend> V4FusedAdamW<B> {
             config: self.config,
             lr,
             ema_eff_decay,
+            use_cubecl_fused: self.use_cubecl_fused,
             states: &mut self.states,
             grads,
         };
@@ -633,6 +664,7 @@ struct FusedStepMapper<'a, B: AutodiffBackend, G: GradProvider<B>> {
     config: V4FusedAdamWConfig,
     lr: f64,
     ema_eff_decay: Option<f32>,
+    use_cubecl_fused: bool,
     states: &'a mut HashMap<ParamId, ParamMomentState<B::InnerBackend>>,
     grads: &'a mut G,
 }
@@ -657,8 +689,15 @@ impl<B: AutodiffBackend, G: GradProvider<B>> ModuleMapper<B> for FusedStepMapper
                 };
 
                 let scalars = StepScalars::new(&self.config, self.lr, next_step, self.ema_eff_decay);
-                let (p_out, m_out, v_out, ema_out) =
-                    dispatch_adamw_step::<B::InnerBackend, D>(inner_p, grad, m_in, v_in, ema_in, scalars);
+                let (p_out, m_out, v_out, ema_out) = dispatch_adamw_step::<B::InnerBackend, D>(
+                    inner_p,
+                    grad,
+                    m_in,
+                    v_in,
+                    ema_in,
+                    scalars,
+                    self.use_cubecl_fused,
+                );
 
                 self.states.insert(
                     id,
@@ -690,6 +729,7 @@ impl<B: AutodiffBackend, G: GradProvider<B>> ModuleMapper<B> for FusedStepMapper
                                 ema_prev,
                                 inner_p,
                                 eff_decay,
+                                self.use_cubecl_fused,
                             ));
                         } else {
                             state.ema = Some(inner_p.reshape([len]));
@@ -724,16 +764,37 @@ fn dispatch_adamw_step<Inner: Backend, const D: usize>(
     v_in: Option<Tensor<Inner, 1>>,
     ema_in: Option<Tensor<Inner, 1>>,
     scalars: StepScalars,
+    use_cubecl_fused: bool,
 ) -> (
     Tensor<Inner, D>,
     Tensor<Inner, 1>,
     Tensor<Inner, 1>,
     Option<Tensor<Inner, 1>>,
 ) {
-    #[cfg(feature = "gpu-cuda")]
-    if cuda_fused_optim_enabled() && TypeId::of::<Inner>() == TypeId::of::<Cuda>() {
-        return cuda_impl::step_param_cuda::<Inner, D>(p, grad, m_in, v_in, ema_in, scalars);
+    #[cfg(feature = "gpu-cubecl")]
+    if use_cubecl_fused {
+        #[cfg(feature = "gpu-cuda")]
+        if TypeId::of::<Inner>() == TypeId::of::<Cuda>() {
+            return cubecl_impl::step_param_cube::<Inner, CudaRuntime, i32, u8, D>(
+                p, grad, m_in, v_in, ema_in, scalars,
+            );
+        }
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u32>>() {
+                return cubecl_impl::step_param_cube::<Inner, WgpuRuntime, i32, u32, D>(
+                    p, grad, m_in, v_in, ema_in, scalars,
+                );
+            }
+            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u8>>() {
+                return cubecl_impl::step_param_cube::<Inner, WgpuRuntime, i32, u8, D>(
+                    p, grad, m_in, v_in, ema_in, scalars,
+                );
+            }
+        }
     }
+    #[cfg(not(feature = "gpu-cubecl"))]
+    let _ = use_cubecl_fused;
     burn_fallback_step_param(p, grad, m_in, v_in, ema_in, scalars)
 }
 
@@ -742,11 +803,32 @@ fn dispatch_ema_only<Inner: Backend, const D: usize>(
     ema_in: Tensor<Inner, 1>,
     p: Tensor<Inner, D>,
     eff_decay: f32,
+    use_cubecl_fused: bool,
 ) -> Tensor<Inner, 1> {
-    #[cfg(feature = "gpu-cuda")]
-    if cuda_fused_optim_enabled() && TypeId::of::<Inner>() == TypeId::of::<Cuda>() {
-        return cuda_impl::ema_only_cuda::<Inner, D>(ema_in, p, eff_decay);
+    #[cfg(feature = "gpu-cubecl")]
+    if use_cubecl_fused {
+        #[cfg(feature = "gpu-cuda")]
+        if TypeId::of::<Inner>() == TypeId::of::<Cuda>() {
+            return cubecl_impl::ema_only_cube::<Inner, CudaRuntime, i32, u8, D>(
+                ema_in, p, eff_decay,
+            );
+        }
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u32>>() {
+                return cubecl_impl::ema_only_cube::<Inner, WgpuRuntime, i32, u32, D>(
+                    ema_in, p, eff_decay,
+                );
+            }
+            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u8>>() {
+                return cubecl_impl::ema_only_cube::<Inner, WgpuRuntime, i32, u8, D>(
+                    ema_in, p, eff_decay,
+                );
+            }
+        }
     }
+    #[cfg(not(feature = "gpu-cubecl"))]
+    let _ = use_cubecl_fused;
     let len: usize = p.dims().iter().product();
     let one_minus = 1.0f32 - eff_decay;
     ema_in * eff_decay + p.reshape([len]) * one_minus
@@ -806,37 +888,16 @@ fn burn_fallback_step_param<Inner: Backend, const D: usize>(
     (p_new_flat.reshape(dims), m_new, v_new, ema_out)
 }
 
-#[cfg(all(test, feature = "gpu-cuda"))]
-static ENABLE_FUSED_OPTIM_CUDA: AtomicBool = AtomicBool::new(true);
-
-#[cfg(all(test, feature = "gpu-cuda"))]
-fn set_cuda_fused_optim_enabled(enabled: bool) {
-    ENABLE_FUSED_OPTIM_CUDA.store(enabled, Ordering::Relaxed);
-}
-
-#[cfg(feature = "gpu-cuda")]
-#[inline]
-fn cuda_fused_optim_enabled() -> bool {
-    #[cfg(test)]
-    {
-        ENABLE_FUSED_OPTIM_CUDA.load(Ordering::Relaxed)
-    }
-    #[cfg(not(test))]
-    {
-        true
-    }
-}
-
 // ============================================================================
-// CubeCL #[cube] CUDA Kernels + burn-fusion Operation<CudaRt>
+// Portable CubeCL #[cube] Kernels + burn-fusion Operation<FusionCubeRuntime<R>>
 // ============================================================================
 
-#[cfg(feature = "gpu-cuda")]
-mod cuda_impl {
+#[cfg(feature = "gpu-cubecl")]
+mod cubecl_impl {
     use super::*;
 
-    type InnerCuda = CubeBackend<CudaRuntime, f32, i32, u8>;
-    type CudaRt = FusionCubeRuntime<CudaRuntime>;
+    type InnerCube<R> = CubeBackend<R, f32, i32, u8>;
+    type FusionCube<R, I, BT> = Fusion<CubeBackend<R, f32, I, BT>>;
 
     #[inline]
     fn try_cast<Src: 'static, Dst: 'static>(v: Src) -> Result<Dst, Src> {
@@ -871,50 +932,55 @@ mod cuda_impl {
         acc
     }
 
-    /// 256-thread (`CubeDim::new_2d(32, 8)`) block sum broadcast to all 256 threads via
-    /// warp `plane_sum` + 8-element `SharedMemory`.
+    /// 256-thread (`CubeDim::new_1d(256)`) portable shared-memory binary tree sum broadcast to
+    /// all 256 threads. Uses zero `plane_sum` intrinsics so it is 100% exact across Wave32,
+    /// AMD Wave64, Intel Xe16, Apple SIMD32, and NVIDIA.
     #[cube]
     fn block_sum_256_broadcast(val: f32) -> f32 {
-        let lane = UNIT_POS_X as usize;
-        let warp_id = UNIT_POS_Y as usize;
-        let mut smem = SharedMemory::<f32>::new(8usize);
-        let wsum = plane_sum(val);
-        if lane == 0 {
-            smem[warp_id] = wsum;
-        }
+        let tid = UNIT_POS_X as usize;
+        let mut smem = SharedMemory::<f32>::new(256usize);
+        smem[tid] = val;
         sync_cube();
-        if warp_id == 0 {
-            let v = if lane < 8 { smem[lane] } else { f32::new(0.0f32) };
-            let bsum = plane_sum(v);
-            if lane == 0 {
-                smem[0] = bsum;
+        #[unroll]
+        for shift in 0..7u32 {
+            let stride = comptime!(128usize >> shift);
+            if tid < stride {
+                smem[tid] = smem[tid] + smem[tid + stride];
             }
+            sync_cube();
+        }
+        if tid == 0usize {
+            smem[0] = smem[0] + smem[1];
         }
         sync_cube();
         smem[0]
     }
 
-    /// 256-thread (`CubeDim::new_2d(32, 8)`) block sum written only by thread 0 (saves 1 barrier).
+    /// 256-thread (`CubeDim::new_1d(256)`) portable shared-memory binary tree sum returned on
+    /// thread 0 (`0.0` on other threads; saves the final broadcast barrier).
     #[cube]
     fn block_sum_256_to_lane0(val: f32) -> f32 {
-        let lane = UNIT_POS_X as usize;
-        let warp_id = UNIT_POS_Y as usize;
-        let mut smem = SharedMemory::<f32>::new(8usize);
-        let wsum = plane_sum(val);
-        if lane == 0 {
-            smem[warp_id] = wsum;
-        }
+        let tid = UNIT_POS_X as usize;
+        let mut smem = SharedMemory::<f32>::new(256usize);
+        smem[tid] = val;
         sync_cube();
-        let mut out = 0.0f32;
-        if warp_id == 0 {
-            let v = if lane < 8 { smem[lane] } else { f32::new(0.0f32) };
-            out = plane_sum(v);
+        #[unroll]
+        for shift in 0..7u32 {
+            let stride = comptime!(128usize >> shift);
+            if tid < stride {
+                smem[tid] = smem[tid] + smem[tid + stride];
+            }
+            sync_cube();
         }
-        out
+        if tid == 0usize {
+            smem[0] + smem[1]
+        } else {
+            f32::new(0.0f32)
+        }
     }
 
     // ------------------------------------------------------------------------
-    // Kernel 1A / 1B: Single-CTA (`len <= 4096`) Fused NormSq + Clip + AdamW [+ EMA]
+    // Kernel 1A / 1B: Single-Workgroup (`len <= 4096`) Fused NormSq + Clip + AdamW [+ EMA]
     // ------------------------------------------------------------------------
 
     #[cube(launch_unchecked)]
@@ -939,7 +1005,7 @@ mod cuda_impl {
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
     ) {
-        let tid = (UNIT_POS_Y as usize) * 32 + (UNIT_POS_X as usize);
+        let tid = UNIT_POS_X as usize;
 
         let clip_scale = if comptime!(has_clip) {
             let mut sq_vec = Vector::<f32, N>::new(0.0f32);
@@ -1018,7 +1084,7 @@ mod cuda_impl {
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
     ) {
-        let tid = (UNIT_POS_Y as usize) * 32 + (UNIT_POS_X as usize);
+        let tid = UNIT_POS_X as usize;
 
         let clip_scale = if comptime!(has_clip) {
             let mut sq_vec = Vector::<f32, N>::new(0.0f32);
@@ -1086,9 +1152,7 @@ mod cuda_impl {
         len_vec: usize,
         num_blocks: usize,
     ) {
-        let lane = UNIT_POS_X as usize;
-        let warp_id = UNIT_POS_Y as usize;
-        let tid = warp_id * 32 + lane;
+        let tid = UNIT_POS_X as usize;
         let block = CUBE_POS_X as usize;
         let stride = num_blocks * 256;
 
@@ -1100,7 +1164,7 @@ mod cuda_impl {
             i += stride;
         }
         let bsum = block_sum_256_to_lane0(vec_sum_lanes(sq_vec));
-        if warp_id == 0 && lane == 0 {
+        if tid == 0usize {
             partials[block] = bsum;
         }
     }
@@ -1109,26 +1173,37 @@ mod cuda_impl {
     // Kernel 2B / 2C: Large-Tensor Fused Clip-Reduce + AdamW [+ EMA]
     // ------------------------------------------------------------------------
 
+    /// Portable 32-element shared-memory binary tree reduction over Stage-1 norm partials
+    /// (`num_partials <= 32`), broadcasting the clip scale to all 256 threads with zero
+    /// `plane_sum` assumptions (Wave32 / AMD Wave64 / Intel Xe16 safe).
     #[cube]
     fn load_clip_scale_from_partials(
         partials: &Array<f32>,
         num_partials: usize,
         max_norm: f32,
     ) -> f32 {
-        let lane = UNIT_POS_X as usize;
-        let warp_id = UNIT_POS_Y as usize;
-        let mut smem = SharedMemory::<f32>::new(1usize);
-        if warp_id == 0 {
-            let v = if lane < num_partials {
-                partials[lane]
+        let tid = UNIT_POS_X as usize;
+        let mut smem = SharedMemory::<f32>::new(32usize);
+        if tid < 32usize {
+            smem[tid] = if tid < num_partials {
+                partials[tid]
             } else {
                 f32::new(0.0f32)
             };
-            let total_sq = plane_sum(v);
-            if lane == 0 {
-                let s = max_norm / (total_sq + 1e-12f32).sqrt();
-                smem[0] = if s < 1.0f32 { s } else { f32::new(1.0f32) };
+        }
+        sync_cube();
+        #[unroll]
+        for shift in 0..4u32 {
+            let stride = comptime!(16usize >> shift);
+            if tid < stride {
+                smem[tid] = smem[tid] + smem[tid + stride];
             }
+            sync_cube();
+        }
+        if tid == 0usize {
+            let total_sq = smem[0] + smem[1];
+            let s = max_norm / (total_sq + 1e-12f32).sqrt();
+            smem[0] = if s < 1.0f32 { s } else { f32::new(1.0f32) };
         }
         sync_cube();
         smem[0]
@@ -1158,7 +1233,7 @@ mod cuda_impl {
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
     ) {
-        let tid = (UNIT_POS_Y as usize) * 32 + (UNIT_POS_X as usize);
+        let tid = UNIT_POS_X as usize;
         let idx = (CUBE_POS_X as usize) * 256 + tid;
 
         let clip_scale = if comptime!(has_clip) {
@@ -1225,7 +1300,7 @@ mod cuda_impl {
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
     ) {
-        let tid = (UNIT_POS_Y as usize) * 32 + (UNIT_POS_X as usize);
+        let tid = UNIT_POS_X as usize;
         let idx = (CUBE_POS_X as usize) * 256 + tid;
 
         let clip_scale = if comptime!(has_clip) {
@@ -1289,7 +1364,7 @@ mod cuda_impl {
     }
 
     // ------------------------------------------------------------------------
-    // burn-fusion Operation<CudaRt> Wrappers
+    // burn-fusion Operation<FusionCubeRuntime<R>> Wrappers
     // ------------------------------------------------------------------------
 
     #[derive(Debug)]
@@ -1306,25 +1381,25 @@ mod cuda_impl {
         scalars: StepScalars,
     }
 
-    impl Operation<CudaRt> for FusedAdamWOp {
+    impl<R: CubeRuntime> Operation<FusionCubeRuntime<R>> for FusedAdamWOp {
         fn execute(
             &self,
-            handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>,
+            handles: &mut HandleContainer<<InnerCube<R> as burn_ir::BackendIr>::Handle>,
         ) {
-            let p_in = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.p_in));
-            let grad = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.grad));
+            let p_in = into_contiguous(handles.get_float_tensor::<InnerCube<R>>(&self.p_in));
+            let grad = into_contiguous(handles.get_float_tensor::<InnerCube<R>>(&self.grad));
             let m_in = self
                 .m_in
                 .as_ref()
-                .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCuda>(ir)));
+                .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCube<R>>(ir)));
             let v_in = self
                 .v_in
                 .as_ref()
-                .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCuda>(ir)));
+                .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCube<R>>(ir)));
             let ema_in = self
                 .ema_in
                 .as_ref()
-                .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCuda>(ir)));
+                .map(|ir| into_contiguous(handles.get_float_tensor::<InnerCube<R>>(ir)));
 
             let p_shape = self.p_out.shape.clone();
             let flat_shape = self.m_out.shape.clone();
@@ -1372,7 +1447,7 @@ mod cuda_impl {
                 let ema_ref = ema_in.as_ref().unwrap_or(&p_in);
 
                 let s = self.scalars;
-                let cube_dim = CubeDim::new_2d(32, 8);
+                let cube_dim = CubeDim::new_1d(256);
 
                 if len <= SMALL_SINGLE_CTA_MAX_ELEMS {
                     let cube_count = CubeCount::Static(1, 1, 1);
@@ -1533,11 +1608,11 @@ mod cuda_impl {
                 }
             }
 
-            handles.register_float_tensor::<InnerCuda>(&self.p_out.id, p_out);
-            handles.register_float_tensor::<InnerCuda>(&self.m_out.id, m_out);
-            handles.register_float_tensor::<InnerCuda>(&self.v_out.id, v_out);
+            handles.register_float_tensor::<InnerCube<R>>(&self.p_out.id, p_out);
+            handles.register_float_tensor::<InnerCube<R>>(&self.m_out.id, m_out);
+            handles.register_float_tensor::<InnerCube<R>>(&self.v_out.id, v_out);
             if let (Some(ema_ir), Some(ema_t)) = (self.ema_out.as_ref(), ema_out) {
-                handles.register_float_tensor::<InnerCuda>(&ema_ir.id, ema_t);
+                handles.register_float_tensor::<InnerCube<R>>(&ema_ir.id, ema_t);
             }
         }
     }
@@ -1550,13 +1625,13 @@ mod cuda_impl {
         decay: f32,
     }
 
-    impl Operation<CudaRt> for FusedEmaOnlyOp {
+    impl<R: CubeRuntime> Operation<FusionCubeRuntime<R>> for FusedEmaOnlyOp {
         fn execute(
             &self,
-            handles: &mut HandleContainer<<InnerCuda as burn_ir::BackendIr>::Handle>,
+            handles: &mut HandleContainer<<InnerCube<R> as burn_ir::BackendIr>::Handle>,
         ) {
-            let ema_in = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.ema_in));
-            let p_in = into_contiguous(handles.get_float_tensor::<InnerCuda>(&self.p_in));
+            let ema_in = into_contiguous(handles.get_float_tensor::<InnerCube<R>>(&self.ema_in));
+            let p_in = into_contiguous(handles.get_float_tensor::<InnerCube<R>>(&self.p_in));
             let shape = self.ema_out.shape.clone();
             let len = shape.num_elements();
             let ema_out = empty_device_contiguous_dtype(
@@ -1585,12 +1660,18 @@ mod cuda_impl {
                     );
                 }
             }
-            handles.register_float_tensor::<InnerCuda>(&self.ema_out.id, ema_out);
+            handles.register_float_tensor::<InnerCube<R>>(&self.ema_out.id, ema_out);
         }
     }
 
     #[allow(clippy::type_complexity)]
-    pub(super) fn step_param_cuda<Inner: Backend, const D: usize>(
+    pub(super) fn step_param_cube<
+        Inner: Backend,
+        R: CubeRuntime,
+        I: IntElement,
+        BT: BoolElement,
+        const D: usize,
+    >(
         p: Tensor<Inner, D>,
         grad: Tensor<Inner, D>,
         m_in: Option<Tensor<Inner, 1>>,
@@ -1603,17 +1684,23 @@ mod cuda_impl {
         Tensor<Inner, 1>,
         Option<Tensor<Inner, 1>>,
     ) {
-        let p_c: Tensor<Cuda, D> = try_cast(p).ok().unwrap();
-        let g_c: Tensor<Cuda, D> = try_cast(grad).ok().unwrap();
-        let m_c: Option<Tensor<Cuda, 1>> = m_in.map(|t| try_cast(t).ok().unwrap());
-        let v_c: Option<Tensor<Cuda, 1>> = v_in.map(|t| try_cast(t).ok().unwrap());
-        let ema_c: Option<Tensor<Cuda, 1>> = ema_in.map(|t| try_cast(t).ok().unwrap());
+        let p_c: Tensor<FusionCube<R, I, BT>, D> = try_cast(p).ok().unwrap();
+        let g_c: Tensor<FusionCube<R, I, BT>, D> = try_cast(grad).ok().unwrap();
+        let m_c: Option<Tensor<FusionCube<R, I, BT>, 1>> =
+            m_in.map(|t| try_cast(t).ok().unwrap());
+        let v_c: Option<Tensor<FusionCube<R, I, BT>, 1>> =
+            v_in.map(|t| try_cast(t).ok().unwrap());
+        let ema_c: Option<Tensor<FusionCube<R, I, BT>, 1>> =
+            ema_in.map(|t| try_cast(t).ok().unwrap());
 
-        let p_f: FusionTensor<CudaRt> = p_c.into_primitive().tensor();
-        let g_f: FusionTensor<CudaRt> = g_c.into_primitive().tensor();
-        let m_f: Option<FusionTensor<CudaRt>> = m_c.map(|t| t.into_primitive().tensor());
-        let v_f: Option<FusionTensor<CudaRt>> = v_c.map(|t| t.into_primitive().tensor());
-        let ema_f: Option<FusionTensor<CudaRt>> = ema_c.map(|t| t.into_primitive().tensor());
+        let p_f: FusionTensor<FusionCubeRuntime<R>> = p_c.into_primitive().tensor();
+        let g_f: FusionTensor<FusionCubeRuntime<R>> = g_c.into_primitive().tensor();
+        let m_f: Option<FusionTensor<FusionCubeRuntime<R>>> =
+            m_c.map(|t| t.into_primitive().tensor());
+        let v_f: Option<FusionTensor<FusionCubeRuntime<R>>> =
+            v_c.map(|t| t.into_primitive().tensor());
+        let ema_f: Option<FusionTensor<FusionCubeRuntime<R>>> =
+            ema_c.map(|t| t.into_primitive().tensor());
 
         let client = p_f.client.clone();
         let p_shape = p_f.shape.clone();
@@ -1682,11 +1769,19 @@ mod cuda_impl {
         };
 
         let mut outs = client.register(streams, ir, op).into_iter();
-        let p_out = Tensor::<Cuda, D>::from_primitive(TensorPrimitive::Float(outs.next().unwrap()));
-        let m_out = Tensor::<Cuda, 1>::from_primitive(TensorPrimitive::Float(outs.next().unwrap()));
-        let v_out = Tensor::<Cuda, 1>::from_primitive(TensorPrimitive::Float(outs.next().unwrap()));
+        let p_out = Tensor::<FusionCube<R, I, BT>, D>::from_primitive(TensorPrimitive::Float(
+            outs.next().unwrap(),
+        ));
+        let m_out = Tensor::<FusionCube<R, I, BT>, 1>::from_primitive(TensorPrimitive::Float(
+            outs.next().unwrap(),
+        ));
+        let v_out = Tensor::<FusionCube<R, I, BT>, 1>::from_primitive(TensorPrimitive::Float(
+            outs.next().unwrap(),
+        ));
         let ema_out = scalars.ema_eff_decay.map(|_| {
-            Tensor::<Cuda, 1>::from_primitive(TensorPrimitive::Float(outs.next().unwrap()))
+            Tensor::<FusionCube<R, I, BT>, 1>::from_primitive(TensorPrimitive::Float(
+                outs.next().unwrap(),
+            ))
         });
 
         (
@@ -1697,13 +1792,19 @@ mod cuda_impl {
         )
     }
 
-    pub(super) fn ema_only_cuda<Inner: Backend, const D: usize>(
+    pub(super) fn ema_only_cube<
+        Inner: Backend,
+        R: CubeRuntime,
+        I: IntElement,
+        BT: BoolElement,
+        const D: usize,
+    >(
         ema_in: Tensor<Inner, 1>,
         p: Tensor<Inner, D>,
         eff_decay: f32,
     ) -> Tensor<Inner, 1> {
-        let ema_c: Tensor<Cuda, 1> = try_cast(ema_in).ok().unwrap();
-        let p_c: Tensor<Cuda, D> = try_cast(p).ok().unwrap();
+        let ema_c: Tensor<FusionCube<R, I, BT>, 1> = try_cast(ema_in).ok().unwrap();
+        let p_c: Tensor<FusionCube<R, I, BT>, D> = try_cast(p).ok().unwrap();
         let ema_f = ema_c.into_primitive().tensor();
         let p_f = p_c.into_primitive().tensor();
 
@@ -1728,7 +1829,7 @@ mod cuda_impl {
             decay: eff_decay,
         };
         let out = client.register(streams, ir, op).pop().unwrap();
-        let out_t = Tensor::<Cuda, 1>::from_primitive(TensorPrimitive::Float(out));
+        let out_t = Tensor::<FusionCube<R, I, BT>, 1>::from_primitive(TensorPrimitive::Float(out));
         try_cast(out_t).ok().unwrap()
     }
 }
@@ -2024,6 +2125,17 @@ mod tests {
         assert!(ema_err < 1e-6, "NdArray fused EMA vs V4GpuEma diff={ema_err:.2e}");
     }
 
+    #[cfg(feature = "gpu-wgpu")]
+    #[ignore = "Requires real hardware WGPU adapter (Vulkan/DX12/Metal); run with --ignored --nocapture --test-threads=1"]
+    #[test]
+    fn v4_optim_wgpu_scalar_tails_and_edge_cases() {
+        use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+        use burn_wgpu::{Wgpu, WgpuDevice};
+        type AdWgpu = Autodiff<Wgpu<f32, i32>, NoCheckpointing>;
+        let device = WgpuDevice::default();
+        verify_scalar_lengths_and_edge_cases::<AdWgpu>(&device, 1e-6);
+    }
+
     #[cfg(feature = "gpu-cuda")]
     mod cuda_tests {
         use super::*;
@@ -2033,22 +2145,6 @@ mod tests {
         use std::time::Instant;
 
         type AdCuda = Autodiff<Cuda, NoCheckpointing>;
-
-        static CUDA_OPTIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-        struct FusedGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
-        impl FusedGuard {
-            fn new() -> Self {
-                let g = CUDA_OPTIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                set_cuda_fused_optim_enabled(true);
-                Self(g)
-            }
-        }
-        impl Drop for FusedGuard {
-            fn drop(&mut self) {
-                set_cuda_fused_optim_enabled(true);
-            }
-        }
 
         fn query_gpu_vram_mib() -> Option<u64> {
             let out = std::process::Command::new("nvidia-smi")
@@ -2161,14 +2257,12 @@ mod tests {
 
         #[test]
         fn v4_optim_cuda_scalar_tails_and_edge_cases() {
-            let _guard = FusedGuard::new();
             let device = CudaDevice::default();
             verify_scalar_lengths_and_edge_cases::<AdCuda>(&device, 1e-6);
         }
 
         #[test]
         fn v4_optim_cuda_full_v4_model_10step_parity_and_convergence() {
-            let _guard = FusedGuard::new();
             let device = CudaDevice::default();
 
             for &smolgen in &[false, true] {
@@ -2191,7 +2285,7 @@ mod tests {
                     .with_ema_decay(Some(0.99));
 
                 let mut opt_fused = opt_cfg.init::<AdCuda>();
-                let mut opt_ref = opt_cfg.init::<AdCuda>();
+                let mut opt_ref = opt_cfg.init::<AdCuda>().with_cubecl_fused(false);
 
                 let b = 4usize;
                 let n = 8usize;
@@ -2301,17 +2395,14 @@ mod tests {
                     model_fused.visit(&mut split);
 
                     // 2. Fused CUDA step
-                    set_cuda_fused_optim_enabled(true);
                     let mut gp_f = MapGradProvider::<Cuda> { map: split.map_f };
                     model_fused = opt_fused.step_with(lr, model_fused, &mut gp_f);
 
                     // 3. Unfused Burn fallback reference step + V4GpuEma::update on identical grads
-                    set_cuda_fused_optim_enabled(false);
                     let mut gp_r = MapGradProvider::<Cuda> { map: split.map_r };
                     model_ref = opt_ref.step_with(lr, model_ref, &mut gp_r);
                     gpu_ema_ref.update(&model_ref.valid(), 0.99);
                 }
-                set_cuda_fused_optim_enabled(true);
 
                 // Verify strict loss decrease over 10 steps.
                 assert!(
@@ -2347,7 +2438,6 @@ mod tests {
         #[ignore = "Wave 27B RTX 5070 Ti synchronized A/B/C & isolated optimizer+EMA benchmark"]
         #[test]
         fn v4_wave27b_cuda_optim_ab_bench() {
-            let _guard = FusedGuard::new();
             let device = CudaDevice::default();
 
             let vram = || {
@@ -2708,7 +2798,6 @@ mod tests {
         #[ignore = "Wave 27B clean separate-process VRAM delta probe (set WAVE27B_VRAM_MODE=unfused|fused)"]
         #[test]
         fn v4_wave27b_cuda_optim_vram_probe() {
-            let _guard = FusedGuard::new();
             let mode = std::env::var("WAVE27B_VRAM_MODE").unwrap_or_else(|_| "fused".to_string());
             let bn: usize = std::env::var("WAVE27B_VRAM_N")
                 .ok()

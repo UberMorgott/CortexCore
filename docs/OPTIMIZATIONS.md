@@ -801,8 +801,6 @@ Synced RTX 5070 Ti (`sm_120`, 2 release runs, `AdCuda::sync` pre/post, grads con
 | **`B=1024 static N=16 / 32 / 64`** | `5.04 / 8.45 / 19.32 ms` | **`4.98 / 7.49 / 14.83 ms`** | **`1.01–1.09× / 1.13–1.14× / 1.30×`** | `205.7k / 136.7k / 69.1k` | `N=64`: `3652 → 3394 MiB` (`-258 MiB`) |
 | **`B=1024 smolgen N=16 / 32 / 64`** | `5.44 / 8.53 / 19.02 ms` | **`5.23 / 7.71 / 14.96 ms`** | **`0.99–1.06× / 1.10–1.11× / 1.26–1.28×`** | `195.9k / 132.9k / 68.4k` | `N=64`: `3652 → 3396 MiB` (`-256 MiB`) |
 
-<<<<<<< HEAD
-
 ---
 
 ## 30. Wave 32A — Native `W4Group32` Sparse MoE + `Layer0DeltaCache` on All 3 MoE Nets (CPU-Only)
@@ -988,7 +986,7 @@ Synced RTX 5070 Ti (`sm_120`, 2 warm release interleaved A/B runs + separate-pro
 
 ---
 
-### Wave 33B — Standalone Safe Zero-Alloc Quantized Dense Linear Primitives (`QuantLinearW8`, `QuantLinearW4`, `QuantLinearScratch`)
+## 35. Wave 33B — Standalone Safe Zero-Alloc Quantized Dense Linear Primitives (`QuantLinearW8`, `QuantLinearW4`, `QuantLinearScratch`)
 
 - **Goal**: Expose the crate's bit-exact `W8/u7` (`PackedI8Matrix`) and native `W4Group32/u7` (`PackedW4Group32Matrix`) VNNI kernels as standalone, zero-`unsafe`, zero-allocation dense linear primitives (`crates/cortex-nn/src/dense_quant.rs`, re-exported from `cortex_nn`) for non-V4 MLPs and embeddings (ItemForge `768 -> 1344 -> 32` batch=1 GEMV; CodeDungeon `96 -> 128 -> 48` batch=1..64 motion MLP) with zero transformer overhead.
 - **API**:
@@ -1011,7 +1009,7 @@ Zen-5 AMD Ryzen 7 9800X3D (`RUSTFLAGS="-C target-cpu=native"`, 2 interleaved rel
 
 ---
 
-### Wave 34C — Blackwell `sm_120` Tensor-Core `mma.m16n8k16` BF16 Fused-PairBias FlashAttention (`v4_cuda_kernels.rs`)
+## 36. Wave 34C — Blackwell `sm_120` Tensor-Core `mma.m16n8k16` BF16 Fused-PairBias FlashAttention (`v4_cuda_kernels.rs`)
 
 - **Goal**: Replace Wave 28's scalar FP32 CUDA-core matmuls inside `flash_fused_pair_attn_{fwd,bwd}` when `F == BF16` (`AMP-BF16` training & pure `Cuda<bf16, i32>` inference on `V4Model` & `V4MoeModel`) with Blackwell native Tensor-Core `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` + `ldmatrix.sync.aligned.m8n8.x4{.trans}` while keeping Wave 28's IEEE-FP32 kernel 100% untouched for `F == F32`.
 - **Architecture (`crates/cortex-nn/src/v4_cuda_kernels.rs` only; zero edits to `v4_burn.rs`, `v4_moe_burn.rs`, `Cargo.toml`)**:
@@ -1041,5 +1039,31 @@ Synced RTX 5070 Ti (`sm_120`, 2 release runs, interleaved `w28` vs `fwd`-only vs
 | **`V4Model` Train `B=1024 static / smolgen N=64` (R1)** | `101.8/108.0` \| `111.8/133.0 ms` | `97.9/103.8` \| `99.7/119.7 ms` | **`91.2/99.0`** \| **`104.4/115.9 ms`** (R2 min `43.56`) | **`1.09× / 1.15×` med** |
 | **`V4Model` Pure `BF16` `B=1024 static / smolgen N=64` (R1)** | `27.70 / 31.70` \| `27.23 / 33.27 ms` | — | **`26.65 / 29.25`** \| **`27.56 / 30.65 ms`** | **`1.08× / 1.09×` med** |
 | **`V4MoeModel` Train `B=512 static / smolgen N=64` (min)** | `50.08` \| `51.87 ms` (R2) | `50.48` \| `49.87 ms` | **`47.70`** \| **`49.20 ms`** (med `1.10×` R1 / `1.13×` R2) | **`1.05× / 1.05×` min (`-2.4..-2.7 ms`)** |
+
+---
+
+## 37. Wave 34A — Cross-Vendor `gpu-wgpu` Vulkan SPIR-V + Portable Wave32/Wave64-Safe CubeCL `V4FusedAdamW`
+
+- **Goal**: Enable native Vulkan SPIR-V compilation on `gpu-wgpu` (with automatic WGSL fallback on DX12/Metal) and generalize `V4FusedAdamW` (`crates/cortex-nn/src/v4_optim_cuda.rs`) from `CudaRuntime`-only to generic `R: CubeRuntime` (`CudaRuntime` + `WgpuRuntime`) with **zero Warp-32 assumptions** (safe on AMD Wave64, NVIDIA/AMD/Apple Wave32, and Intel Xe16).
+- **Changes**:
+  - `crates/cortex-nn/Cargo.toml`: Added internal `gpu-cubecl` feature (`cubecl`, `burn-cubecl`, `burn-fusion`, `burn-ir`, `burn-tensor`), stripped hardcoded `cuda` from `cubecl`'s default features so `gpu-wgpu` pulls `cubecl/wgpu` + `burn-wgpu/vulkan` (`cubecl-spirv 0.10.0`) with **zero `cubecl-cuda`**, **zero forbidden crates** (`burn-candle`/`burn-tch`/`burn-dataset`/`rusqlite`/`libsqlite3-sys`), and **100% zero-dep `default = []`**.
+  - `crates/cortex-nn/src/v4_optim_cuda.rs`: Generalized `FusedAdamWOp`, `FusedEmaOnlyOp`, `step_param_cube`, and `ema_only_cube` to `R: CubeRuntime`, dispatching `Cuda`, `Wgpu<f32, i32, u32>`, and `Vulkan` (`Wgpu<f32, i32, u8>`). Replaced all Wave32-assuming `CubeDim::new_2d(32, 8)` + `plane_sum` reductions (`block_sum_256_broadcast`, `block_sum_256_to_lane0`, `load_clip_scale_from_partials`) with uniform-control-flow `CubeDim::new_1d(256)` `SharedMemory<f32>` binary tree reductions (**0 `plane_sum` calls** — eliminates AMD Wave64 2× double-counting). Added per-instance `with_cubecl_fused` / `set_cubecl_fused` / `is_cubecl_fused` for clean A/B fallback comparison.
+  - `crates/cortex-nn/tests/cross_vendor_parity.rs`: Added `cross_vendor_wgpu_10step_fused_adamw_ema_parity` (`NdArray` vs `WGPU-fused` vs `WGPU-fallback` + `V4GpuEma`, plus 1.57M `tactical_192x3` 10-step convergence & missing-grad `fused_ema_only_kernel`) and `cross_vendor_wgpu_v4_fused_adamw_ab_bench` (2-run synced `B=128,512 × N=16,32` A/B benchmark).
+- **Verification**:
+  - `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p cortex-nn --features burn-ndarray v4_optim`, `RUSTFLAGS="-D warnings" cargo check -p cortex-nn --features burn-ndarray,gpu-wgpu,gpu-cuda --tests`.
+  - WGPU Vulkan SPIR-V parity (`NVIDIA GeForce RTX 5070 Ti`, Vulkan `driver="NVIDIA" driver_info="617.14"`, `cubecl_spirv::compiler::SpirvCompiler`): scalar tails/edge-cases `< 1e-6`, 10-step compact `NdArray` vs `WGPU-fused` `w_max=2.24e-8 / ema_max=1.19e-7`, 10-step 1.57M `tactical_192x3` `WGPU-fused` vs fallback `w_max=9.54e-7 / ema_max=8.34e-7` (loss `0.2084 → 0.0161`), `cross_vendor_wgpu_{compact_g2,tact192_g1}` **0 bit diffs across 2 fresh runs**. *(Note: WGPU/Vulkan parity validates WebGPU/Vulkan SPIR-V compute on the reported hardware adapter only and never implies ROCm or CUDA compatibility.)*
+  - CUDA zero-regression parity (`CudaDevice(0)`): `v4_optim_cuda_*` 10-step `w_max=2.24e-8 / ema_max=1.19e-7` (`smolgen=false/true`), `cross_vendor_cuda_*` **0 bit diffs repeatability**.
+
+Clean solo GPU 2-run synced A/B benchmarks (`NVIDIA GeForce RTX 5070 Ti`, `V4Model tactical_192x3`, `1,572,287` params, `A=16`, `clip=1.0`, `ema=0.995`):
+
+| Workload (`WGPU Vulkan SPIR-V` \| `CUDA` regression check) | Fallback min / med (R1 \| R2) | **Fused CubeCL min / med (R1 \| R2)** | **Med Speedup (R1 \| R2)** | Throughput |
+|---|---|---|---|---|
+| **WGPU Isolated `V4FusedAdamW` (41 params)** | `5.89 / 12.28 ms` \| `5.36 / 11.45 ms` | **`0.92 / 1.46 ms`** \| **`1.11 / 1.74 ms`** | **`8.41×`** \| **`6.57×`** | `-10.82 / -9.71 ms/step` |
+| **WGPU Full `B=128 N=16`** | `33.88 / 45.17 ms` \| `19.36 / 50.26 ms` | **`15.39 / 32.22 ms`** \| **`13.56 / 20.90 ms`** | **`1.40×`** \| **`2.41×`** | `3,972` \| `6,126 samples/s` |
+| **WGPU Full `B=128 N=32`** | `30.44 / 54.10 ms` \| `21.32 / 62.54 ms` | **`21.35 / 35.24 ms`** \| **`18.16 / 40.23 ms`** | **`1.54×`** \| **`1.55×`** | `3,632` \| `3,181 samples/s` |
+| **WGPU Full `B=512 N=16`** | `33.79 / 68.63 ms` \| `33.69 / 51.23 ms` | **`32.21 / 46.19 ms`** \| **`31.82 / 38.61 ms`** | **`1.49×`** \| **`1.33×`** | `11,085` \| `13,262 samples/s` |
+| **WGPU Full `B=512 N=32`** | `46.50 / 58.84 ms` \| `44.79 / 50.71 ms` | **`46.49 / 50.48 ms`** \| **`42.59 / 47.82 ms`** | **`1.17×`** \| **`1.06×`** | `10,142` \| `10,707 samples/s` |
+| **CUDA Regression Check Isolated `static` / `smolgen`** | `10.14 / 19.11 ms` \| `9.26 / 15.54 ms` | **`0.74 / 1.47 ms`** \| **`1.18 / 2.26 ms`** | **`12.97×`** \| **`6.88×`** | Zero regression |
+| **CUDA Regression Check Full `B=512 N=16/32/64 static`** | `30.02 / 44.09 / 49.66 ms` med | **`13.51 / 21.16 / 37.97 ms` med** | **`2.22× / 2.08× / 1.31×`** | Zero regression |
 
 
