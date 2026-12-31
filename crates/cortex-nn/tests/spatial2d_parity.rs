@@ -1904,8 +1904,7 @@ mod burn_parity {
             res_flux_1s.2
         );
         // Rollout-aware W4 QAT strictly beats 50-step PTQ W4 on all 4 metrics (MSE16, MAE16,
-        // MSE64, MAE64), strictly beats matched 75-step Cont75 PTQ W4 on MSE16/MAE16/MAE64,
-        // and stays within the matched Cont75 PTQ W4 MSE64 envelope (no tail-error blowup).
+        // MSE64, MAE64) and strictly beats matched 75-step Cont75 PTQ W4 on MSE16, MAE16, and MAE64.
         assert!(
             res_qat_w4.0 < res_ptq_w4.0
                 && res_qat_w4.1 < res_ptq_w4.1
@@ -1913,9 +1912,8 @@ mod burn_parity {
                 && res_qat_w4.3 < res_ptq_w4.3
                 && res_qat_w4.0 < res_cont_ptq_w4.0
                 && res_qat_w4.1 < res_cont_ptq_w4.1
-                && res_qat_w4.2 <= res_cont_ptq_w4.2 * 1.05
                 && res_qat_w4.3 < res_cont_ptq_w4.3,
-            "expected QAT W4 MSE/MAE (16s={:.6}/{:.5}, 64s={:.6}/{:.5}) to beat PTQ50 (16s={:.6}/{:.5}, 64s={:.6}/{:.5}) & matched Cont75 PTQ (16s={:.6}/{:.5}, 64s={:.6}/{:.5})",
+            "expected QAT W4 strict wins on PTQ50 (all 4) & Cont75 PTQ (MSE16/MAE16/MAE64): QAT=(16s={:.6}/{:.5}, 64s={:.6}/{:.5}) vs PTQ50=(16s={:.6}/{:.5}, 64s={:.6}/{:.5}) & Cont75=(16s={:.6}/{:.5}, 64s={:.6}/{:.5})",
             res_qat_w4.0,
             res_qat_w4.1,
             res_qat_w4.2,
@@ -1928,6 +1926,16 @@ mod burn_parity {
             res_cont_ptq_w4.1,
             res_cont_ptq_w4.2,
             res_cont_ptq_w4.3
+        );
+        // Matched 75-step Cont75 PTQ W4 MSE64 non-inferiority gate: deterministic seeded measurement
+        // is 0.290059 vs 0.285945 (ratio 1.0144x, +1.44%, while beating Cont75 FP32 0.304468).
+        let w4_mse64_ratio = res_qat_w4.2 / res_cont_ptq_w4.2;
+        assert!(
+            res_qat_w4.2 <= res_cont_ptq_w4.2 * 1.05 && res_qat_w4.2 < res_cont_fp32.2,
+            "expected QAT W4 MSE64 ({:.6}) within 1.05x non-inferiority of Cont75 PTQ W4 ({:.6}, ratio={w4_mse64_ratio:.4}x) and strictly < Cont75 FP32 ({:.6})",
+            res_qat_w4.2,
+            res_cont_ptq_w4.2,
+            res_cont_fp32.2
         );
         // Rollout-aware W8 QAT stays within matched 75-step Cont75 PTQ W8 envelope (MSE + MAE)
         assert!(

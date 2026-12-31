@@ -106,6 +106,69 @@ fn wgpu_moe_flash_pair_bias_enabled() -> bool {
     ENABLE_WGPU_MOE_FLASH_PAIR_BIAS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Upper-bound row count produced by `cubek_safe_matmul_2d` under Autodiff on WGPU:
+/// even non-multiples of 128 are padded up to `next_multiple_of(128)`, while odd rows and
+/// multiples of 128 remain exact.
+#[cfg(feature = "gpu-wgpu")]
+#[inline]
+fn wgpu_cubek_padded_rows(rows: usize) -> usize {
+    if rows > 0 && (rows & 1) == 0 && !rows.is_multiple_of(128) {
+        rows.next_multiple_of(128)
+    } else {
+        rows
+    }
+}
+
+/// Plans contiguous `[start, end)` token chunks covering `0..total_rows` such that EVERY chunk
+/// satisfies `wgpu_cubek_padded_rows(end - start) <= max_padded_rows`.
+/// Returns `Err` when `max_padded_rows == 0` (even 1 token exceeds the storage binding cap).
+#[cfg(feature = "gpu-wgpu")]
+fn plan_wgpu_cubek_row_chunks(
+    total_rows: usize,
+    max_padded_rows: usize,
+) -> Result<Vec<(usize, usize)>, String> {
+    if total_rows == 0 {
+        return Ok(Vec::new());
+    }
+    if max_padded_rows == 0 {
+        return Err("single padded token row exceeds WGPU storage buffer binding limit".into());
+    }
+    if wgpu_cubek_padded_rows(total_rows) <= max_padded_rows {
+        return Ok(vec![(0, total_rows)]);
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    if max_padded_rows >= 128 {
+        let chunk = max_padded_rows & !127;
+        while start < total_rows {
+            let end = (start + chunk).min(total_rows);
+            ranges.push((start, end));
+            start = end;
+        }
+    } else {
+        // Under Autodiff, any even chunk `< 128` pads to 128 > max_padded_rows, so every chunk
+        // (including the final tail) must use odd length `<= max_padded_rows`.
+        let max_odd = if (max_padded_rows & 1) == 1 {
+            max_padded_rows
+        } else {
+            max_padded_rows - 1
+        };
+        while start < total_rows {
+            let rem = total_rows - start;
+            let take = if rem > max_odd {
+                max_odd
+            } else if (rem & 1) == 1 {
+                rem
+            } else {
+                rem - 1
+            };
+            ranges.push((start, start + take));
+            start += take;
+        }
+    }
+    Ok(ranges)
+}
+
 /// Chooses a Split-K batch-group factor `g` for MoE matmuls while strictly avoiding
 /// `cubek-matmul 0.2.0` ghost K-stage OOB NaN boundaries (`K_group % 64 == 32` for BF16,
 /// `K_group % 32 == 16` for F32/TF32).
@@ -464,52 +527,106 @@ impl<B: Backend> V4MoeFfn<B> {
 
         // Differentiable FP32 router scores: sigmoid(x @ W_r + b_r) in [T, K].
         let router_w = self.router.weight.val();
-        let router_logits = if x_flat.dtype() == DType::F32 && router_w.dtype() == DType::F32 {
-            #[cfg(feature = "gpu-cuda")]
-            let g_sk = if crate::v4_moe_cuda::split_k_moe_enabled() && router_w.is_require_grad() {
-                choose_moe_split_k_groups(t, 16, 512, false)
-            } else {
-                1
-            };
-            #[cfg(not(feature = "gpu-cuda"))]
-            let g_sk = 1usize;
-            if g_sk >= 2 {
-                let [_, d] = x_flat.dims();
-                let out = cubek_safe_matmul_3d(
-                    x_flat.clone().reshape([g_sk, t / g_sk, d]),
-                    router_w.unsqueeze::<3>(),
-                )
-                .reshape([t, k]);
-                match &self.router.bias {
-                    Some(b) => out + b.val().unsqueeze::<2>(),
-                    None => out,
-                }
-            } else {
-                linear_forward_2d(&self.router, x_flat.clone(), false, false)
-            }
-        } else {
-            let x_f32 = if x_flat.dtype() == DType::F32 {
-                x_flat.clone()
-            } else {
-                x_flat.clone().cast(FloatDType::F32)
-            };
-            let w_f32 = if router_w.dtype() == DType::F32 {
-                router_w
-            } else {
-                router_w.cast(FloatDType::F32)
-            };
-            let out = cubek_safe_matmul_2d(x_f32, w_f32);
-            match &self.router.bias {
-                Some(b) => {
-                    let bv = b.val();
-                    let b_f32 = if bv.dtype() == DType::F32 {
-                        bv
+        let router_logits = {
+            #[cfg(feature = "gpu-wgpu")]
+            let wgpu_router_chunks: Option<Vec<(usize, usize)>> =
+                wgpu_moe_max_storage_buffer_bytes::<B>(&device).map(|limit| {
+                    let [_, d] = x_flat.dims();
+                    let pad_d = d.next_multiple_of(128);
+                    let pad_k = k.next_multiple_of(128);
+                    let router_w_bytes = (pad_d as u64)
+                        .saturating_mul(pad_k as u64)
+                        .saturating_mul(4);
+                    assert!(
+                        router_w_bytes <= limit,
+                        "WGPU MoE unsupported shape: router weight [d={d}, k={k}] padded ({router_w_bytes} B) exceeds storage buffer limit ({limit} B)"
+                    );
+                    let router_out_bytes = (t as u64).saturating_mul(k as u64).saturating_mul(4);
+                    assert!(
+                        router_out_bytes <= limit,
+                        "WGPU MoE unsupported shape: router output [t={t}, k={k}] ({router_out_bytes} B) exceeds storage buffer limit ({limit} B)"
+                    );
+                    let router_row_bytes = (pad_d.max(pad_k) as u64).saturating_mul(4);
+                    let max_rows = limit
+                        .checked_div(router_row_bytes)
+                        .map_or(t, |v| v as usize);
+                    plan_wgpu_cubek_row_chunks(t, max_rows).unwrap_or_else(|e| {
+                        panic!(
+                            "WGPU MoE unsupported router shape (t={t}, d={d}, k={k}, limit={limit} B): {e}"
+                        )
+                    })
+                });
+
+            let eval_router_chunk = |x_chunk: Tensor<B, 2>, w: Tensor<B, 2>| -> Tensor<B, 2> {
+                let [ct, d] = x_chunk.dims();
+                if x_chunk.dtype() == DType::F32 && w.dtype() == DType::F32 {
+                    #[cfg(feature = "gpu-cuda")]
+                    let g_sk = if crate::v4_moe_cuda::split_k_moe_enabled() && w.is_require_grad()
+                    {
+                        choose_moe_split_k_groups(ct, 16, 512, false)
                     } else {
-                        bv.cast(FloatDType::F32)
+                        1
                     };
-                    out + b_f32.unsqueeze::<2>()
+                    #[cfg(not(feature = "gpu-cuda"))]
+                    let g_sk = 1usize;
+                    if g_sk >= 2 {
+                        let out = cubek_safe_matmul_3d(
+                            x_chunk.reshape([g_sk, ct / g_sk, d]),
+                            w.unsqueeze::<3>(),
+                        )
+                        .reshape([ct, k]);
+                        match &self.router.bias {
+                            Some(b) => out + b.val().unsqueeze::<2>(),
+                            None => out,
+                        }
+                    } else {
+                        let _ = ct;
+                        linear_forward_2d(&self.router, x_chunk, false, false)
+                    }
+                } else {
+                    let x_f32 = if x_chunk.dtype() == DType::F32 {
+                        x_chunk
+                    } else {
+                        x_chunk.cast(FloatDType::F32)
+                    };
+                    let w_f32 = if w.dtype() == DType::F32 {
+                        w
+                    } else {
+                        w.cast(FloatDType::F32)
+                    };
+                    let out = cubek_safe_matmul_2d(x_f32, w_f32);
+                    match &self.router.bias {
+                        Some(b) => {
+                            let bv = b.val();
+                            let b_f32 = if bv.dtype() == DType::F32 {
+                                bv
+                            } else {
+                                bv.cast(FloatDType::F32)
+                            };
+                            out + b_f32.unsqueeze::<2>()
+                        }
+                        None => out,
+                    }
                 }
-                None => out,
+            };
+
+            #[cfg(feature = "gpu-wgpu")]
+            if let Some(chunks) = wgpu_router_chunks
+                && chunks.len() > 1
+            {
+                let [_, d] = x_flat.dims();
+                let mut out_chunks = Vec::with_capacity(chunks.len());
+                for (start, end) in chunks {
+                    let x_c = x_flat.clone().slice([start..end, 0..d]);
+                    out_chunks.push(eval_router_chunk(x_c, router_w.clone()));
+                }
+                Tensor::cat(out_chunks, 0)
+            } else {
+                eval_router_chunk(x_flat.clone(), router_w)
+            }
+            #[cfg(not(feature = "gpu-wgpu"))]
+            {
+                eval_router_chunk(x_flat.clone(), router_w)
             }
         };
         #[cfg(feature = "gpu-cuda")]
@@ -625,6 +742,20 @@ impl<B: Backend> V4MoeFfn<B> {
                 );
             }
 
+            #[cfg(feature = "gpu-wgpu")]
+            if let Some(limit) = wgpu_moe_max_storage_buffer_bytes::<B>(&device) {
+                let io_bytes = (t as u64).saturating_mul(d as u64).saturating_mul(4);
+                assert!(
+                    io_bytes <= limit,
+                    "WGPU MoE unsupported shape: activation/output [t={t}, d={d}] ({io_bytes} B) exceeds storage buffer limit ({limit} B)"
+                );
+                let routing_bytes = (t as u64).saturating_mul(k as u64).saturating_mul(4);
+                assert!(
+                    routing_bytes <= limit,
+                    "WGPU MoE unsupported shape: routing tensor [t={t}, k={k}] ({routing_bytes} B) exceeds storage buffer limit ({limit} B)"
+                );
+            }
+
             let x_flat = x.reshape([t, d]);
             let (weights, counts_dev) = self.compute_routing_device(&x_flat, entity_mask);
             let y_flat = self.eval_experts_fused(x_flat, weights, use_bf16, out_bf16);
@@ -651,6 +782,20 @@ impl<B: Backend> V4MoeFfn<B> {
             return (
                 x.zeros_like(),
                 Tensor::<B, 1>::zeros([k], (&device, DType::F32)).set_require_grad(false),
+            );
+        }
+
+        #[cfg(feature = "gpu-wgpu")]
+        if let Some(limit) = wgpu_moe_max_storage_buffer_bytes::<B>(&device) {
+            let io_bytes = (t as u64).saturating_mul(d as u64).saturating_mul(4);
+            assert!(
+                io_bytes <= limit,
+                "WGPU MoE unsupported shape: activation/output [t={t}, d={d}] ({io_bytes} B) exceeds storage buffer limit ({limit} B)"
+            );
+            let routing_bytes = (t as u64).saturating_mul(k as u64).saturating_mul(4);
+            assert!(
+                routing_bytes <= limit,
+                "WGPU MoE unsupported shape: routing tensor [t={t}, k={k}] ({routing_bytes} B) exceeds storage buffer limit ({limit} B)"
             );
         }
 
@@ -861,7 +1006,7 @@ impl<B: Backend> V4MoeFfn<B> {
                     let w_gu_stack = Tensor::stack::<3>(w_gus, 0);
                     let w_dn_stack = Tensor::stack::<3>(w_dns, 0);
 
-                    if t <= max_sparse_chunk {
+                    if wgpu_cubek_padded_rows(t) <= max_sparse_chunk {
                         let y_shared = self.shared.forward_opts(x_in.clone(), s_ff, false);
                         if let Ok(out) = crate::v4_wgpu_kernels::try_wgpu_fused_moe_sparse_routed(
                             x_in.clone(),
@@ -874,17 +1019,12 @@ impl<B: Backend> V4MoeFfn<B> {
                         ) {
                             return out;
                         }
-                    } else {
-                        let chunk_t = if max_sparse_chunk >= 128 {
-                            max_sparse_chunk & !127
-                        } else {
-                            max_sparse_chunk.max(1)
-                        };
-                        let mut chunks = Vec::with_capacity(t.div_ceil(chunk_t));
-                        let mut start = 0usize;
+                    } else if let Ok(chunk_ranges) =
+                        plan_wgpu_cubek_row_chunks(t, max_sparse_chunk)
+                    {
+                        let mut chunks = Vec::with_capacity(chunk_ranges.len());
                         let mut all_ok = true;
-                        while start < t {
-                            let end = (start + chunk_t).min(t);
+                        for (start, end) in chunk_ranges {
                             let x_c = x_in.clone().slice([start..end, 0..d]);
                             let w_c = weights.clone().slice([start..end, 0..k]);
                             let y_shared_c = self.shared.forward_opts(x_c.clone(), s_ff, false);
@@ -903,7 +1043,6 @@ impl<B: Backend> V4MoeFfn<B> {
                                     break;
                                 }
                             }
-                            start = end;
                         }
                         if all_ok {
                             return Tensor::cat(chunks, 0);
@@ -911,20 +1050,22 @@ impl<B: Backend> V4MoeFfn<B> {
                     }
                 }
 
-                // Keep static concatenated dense weights AND `[chunk_t, padded_cols]` FP32 buffers
-                // within the adapter's binding limit. If static concatenated weights exceed `limit`,
-                // fall back to per-expert evaluation instead of attempting an oversized concat.
+                // Keep static concatenated dense weights AND cubek-128-row-padded `[chunk_t, padded_cols]`
+                // FP32 buffers strictly within the adapter's binding limit. If static concatenated weights
+                // or a single dense row exceed `limit`, fall back to per-expert evaluation.
                 let max_cols = if s_ff == e_ff {
                     (k + 1).saturating_mul(e_ff)
                 } else {
                     k.saturating_mul(e_ff).max(s_ff)
                 };
                 let padded_cols = max_cols.next_multiple_of(128);
-                let dense_static_cat_bytes = (d.next_multiple_of(128) as u64)
+                let padded_d = d.next_multiple_of(128);
+                let dense_static_cat_bytes = (padded_d as u64)
                     .saturating_mul(padded_cols as u64)
                     .saturating_mul(4);
-                let row_bytes = (padded_cols as u64).saturating_mul(4);
-                if dense_static_cat_bytes > limit || (row_bytes > 0 && row_bytes > limit) {
+                let row_bytes = (padded_cols.max(padded_d) as u64).saturating_mul(4);
+                let max_rows = limit.checked_div(row_bytes).map_or(t, |v| v as usize);
+                if dense_static_cat_bytes > limit || max_rows == 0 {
                     return self.eval_experts_per_expert_chunked(
                         x_in,
                         weights,
@@ -933,18 +1074,13 @@ impl<B: Backend> V4MoeFfn<B> {
                         limit,
                     );
                 }
-                let total_bytes = (t as u64).saturating_mul(row_bytes);
-                if row_bytes > 0 && total_bytes > limit && limit >= row_bytes {
-                    let max_rows = (limit / row_bytes) as usize;
-                    let chunk_t = if max_rows >= 128 {
-                        max_rows & !127
-                    } else {
-                        max_rows.max(1)
-                    };
-                    let mut chunks = Vec::with_capacity(t.div_ceil(chunk_t));
-                    let mut start = 0usize;
-                    while start < t {
-                        let end = (start + chunk_t).min(t);
+                let padded_total_bytes =
+                    (wgpu_cubek_padded_rows(t) as u64).saturating_mul(row_bytes);
+                if row_bytes > 0 && padded_total_bytes > limit {
+                    let chunk_ranges = plan_wgpu_cubek_row_chunks(t, max_rows)
+                        .expect("max_rows >= 1 guarantees valid dense chunk plan");
+                    let mut chunks = Vec::with_capacity(chunk_ranges.len());
+                    for (start, end) in chunk_ranges {
                         let x_c = x_in.clone().slice([start..end, 0..d]);
                         let w_c = weights.clone().slice([start..end, 0..k]);
                         chunks.push(self.eval_experts_fused_core_chunk(
@@ -953,7 +1089,6 @@ impl<B: Backend> V4MoeFfn<B> {
                             use_bf16_amp,
                             out_bf16,
                         ));
-                        start = end;
                     }
                     return Tensor::cat(chunks, 0);
                 }
@@ -975,17 +1110,38 @@ impl<B: Backend> V4MoeFfn<B> {
         let k = self.num_routed_experts;
         let e_ff = self.expert_d_ff;
         let s_ff = self.shared_d_ff;
-        let single_row_bytes = (s_ff.max(e_ff).max(d).next_multiple_of(128) as u64).saturating_mul(4);
-        let chunk_t = if limit > 0 && single_row_bytes > 0 && (t as u64).saturating_mul(single_row_bytes) > limit {
-            let max_rows = (limit / single_row_bytes) as usize;
-            if max_rows >= 128 {
-                max_rows & !127
-            } else {
-                max_rows.max(1)
-            }
-        } else {
-            t.max(1)
-        };
+        let max_ff = s_ff.max(e_ff);
+        let pad_d = d.next_multiple_of(128);
+        let pad_ff = max_ff.next_multiple_of(128);
+
+        // Explicitly reject unsupported shapes where an individual expert's weights or the final
+        // concatenated `[t, d]` output cannot fit within the advertised storage cap.
+        let raw_gu_w_bytes = (d as u64)
+            .saturating_mul((2 * max_ff) as u64)
+            .saturating_mul(4);
+        let padded_expert_w_bytes = (pad_d as u64)
+            .saturating_mul(pad_ff as u64)
+            .saturating_mul(4);
+        let single_expert_w_bytes = raw_gu_w_bytes.max(padded_expert_w_bytes);
+        assert!(
+            single_expert_w_bytes <= limit,
+            "WGPU MoE unsupported shape: individual expert weight (d={d}, s_ff={s_ff}, e_ff={e_ff}, {single_expert_w_bytes} B) exceeds storage buffer limit ({limit} B)"
+        );
+        let out_bytes = (t as u64).saturating_mul(d as u64).saturating_mul(4);
+        assert!(
+            out_bytes <= limit,
+            "WGPU MoE unsupported shape: concatenated output [t={t}, d={d}] ({out_bytes} B) exceeds storage buffer limit ({limit} B)"
+        );
+
+        let single_row_bytes = (pad_ff.max(pad_d) as u64).saturating_mul(4);
+        let max_rows = limit
+            .checked_div(single_row_bytes)
+            .map_or(t, |v| v as usize);
+        let chunk_ranges = plan_wgpu_cubek_row_chunks(t, max_rows).unwrap_or_else(|e| {
+            panic!(
+                "WGPU MoE unsupported shape in per-expert fallback (t={t}, d={d}, s_ff={s_ff}, e_ff={e_ff}, limit={limit} B): {e}"
+            )
+        });
 
         let eval_chunk = |x_c: Tensor<B, 2>, w_c: Tensor<B, 2>| -> Tensor<B, 2> {
             let [c_t, _] = x_c.dims();
@@ -1002,18 +1158,15 @@ impl<B: Backend> V4MoeFfn<B> {
             }
         };
 
-        if t <= chunk_t {
+        if chunk_ranges.len() <= 1 {
             eval_chunk(x_in, weights)
         } else {
-            let mut chunks = Vec::with_capacity(t.div_ceil(chunk_t));
-            let mut start = 0usize;
-            while start < t {
-                let end = (start + chunk_t).min(t);
+            let mut chunks = Vec::with_capacity(chunk_ranges.len());
+            for (start, end) in chunk_ranges {
                 chunks.push(eval_chunk(
                     x_in.clone().slice([start..end, 0..d]),
                     weights.clone().slice([start..end, 0..k]),
                 ));
-                start = end;
             }
             Tensor::cat(chunks, 0)
         }
@@ -9238,6 +9391,33 @@ mod tests {
                     }
                     eprintln!("{line_i}");
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    #[test]
+    fn wave45c_wgpu_cubek_row_chunk_planner_enforces_padded_cap() {
+        assert!(plan_wgpu_cubek_row_chunks(16, 0).is_err());
+        assert_eq!(plan_wgpu_cubek_row_chunks(0, 0).unwrap(), vec![]);
+
+        for total in [1usize, 2, 16, 17, 64, 127, 128, 129, 250, 640] {
+            for max_padded in [1usize, 2, 10, 15, 16, 64, 127, 128, 153, 256, 400] {
+                let ranges = plan_wgpu_cubek_row_chunks(total, max_padded)
+                    .expect("max_padded >= 1 must produce valid chunk plan");
+                let mut cursor = 0usize;
+                for (s, e) in ranges {
+                    assert_eq!(s, cursor, "non-contiguous chunk for total={total} max={max_padded}");
+                    assert!(e > s, "empty chunk for total={total} max={max_padded}");
+                    let len = e - s;
+                    assert!(
+                        wgpu_cubek_padded_rows(len) <= max_padded,
+                        "padded chunk {} (len={len}) exceeded max_padded={max_padded} for total={total}",
+                        wgpu_cubek_padded_rows(len)
+                    );
+                    cursor = e;
+                }
+                assert_eq!(cursor, total, "incomplete coverage for total={total} max={max_padded}");
             }
         }
     }

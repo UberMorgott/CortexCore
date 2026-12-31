@@ -17,12 +17,49 @@ pub const MIN_POWER_EMA_REL_WIDTH: f64 = 1e-6;
 
 /// Power-function EMA profile `p_gamma(x) = (gamma + 1) * x^gamma` on `x in [0, 1]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawPowerEmaProfile")]
 pub struct PowerEmaProfile {
     /// Target relative standard deviation `sigma_rel` (fraction of training horizon).
     pub sigma_rel: f64,
     /// Power-function exponent `gamma >= 0.0` solving
     /// `sigma_rel^2 = (gamma + 1) / ((gamma + 2)^2 * (gamma + 3))`.
     pub gamma: f64,
+}
+
+#[derive(Deserialize)]
+struct RawPowerEmaProfile {
+    sigma_rel: f64,
+    gamma: f64,
+}
+
+impl TryFrom<RawPowerEmaProfile> for PowerEmaProfile {
+    type Error = String;
+
+    fn try_from(raw: RawPowerEmaProfile) -> Result<Self, Self::Error> {
+        if !raw.gamma.is_finite() || raw.gamma < 0.0 {
+            return Err(format!("invalid PowerEmaProfile gamma: {}", raw.gamma));
+        }
+        if !raw.sigma_rel.is_finite()
+            || raw.sigma_rel <= 0.0
+            || raw.sigma_rel > MAX_POWER_EMA_REL_WIDTH + 1e-12
+        {
+            return Err(format!(
+                "invalid PowerEmaProfile sigma_rel: {}",
+                raw.sigma_rel
+            ));
+        }
+        let expected_sigma = Self::rel_width_for_gamma(raw.gamma);
+        if (raw.sigma_rel - expected_sigma).abs() > 1e-6 * expected_sigma.max(1.0) {
+            return Err(format!(
+                "inconsistent PowerEmaProfile: sigma_rel={} does not match gamma={} (expected {expected_sigma})",
+                raw.sigma_rel, raw.gamma
+            ));
+        }
+        Ok(Self {
+            sigma_rel: raw.sigma_rel,
+            gamma: raw.gamma,
+        })
+    }
 }
 
 impl PowerEmaProfile {
@@ -106,18 +143,79 @@ impl PowerEmaProfile {
 
 /// Single tracked power-function EMA snapshot (`profile`, `step`, flat FP32 `weights`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawPowerEmaSnapshot")]
 pub struct PowerEmaSnapshot {
     pub profile: PowerEmaProfile,
     pub step: u64,
     pub weights: Vec<f32>,
 }
 
+#[derive(Deserialize)]
+struct RawPowerEmaSnapshot {
+    profile: PowerEmaProfile,
+    step: u64,
+    weights: Vec<f32>,
+}
+
+impl TryFrom<RawPowerEmaSnapshot> for PowerEmaSnapshot {
+    type Error = String;
+
+    fn try_from(raw: RawPowerEmaSnapshot) -> Result<Self, Self::Error> {
+        if let Some(idx) = raw.weights.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "PowerEmaSnapshot contains non-finite weight at index {idx}"
+            ));
+        }
+        Ok(Self {
+            profile: raw.profile,
+            step: raw.step,
+            weights: raw.weights,
+        })
+    }
+}
+
 /// Online bank of 2–3 power-function EMA weight snapshots updated in-place with zero steady-state
 /// heap allocations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawPowerEmaBank")]
 pub struct PowerEmaBank {
     step: u64,
     snapshots: Vec<PowerEmaSnapshot>,
+}
+
+#[derive(Deserialize)]
+struct RawPowerEmaBank {
+    step: u64,
+    snapshots: Vec<PowerEmaSnapshot>,
+}
+
+impl TryFrom<RawPowerEmaBank> for PowerEmaBank {
+    type Error = String;
+
+    fn try_from(raw: RawPowerEmaBank) -> Result<Self, Self::Error> {
+        if raw.snapshots.is_empty() {
+            return Err("PowerEmaBank requires at least one snapshot".into());
+        }
+        let expected_len = raw.snapshots[0].weights.len();
+        for (idx, snap) in raw.snapshots.iter().enumerate() {
+            if snap.weights.len() != expected_len {
+                return Err(format!(
+                    "PowerEmaBank snapshot #{idx} length mismatch: expected {expected_len}, got {}",
+                    snap.weights.len()
+                ));
+            }
+            if snap.step != raw.step {
+                return Err(format!(
+                    "PowerEmaBank snapshot #{idx} step {} != bank step {}",
+                    snap.step, raw.step
+                ));
+            }
+        }
+        Ok(Self {
+            step: raw.step,
+            snapshots: raw.snapshots,
+        })
+    }
 }
 
 impl PowerEmaBank {
@@ -570,16 +668,39 @@ pub fn synthesize_post_hoc_ema(
         &heap_weights
     };
 
+    let base_weights = &snapshots[k - 1].weights;
+    // Preflight FP32 representability BEFORE mutating `out` so overflow leaves `out` untouched.
+    if coeffs.iter().any(|&c| !c.is_finite() || !(0.0..=1.0).contains(&c)) {
+        for idx in 0..n {
+            let base = base_weights[idx] as f64;
+            let mut acc = base;
+            for j in 0..(k - 1) {
+                acc += coeffs[j] * ((snapshots[j].weights[idx] as f64) - base);
+            }
+            let val = acc as f32;
+            if !val.is_finite() {
+                return Err(format!(
+                    "synthesize_post_hoc_ema: synthesized weight at index {idx} overflowed f32 (f64={acc})"
+                ));
+            }
+        }
+    }
+
     out.clear();
     out.resize(n, 0.0f32);
-    let base_weights = &snapshots[k - 1].weights;
     for idx in 0..n {
         let base = base_weights[idx] as f64;
         let mut acc = base;
         for j in 0..(k - 1) {
             acc += coeffs[j] * ((snapshots[j].weights[idx] as f64) - base);
         }
-        out[idx] = acc as f32;
+        let val = acc as f32;
+        if !val.is_finite() {
+            return Err(format!(
+                "synthesize_post_hoc_ema: synthesized weight at index {idx} overflowed f32 (f64={acc})"
+            ));
+        }
+        out[idx] = val;
     }
     Ok(())
 }
@@ -821,5 +942,94 @@ mod tests {
         bank8.synthesize_into(0.11, &mut out8).unwrap();
         assert_eq!(out8.as_ptr(), ptr8);
         assert_eq!(out8, vec![2.75f32; 12]);
+    }
+
+    #[test]
+    fn wave45c_power_ema_extrapolation_f32_overflow_and_serde_validation() {
+        // 1. Finite snapshot weights that overflow f32 upon extrapolation (`gamma=[0, 1]`,
+        //    target `gamma=2`, values `[0.0, f32::MAX]`) must return Err with offending index
+        //    and leave `out` completely untouched.
+        let snaps = vec![
+            PowerEmaSnapshot {
+                profile: PowerEmaProfile::from_gamma(0.0),
+                step: 1000,
+                weights: vec![1.0f32, 0.0f32],
+            },
+            PowerEmaSnapshot {
+                profile: PowerEmaProfile::from_gamma(1.0),
+                step: 1000,
+                weights: vec![1.0f32, f32::MAX],
+            },
+        ];
+        let target_sigma = PowerEmaProfile::rel_width_for_gamma(2.0);
+        let sentinel = vec![7.5f32, -3.25f32];
+        let mut out = sentinel.clone();
+        let err = synthesize_post_hoc_ema(&snaps, target_sigma, 1000, &mut out)
+            .expect_err("extrapolating [0.0, f32::MAX] past f32::MAX must return Err");
+        assert!(
+            err.contains("index 1"),
+            "expected offending index 1 in error: {err}"
+        );
+        assert_eq!(out, sentinel, "overflow error must not mutate out");
+
+        // 2. Valid PowerEmaBank round-trips cleanly through serde_json.
+        let mut bank = PowerEmaBank::default_bank(4);
+        bank.update(&[1.0, -2.0, 3.5, 0.25]);
+        let json = serde_json::to_string(&bank).expect("serialize bank");
+        let parsed: PowerEmaBank = serde_json::from_str(&json).expect("deserialize valid bank");
+        assert_eq!(parsed, bank);
+
+        // 3. Reject empty snapshot bank.
+        let empty_json = r#"{"step":0,"snapshots":[]}"#;
+        assert!(
+            serde_json::from_str::<PowerEmaBank>(empty_json).is_err(),
+            "empty bank must be rejected on deserialization"
+        );
+
+        // 4. Reject unequal snapshot lengths.
+        let p0 = PowerEmaProfile::from_sigma_rel(0.05);
+        let p1 = PowerEmaProfile::from_sigma_rel(0.15);
+        let unequal_json = format!(
+            r#"{{"step":1,"snapshots":[{{"profile":{{"sigma_rel":{},"gamma":{}}},"step":1,"weights":[1.0,2.0]}},{{"profile":{{"sigma_rel":{},"gamma":{}}},"step":1,"weights":[1.0]}}]}}"#,
+            p0.sigma_rel, p0.gamma, p1.sigma_rel, p1.gamma
+        );
+        assert!(
+            serde_json::from_str::<PowerEmaBank>(&unequal_json).is_err(),
+            "unequal snapshot lengths must be rejected"
+        );
+
+        // 5. Reject mismatched snapshot step vs bank step.
+        let bad_step_json = format!(
+            r#"{{"step":5,"snapshots":[{{"profile":{{"sigma_rel":{},"gamma":{}}},"step":4,"weights":[1.0,2.0]}}]}}"#,
+            p0.sigma_rel, p0.gamma
+        );
+        assert!(
+            serde_json::from_str::<PowerEmaBank>(&bad_step_json).is_err(),
+            "mismatched snapshot step must be rejected"
+        );
+
+        // 6. Reject invalid profile (negative gamma / mismatched sigma_rel).
+        let bad_profile_json = r#"{"step":1,"snapshots":[{"profile":{"sigma_rel":0.1,"gamma":-1.0},"step":1,"weights":[1.0]}]}"#;
+        assert!(
+            serde_json::from_str::<PowerEmaBank>(bad_profile_json).is_err(),
+            "negative gamma must be rejected"
+        );
+        let inconsistent_profile_json = r#"{"step":1,"snapshots":[{"profile":{"sigma_rel":0.25,"gamma":100.0},"step":1,"weights":[1.0]}]}"#;
+        assert!(
+            serde_json::from_str::<PowerEmaBank>(inconsistent_profile_json).is_err(),
+            "inconsistent sigma_rel vs gamma must be rejected"
+        );
+
+        // 7. Reject non-finite weights via custom serde value (JSON has no NaN literal, test
+        //    via TryFrom + serde_json::Value / RawPowerEmaSnapshot validation).
+        let bad_snap = RawPowerEmaSnapshot {
+            profile: p0,
+            step: 1,
+            weights: vec![1.0, f32::NAN],
+        };
+        assert!(
+            PowerEmaSnapshot::try_from(bad_snap).is_err(),
+            "NaN weight must be rejected by TryFrom"
+        );
     }
 }
