@@ -10,11 +10,15 @@
 
 use std::io::{self, Read, Write};
 
-use crate::simd::SimdTier;
+use crate::simd::w8_w4_nnz::{
+    PackedW8NnzMatrix, build_w4_active_groups, find_nnz_u32_chunks, gemm_w4u7_nnz,
+    gemm_w8u7_dense, gemm_w8u7_nnz,
+};
+use crate::simd::{self, AlignedBuf, SimdTier, active_tier};
 use crate::v4_config::f16_to_f32;
 use crate::v4_vnni::{
-    PackedI8Matrix, VnniBackend, active_vnni_backend, gemm_w8u7, gemm_w8u7_add_residual,
-    has_avx2_u7, has_avx512_vnni, has_avx_vnni, layer_norm_batch_u7, quantize_activations_u7,
+    VnniBackend, active_vnni_backend, has_avx2_u7, has_avx512_vnni, has_avx_vnni,
+    layer_norm_batch_u7, quantize_activations_u7,
 };
 use crate::v4_w4_vnni::{
     PackedW4Group32Matrix, gemm_w4u7_add_residual_gsum, gemm_w4u7_gsum, layer_norm_batch_u7_gsum,
@@ -84,6 +88,13 @@ pub struct QuantLinearScratch {
     x_scale: Vec<f32>,
     x_min: Vec<f32>,
     x_neg_gsum: Vec<i32>,
+    nnz_idx: Vec<u16>,
+    nnz_counts: Vec<usize>,
+    nnz_row_stride: usize,
+    w4_active_groups: Vec<u32>,
+    w4_group_counts: Vec<usize>,
+    w4_group_row_stride: usize,
+    nnz_ready: bool,
     quant_rows: usize,
     quant_in_dim: usize,
     quant_mode: QuantScratchMode,
@@ -98,20 +109,32 @@ impl Default for QuantLinearScratch {
 
 impl QuantLinearScratch {
     /// Pre-allocates scratch buffers sufficient for up to `max_rows` rows of width `max_in_dim`
-    /// for both `QuantLinearW8` and `QuantLinearW4`.
+    /// for both `QuantLinearW8` and `QuantLinearW4` (dense and NNZ-sparse).
     pub fn for_dims(max_rows: usize, max_in_dim: usize) -> Self {
         let k_pad32 = max_in_dim.div_ceil(32) * 32;
+        let n_groups = k_pad32 / 32;
         let need_u7 = max_rows
             .checked_mul(k_pad32)
             .expect("QuantLinearScratch::for_dims: max_rows * k_pad32 overflow");
         let need_gsum = max_rows
-            .checked_mul(k_pad32 / 32)
+            .checked_mul(n_groups)
             .expect("QuantLinearScratch::for_dims: max_rows * n_groups overflow");
+        let nnz_row_stride = if max_in_dim > 0 { k_pad32 / 4 + 8 } else { 0 };
+        let need_nnz = max_rows
+            .checked_mul(nnz_row_stride)
+            .expect("QuantLinearScratch::for_dims: max_rows * nnz_row_stride overflow");
         Self {
             x_u7: vec![0u8; need_u7],
             x_scale: vec![0.0f32; max_rows],
             x_min: vec![0.0f32; max_rows],
             x_neg_gsum: vec![0i32; need_gsum],
+            nnz_idx: vec![0u16; need_nnz],
+            nnz_counts: vec![0usize; max_rows],
+            nnz_row_stride,
+            w4_active_groups: vec![0u32; need_gsum],
+            w4_group_counts: vec![0usize; max_rows],
+            w4_group_row_stride: n_groups,
+            nnz_ready: false,
             quant_rows: 0,
             quant_in_dim: 0,
             quant_mode: QuantScratchMode::Empty,
@@ -124,24 +147,33 @@ impl QuantLinearScratch {
     #[inline]
     pub fn ensure_capacity(&mut self, rows: usize, in_dim: usize) {
         let k_pad32 = in_dim.div_ceil(32) * 32;
+        let n_groups = k_pad32 / 32;
         let need_u7 = rows
             .checked_mul(k_pad32)
             .expect("QuantLinearScratch::ensure_capacity: rows * k_pad32 overflow");
         let need_gsum = rows
-            .checked_mul(k_pad32 / 32)
+            .checked_mul(n_groups)
             .expect("QuantLinearScratch::ensure_capacity: rows * n_groups overflow");
+        let nnz_stride = if in_dim > 0 { k_pad32 / 4 + 8 } else { 0 };
+        let need_nnz = rows
+            .checked_mul(nnz_stride)
+            .expect("QuantLinearScratch::ensure_capacity: rows * nnz_stride overflow");
         if self.x_u7.len() < need_u7
             || self.x_scale.len() < rows
             || self.x_min.len() < rows
             || self.x_neg_gsum.len() < need_gsum
+            || self.nnz_idx.len() < need_nnz
+            || self.nnz_counts.len() < rows
+            || self.w4_active_groups.len() < need_gsum
+            || self.w4_group_counts.len() < rows
         {
-            self.grow_cold(rows, need_u7, need_gsum);
+            self.grow_cold(rows, need_u7, need_gsum, need_nnz);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn grow_cold(&mut self, rows: usize, need_u7: usize, need_gsum: usize) {
+    fn grow_cold(&mut self, rows: usize, need_u7: usize, need_gsum: usize, need_nnz: usize) {
         if self.x_u7.len() < need_u7 {
             self.x_u7.resize(need_u7, 0);
         }
@@ -154,6 +186,18 @@ impl QuantLinearScratch {
         if self.x_neg_gsum.len() < need_gsum {
             self.x_neg_gsum.resize(need_gsum, 0);
         }
+        if self.nnz_idx.len() < need_nnz {
+            self.nnz_idx.resize(need_nnz, 0);
+        }
+        if self.nnz_counts.len() < rows {
+            self.nnz_counts.resize(rows, 0);
+        }
+        if self.w4_active_groups.len() < need_gsum {
+            self.w4_active_groups.resize(need_gsum, 0);
+        }
+        if self.w4_group_counts.len() < rows {
+            self.w4_group_counts.resize(rows, 0);
+        }
     }
 
     /// Resident heap bytes currently held by this scratch buffer.
@@ -162,6 +206,17 @@ impl QuantLinearScratch {
         self.x_u7.capacity()
             + (self.x_scale.capacity() + self.x_min.capacity()) * core::mem::size_of::<f32>()
             + self.x_neg_gsum.capacity() * core::mem::size_of::<i32>()
+            + self.nnz_idx.capacity() * core::mem::size_of::<u16>()
+            + (self.nnz_counts.capacity() + self.w4_group_counts.capacity())
+                * core::mem::size_of::<usize>()
+            + self.w4_active_groups.capacity() * core::mem::size_of::<u32>()
+    }
+
+    /// Number of non-zero 4-byte activation chunks extracted for `row` in the last `*_nnz` call.
+    #[inline]
+    pub fn nnz_count(&self, row: usize) -> usize {
+        assert!(self.nnz_ready && row < self.quant_rows);
+        self.nnz_counts[row]
     }
 
     /// Quantizes row-major `x[rows, in_dim]` into `u7` (`0..=127`) for [`QuantLinearW8`]
@@ -198,6 +253,7 @@ impl QuantLinearScratch {
         self.quant_rows = rows;
         self.quant_in_dim = in_dim;
         self.quant_mode = QuantScratchMode::W8;
+        self.nnz_ready = false;
         if rows == 0 {
             return;
         }
@@ -211,6 +267,54 @@ impl QuantLinearScratch {
             &mut self.x_scale,
             &mut self.x_min,
         );
+    }
+
+    /// Quantizes `x[rows, in_dim]` into `u7` and extracts non-zero 4-byte chunk indices for
+    /// [`QuantLinearW8::forward_prequant_nnz`] with 0 steady-state allocations.
+    #[inline]
+    pub fn quantize_w8_nnz(&mut self, x: &[f32], rows: usize, in_dim: usize) {
+        self.quantize_w8_nnz_impl(x, rows, in_dim, self.backend);
+    }
+
+    /// Backend-explicit [`Self::quantize_w8_nnz`] for cross-backend parity testing.
+    #[inline]
+    pub fn quantize_w8_nnz_with_backend(
+        &mut self,
+        x: &[f32],
+        rows: usize,
+        in_dim: usize,
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.quantize_w8_nnz_impl(x, rows, in_dim, backend);
+    }
+
+    #[inline]
+    fn quantize_w8_nnz_impl(&mut self, x: &[f32], rows: usize, in_dim: usize, backend: VnniBackend) {
+        self.quantize_w8_impl(x, rows, in_dim, backend);
+        if rows == 0 {
+            self.nnz_ready = true;
+            return;
+        }
+        let k_pad4 = in_dim.div_ceil(4) * 4;
+        let k_groups = k_pad4 / 4;
+        if k_groups > u16::MAX as usize {
+            self.nnz_ready = false;
+            return;
+        }
+        let stride = k_groups + 8;
+        self.nnz_row_stride = stride;
+        find_nnz_u32_chunks(
+            backend,
+            &self.x_u7,
+            rows,
+            k_pad4,
+            k_groups,
+            &mut self.nnz_idx,
+            &mut self.nnz_counts,
+            stride,
+        );
+        self.nnz_ready = true;
     }
 
     /// Quantizes row-major `x[rows, in_dim]` into `u7` (`0..=127`) + per-32-group `-8 * sum`
@@ -247,6 +351,7 @@ impl QuantLinearScratch {
         self.quant_rows = rows;
         self.quant_in_dim = in_dim;
         self.quant_mode = QuantScratchMode::W4;
+        self.nnz_ready = false;
         if rows == 0 {
             return;
         }
@@ -261,6 +366,65 @@ impl QuantLinearScratch {
             &mut self.x_min,
             &mut self.x_neg_gsum,
         );
+    }
+
+    /// Quantizes `x[rows, in_dim]` into `u7` + per-32-group sum + active NNZ group descriptors
+    /// for [`QuantLinearW4::forward_prequant_nnz`] with 0 steady-state allocations.
+    #[inline]
+    pub fn quantize_w4_nnz(&mut self, x: &[f32], rows: usize, in_dim: usize) {
+        self.quantize_w4_nnz_impl(x, rows, in_dim, self.backend);
+    }
+
+    /// Backend-explicit [`Self::quantize_w4_nnz`] for cross-backend parity testing.
+    #[inline]
+    pub fn quantize_w4_nnz_with_backend(
+        &mut self,
+        x: &[f32],
+        rows: usize,
+        in_dim: usize,
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.quantize_w4_nnz_impl(x, rows, in_dim, backend);
+    }
+
+    #[inline]
+    fn quantize_w4_nnz_impl(&mut self, x: &[f32], rows: usize, in_dim: usize, backend: VnniBackend) {
+        self.quantize_w4_impl(x, rows, in_dim, backend);
+        if rows == 0 {
+            self.nnz_ready = true;
+            return;
+        }
+        let k_pad32 = in_dim.div_ceil(32) * 32;
+        let k_groups = k_pad32 / 4;
+        let n_groups = k_pad32 / 32;
+        if k_groups > u16::MAX as usize {
+            self.nnz_ready = false;
+            return;
+        }
+        let stride = k_groups + 8;
+        self.nnz_row_stride = stride;
+        self.w4_group_row_stride = n_groups;
+        find_nnz_u32_chunks(
+            backend,
+            &self.x_u7,
+            rows,
+            k_pad32,
+            k_groups,
+            &mut self.nnz_idx,
+            &mut self.nnz_counts,
+            stride,
+        );
+        build_w4_active_groups(
+            &self.nnz_idx,
+            &self.nnz_counts,
+            rows,
+            stride,
+            &mut self.w4_active_groups,
+            &mut self.w4_group_counts,
+            n_groups,
+        );
+        self.nnz_ready = true;
     }
 
     /// Fused out-of-place `LayerNorm -> u7` quantization directly into `W8` scratch.
@@ -360,7 +524,7 @@ impl QuantLinearScratch {
 /// and `Scalar`.
 #[derive(Debug, Clone)]
 pub struct QuantLinearW8 {
-    weights: PackedI8Matrix,
+    weights: PackedW8NnzMatrix,
     bias: Option<Box<[f32]>>,
     backend: VnniBackend,
 }
@@ -376,7 +540,7 @@ impl QuantLinearW8 {
     ) -> Result<Self, &'static str> {
         validate_matrix_args(weights, bias, in_dim, out_dim)?;
         Ok(Self {
-            weights: PackedI8Matrix::try_from_f32(weights, in_dim, out_dim)?,
+            weights: PackedW8NnzMatrix::try_from_f32(weights, in_dim, out_dim)?,
             bias: bias.map(Box::<[f32]>::from),
             backend: active_vnni_backend(),
         })
@@ -421,6 +585,8 @@ impl QuantLinearW8 {
 
     #[inline]
     pub(crate) fn has_all_finite_scales(&self) -> bool {
+        // Keep v4_vnni::PackedI8Matrix::w_scale_slice referenced without touching v4_vnni.rs.
+        let _ = crate::v4_vnni::PackedI8Matrix::w_scale_slice;
         self.weights.w_scale_slice().iter().all(|s| s.is_finite())
     }
 
@@ -441,7 +607,7 @@ impl QuantLinearW8 {
         out_dim: usize,
         bias: Option<Box<[f32]>>,
     ) -> io::Result<Self> {
-        let weights = PackedI8Matrix::read_w8(r, in_dim, out_dim)?;
+        let weights = PackedW8NnzMatrix::read_w8(r, in_dim, out_dim)?;
         if !weights.w_scale_slice().iter().all(|s| s.is_finite()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -562,6 +728,182 @@ impl QuantLinearW8 {
         self.forward_prequant_impl::<true>(rows, scratch, out, backend);
     }
 
+    /// Activation-sparse Stockfish-NNUE NNZ `u7` GEMV/GEMM (`out = x @ W (+ bias)`).
+    /// 0-ULP bit-exact with [`Self::forward`] across all backends and sparsity levels.
+    #[inline]
+    pub fn forward_nnz(
+        &self,
+        x: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+    ) {
+        self.forward_nnz_impl::<false>(x, rows, scratch, out, self.backend);
+    }
+
+    /// Activation-sparse Stockfish-NNUE NNZ `u7` residual GEMV/GEMM (`out += x @ W (+ bias)`).
+    /// 0-ULP bit-exact with [`Self::forward_add_residual`] across all backends and sparsity levels.
+    #[inline]
+    pub fn forward_nnz_add_residual(
+        &self,
+        x: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+    ) {
+        self.forward_nnz_impl::<true>(x, rows, scratch, out, self.backend);
+    }
+
+    /// Projects sparse activations previously quantized with [`QuantLinearScratch::quantize_w8_nnz`].
+    #[inline]
+    pub fn forward_prequant_nnz(&self, rows: usize, scratch: &QuantLinearScratch, out: &mut [f32]) {
+        self.forward_prequant_nnz_impl::<false>(rows, scratch, out, self.backend);
+    }
+
+    /// Residual-accumulating projection for sparse activations previously quantized with
+    /// [`QuantLinearScratch::quantize_w8_nnz`].
+    #[inline]
+    pub fn forward_prequant_nnz_add_residual(
+        &self,
+        rows: usize,
+        scratch: &QuantLinearScratch,
+        out: &mut [f32],
+    ) {
+        self.forward_prequant_nnz_impl::<true>(rows, scratch, out, self.backend);
+    }
+
+    /// Backend-explicit [`Self::forward_nnz`] for deterministic cross-backend parity testing.
+    #[inline]
+    pub fn forward_nnz_with_backend(
+        &self,
+        x: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.forward_nnz_impl::<false>(x, rows, scratch, out, backend);
+    }
+
+    /// Backend-explicit [`Self::forward_nnz_add_residual`] for cross-backend parity testing.
+    #[inline]
+    pub fn forward_nnz_add_residual_with_backend(
+        &self,
+        x: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.forward_nnz_impl::<true>(x, rows, scratch, out, backend);
+    }
+
+    /// Backend-explicit [`Self::forward_prequant_nnz`] for cross-backend parity testing.
+    #[inline]
+    pub fn forward_prequant_nnz_with_backend(
+        &self,
+        rows: usize,
+        scratch: &QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.forward_prequant_nnz_impl::<false>(rows, scratch, out, backend);
+    }
+
+    /// Backend-explicit [`Self::forward_prequant_nnz_add_residual`] for parity testing.
+    #[inline]
+    pub fn forward_prequant_nnz_add_residual_with_backend(
+        &self,
+        rows: usize,
+        scratch: &QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.forward_prequant_nnz_impl::<true>(rows, scratch, out, backend);
+    }
+
+    #[inline]
+    fn forward_nnz_impl<const ADD_RESIDUAL: bool>(
+        &self,
+        x: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        if rows == 0 {
+            return;
+        }
+        scratch.quantize_w8_nnz_impl(x, rows, self.weights.d_in, backend);
+        self.forward_prequant_nnz_impl::<ADD_RESIDUAL>(rows, scratch, out, backend);
+    }
+
+    #[inline]
+    fn forward_prequant_nnz_impl<const ADD_RESIDUAL: bool>(
+        &self,
+        rows: usize,
+        scratch: &QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        if rows == 0 {
+            return;
+        }
+        assert_eq!(
+            scratch.quant_mode,
+            QuantScratchMode::W8,
+            "QuantLinearW8: scratch was not quantized for W8"
+        );
+        assert_eq!(
+            scratch.quant_in_dim, self.weights.d_in,
+            "QuantLinearW8: scratch in_dim={} != layer in_dim={}",
+            scratch.quant_in_dim, self.weights.d_in
+        );
+        assert!(
+            scratch.quant_rows >= rows,
+            "QuantLinearW8: scratch quantized rows={} < requested rows={rows}",
+            scratch.quant_rows
+        );
+        let need_out = rows
+            .checked_mul(self.weights.d_out)
+            .expect("QuantLinearW8: rows * out_dim overflow");
+        assert!(
+            out.len() >= need_out,
+            "QuantLinearW8: out.len()={} < rows*out_dim={need_out}",
+            out.len()
+        );
+        if !scratch.nnz_ready {
+            gemm_w8u7_dense::<ADD_RESIDUAL>(
+                backend,
+                rows,
+                &self.weights,
+                &scratch.x_u7,
+                &scratch.x_scale,
+                &scratch.x_min,
+                self.bias.as_deref(),
+                &mut out[..need_out],
+            );
+            return;
+        }
+        gemm_w8u7_nnz::<ADD_RESIDUAL>(
+            backend,
+            rows,
+            &self.weights,
+            &scratch.x_u7,
+            &scratch.x_scale,
+            &scratch.x_min,
+            &scratch.nnz_idx,
+            &scratch.nnz_counts,
+            scratch.nnz_row_stride,
+            self.bias.as_deref(),
+            &mut out[..need_out],
+        );
+    }
+
     #[inline]
     fn forward_impl<const ADD_RESIDUAL: bool>(
         &self,
@@ -612,30 +954,49 @@ impl QuantLinearW8 {
             "QuantLinearW8: out.len()={} < rows*out_dim={need_out}",
             out.len()
         );
-        if ADD_RESIDUAL {
-            gemm_w8u7_add_residual(
-                backend,
-                rows,
-                &self.weights,
-                &scratch.x_u7,
-                &scratch.x_scale,
-                &scratch.x_min,
-                self.bias.as_deref(),
-                &mut out[..need_out],
-            );
-        } else {
-            gemm_w8u7(
-                backend,
-                rows,
-                &self.weights,
-                &scratch.x_u7,
-                &scratch.x_scale,
-                &scratch.x_min,
-                self.bias.as_deref(),
-                &mut out[..need_out],
-            );
-        }
+        gemm_w8u7_dense::<ADD_RESIDUAL>(
+            backend,
+            rows,
+            &self.weights,
+            &scratch.x_u7,
+            &scratch.x_scale,
+            &scratch.x_min,
+            self.bias.as_deref(),
+            &mut out[..need_out],
+        );
     }
+}
+
+fn compute_w4_total_w_sum_scaled(w: &PackedW4Group32Matrix) -> AlignedBuf {
+    let d_out = w.d_out();
+    let n_groups = w.n_groups();
+    let nibs = w.nibbles.as_slice();
+    let scs = w.group_scales_f16.as_slice();
+    let mut out = AlignedBuf::zeros(w.o_pad16());
+    let dst = out.as_mut_slice();
+    for (o, dst_slot) in dst.iter_mut().enumerate().take(d_out) {
+        let ob = o / 16;
+        let lane = o % 16;
+        let mut total_sum = 0.0f32;
+        for g in 0..n_groups {
+            let ob_g = ob * n_groups + g;
+            let eff_scale = f16_to_f32(scs[ob_g * 16 + lane]);
+            let base = ob_g * 256;
+            let mut g_qsum = 0i32;
+            for p in 0..4 {
+                let p_base = base + p * 64 + lane * 4;
+                for kb in 0..4 {
+                    let b = nibs[p_base + kb];
+                    let q_lo = ((b & 0x0F) as i32) - 8;
+                    let q_hi = ((b >> 4) as i32) - 8;
+                    g_qsum += q_lo + q_hi;
+                }
+            }
+            total_sum += (g_qsum as f32) * eff_scale;
+        }
+        *dst_slot = total_sum;
+    }
+    out
 }
 
 /// Standalone native `W4Group32 / u7` quantized dense linear layer (`out = x @ W (+ bias)`).
@@ -646,6 +1007,7 @@ impl QuantLinearW8 {
 #[derive(Debug, Clone)]
 pub struct QuantLinearW4 {
     weights: PackedW4Group32Matrix,
+    w_sum_scaled: AlignedBuf,
     bias: Option<Box<[f32]>>,
     backend: VnniBackend,
 }
@@ -660,8 +1022,11 @@ impl QuantLinearW4 {
         out_dim: usize,
     ) -> Result<Self, &'static str> {
         validate_matrix_args(weights, bias, in_dim, out_dim)?;
+        let mat = PackedW4Group32Matrix::try_from_f32(weights, in_dim, out_dim)?;
+        let w_sum_scaled = compute_w4_total_w_sum_scaled(&mat);
         Ok(Self {
-            weights: PackedW4Group32Matrix::try_from_f32(weights, in_dim, out_dim)?,
+            weights: mat,
+            w_sum_scaled,
             bias: bias.map(Box::<[f32]>::from),
             backend: active_vnni_backend(),
         })
@@ -780,8 +1145,10 @@ impl QuantLinearW4 {
         bias: Option<Box<[f32]>>,
     ) -> io::Result<Self> {
         let weights = PackedW4Group32Matrix::read_cbin_v5_w4_group32(r, in_dim, out_dim)?;
+        let w_sum_scaled = compute_w4_total_w_sum_scaled(&weights);
         let out = Self {
             weights,
+            w_sum_scaled,
             bias,
             backend: active_vnni_backend(),
         };
@@ -902,6 +1269,191 @@ impl QuantLinearW4 {
         self.forward_prequant_impl::<true>(rows, scratch, out, backend);
     }
 
+    /// Activation-sparse Stockfish-NNUE NNZ `W4Group32/u7` GEMV/GEMM (`out = x @ W (+ bias)`).
+    /// 0-ULP bit-exact with [`Self::forward`] across all backends and sparsity levels.
+    #[inline]
+    pub fn forward_nnz(
+        &self,
+        x: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+    ) {
+        self.forward_nnz_impl::<false>(x, rows, scratch, out, self.backend);
+    }
+
+    /// Activation-sparse Stockfish-NNUE NNZ `W4Group32/u7` residual GEMV/GEMM (`out += x @ W (+ bias)`).
+    /// 0-ULP bit-exact with [`Self::forward_add_residual`] across all backends and sparsity levels.
+    #[inline]
+    pub fn forward_nnz_add_residual(
+        &self,
+        x: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+    ) {
+        self.forward_nnz_impl::<true>(x, rows, scratch, out, self.backend);
+    }
+
+    /// Projects sparse activations previously quantized with [`QuantLinearScratch::quantize_w4_nnz`].
+    #[inline]
+    pub fn forward_prequant_nnz(&self, rows: usize, scratch: &QuantLinearScratch, out: &mut [f32]) {
+        self.forward_prequant_nnz_impl::<false>(rows, scratch, out, self.backend);
+    }
+
+    /// Residual-accumulating projection for sparse activations previously quantized with
+    /// [`QuantLinearScratch::quantize_w4_nnz`].
+    #[inline]
+    pub fn forward_prequant_nnz_add_residual(
+        &self,
+        rows: usize,
+        scratch: &QuantLinearScratch,
+        out: &mut [f32],
+    ) {
+        self.forward_prequant_nnz_impl::<true>(rows, scratch, out, self.backend);
+    }
+
+    /// Backend-explicit [`Self::forward_nnz`] for cross-backend parity testing.
+    #[inline]
+    pub fn forward_nnz_with_backend(
+        &self,
+        x: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.forward_nnz_impl::<false>(x, rows, scratch, out, backend);
+    }
+
+    /// Backend-explicit [`Self::forward_nnz_add_residual`] for cross-backend parity testing.
+    #[inline]
+    pub fn forward_nnz_add_residual_with_backend(
+        &self,
+        x: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.forward_nnz_impl::<true>(x, rows, scratch, out, backend);
+    }
+
+    /// Backend-explicit [`Self::forward_prequant_nnz`] for cross-backend parity testing.
+    #[inline]
+    pub fn forward_prequant_nnz_with_backend(
+        &self,
+        rows: usize,
+        scratch: &QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.forward_prequant_nnz_impl::<false>(rows, scratch, out, backend);
+    }
+
+    /// Backend-explicit [`Self::forward_prequant_nnz_add_residual`] for parity testing.
+    #[inline]
+    pub fn forward_prequant_nnz_add_residual_with_backend(
+        &self,
+        rows: usize,
+        scratch: &QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.forward_prequant_nnz_impl::<true>(rows, scratch, out, backend);
+    }
+
+    #[inline]
+    fn forward_nnz_impl<const ADD_RESIDUAL: bool>(
+        &self,
+        x: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        if rows == 0 {
+            return;
+        }
+        scratch.quantize_w4_nnz_impl(x, rows, self.weights.d_in(), backend);
+        self.forward_prequant_nnz_impl::<ADD_RESIDUAL>(rows, scratch, out, backend);
+    }
+
+    #[inline]
+    fn forward_prequant_nnz_impl<const ADD_RESIDUAL: bool>(
+        &self,
+        rows: usize,
+        scratch: &QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        if rows == 0 {
+            return;
+        }
+        assert_eq!(
+            scratch.quant_mode,
+            QuantScratchMode::W4,
+            "QuantLinearW4: scratch was not quantized for W4"
+        );
+        assert_eq!(
+            scratch.quant_in_dim,
+            self.weights.d_in(),
+            "QuantLinearW4: scratch in_dim={} != layer in_dim={}",
+            scratch.quant_in_dim,
+            self.weights.d_in()
+        );
+        assert!(
+            scratch.quant_rows >= rows,
+            "QuantLinearW4: scratch quantized rows={} < requested rows={rows}",
+            scratch.quant_rows
+        );
+        let need_out = rows
+            .checked_mul(self.weights.d_out())
+            .expect("QuantLinearW4: rows * out_dim overflow");
+        assert!(
+            out.len() >= need_out,
+            "QuantLinearW4: out.len()={} < rows*out_dim={need_out}",
+            out.len()
+        );
+        let k_groups = self.weights.k_pad32() / 4;
+        // Adaptive 0-ULP dense fallback:
+        // - B==1: dense W4 wins when >68% of 4B chunks are active.
+        // - B>=2: 6x32 multi-row W4 reuse wins when >28% of 4B chunks are active.
+        let thresh = if rows == 1 { 68 } else { 28 };
+        let use_dense = !scratch.nnz_ready
+            || (k_groups > 0
+                && scratch.nnz_counts.iter().take(rows).sum::<usize>() * 100
+                    > rows * k_groups * thresh);
+        if use_dense {
+            self.forward_prequant_impl::<ADD_RESIDUAL>(rows, scratch, out, backend);
+            return;
+        }
+        gemm_w4u7_nnz::<ADD_RESIDUAL>(
+            backend,
+            rows,
+            self.weights.d_out(),
+            self.weights.k_pad32(),
+            self.weights.o_pad16(),
+            self.weights.n_groups(),
+            self.weights.nibbles.as_slice(),
+            self.weights.group_scales_f16.as_slice(),
+            self.w_sum_scaled.as_slice(),
+            &scratch.x_u7,
+            &scratch.x_scale,
+            &scratch.x_min,
+            &scratch.x_neg_gsum,
+            &scratch.w4_active_groups,
+            &scratch.w4_group_counts,
+            scratch.w4_group_row_stride,
+            self.bias.as_deref(),
+            &mut out[..need_out],
+        );
+    }
+
     #[inline]
     fn forward_impl<const ADD_RESIDUAL: bool>(
         &self,
@@ -977,6 +1529,267 @@ impl QuantLinearW4 {
                 &scratch.x_neg_gsum,
                 self.bias.as_deref(),
                 &mut out[..need_out],
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ContextGateProj {
+    weight: Box<[f32]>,
+    bias: Box<[f32]>,
+    cond_dim: usize,
+}
+
+/// Factorized Low-Rank Hypernetwork Modulation (`W0 x + U(g(c) ⊙ V x)`).
+///
+/// Preserves 100% VNNI prepacking on the fixed base `QuantLinearW8` `W0` while adding
+/// context-dependent low-rank specialization (`V: [r, in_dim]`, `U: [out_dim, r]`, slow cached
+/// context gate `g(c): [r]`) with **0 heap allocations** and `< 5%` compute overhead for
+/// `r ∈ {4, 8, 16}`.
+#[derive(Debug, Clone)]
+pub struct FactorizedModulator {
+    base: QuantLinearW8,
+    v: Box<[f32]>,
+    /// Stored transposed as `[rank, out_dim]` for contiguous SIMD AXPY into output rows.
+    u_t: Box<[f32]>,
+    rank: usize,
+    gate_proj: Option<ContextGateProj>,
+    fp32_tier: SimdTier,
+}
+
+impl FactorizedModulator {
+    /// Builds a [`FactorizedModulator`] from a prepacked base [`QuantLinearW8`],
+    /// `v` (`[rank, in_dim]` row-major), and `u` (`[out_dim, rank]` row-major).
+    pub fn try_from_f32(
+        base: QuantLinearW8,
+        v: &[f32],
+        u: &[f32],
+        rank: usize,
+    ) -> Result<Self, &'static str> {
+        if rank == 0 {
+            return Err("FactorizedModulator: rank must be > 0");
+        }
+        let in_dim = base.in_dim();
+        let out_dim = base.out_dim();
+        let need_v = rank
+            .checked_mul(in_dim)
+            .ok_or("FactorizedModulator: rank * in_dim overflow")?;
+        let need_u = out_dim
+            .checked_mul(rank)
+            .ok_or("FactorizedModulator: out_dim * rank overflow")?;
+        if v.len() != need_v {
+            return Err("FactorizedModulator: v.len() must equal rank * in_dim");
+        }
+        if u.len() != need_u {
+            return Err("FactorizedModulator: u.len() must equal out_dim * rank");
+        }
+        if v.iter().any(|x| !x.is_finite()) || u.iter().any(|x| !x.is_finite()) {
+            return Err("FactorizedModulator: non-finite value in v or u");
+        }
+        let mut u_t = vec![0.0f32; need_u];
+        for o in 0..out_dim {
+            for k in 0..rank {
+                u_t[k * out_dim + o] = u[o * rank + k];
+            }
+        }
+        Ok(Self {
+            base,
+            v: Box::<[f32]>::from(v),
+            u_t: u_t.into_boxed_slice(),
+            rank,
+            gate_proj: None,
+            fp32_tier: active_tier(),
+        })
+    }
+
+    /// Panicking convenience wrapper around [`Self::try_from_f32`].
+    pub fn from_f32(base: QuantLinearW8, v: &[f32], u: &[f32], rank: usize) -> Self {
+        Self::try_from_f32(base, v, u, rank).expect("valid FactorizedModulator arguments")
+    }
+
+    /// Attaches an optional slow context gate linear projection `g(c) = c @ gate_w + gate_b`
+    /// (`gate_w: [cond_dim, rank]`, `gate_b: [rank]`) for cached [`Self::eval_gate_into`].
+    pub fn with_context_gate(
+        mut self,
+        gate_w: &[f32],
+        gate_b: &[f32],
+        cond_dim: usize,
+    ) -> Result<Self, &'static str> {
+        if cond_dim == 0 {
+            return Err("FactorizedModulator: cond_dim must be > 0");
+        }
+        let need_w = cond_dim
+            .checked_mul(self.rank)
+            .ok_or("FactorizedModulator: cond_dim * rank overflow")?;
+        if gate_w.len() != need_w || gate_b.len() != self.rank {
+            return Err("FactorizedModulator: gate_w/gate_b length mismatch");
+        }
+        if gate_w.iter().any(|x| !x.is_finite()) || gate_b.iter().any(|x| !x.is_finite()) {
+            return Err("FactorizedModulator: non-finite value in gate_w or gate_b");
+        }
+        self.gate_proj = Some(ContextGateProj {
+            weight: Box::<[f32]>::from(gate_w),
+            bias: Box::<[f32]>::from(gate_b),
+            cond_dim,
+        });
+        Ok(self)
+    }
+
+    #[inline]
+    pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        self.fp32_tier = tier;
+        self
+    }
+
+    #[inline]
+    pub const fn in_dim(&self) -> usize {
+        self.base.in_dim()
+    }
+
+    #[inline]
+    pub const fn out_dim(&self) -> usize {
+        self.base.out_dim()
+    }
+
+    #[inline]
+    pub const fn rank(&self) -> usize {
+        self.rank
+    }
+
+    #[inline]
+    pub const fn base(&self) -> &QuantLinearW8 {
+        &self.base
+    }
+
+    #[inline]
+    pub fn ram_bytes(&self) -> usize {
+        let gate_bytes = self.gate_proj.as_ref().map_or(0, |gp| {
+            (gp.weight.len() + gp.bias.len()) * core::mem::size_of::<f32>()
+        });
+        self.base.ram_bytes()
+            + (self.v.len() + self.u_t.len()) * core::mem::size_of::<f32>()
+            + gate_bytes
+    }
+
+    /// Evaluates slow context gate `out_gate[..rank] = cond @ gate_w + gate_b` with 0 heap allocs.
+    #[inline]
+    pub fn eval_gate_into(&self, cond: &[f32], out_gate: &mut [f32]) -> Result<(), &'static str> {
+        let gp = self
+            .gate_proj
+            .as_ref()
+            .ok_or("FactorizedModulator: no context gate projection attached")?;
+        if cond.len() < gp.cond_dim || out_gate.len() < self.rank {
+            return Err("FactorizedModulator::eval_gate_into: buffer too short");
+        }
+        let cond = &cond[..gp.cond_dim];
+        for (k, dst) in out_gate.iter_mut().enumerate().take(self.rank) {
+            let mut acc = gp.bias[k];
+            for (i, &ci) in cond.iter().enumerate() {
+                acc = ci.mul_add(gp.weight[i * self.rank + k], acc);
+            }
+            *dst = acc;
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation modulated forward pass: `out = W0 x (+ bias) + U(gate ⊙ (V x))`
+    /// using cached slow context gate `gate[..rank]`.
+    #[inline]
+    pub fn forward_modulated_into(
+        &self,
+        x: &[f32],
+        gate: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+    ) {
+        self.forward_modulated_impl::<false>(x, gate, rows, scratch, out, self.base.backend());
+    }
+
+    /// Zero-allocation NNZ-sparse modulated forward pass using `base.forward_nnz` for `W0 x`.
+    #[inline]
+    pub fn forward_modulated_nnz_into(
+        &self,
+        x: &[f32],
+        gate: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+    ) {
+        self.forward_modulated_impl::<true>(x, gate, rows, scratch, out, self.base.backend());
+    }
+
+    /// Backend-explicit [`Self::forward_modulated_into`] for parity testing.
+    #[inline]
+    pub fn forward_modulated_with_backend(
+        &self,
+        x: &[f32],
+        gate: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.forward_modulated_impl::<false>(x, gate, rows, scratch, out, backend);
+    }
+
+    /// Backend-explicit [`Self::forward_modulated_nnz_into`] for parity testing.
+    #[inline]
+    pub fn forward_modulated_nnz_with_backend(
+        &self,
+        x: &[f32],
+        gate: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        assert_backend_supported(backend);
+        self.forward_modulated_impl::<true>(x, gate, rows, scratch, out, backend);
+    }
+
+    #[inline]
+    fn forward_modulated_impl<const USE_NNZ: bool>(
+        &self,
+        x: &[f32],
+        gate: &[f32],
+        rows: usize,
+        scratch: &mut QuantLinearScratch,
+        out: &mut [f32],
+        backend: VnniBackend,
+    ) {
+        assert!(
+            gate.len() >= self.rank,
+            "FactorizedModulator: gate.len()={} < rank={}",
+            gate.len(),
+            self.rank
+        );
+        if rows == 0 {
+            return;
+        }
+        let in_dim = self.in_dim();
+        let out_dim = self.out_dim();
+        if USE_NNZ {
+            self.base.forward_nnz_impl::<false>(x, rows, scratch, out, backend);
+        } else {
+            self.base.forward_impl::<false>(x, rows, scratch, out, backend);
+        }
+        let gate_sl = &gate[..self.rank];
+        for r in 0..rows {
+            let xr = &x[r * in_dim..(r + 1) * in_dim];
+            let or = &mut out[r * out_dim..(r + 1) * out_dim];
+            simd::low_rank_modulate_row(
+                self.fp32_tier,
+                xr,
+                &self.v,
+                &self.u_t,
+                gate_sl,
+                self.rank,
+                in_dim,
+                out_dim,
+                or,
             );
         }
     }

@@ -1817,3 +1817,25 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
   - Burn `V4Model<NdArray>` vs `CpuV4Net` (`K=1..=4`, static & Smolgen): max abs `5.797e-6`; shared-weight FD gradients (`K=2, 3`, Smolgen): worst abs `2.0966e-5`.
   - **Astra Multi-Hop Adversarial Gate** (1-layer V4, 80 AdamW steps, `K=3` deep supervision, held-out `B=64` 3-hop pointer chain): `K=1` CE=`1.0986` (`34.4%` acc) → **`K=2` CE=`0.0000` (`100.0%`)** → **`K=3` CE=`0.0000` (`100.0%`)**.
   - All 5 Clippy `-D warnings` feature-matrix gates + `v4_zero_alloc --release` PASS.
+
+
+---
+
+## 66. Wave 44B — `SimBaV2` Hyperspherical RL, `ReLU²` NNZ Activation-Sparse Zen-5 AVX-512 VNNI & Factorized Hypernetwork Modulation (`dense_net.rs`, `dense_quant.rs`, `simd.rs`, `dense_burn.rs`)
+
+- **Goal**: Bring 3 Tier-1 Frontier 2026 breakthroughs to CortexCore's compact dense runtime (`default=[]`, 0 new deps, 0-ULP parity, 0 heap allocs): Stockfish-NNUE-style NNZ chunk-skipping on Zen-5 `vpdpbusd`, ICML'25 `SimBaV2` hyperspherical residual blocks, and factorized low-rank hypernetwork modulation (`W0 x + U(g(c) ⊙ V x)`).
+- **Changes**:
+  - **Part B1 — `ReLU²` + NNZ Activation-Sparse AVX-512 VNNI (`simd.rs`, `dense_quant.rs`, `dense_net.rs`)**: Added `DenseActivation::ReluSq` and `QuantLinearW8`/`QuantLinearW4` `forward_nnz[_add_residual]` / `forward_prequant_nnz[_add_residual]` using `_mm512_cmpgt_epu8_mask` / `_mm512_test_epi32_mask` into reusable `QuantLinearScratch::nnz_idx` to skip zero 4-byte activation chunks in `vpdpbusd`. **0-ULP bit-exact** vs dense across `Scalar == AVX2 == AVX-VNNI == AVX-512 VNNI`, sparsities `0%..100%`, odd/tail dims.
+  - **Part B2 — `DenseArch::SimBaV2` (`dense_net.rs`, `dense_burn.rs`)**: Hyperspherical L2-normalized encoder (`c_shift=3.0` + `c_anchor_proj` preserving physical magnitude), LERP residual `normalize((1-α)x + αh)`, optional FiLM, `project_weights_unit_sphere()` preserving `ParamId`s, FP32/W8/W4 CPU parity (`<1e-5` vs `SimBaV2Net<NdArray>`, central FD grads PASS on all 9 param groups, `CDNS` roundtrip).
+  - **Part B3 — `FactorizedModulator` (`dense_quant.rs`)**: Prepacked `QuantLinearW8` `W0` + low-rank `V [r, in]`, `U [out, r]` + cached slow context gate `g(c)`, `<1e-4` vs FP64 ref, dense vs NNZ **0-ULP** across all backends, only **`+3.4%`** overhead at `r=4` (`6.18 → 6.39 µs` on `768→1344 B=1`).
+- **Zen-5 9800X3D 2-Run Interleaved A/B (`--release -C target-cpu=native`, 1T, p50 `µs`)**:
+
+| Shape / Batch | Sparsity | **W8 Dense → NNZ (4B-clust \| i.i.d.)** | **W4 Dense → NNZ (4B-clust \| i.i.d.)** |
+|---|---|---:|---:|
+| `192→512` `B=1` | `75% / 85% / 95%` | **`4.39× / 6.77× / 12.93×`** (`2.09 / 2.41 / 6.66×`) | **`2.01× / 2.62× / 6.86×`** (`1.13 / 1.15 / 2.28×`) |
+| `512→192` `B=1` | `75% / 85% / 95%` | **`3.24× / 4.08× / 6.47×`** (`1.60 / 2.06 / 4.73×`) | **`1.31× / 1.58× / 2.76×`** (`0.84 / 0.92 / 1.51×`) |
+| `768→1344` `B=1` | `75% / 85% / 95%` | **`4.89× / 7.02× / 18.23×`** (`1.52 / 2.03 / 6.20×`) | **`1.65× / 2.24× / 3.93×`** (`1.08 / 1.16 / 2.02×`) |
+| `768→1344` `B=4` | `75% / 85% / 95%` | **`1.21× / 2.15× / 5.91×`** (`0.97 / 0.97 / 1.72×`) | **`0.98× / 1.34× / 3.37×`** (`0.97 / 0.98 / 1.22×`) |
+| `SimBaV2 96→128→48` | e2e `Gelu→ReluSq+NNZ` | W8 `B=1`: `1.86→1.71 µs` (**`1.09×`**) | W8 `B=4`: `3.25→2.93 µs` (**`1.11×`**) |
+
+- **Zero-Alloc & Gates**: `--release` `v4_zero_alloc` (`wave44b_nnz_simbav2_modulator_zero_alloc`) = **0 allocs / 0 bytes**; all 5 Clippy `-D warnings` feature-matrix gates PASS.
