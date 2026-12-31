@@ -1801,3 +1801,19 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | `64×64×32` | `PointwiseW8` | `0.2338 / 0.2468` | **`4,278`** | **`1.40%`** | `9.8` |
 | `64×64×64` | `FP32` | `0.5753 / 0.5810` | **`1,738`** | **`3.45%`** | `46.5` |
 | `64×64×64` | `PointwiseW8` | `0.4736 / 0.4935` | **`2,112`** | **`2.84%`** | `23.5` |
+
+
+---
+
+## 65. Wave 44E — Parameter-Free Opt-In Adaptive Shared-Weight Recursive Refinement (`TRM`-Style V4 Unroll) (`v4_cpu.rs`, `v4_vnni.rs`, `v4_w4_vnni.rs`, `v4_burn.rs`)
+
+- **Goal**: Enable test-time recursive refinement (`h_1 = F(z)`, `h_t = F(0.5·z + 0.5·h_{t-1})`, `K ∈ 1..=4`) reusing existing `V4` trunk & head weights with **zero new parameters, zero `.cbin` schema changes, zero allocations, and 100% `K=1` bit-exact parity**.
+- **Changes**:
+  - **CPU (`v4_cpu.rs`, `v4_vnni.rs`, `v4_w4_vnni.rs`)**: Added `V4Refinement` (`new`/`fixed`/`adaptive`/`should_continue`), `V4AdaptiveOutput`, raw top1-top2 logit margin (`policy_top2_margin`) & normalized HL-Gauss entropy (`hl_normalized_entropy`) triggers, extracted `run_blocks_inplace` across FP32/W8/W4, and added zero-alloc `forward_adaptive_into` reusing unkeyed slot 0 (`keyed=false, kv_valid=false, kv_model_gen=0` so keyed trunk caches & `Layer0DeltaCache` remain 100% uncontaminated).
+  - **Burn (`v4_burn.rs`)**: Factored `PreparedTrunk<B>` across CUDA fused / WGPU fused / factorized Smolgen / static fallback (recomputing Smolgen per pass from current global token and preserving pending-FFN residual flushes), added `V4Model::forward_recursive_passes` (supporting full BPTT and detached recurrence while keeping encoder `z` differentiable) and `recursive_deep_supervision_weights`.
+- **Parity, Zero-Alloc & Adversarial Gate (`v4_recursive_cpu.rs`, `v4_recursive_burn.rs`)**:
+  - `K=1` CPU (`--release`, 6/6): **100% `to_bits()` bit-exact** (value, HL, aux, policy, Q) across FP32/W8/W4, static & Smolgen, `N∈{1,16,63,64}`, `A∈{0,1,8,16}`, masks & ties; W8/W4 SIMD == `Scalar` bit-exact across `K=1..=3`.
+  - `--release` zero-alloc: **0 heap allocs / 0 bytes** for warmed `K=1`, `K=3` fixed, and `K=1..4` adaptive across FP32/W8/W4; keyed trunk cache uncontaminated.
+  - Burn `V4Model<NdArray>` vs `CpuV4Net` (`K=1..=4`, static & Smolgen): max abs `5.797e-6`; shared-weight FD gradients (`K=2, 3`, Smolgen): worst abs `2.0966e-5`.
+  - **Astra Multi-Hop Adversarial Gate** (1-layer V4, 80 AdamW steps, `K=3` deep supervision, held-out `B=64` 3-hop pointer chain): `K=1` CE=`1.0986` (`34.4%` acc) → **`K=2` CE=`0.0000` (`100.0%`)** → **`K=3` CE=`0.0000` (`100.0%`)**.
+  - All 5 Clippy `-D warnings` feature-matrix gates + `v4_zero_alloc --release` PASS.

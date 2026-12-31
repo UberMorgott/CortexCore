@@ -28,8 +28,9 @@ use crate::v4_config::{
     load_cbin_v4, read_cbin_v5_compressed_header_from,
 };
 use crate::v4_cpu::{
-    CpuV4Net, CpuV4Scratch, CpuV4Value, PackedSmolgen, PackedV4Weights, V4StateRef,
-    decode_v4_value, next_batch_chunk_end, next_model_gen,
+    CpuV4Net, CpuV4Scratch, CpuV4Value, PackedSmolgen, PackedV4Weights, V4AdaptiveOutput,
+    V4Refinement, V4StateRef, blend_half_inplace, decode_v4_value, next_batch_chunk_end,
+    next_model_gen,
 };
 use crate::v4_vnni::{VnniBackend, active_vnni_backend, read_finite_f32_vec};
 #[cfg(test)]
@@ -5758,12 +5759,7 @@ impl CpuV4W4Net {
         let n = entity_mask.len();
         let d = cfg.d_model;
         let d_ff = cfg.d_ff;
-        let n_heads = cfg.n_heads;
-        let head_dim = cfg.head_dim();
-        let lut_entries = cfg.pair_lut_entries();
-        let tier = self.fp32_tier;
         let backend = self.backend;
-        let baked_lut = self.baked_pair_lut.as_slice();
 
         assert!(n >= 1, "at least GlobalSummary token 0 is required");
         assert_eq!(entities_flat.len(), n * cfg.entity_dim);
@@ -5835,13 +5831,58 @@ impl CpuV4W4Net {
             h_buf,
         );
 
-        let qkv_stride = 3 * d;
-        let lut1_total = cfg.baked_pair_lut_single_len();
         let n_pad16 = n.div_ceil(16) * 16;
         for j in 0..n {
             v4.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
         }
         v4.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        self.run_blocks_inplace(slot_idx, n, has_film, pair_codes, scratch);
+
+        let v4 = &mut scratch.v4;
+        let slot = &mut v4.slots[slot_idx];
+        slot.entity_mask[..n].copy_from_slice(entity_mask);
+        slot.n_entities = n;
+        slot.kv_valid = false;
+        slot.kv_model_gen = 0;
+        let key = &mut v4.slot_keys[slot_idx];
+        key.valid = true;
+        key.keyed = keyed;
+        key.model_gen = self.model_gen;
+        key.state_hash = state_hash;
+        key.goal_hash = goal_hash;
+        v4.active_slot = slot_idx;
+    }
+
+    /// Executes the native `W4Group32 / u7` transformer block stack + exact FP32 final RMSNorm
+    /// in-place on `scratch.v4.slots[slot_idx].h[..n * d]`.
+    fn run_blocks_inplace(
+        &self,
+        slot_idx: usize,
+        n: usize,
+        has_film: bool,
+        pair_codes: &[u32],
+        scratch: &mut CpuV4W4Scratch,
+    ) {
+        let cfg = &self.config;
+        let d = cfg.d_model;
+        let d_ff = cfg.d_ff;
+        let n_heads = cfg.n_heads;
+        let head_dim = cfg.head_dim();
+        let lut_entries = cfg.pair_lut_entries();
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        let baked_lut = self.baked_pair_lut.as_slice();
+        let qkv_stride = 3 * d;
+        let lut1_total = cfg.baked_pair_lut_single_len();
+        let n_pad16 = n.div_ceil(16) * 16;
+
+        let v4 = &mut scratch.v4;
+        let act_u7 = &mut scratch.act_u7;
+        let act_scales = &mut scratch.act_scales;
+        let act_mins = &mut scratch.act_mins;
+        let act_neg_gsum = &mut scratch.act_neg_gsum;
+        let h_buf = &mut v4.slots[slot_idx].h[..n * d];
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
             let film_base = l_idx * 4 * d;
@@ -6055,19 +6096,170 @@ impl CpuV4W4Net {
 
         let fn_g = self.final_norm.as_slice();
         simd::rms_norm_batch_inplace(tier, n, d, h_buf, fn_g, RMS_NORM_EPS);
+    }
 
-        let slot = &mut v4.slots[slot_idx];
-        slot.entity_mask[..n].copy_from_slice(entity_mask);
-        slot.n_entities = n;
-        slot.kv_valid = false;
-        slot.kv_model_gen = 0;
-        let key = &mut v4.slot_keys[slot_idx];
-        key.valid = true;
-        key.keyed = keyed;
-        key.model_gen = self.model_gen;
-        key.state_hash = state_hash;
-        key.goal_hash = goal_hash;
-        v4.active_slot = slot_idx;
+    /// Zero-allocation parameter-free recursive trunk refinement (`TRM`-style weight-tied unroll)
+    /// for `CpuV4W4Net` (`W4Group32 / u7`), mirroring `CpuV4Net::forward_adaptive_into`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_adaptive_into(
+        &self,
+        state: V4StateRef<'_>,
+        actions: &[f32],
+        actors: &[i16],
+        targets: &[i16],
+        cfg: V4Refinement,
+        scratch: &mut CpuV4W4Scratch,
+        z_init: &mut [f32],
+        out_policy: &mut [f32],
+        out_q: &mut [f32],
+    ) -> V4AdaptiveOutput {
+        if cfg.max_passes() == 1 {
+            self.forward_trunk(
+                state.entities_flat,
+                state.entity_mask,
+                state.pair_codes,
+                state.goal,
+                scratch,
+            );
+            let value = self.forward_value(scratch);
+            self.forward_policy_q_into(actions, actors, targets, scratch, out_policy, out_q);
+            scratch.v4.slots[0].kv_valid = false;
+            scratch.v4.slots[0].kv_model_gen = 0;
+            return V4AdaptiveOutput { value, passes: 1 };
+        }
+
+        let mcfg = &self.config;
+        let n = state.entity_mask.len();
+        let d = mcfg.d_model;
+        let d_ff = mcfg.d_ff;
+        let n_act = actors.len();
+        let backend = self.backend;
+
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(state.entities_flat.len(), n * mcfg.entity_dim);
+        assert_eq!(state.pair_codes.len(), n * n);
+        assert!(
+            z_init.len() >= n * d,
+            "forward_adaptive_into: z_init len {} < {}",
+            z_init.len(),
+            n * d
+        );
+        assert_eq!(targets.len(), n_act, "target_indices length mismatch");
+        assert_eq!(
+            actions.len(),
+            n_act * mcfg.action_dim,
+            "actions_flat length mismatch"
+        );
+        assert!(
+            out_policy.len() >= n_act && out_q.len() >= n_act,
+            "forward_adaptive_into output slice too short"
+        );
+
+        let max_k = d.max(d_ff).max(mcfg.entity_dim).max(mcfg.goal_dim);
+        scratch.ensure_w4_capacity(n, max_k.div_ceil(32) * 32);
+        let v4 = &mut scratch.v4;
+        v4.ensure_trunk_capacity(n);
+        v4.slots[0].ensure_entities(n, d, mcfg.d_pol);
+        let act_u7 = &mut scratch.act_u7;
+        let act_scales = &mut scratch.act_scales;
+        let act_mins = &mut scratch.act_mins;
+        let act_neg_gsum = &mut scratch.act_neg_gsum;
+
+        let has_film = if let Some(ref film_lin) = self.film_proj {
+            assert_eq!(state.goal.len(), mcfg.goal_dim);
+            let film_dim = mcfg.film_out_dim();
+            if v4.film.len() < film_dim {
+                v4.film.resize(film_dim, 0.0);
+            }
+            quantize_activations_u7_gsum(
+                backend,
+                1,
+                mcfg.goal_dim,
+                state.goal,
+                act_u7,
+                act_scales,
+                act_mins,
+                act_neg_gsum,
+            );
+            gemm_w4u7_gsum(
+                backend,
+                1,
+                &film_lin.w,
+                act_u7,
+                act_scales,
+                act_mins,
+                act_neg_gsum,
+                Some(film_lin.b.as_slice()),
+                &mut v4.film[..film_dim],
+            );
+            true
+        } else {
+            false
+        };
+
+        quantize_activations_u7_gsum(
+            backend,
+            n,
+            mcfg.entity_dim,
+            state.entities_flat,
+            act_u7,
+            act_scales,
+            act_mins,
+            act_neg_gsum,
+        );
+        gemm_w4u7_gsum(
+            backend,
+            n,
+            &self.enc_proj,
+            act_u7,
+            act_scales,
+            act_mins,
+            act_neg_gsum,
+            None,
+            &mut v4.slots[0].h[..n * d],
+        );
+        z_init[..n * d].copy_from_slice(&v4.slots[0].h[..n * d]);
+
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            v4.attn_mask_bias[j] = (1.0 - state.entity_mask[j]) * (-1e9f32);
+        }
+        v4.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        let max_passes = cfg.max_passes();
+        for pass in 1..=max_passes {
+            if pass > 1 {
+                blend_half_inplace(&mut scratch.v4.slots[0].h[..n * d], &z_init[..n * d]);
+            }
+            self.run_blocks_inplace(0, n, has_film, state.pair_codes, scratch);
+
+            let v4 = &mut scratch.v4;
+            let slot = &mut v4.slots[0];
+            slot.entity_mask[..n].copy_from_slice(state.entity_mask);
+            slot.n_entities = n;
+            slot.kv_valid = false;
+            slot.kv_model_gen = 0;
+            let key = &mut v4.slot_keys[0];
+            key.valid = true;
+            key.keyed = false;
+            key.model_gen = self.model_gen;
+            key.state_hash = 0;
+            key.goal_hash = 0;
+            v4.active_slot = 0;
+
+            let value = self.forward_value(scratch);
+            self.forward_policy_q_into(actions, actors, targets, scratch, out_policy, out_q);
+
+            if !cfg.should_continue(pass, &out_policy[..n_act], scratch.hl_logits()) {
+                scratch.v4.slots[0].kv_valid = false;
+                scratch.v4.slots[0].kv_model_gen = 0;
+                return V4AdaptiveOutput {
+                    value,
+                    passes: pass,
+                };
+            }
+        }
+        unreachable!("max_passes >= 1 guarantees termination on pass == max_passes")
     }
 
     /// Value + Multi-Task head from GlobalSummary token `H[0]` (`val_fc1` in `W4Group32/u7`,

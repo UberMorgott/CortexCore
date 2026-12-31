@@ -423,6 +423,200 @@ pub struct V4StateRef<'a> {
     pub goal: &'a [f32],
 }
 
+/// Maximum supported recursive refinement passes (`K in 1..=4`).
+pub const MAX_V4_REFINEMENT_PASSES: u8 = 4;
+
+/// Configuration for parameter-free weight-tied recursive trunk refinement (`TRM`-style unroll).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct V4Refinement {
+    max_passes: u8,
+    tau_margin: f32,
+    tau_entropy: f32,
+    fixed: bool,
+}
+
+impl V4Refinement {
+    /// Creates an adaptive refinement config with `max_passes in 1..=4`, finite `tau_margin >= 0.0`
+    /// (`0.0` disables the policy margin trigger), and finite `tau_entropy in [0.0, 1.0]`
+    /// (`1.0` disables the HL-Gauss entropy trigger).
+    pub fn new(max_passes: u8, tau_margin: f32, tau_entropy: f32) -> Result<Self, String> {
+        if !(1..=MAX_V4_REFINEMENT_PASSES).contains(&max_passes) {
+            return Err(format!(
+                "V4Refinement: max_passes {max_passes} must be in 1..={MAX_V4_REFINEMENT_PASSES}"
+            ));
+        }
+        if !tau_margin.is_finite() || tau_margin < 0.0 {
+            return Err(format!(
+                "V4Refinement: tau_margin {tau_margin} must be finite and >= 0.0"
+            ));
+        }
+        if !tau_entropy.is_finite() || !(0.0..=1.0).contains(&tau_entropy) {
+            return Err(format!(
+                "V4Refinement: tau_entropy {tau_entropy} must be finite and in [0.0, 1.0]"
+            ));
+        }
+        Ok(Self {
+            max_passes,
+            tau_margin,
+            tau_entropy,
+            fixed: false,
+        })
+    }
+
+    /// Fixed-pass refinement: always executes exactly `passes` (`1..=4`) passes without early exit.
+    pub fn fixed(passes: u8) -> Result<Self, String> {
+        if !(1..=MAX_V4_REFINEMENT_PASSES).contains(&passes) {
+            return Err(format!(
+                "V4Refinement: fixed passes {passes} must be in 1..={MAX_V4_REFINEMENT_PASSES}"
+            ));
+        }
+        Ok(Self {
+            max_passes: passes,
+            tau_margin: f32::INFINITY,
+            tau_entropy: 0.0,
+            fixed: true,
+        })
+    }
+
+    /// Adaptive refinement up to `MAX_V4_REFINEMENT_PASSES` (`4`) passes.
+    pub fn adaptive(tau_margin: f32, tau_entropy: f32) -> Result<Self, String> {
+        Self::new(MAX_V4_REFINEMENT_PASSES, tau_margin, tau_entropy)
+    }
+
+    #[inline]
+    pub const fn max_passes(&self) -> u8 {
+        self.max_passes
+    }
+
+    #[inline]
+    pub const fn tau_margin(&self) -> f32 {
+        self.tau_margin
+    }
+
+    #[inline]
+    pub const fn tau_entropy(&self) -> f32 {
+        self.tau_entropy
+    }
+
+    #[inline]
+    pub const fn is_fixed(&self) -> bool {
+        self.fixed
+    }
+
+    /// Returns `true` if another recursive refinement pass should run after `pass`.
+    ///
+    /// Continues iff `pass < max_passes && (fixed || margin < tau_margin || H > tau_entropy)`,
+    /// short-circuiting HL-Gauss entropy when margin already triggers. Non-finite policy or HL
+    /// logits never silently claim confidence.
+    #[inline]
+    pub fn should_continue(&self, pass: u8, policy_logits: &[f32], hl_logits: &[f32]) -> bool {
+        if pass >= self.max_passes {
+            return false;
+        }
+        if self.fixed {
+            return true;
+        }
+        if policy_logits.len() >= 2 && self.tau_margin > 0.0 {
+            match policy_top2_margin(policy_logits) {
+                Some(margin) if margin < self.tau_margin => return true,
+                None => return true,
+                Some(_) => {}
+            }
+        } else if policy_logits.iter().any(|v| !v.is_finite()) {
+            return true;
+        }
+        if self.tau_entropy < 1.0 {
+            match hl_normalized_entropy(hl_logits) {
+                Some(h) => h > self.tau_entropy,
+                None => true,
+            }
+        } else {
+            hl_logits.iter().any(|v| !v.is_finite())
+        }
+    }
+}
+
+/// Output from `forward_adaptive_into`: final pass value and total passes executed (`1..=4`).
+#[derive(Debug, Clone, Copy)]
+pub struct V4AdaptiveOutput {
+    pub value: CpuV4Value,
+    pub passes: u8,
+}
+
+/// Single linear scan for top-2 raw policy logit margin (`max1 - max2`).
+/// Ties yield `Some(0.0)`; `len < 2` disables margin (`Some(f32::INFINITY)` if finite);
+/// any non-finite logit returns `None`.
+#[inline]
+pub fn policy_top2_margin(policy_logits: &[f32]) -> Option<f32> {
+    if policy_logits.len() < 2 {
+        return if policy_logits.iter().all(|v| v.is_finite()) {
+            Some(f32::INFINITY)
+        } else {
+            None
+        };
+    }
+    let mut max1 = f32::NEG_INFINITY;
+    let mut max2 = f32::NEG_INFINITY;
+    for &v in policy_logits {
+        if !v.is_finite() {
+            return None;
+        }
+        if v >= max1 {
+            max2 = max1;
+            max1 = v;
+        } else if v > max2 {
+            max2 = v;
+        }
+    }
+    Some(max1 - max2)
+}
+
+/// Normalized HL-Gauss entropy `H = (ln(Z) - sum(exp(u_i) * u_i) / Z) / ln(bins)` in `[0.0, 1.0]`
+/// (`u_i = logit_i - max`). Returns `Some(0.0)` for `bins <= 1` (if finite) and `None` if any
+/// logit is non-finite. Zero heap allocations.
+#[inline]
+pub fn hl_normalized_entropy(hl_logits: &[f32]) -> Option<f32> {
+    let bins = hl_logits.len();
+    let mut max_l = f32::NEG_INFINITY;
+    for &v in hl_logits {
+        if !v.is_finite() {
+            return None;
+        }
+        if v > max_l {
+            max_l = v;
+        }
+    }
+    if bins <= 1 {
+        return Some(0.0);
+    }
+    let max_f64 = max_l as f64;
+    let mut z = 0.0f64;
+    let mut weighted = 0.0f64;
+    for &v in hl_logits {
+        let u = (v as f64) - max_f64;
+        let e = u.exp();
+        if e > 0.0 {
+            z += e;
+            weighted += e * u;
+        }
+    }
+    let h = (z.ln() - weighted / z) / (bins as f64).ln();
+    if h.is_finite() {
+        Some((h as f32).clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+/// In-place FP32 recurrent state blend `h[i] = 0.5 * z[i] + 0.5 * h[i]`.
+#[inline]
+pub(crate) fn blend_half_inplace(h: &mut [f32], z: &[f32]) {
+    debug_assert_eq!(h.len(), z.len());
+    for (hi, &zi) in h.iter_mut().zip(z.iter()) {
+        *hi = 0.5 * zi + 0.5 * *hi;
+    }
+}
+
 /// Decoded output from `CpuV4Net::forward_value` / `eval_batch`.
 #[derive(Debug, Clone, Copy)]
 pub struct CpuV4Value {
@@ -1478,10 +1672,6 @@ impl CpuV4Net {
     ) {
         let n = entity_mask.len();
         let d = self.config.d_model;
-        let d_ff = self.config.d_ff;
-        let n_heads = self.config.n_heads;
-        let head_dim = self.config.head_dim();
-        let lut_entries = self.config.pair_lut_entries();
         let tier = self.tier;
 
         assert!(n >= 1, "at least GlobalSummary token 0 is required");
@@ -1527,13 +1717,50 @@ impl CpuV4Net {
             h_buf,
         );
 
-        let qkv_stride = 3 * d;
-        let lut1_total = self.config.baked_pair_lut_single_len();
         let n_pad16 = n.div_ceil(16) * 16;
         for j in 0..n {
             scratch.attn_mask_bias[j] = (1.0 - entity_mask[j]) * (-1e9f32);
         }
         scratch.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        self.run_blocks_inplace(slot_idx, n, has_film, pair_codes, scratch);
+
+        let slot = &mut scratch.slots[slot_idx];
+        slot.entity_mask[..n].copy_from_slice(entity_mask);
+        slot.n_entities = n;
+        slot.kv_valid = false;
+        slot.kv_model_gen = 0;
+        let key = &mut scratch.slot_keys[slot_idx];
+        key.valid = true;
+        key.keyed = keyed;
+        key.model_gen = self.model_gen;
+        key.state_hash = state_hash;
+        key.goal_hash = goal_hash;
+        scratch.active_slot = slot_idx;
+    }
+
+    /// Executes the V4 transformer block stack + final RMSNorm in-place on `scratch.slots[slot_idx].h[..n * d]`.
+    /// Assumes `scratch.film` (when `has_film`) and `scratch.attn_mask_bias[..n_pad16]` are already prepared.
+    /// Smolgen gates are recomputed per layer from the current global token `h_0`.
+    fn run_blocks_inplace(
+        &self,
+        slot_idx: usize,
+        n: usize,
+        has_film: bool,
+        pair_codes: &[u32],
+        scratch: &mut CpuV4Scratch,
+    ) {
+        let d = self.config.d_model;
+        let d_ff = self.config.d_ff;
+        let n_heads = self.config.n_heads;
+        let head_dim = self.config.head_dim();
+        let lut_entries = self.config.pair_lut_entries();
+        let tier = self.tier;
+        let zero_b = self.packed.zero_bias.as_slice();
+        let qkv_stride = 3 * d;
+        let lut1_total = self.config.baked_pair_lut_single_len();
+        let n_pad16 = n.div_ceil(16) * 16;
+        let h_buf = &mut scratch.slots[slot_idx].h[..n * d];
 
         // 2. N Pre-RMSNorm Transformer blocks (Goal-FiLM + 2D PairBias/Smolgen Self-Attn + SwiGLU FFN)
         for (l_idx, layer) in self.packed.layers.iter().enumerate() {
@@ -1707,19 +1934,145 @@ impl CpuV4Net {
         // 3. Final RMSNorm -> H (in-place)
         let fn_g = self.packed.final_norm.as_slice();
         simd::rms_norm_batch_inplace(tier, n, d, h_buf, fn_g, RMS_NORM_EPS);
+    }
 
-        let slot = &mut scratch.slots[slot_idx];
-        slot.entity_mask[..n].copy_from_slice(entity_mask);
-        slot.n_entities = n;
-        slot.kv_valid = false;
-        slot.kv_model_gen = 0;
-        let key = &mut scratch.slot_keys[slot_idx];
-        key.valid = true;
-        key.keyed = keyed;
-        key.model_gen = self.model_gen;
-        key.state_hash = state_hash;
-        key.goal_hash = goal_hash;
-        scratch.active_slot = slot_idx;
+    /// Zero-allocation parameter-free recursive trunk refinement (`TRM`-style weight-tied unroll).
+    ///
+    /// - `cfg.max_passes() == 1`: accepts empty `z_init` and delegates directly to
+    ///   `forward_trunk -> forward_value -> forward_policy_q_into` (bit-exact with single-pass).
+    /// - `cfg.max_passes() > 1`: encodes `z = enc_w(entities)` and Goal-FiLM once, saves `z` into
+    ///   `z_init[..n * d]`, runs `h_1 = F(z)` and `h_t = F(0.5 * z + 0.5 * h_{t-1})` in unkeyed
+    ///   slot 0, recomputing Smolgen gates and value/policy/Q heads each pass, and never
+    ///   contaminates keyed trunk caches or leaves `kv_valid = true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_adaptive_into(
+        &self,
+        state: V4StateRef<'_>,
+        actions: &[f32],
+        actors: &[i16],
+        targets: &[i16],
+        cfg: V4Refinement,
+        scratch: &mut CpuV4Scratch,
+        z_init: &mut [f32],
+        out_policy: &mut [f32],
+        out_q: &mut [f32],
+    ) -> V4AdaptiveOutput {
+        if cfg.max_passes() == 1 {
+            self.forward_trunk(
+                state.entities_flat,
+                state.entity_mask,
+                state.pair_codes,
+                state.goal,
+                scratch,
+            );
+            let value = self.forward_value(scratch);
+            self.forward_policy_q_into(actions, actors, targets, scratch, out_policy, out_q);
+            scratch.slots[0].kv_valid = false;
+            scratch.slots[0].kv_model_gen = 0;
+            return V4AdaptiveOutput { value, passes: 1 };
+        }
+
+        let n = state.entity_mask.len();
+        let d = self.config.d_model;
+        let n_act = actors.len();
+        let tier = self.tier;
+
+        assert!(n >= 1, "at least GlobalSummary token 0 is required");
+        assert_eq!(state.entities_flat.len(), n * self.config.entity_dim);
+        assert_eq!(state.pair_codes.len(), n * n);
+        assert!(
+            z_init.len() >= n * d,
+            "forward_adaptive_into: z_init len {} < {}",
+            z_init.len(),
+            n * d
+        );
+        assert_eq!(targets.len(), n_act, "target_indices length mismatch");
+        assert_eq!(
+            actions.len(),
+            n_act * self.config.action_dim,
+            "actions_flat length mismatch"
+        );
+        assert!(
+            out_policy.len() >= n_act && out_q.len() >= n_act,
+            "forward_adaptive_into output slice too short"
+        );
+
+        scratch.ensure_trunk_capacity(n);
+        scratch.slots[0].ensure_entities(n, d, self.config.d_pol);
+
+        let has_film = if let Some(ref film_lin) = self.packed.film_proj {
+            assert_eq!(state.goal.len(), self.config.goal_dim);
+            let film_dim = self.config.film_out_dim();
+            if scratch.film.len() < film_dim {
+                scratch.film.resize(film_dim, 0.0);
+            }
+            simd::gemm_packed64(
+                tier,
+                1,
+                self.config.goal_dim,
+                film_dim,
+                state.goal,
+                film_lin.w.as_slice(),
+                film_lin.b.as_slice(),
+                &mut scratch.film[..film_dim],
+            );
+            true
+        } else {
+            false
+        };
+
+        let zero_b = self.packed.zero_bias.as_slice();
+        simd::gemm_packed64(
+            tier,
+            n,
+            self.config.entity_dim,
+            d,
+            state.entities_flat,
+            self.packed.enc_w.as_slice(),
+            zero_b,
+            &mut scratch.slots[0].h[..n * d],
+        );
+        z_init[..n * d].copy_from_slice(&scratch.slots[0].h[..n * d]);
+
+        let n_pad16 = n.div_ceil(16) * 16;
+        for j in 0..n {
+            scratch.attn_mask_bias[j] = (1.0 - state.entity_mask[j]) * (-1e9f32);
+        }
+        scratch.attn_mask_bias[n..n_pad16].fill(-1e9f32);
+
+        let max_passes = cfg.max_passes();
+        for pass in 1..=max_passes {
+            if pass > 1 {
+                blend_half_inplace(&mut scratch.slots[0].h[..n * d], &z_init[..n * d]);
+            }
+            self.run_blocks_inplace(0, n, has_film, state.pair_codes, scratch);
+
+            let slot = &mut scratch.slots[0];
+            slot.entity_mask[..n].copy_from_slice(state.entity_mask);
+            slot.n_entities = n;
+            slot.kv_valid = false;
+            slot.kv_model_gen = 0;
+            let key = &mut scratch.slot_keys[0];
+            key.valid = true;
+            key.keyed = false;
+            key.model_gen = self.model_gen;
+            key.state_hash = 0;
+            key.goal_hash = 0;
+            scratch.active_slot = 0;
+
+            let value = self.forward_value(scratch);
+            self.forward_policy_q_into(actions, actors, targets, scratch, out_policy, out_q);
+
+            if !cfg.should_continue(pass, &out_policy[..n_act], scratch.hl_logits()) {
+                scratch.slots[0].kv_valid = false;
+                scratch.slots[0].kv_model_gen = 0;
+                return V4AdaptiveOutput {
+                    value,
+                    passes: pass,
+                };
+            }
+        }
+        unreachable!("max_passes >= 1 guarantees termination on pass == max_passes")
     }
 
     /// Evaluates the Value + Multi-Task head from GlobalSummary token `H[0]` in the active slot.
