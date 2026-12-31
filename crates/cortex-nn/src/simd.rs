@@ -6415,7 +6415,9 @@ pub(crate) mod avx2 {
         }
     }
 
-    /// 4x16 register-blocked AVX2+FMA GEMM over contiguous `[O/64, K, 64]` weight panels.
+    /// 4x16 register-blocked AVX2+FMA GEMM over contiguous `[O/64, K, 64]` weight panels,
+    /// with a specialized `n == 1` multi-accumulator GEMV fast path (8/6/4 YMM accumulators,
+    /// zero spills, single K-pass per 64/48/32-col slice, exact ascending K FMA order).
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma")]
     pub(crate) unsafe fn gemm_packed64(
@@ -6430,6 +6432,144 @@ pub(crate) mod avx2 {
         let panel_elems = d_in * 64;
         let n_panels = d_out.div_ceil(64);
         unsafe {
+            if n == 1 {
+                let xp = inputs.as_ptr();
+                let op_base = out.as_mut_ptr();
+                for panel in 0..n_panels {
+                    let col = panel * 64;
+                    let rem = (d_out - col).min(64);
+                    let panel_base = panel * panel_elems;
+                    let panel_ptr = w_packed.as_ptr().add(panel_base);
+
+                    if rem == 64 {
+                        let bp = b.as_ptr().add(col);
+                        let mut c0 = _mm256_loadu_ps(bp);
+                        let mut c1 = _mm256_loadu_ps(bp.add(8));
+                        let mut c2 = _mm256_loadu_ps(bp.add(16));
+                        let mut c3 = _mm256_loadu_ps(bp.add(24));
+                        let mut c4 = _mm256_loadu_ps(bp.add(32));
+                        let mut c5 = _mm256_loadu_ps(bp.add(40));
+                        let mut c6 = _mm256_loadu_ps(bp.add(48));
+                        let mut c7 = _mm256_loadu_ps(bp.add(56));
+                        let mut wp = panel_ptr;
+                        for i in 0..d_in {
+                            let xv = _mm256_set1_ps(*xp.add(i));
+                            c0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp), c0);
+                            c1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(8)), c1);
+                            c2 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(16)), c2);
+                            c3 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(24)), c3);
+                            c4 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(32)), c4);
+                            c5 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(40)), c5);
+                            c6 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(48)), c6);
+                            c7 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(56)), c7);
+                            wp = wp.add(64);
+                        }
+                        let op = op_base.add(col);
+                        _mm256_storeu_ps(op, c0);
+                        _mm256_storeu_ps(op.add(8), c1);
+                        _mm256_storeu_ps(op.add(16), c2);
+                        _mm256_storeu_ps(op.add(24), c3);
+                        _mm256_storeu_ps(op.add(32), c4);
+                        _mm256_storeu_ps(op.add(40), c5);
+                        _mm256_storeu_ps(op.add(48), c6);
+                        _mm256_storeu_ps(op.add(56), c7);
+                        continue;
+                    }
+
+                    let mut sub = 0usize;
+                    if rem >= 48 {
+                        let bp = b.as_ptr().add(col);
+                        let mut c0 = _mm256_loadu_ps(bp);
+                        let mut c1 = _mm256_loadu_ps(bp.add(8));
+                        let mut c2 = _mm256_loadu_ps(bp.add(16));
+                        let mut c3 = _mm256_loadu_ps(bp.add(24));
+                        let mut c4 = _mm256_loadu_ps(bp.add(32));
+                        let mut c5 = _mm256_loadu_ps(bp.add(40));
+                        let mut wp = panel_ptr;
+                        for i in 0..d_in {
+                            let xv = _mm256_set1_ps(*xp.add(i));
+                            c0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp), c0);
+                            c1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(8)), c1);
+                            c2 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(16)), c2);
+                            c3 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(24)), c3);
+                            c4 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(32)), c4);
+                            c5 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(40)), c5);
+                            wp = wp.add(64);
+                        }
+                        let op = op_base.add(col);
+                        _mm256_storeu_ps(op, c0);
+                        _mm256_storeu_ps(op.add(8), c1);
+                        _mm256_storeu_ps(op.add(16), c2);
+                        _mm256_storeu_ps(op.add(24), c3);
+                        _mm256_storeu_ps(op.add(32), c4);
+                        _mm256_storeu_ps(op.add(40), c5);
+                        sub = 48;
+                    } else if rem >= 32 {
+                        let bp = b.as_ptr().add(col);
+                        let mut c0 = _mm256_loadu_ps(bp);
+                        let mut c1 = _mm256_loadu_ps(bp.add(8));
+                        let mut c2 = _mm256_loadu_ps(bp.add(16));
+                        let mut c3 = _mm256_loadu_ps(bp.add(24));
+                        let mut wp = panel_ptr;
+                        for i in 0..d_in {
+                            let xv = _mm256_set1_ps(*xp.add(i));
+                            c0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp), c0);
+                            c1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(8)), c1);
+                            c2 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(16)), c2);
+                            c3 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(24)), c3);
+                            wp = wp.add(64);
+                        }
+                        let op = op_base.add(col);
+                        _mm256_storeu_ps(op, c0);
+                        _mm256_storeu_ps(op.add(8), c1);
+                        _mm256_storeu_ps(op.add(16), c2);
+                        _mm256_storeu_ps(op.add(24), c3);
+                        sub = 32;
+                    }
+                    if sub + 16 <= rem {
+                        let bp = b.as_ptr().add(col + sub);
+                        let mut c0 = _mm256_loadu_ps(bp);
+                        let mut c1 = _mm256_loadu_ps(bp.add(8));
+                        let mut wp = panel_ptr.add(sub);
+                        for i in 0..d_in {
+                            let xv = _mm256_set1_ps(*xp.add(i));
+                            c0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp), c0);
+                            c1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(8)), c1);
+                            wp = wp.add(64);
+                        }
+                        let op = op_base.add(col + sub);
+                        _mm256_storeu_ps(op, c0);
+                        _mm256_storeu_ps(op.add(8), c1);
+                        sub += 16;
+                    }
+                    if sub + 8 <= rem {
+                        let mut c0 = _mm256_loadu_ps(b.as_ptr().add(col + sub));
+                        let mut wp = panel_ptr.add(sub);
+                        for i in 0..d_in {
+                            c0 = _mm256_fmadd_ps(
+                                _mm256_set1_ps(*xp.add(i)),
+                                _mm256_loadu_ps(wp),
+                                c0,
+                            );
+                            wp = wp.add(64);
+                        }
+                        _mm256_storeu_ps(op_base.add(col + sub), c0);
+                        sub += 8;
+                    }
+                    if sub < rem {
+                        let x_row = &inputs[..d_in];
+                        let o_row = &mut out[col..col + rem];
+                        o_row[sub..rem].copy_from_slice(&b[col + sub..col + rem]);
+                        for (i, &xi) in x_row.iter().enumerate() {
+                            let wp = &w_packed[panel_base + i * 64..];
+                            for j in sub..rem {
+                                o_row[j] = xi.mul_add(wp[j], o_row[j]);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             for panel in 0..n_panels {
                 let col = panel * 64;
                 let rem = (d_out - col).min(64);
@@ -10670,46 +10810,90 @@ pub(crate) mod w8_w4_nnz {
                 )
             },
             VnniBackend::AvxVnni => unsafe {
-                w4_avx_vnni::gemm_nnz::<ADD_RESIDUAL>(
-                    n,
-                    d_out,
-                    k_pad32,
-                    o_pad16,
-                    n_groups,
-                    nibbles,
-                    group_scales_f16,
-                    w_sum_scaled,
-                    x_u7,
-                    x_scales,
-                    x_mins,
-                    neg_gsum_x8,
-                    active_groups,
-                    group_counts,
-                    group_row_stride,
-                    bias,
-                    out,
-                )
+                if std::arch::is_x86_feature_detected!("f16c") {
+                    w4_avx_vnni::gemm_nnz_f16c::<ADD_RESIDUAL>(
+                        n,
+                        d_out,
+                        k_pad32,
+                        o_pad16,
+                        n_groups,
+                        nibbles,
+                        group_scales_f16,
+                        w_sum_scaled,
+                        x_u7,
+                        x_scales,
+                        x_mins,
+                        neg_gsum_x8,
+                        active_groups,
+                        group_counts,
+                        group_row_stride,
+                        bias,
+                        out,
+                    )
+                } else {
+                    w4_avx_vnni::gemm_nnz_soft::<ADD_RESIDUAL>(
+                        n,
+                        d_out,
+                        k_pad32,
+                        o_pad16,
+                        n_groups,
+                        nibbles,
+                        group_scales_f16,
+                        w_sum_scaled,
+                        x_u7,
+                        x_scales,
+                        x_mins,
+                        neg_gsum_x8,
+                        active_groups,
+                        group_counts,
+                        group_row_stride,
+                        bias,
+                        out,
+                    )
+                }
             },
             VnniBackend::Avx2 => unsafe {
-                w4_avx2::gemm_nnz::<ADD_RESIDUAL>(
-                    n,
-                    d_out,
-                    k_pad32,
-                    o_pad16,
-                    n_groups,
-                    nibbles,
-                    group_scales_f16,
-                    w_sum_scaled,
-                    x_u7,
-                    x_scales,
-                    x_mins,
-                    neg_gsum_x8,
-                    active_groups,
-                    group_counts,
-                    group_row_stride,
-                    bias,
-                    out,
-                )
+                if std::arch::is_x86_feature_detected!("f16c") {
+                    w4_avx2::gemm_nnz_f16c::<ADD_RESIDUAL>(
+                        n,
+                        d_out,
+                        k_pad32,
+                        o_pad16,
+                        n_groups,
+                        nibbles,
+                        group_scales_f16,
+                        w_sum_scaled,
+                        x_u7,
+                        x_scales,
+                        x_mins,
+                        neg_gsum_x8,
+                        active_groups,
+                        group_counts,
+                        group_row_stride,
+                        bias,
+                        out,
+                    )
+                } else {
+                    w4_avx2::gemm_nnz_soft::<ADD_RESIDUAL>(
+                        n,
+                        d_out,
+                        k_pad32,
+                        o_pad16,
+                        n_groups,
+                        nibbles,
+                        group_scales_f16,
+                        w_sum_scaled,
+                        x_u7,
+                        x_scales,
+                        x_mins,
+                        neg_gsum_x8,
+                        active_groups,
+                        group_counts,
+                        group_row_stride,
+                        bias,
+                        out,
+                    )
+                }
             },
             VnniBackend::Scalar => w4_scalar::gemm_nnz::<ADD_RESIDUAL>(
                 n,
@@ -11321,17 +11505,248 @@ pub(crate) mod w8_w4_nnz {
             let x_base = x_u7.as_ptr();
             let out_f32 = out.as_mut_ptr();
 
+            assert!(
+                x_scales.len() >= n && x_mins.len() >= n,
+                "w8_avx_vnni::gemm_dense: x_scales/x_mins shorter than n"
+            );
+
             unsafe {
-                for ob in 0..o_blocks {
+                let mut ob = 0usize;
+                macro_rules! store_full_blk {
+                    ($al:expr, $ah:expr, $xs:expr, $xm:expr, $c:expr, $op:expr) => {{
+                        let c = $c;
+                        let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(c) };
+                        let bp_hi = if b_base.is_null() {
+                            core::ptr::null()
+                        } else {
+                            b_base.add(c + 8)
+                        };
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            $al,
+                            $xs,
+                            $xm,
+                            _mm256_loadu_ps(ws_base.add(c)),
+                            _mm256_loadu_ps(wc_base.add(c)),
+                            bp_lo,
+                            $op,
+                            8,
+                        );
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            $ah,
+                            $xs,
+                            $xm,
+                            _mm256_loadu_ps(ws_base.add(c + 8)),
+                            _mm256_loadu_ps(wc_base.add(c + 8)),
+                            bp_hi,
+                            $op.add(8),
+                            8,
+                        );
+                    }};
+                }
+
+                // B=1 fast path: 1x64 (8 YMM accs) and 1x32 (4 YMM accs), sharing X broadcast.
+                if n == 1 {
+                    let xs = _mm256_set1_ps(*x_scales.get_unchecked(0));
+                    let xm = _mm256_set1_ps(*x_mins.get_unchecked(0));
+                    let xp = x_base;
+                    while ob + 4 <= o_blocks && (ob + 4) * 16 <= d_out {
+                        let col = ob * 16;
+                        let mut wp0 = w_base.add(ob * block_bytes);
+                        let mut wp1 = wp0.add(block_bytes);
+                        let mut wp2 = wp1.add(block_bytes);
+                        let mut wp3 = wp2.add(block_bytes);
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        let (mut a2l, mut a2h) = (z, z);
+                        let (mut a3l, mut a3h) = (z, z);
+                        for kg in 0..k_groups {
+                            let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp.add(kg * 4).cast::<i32>(),
+                            ));
+                            a0l = _mm256_dpbusd_avx_epi32(a0l, xv, _mm256_loadu_si256(wp0.cast()));
+                            a0h = _mm256_dpbusd_avx_epi32(a0h, xv, _mm256_loadu_si256(wp0.add(32).cast()));
+                            a1l = _mm256_dpbusd_avx_epi32(a1l, xv, _mm256_loadu_si256(wp1.cast()));
+                            a1h = _mm256_dpbusd_avx_epi32(a1h, xv, _mm256_loadu_si256(wp1.add(32).cast()));
+                            a2l = _mm256_dpbusd_avx_epi32(a2l, xv, _mm256_loadu_si256(wp2.cast()));
+                            a2h = _mm256_dpbusd_avx_epi32(a2h, xv, _mm256_loadu_si256(wp2.add(32).cast()));
+                            a3l = _mm256_dpbusd_avx_epi32(a3l, xv, _mm256_loadu_si256(wp3.cast()));
+                            a3h = _mm256_dpbusd_avx_epi32(a3h, xv, _mm256_loadu_si256(wp3.add(32).cast()));
+                            wp0 = wp0.add(64);
+                            wp1 = wp1.add(64);
+                            wp2 = wp2.add(64);
+                            wp3 = wp3.add(64);
+                        }
+                        store_full_blk!(a0l, a0h, xs, xm, col, out_f32.add(col));
+                        store_full_blk!(a1l, a1h, xs, xm, col + 16, out_f32.add(col + 16));
+                        store_full_blk!(a2l, a2h, xs, xm, col + 32, out_f32.add(col + 32));
+                        store_full_blk!(a3l, a3h, xs, xm, col + 48, out_f32.add(col + 48));
+                        ob += 4;
+                    }
+                    if ob + 2 <= o_blocks && (ob + 2) * 16 <= d_out {
+                        let col = ob * 16;
+                        let mut wp0 = w_base.add(ob * block_bytes);
+                        let mut wp1 = wp0.add(block_bytes);
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        for kg in 0..k_groups {
+                            let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp.add(kg * 4).cast::<i32>(),
+                            ));
+                            a0l = _mm256_dpbusd_avx_epi32(a0l, xv, _mm256_loadu_si256(wp0.cast()));
+                            a0h = _mm256_dpbusd_avx_epi32(a0h, xv, _mm256_loadu_si256(wp0.add(32).cast()));
+                            a1l = _mm256_dpbusd_avx_epi32(a1l, xv, _mm256_loadu_si256(wp1.cast()));
+                            a1h = _mm256_dpbusd_avx_epi32(a1h, xv, _mm256_loadu_si256(wp1.add(32).cast()));
+                            wp0 = wp0.add(64);
+                            wp1 = wp1.add(64);
+                        }
+                        store_full_blk!(a0l, a0h, xs, xm, col, out_f32.add(col));
+                        store_full_blk!(a1l, a1h, xs, xm, col + 16, out_f32.add(col + 16));
+                        ob += 2;
+                    }
+                }
+
+                // Full 16-col blocks: 4x16 / 2x16 / 1x16 row-blocked microkernels (0 stack spills,
+                // compile-time valid=8 eliminates cold memcpy/vzeroupper from hot loop).
+                while ob < o_blocks && (ob + 1) * 16 <= d_out {
                     let col = ob * 16;
-                    let valid = (d_out - col).min(16);
+                    let wb = w_base.add(ob * block_bytes);
+                    let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    let bp_hi = if b_base.is_null() {
+                        core::ptr::null()
+                    } else {
+                        b_base.add(col + 8)
+                    };
+                    macro_rules! store_row_full {
+                        ($rr:expr, $al:expr, $ah:expr, $ws_lo:expr, $ws_hi:expr, $wc_lo:expr, $wc_hi:expr) => {{
+                            let rr = $rr;
+                            let xs = _mm256_set1_ps(*x_scales.get_unchecked(rr));
+                            let xm = _mm256_set1_ps(*x_mins.get_unchecked(rr));
+                            let op = out_f32.add(rr * d_out + col);
+                            store_dequant_8::<ADD_RESIDUAL>(
+                                $al, xs, xm, $ws_lo, $wc_lo, bp_lo, op, 8,
+                            );
+                            store_dequant_8::<ADD_RESIDUAL>(
+                                $ah,
+                                xs,
+                                xm,
+                                $ws_hi,
+                                $wc_hi,
+                                bp_hi,
+                                op.add(8),
+                                8,
+                            );
+                        }};
+                    }
+                    let mut r = 0usize;
+                    while r + 4 <= n {
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        let (mut a2l, mut a2h) = (z, z);
+                        let (mut a3l, mut a3h) = (z, z);
+                        let xp0 = x_base.add(r * k_pad4);
+                        let xp1 = x_base.add((r + 1) * k_pad4);
+                        let xp2 = x_base.add((r + 2) * k_pad4);
+                        let xp3 = x_base.add((r + 3) * k_pad4);
+                        let mut wp = wb;
+                        for kg in 0..k_groups {
+                            let w_lo = _mm256_loadu_si256(wp.cast());
+                            let w_hi = _mm256_loadu_si256(wp.add(32).cast());
+                            let off = kg * 4;
+                            let x0 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp0.add(off).cast::<i32>(),
+                            ));
+                            a0l = _mm256_dpbusd_avx_epi32(a0l, x0, w_lo);
+                            a0h = _mm256_dpbusd_avx_epi32(a0h, x0, w_hi);
+                            let x1 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp1.add(off).cast::<i32>(),
+                            ));
+                            a1l = _mm256_dpbusd_avx_epi32(a1l, x1, w_lo);
+                            a1h = _mm256_dpbusd_avx_epi32(a1h, x1, w_hi);
+                            let x2 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp2.add(off).cast::<i32>(),
+                            ));
+                            a2l = _mm256_dpbusd_avx_epi32(a2l, x2, w_lo);
+                            a2h = _mm256_dpbusd_avx_epi32(a2h, x2, w_hi);
+                            let x3 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp3.add(off).cast::<i32>(),
+                            ));
+                            a3l = _mm256_dpbusd_avx_epi32(a3l, x3, w_lo);
+                            a3h = _mm256_dpbusd_avx_epi32(a3h, x3, w_hi);
+                            wp = wp.add(64);
+                        }
+                        let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                        let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                        let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                        let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                        store_row_full!(r, a0l, a0h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        store_row_full!(r + 1, a1l, a1h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        store_row_full!(r + 2, a2l, a2h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        store_row_full!(r + 3, a3l, a3h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        r += 4;
+                    }
+                    if r + 2 <= n {
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        let xp0 = x_base.add(r * k_pad4);
+                        let xp1 = x_base.add((r + 1) * k_pad4);
+                        let mut wp = wb;
+                        for kg in 0..k_groups {
+                            let w_lo = _mm256_loadu_si256(wp.cast());
+                            let w_hi = _mm256_loadu_si256(wp.add(32).cast());
+                            let off = kg * 4;
+                            let x0 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp0.add(off).cast::<i32>(),
+                            ));
+                            a0l = _mm256_dpbusd_avx_epi32(a0l, x0, w_lo);
+                            a0h = _mm256_dpbusd_avx_epi32(a0h, x0, w_hi);
+                            let x1 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp1.add(off).cast::<i32>(),
+                            ));
+                            a1l = _mm256_dpbusd_avx_epi32(a1l, x1, w_lo);
+                            a1h = _mm256_dpbusd_avx_epi32(a1h, x1, w_hi);
+                            wp = wp.add(64);
+                        }
+                        let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                        let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                        let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                        let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                        store_row_full!(r, a0l, a0h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        store_row_full!(r + 1, a1l, a1h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        r += 2;
+                    }
+                    if r < n {
+                        let mut alo = _mm256_setzero_si256();
+                        let mut ahi = _mm256_setzero_si256();
+                        let xp = x_base.add(r * k_pad4);
+                        let mut wp = wb;
+                        for kg in 0..k_groups {
+                            let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp.add(kg * 4).cast::<i32>(),
+                            ));
+                            alo = _mm256_dpbusd_avx_epi32(alo, xv, _mm256_loadu_si256(wp.cast()));
+                            ahi = _mm256_dpbusd_avx_epi32(ahi, xv, _mm256_loadu_si256(wp.add(32).cast()));
+                            wp = wp.add(64);
+                        }
+                        let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                        let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                        let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                        let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                        store_row_full!(r, alo, ahi, ws_lo, ws_hi, wc_lo, wc_hi);
+                    }
+                    ob += 1;
+                }
+
+                // Optional partial tail block (valid < 16).
+                if ob < o_blocks {
+                    let col = ob * 16;
+                    let valid = d_out - col;
                     let v_lo = valid.min(8);
                     let v_hi = valid.saturating_sub(8);
                     let wb = w_base.add(ob * block_bytes);
-                    let ws_lo = _mm256_loadu_ps(ws_base.add(col));
-                    let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
-                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
-                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
                     let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
                     let bp_hi = if b_base.is_null() || v_hi == 0 {
                         core::ptr::null()
@@ -11347,21 +11762,30 @@ pub(crate) mod w8_w4_nnz {
                             let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
                                 xp.add(kg * 4).cast::<i32>(),
                             ));
-                            alo = _mm256_dpbusd_epi32(alo, xv, _mm256_loadu_si256(wp.cast()));
-                            ahi = _mm256_dpbusd_epi32(ahi, xv, _mm256_loadu_si256(wp.add(32).cast()));
+                            alo = _mm256_dpbusd_avx_epi32(alo, xv, _mm256_loadu_si256(wp.cast()));
+                            ahi = _mm256_dpbusd_avx_epi32(ahi, xv, _mm256_loadu_si256(wp.add(32).cast()));
                             wp = wp.add(64);
                         }
-                        let xs = _mm256_set1_ps(x_scales[r]);
-                        let xm = _mm256_set1_ps(x_mins[r]);
+                        let xs = _mm256_set1_ps(*x_scales.get_unchecked(r));
+                        let xm = _mm256_set1_ps(*x_mins.get_unchecked(r));
                         let op = out_f32.add(r * d_out + col);
-                        store_dequant_8::<ADD_RESIDUAL>(alo, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            alo,
+                            xs,
+                            xm,
+                            _mm256_loadu_ps(ws_base.add(col)),
+                            _mm256_loadu_ps(wc_base.add(col)),
+                            bp_lo,
+                            op,
+                            v_lo,
+                        );
                         if v_hi > 0 {
                             store_dequant_8::<ADD_RESIDUAL>(
                                 ahi,
                                 xs,
                                 xm,
-                                ws_hi,
-                                wc_hi,
+                                _mm256_loadu_ps(ws_base.add(col + 8)),
+                                _mm256_loadu_ps(wc_base.add(col + 8)),
                                 bp_hi,
                                 op.add(8),
                                 v_hi,
@@ -11398,18 +11822,127 @@ pub(crate) mod w8_w4_nnz {
             let x_base = x_u7.as_ptr();
             let nnz_base = nnz_idx.as_ptr();
             let out_f32 = out.as_mut_ptr();
+            assert!(
+                x_scales.len() >= n && x_mins.len() >= n,
+                "w8_avx_vnni::gemm_nnz: x_scales/x_mins shorter than n"
+            );
 
             unsafe {
-                for ob in 0..o_blocks {
+                macro_rules! store_full_blk {
+                    ($al:expr, $ah:expr, $xs:expr, $xm:expr, $c:expr, $op:expr) => {{
+                        let c = $c;
+                        let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(c) };
+                        let bp_hi = if b_base.is_null() {
+                            core::ptr::null()
+                        } else {
+                            b_base.add(c + 8)
+                        };
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            $al,
+                            $xs,
+                            $xm,
+                            _mm256_loadu_ps(ws_base.add(c)),
+                            _mm256_loadu_ps(wc_base.add(c)),
+                            bp_lo,
+                            $op,
+                            8,
+                        );
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            $ah,
+                            $xs,
+                            $xm,
+                            _mm256_loadu_ps(ws_base.add(c + 8)),
+                            _mm256_loadu_ps(wc_base.add(c + 8)),
+                            bp_hi,
+                            $op.add(8),
+                            8,
+                        );
+                    }};
+                }
+
+                let mut ob = 0usize;
+                // 4-block (64-col) output tile: shares kg lookup & X broadcast across 64 outputs.
+                while ob + 4 <= o_blocks && (ob + 4) * 16 <= d_out {
+                    let col = ob * 16;
+                    let wb0 = w_base.add(ob * block_bytes);
+                    let wb1 = wb0.add(block_bytes);
+                    let wb2 = wb1.add(block_bytes);
+                    let wb3 = wb2.add(block_bytes);
+                    for r in 0..n {
+                        let count = *nnz_counts.get_unchecked(r);
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        let (mut a2l, mut a2h) = (z, z);
+                        let (mut a3l, mut a3h) = (z, z);
+                        if count > 0 {
+                            let xp = x_base.add(r * k_pad4);
+                            let np = nnz_base.add(r * nnz_row_stride);
+                            for t in 0..count {
+                                let kg = *np.add(t) as usize;
+                                let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                    xp.add(kg * 4).cast::<i32>(),
+                                ));
+                                let off = kg << 6;
+                                a0l = _mm256_dpbusd_avx_epi32(a0l, xv, _mm256_loadu_si256(wb0.add(off).cast()));
+                                a0h = _mm256_dpbusd_avx_epi32(a0h, xv, _mm256_loadu_si256(wb0.add(off + 32).cast()));
+                                a1l = _mm256_dpbusd_avx_epi32(a1l, xv, _mm256_loadu_si256(wb1.add(off).cast()));
+                                a1h = _mm256_dpbusd_avx_epi32(a1h, xv, _mm256_loadu_si256(wb1.add(off + 32).cast()));
+                                a2l = _mm256_dpbusd_avx_epi32(a2l, xv, _mm256_loadu_si256(wb2.add(off).cast()));
+                                a2h = _mm256_dpbusd_avx_epi32(a2h, xv, _mm256_loadu_si256(wb2.add(off + 32).cast()));
+                                a3l = _mm256_dpbusd_avx_epi32(a3l, xv, _mm256_loadu_si256(wb3.add(off).cast()));
+                                a3h = _mm256_dpbusd_avx_epi32(a3h, xv, _mm256_loadu_si256(wb3.add(off + 32).cast()));
+                            }
+                        }
+                        let xs = _mm256_set1_ps(*x_scales.get_unchecked(r));
+                        let xm = _mm256_set1_ps(*x_mins.get_unchecked(r));
+                        let op = out_f32.add(r * d_out + col);
+                        store_full_blk!(a0l, a0h, xs, xm, col, op);
+                        store_full_blk!(a1l, a1h, xs, xm, col + 16, op.add(16));
+                        store_full_blk!(a2l, a2h, xs, xm, col + 32, op.add(32));
+                        store_full_blk!(a3l, a3h, xs, xm, col + 48, op.add(48));
+                    }
+                    ob += 4;
+                }
+                // 2-block (32-col) tile.
+                if ob + 2 <= o_blocks && (ob + 2) * 16 <= d_out {
+                    let col = ob * 16;
+                    let wb0 = w_base.add(ob * block_bytes);
+                    let wb1 = wb0.add(block_bytes);
+                    for r in 0..n {
+                        let count = *nnz_counts.get_unchecked(r);
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        if count > 0 {
+                            let xp = x_base.add(r * k_pad4);
+                            let np = nnz_base.add(r * nnz_row_stride);
+                            for t in 0..count {
+                                let kg = *np.add(t) as usize;
+                                let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                    xp.add(kg * 4).cast::<i32>(),
+                                ));
+                                let off = kg << 6;
+                                a0l = _mm256_dpbusd_avx_epi32(a0l, xv, _mm256_loadu_si256(wb0.add(off).cast()));
+                                a0h = _mm256_dpbusd_avx_epi32(a0h, xv, _mm256_loadu_si256(wb0.add(off + 32).cast()));
+                                a1l = _mm256_dpbusd_avx_epi32(a1l, xv, _mm256_loadu_si256(wb1.add(off).cast()));
+                                a1h = _mm256_dpbusd_avx_epi32(a1h, xv, _mm256_loadu_si256(wb1.add(off + 32).cast()));
+                            }
+                        }
+                        let xs = _mm256_set1_ps(*x_scales.get_unchecked(r));
+                        let xm = _mm256_set1_ps(*x_mins.get_unchecked(r));
+                        let op = out_f32.add(r * d_out + col);
+                        store_full_blk!(a0l, a0h, xs, xm, col, op);
+                        store_full_blk!(a1l, a1h, xs, xm, col + 16, op.add(16));
+                    }
+                    ob += 2;
+                }
+                while ob < o_blocks {
                     let col = ob * 16;
                     let valid = (d_out - col).min(16);
                     let v_lo = valid.min(8);
                     let v_hi = valid.saturating_sub(8);
                     let wb = w_base.add(ob * block_bytes);
-                    let ws_lo = _mm256_loadu_ps(ws_base.add(col));
-                    let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
-                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
-                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
                     let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
                     let bp_hi = if b_base.is_null() || v_hi == 0 {
                         core::ptr::null()
@@ -11429,27 +11962,37 @@ pub(crate) mod w8_w4_nnz {
                                     xp.add(kg * 4).cast::<i32>(),
                                 ));
                                 let wp = wb.add(kg << 6);
-                                alo = _mm256_dpbusd_epi32(alo, xv, _mm256_loadu_si256(wp.cast()));
-                                ahi = _mm256_dpbusd_epi32(ahi, xv, _mm256_loadu_si256(wp.add(32).cast()));
+                                alo = _mm256_dpbusd_avx_epi32(alo, xv, _mm256_loadu_si256(wp.cast()));
+                                ahi = _mm256_dpbusd_avx_epi32(ahi, xv, _mm256_loadu_si256(wp.add(32).cast()));
                             }
                         }
-                        let xs = _mm256_set1_ps(x_scales[r]);
-                        let xm = _mm256_set1_ps(x_mins[r]);
+                        let xs = _mm256_set1_ps(*x_scales.get_unchecked(r));
+                        let xm = _mm256_set1_ps(*x_mins.get_unchecked(r));
                         let op = out_f32.add(r * d_out + col);
-                        store_dequant_8::<ADD_RESIDUAL>(alo, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            alo,
+                            xs,
+                            xm,
+                            _mm256_loadu_ps(ws_base.add(col)),
+                            _mm256_loadu_ps(wc_base.add(col)),
+                            bp_lo,
+                            op,
+                            v_lo,
+                        );
                         if v_hi > 0 {
                             store_dequant_8::<ADD_RESIDUAL>(
                                 ahi,
                                 xs,
                                 xm,
-                                ws_hi,
-                                wc_hi,
+                                _mm256_loadu_ps(ws_base.add(col + 8)),
+                                _mm256_loadu_ps(wc_base.add(col + 8)),
                                 bp_hi,
                                 op.add(8),
                                 v_hi,
                             );
                         }
                     }
+                    ob += 1;
                 }
             }
         }
@@ -11529,18 +12072,278 @@ pub(crate) mod w8_w4_nnz {
             let x_base = x_u7.as_ptr();
             let out_f32 = out.as_mut_ptr();
             let ones16 = _mm256_set1_epi16(1);
+            assert!(
+                x_scales.len() >= n && x_mins.len() >= n,
+                "w8_avx2::gemm_dense: x_scales/x_mins shorter than n"
+            );
 
             unsafe {
-                for ob in 0..o_blocks {
+                macro_rules! store_full_blk {
+                    ($al:expr, $ah:expr, $xs:expr, $xm:expr, $c:expr, $op:expr) => {{
+                        let c = $c;
+                        let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(c) };
+                        let bp_hi = if b_base.is_null() {
+                            core::ptr::null()
+                        } else {
+                            b_base.add(c + 8)
+                        };
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            $al,
+                            $xs,
+                            $xm,
+                            _mm256_loadu_ps(ws_base.add(c)),
+                            _mm256_loadu_ps(wc_base.add(c)),
+                            bp_lo,
+                            $op,
+                            8,
+                        );
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            $ah,
+                            $xs,
+                            $xm,
+                            _mm256_loadu_ps(ws_base.add(c + 8)),
+                            _mm256_loadu_ps(wc_base.add(c + 8)),
+                            bp_hi,
+                            $op.add(8),
+                            8,
+                        );
+                    }};
+                }
+
+                let mut ob = 0usize;
+                // B=1 fast path: 1x64 (8 YMM accs) and 1x32 (4 YMM accs) share X broadcast.
+                // Exact u7*i8 safety: each vpmaddubsw (max 127*127*2 = 32_258 <= i16::MAX) is
+                // immediately widened to i32 via vpmaddwd(_, ones16).
+                if n == 1 {
+                    let xs = _mm256_set1_ps(*x_scales.get_unchecked(0));
+                    let xm = _mm256_set1_ps(*x_mins.get_unchecked(0));
+                    let xp = x_base;
+                    while ob + 4 <= o_blocks && (ob + 4) * 16 <= d_out {
+                        let col = ob * 16;
+                        let mut wp0 = w_base.add(ob * block_bytes);
+                        let mut wp1 = wp0.add(block_bytes);
+                        let mut wp2 = wp1.add(block_bytes);
+                        let mut wp3 = wp2.add(block_bytes);
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        let (mut a2l, mut a2h) = (z, z);
+                        let (mut a3l, mut a3h) = (z, z);
+                        for kg in 0..k_groups {
+                            let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp.add(kg * 4).cast::<i32>(),
+                            ));
+                            macro_rules! step16 {
+                                ($al:ident, $ah:ident, $wp:ident) => {
+                                    let pl = _mm256_maddubs_epi16(xv, _mm256_loadu_si256($wp.cast()));
+                                    let ph = _mm256_maddubs_epi16(xv, _mm256_loadu_si256($wp.add(32).cast()));
+                                    $al = _mm256_add_epi32($al, _mm256_madd_epi16(pl, ones16));
+                                    $ah = _mm256_add_epi32($ah, _mm256_madd_epi16(ph, ones16));
+                                    $wp = $wp.add(64);
+                                };
+                            }
+                            step16!(a0l, a0h, wp0);
+                            step16!(a1l, a1h, wp1);
+                            step16!(a2l, a2h, wp2);
+                            step16!(a3l, a3h, wp3);
+                        }
+                        store_full_blk!(a0l, a0h, xs, xm, col, out_f32.add(col));
+                        store_full_blk!(a1l, a1h, xs, xm, col + 16, out_f32.add(col + 16));
+                        store_full_blk!(a2l, a2h, xs, xm, col + 32, out_f32.add(col + 32));
+                        store_full_blk!(a3l, a3h, xs, xm, col + 48, out_f32.add(col + 48));
+                        ob += 4;
+                    }
+                    if ob + 2 <= o_blocks && (ob + 2) * 16 <= d_out {
+                        let col = ob * 16;
+                        let mut wp0 = w_base.add(ob * block_bytes);
+                        let mut wp1 = wp0.add(block_bytes);
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        for kg in 0..k_groups {
+                            let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp.add(kg * 4).cast::<i32>(),
+                            ));
+                            let p0l = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp0.cast()));
+                            let p0h = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp0.add(32).cast()));
+                            a0l = _mm256_add_epi32(a0l, _mm256_madd_epi16(p0l, ones16));
+                            a0h = _mm256_add_epi32(a0h, _mm256_madd_epi16(p0h, ones16));
+                            let p1l = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp1.cast()));
+                            let p1h = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp1.add(32).cast()));
+                            a1l = _mm256_add_epi32(a1l, _mm256_madd_epi16(p1l, ones16));
+                            a1h = _mm256_add_epi32(a1h, _mm256_madd_epi16(p1h, ones16));
+                            wp0 = wp0.add(64);
+                            wp1 = wp1.add(64);
+                        }
+                        store_full_blk!(a0l, a0h, xs, xm, col, out_f32.add(col));
+                        store_full_blk!(a1l, a1h, xs, xm, col + 16, out_f32.add(col + 16));
+                        ob += 2;
+                    }
+                }
+
+                // Full 16-col blocks: 4x16 / 2x16 / 1x16 AVX2 row-blocked microkernels.
+                // 8 YMM accs + 1 ones16 + 2 weights + 1 x + 2 tmp = 14 YMMs live <= 16 (0 spills),
+                // unrolled epilogue keeps accumulators in YMM registers with zero stack dumps.
+                while ob < o_blocks && (ob + 1) * 16 <= d_out {
                     let col = ob * 16;
-                    let valid = (d_out - col).min(16);
+                    let wb = w_base.add(ob * block_bytes);
+                    let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    let bp_hi = if b_base.is_null() {
+                        core::ptr::null()
+                    } else {
+                        b_base.add(col + 8)
+                    };
+                    macro_rules! store_row_full {
+                        ($rr:expr, $al:expr, $ah:expr, $ws_lo:expr, $ws_hi:expr, $wc_lo:expr, $wc_hi:expr) => {{
+                            let rr = $rr;
+                            let xs = _mm256_set1_ps(*x_scales.get_unchecked(rr));
+                            let xm = _mm256_set1_ps(*x_mins.get_unchecked(rr));
+                            let op = out_f32.add(rr * d_out + col);
+                            store_dequant_8::<ADD_RESIDUAL>(
+                                $al, xs, xm, $ws_lo, $wc_lo, bp_lo, op, 8,
+                            );
+                            store_dequant_8::<ADD_RESIDUAL>(
+                                $ah,
+                                xs,
+                                xm,
+                                $ws_hi,
+                                $wc_hi,
+                                bp_hi,
+                                op.add(8),
+                                8,
+                            );
+                        }};
+                    }
+                    let mut r = 0usize;
+                    while r + 4 <= n {
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        let (mut a2l, mut a2h) = (z, z);
+                        let (mut a3l, mut a3h) = (z, z);
+                        let xp0 = x_base.add(r * k_pad4);
+                        let xp1 = x_base.add((r + 1) * k_pad4);
+                        let xp2 = x_base.add((r + 2) * k_pad4);
+                        let xp3 = x_base.add((r + 3) * k_pad4);
+                        let mut wp = wb;
+                        for kg in 0..k_groups {
+                            let w_lo = _mm256_loadu_si256(wp.cast());
+                            let w_hi = _mm256_loadu_si256(wp.add(32).cast());
+                            let off = kg * 4;
+
+                            let x0 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp0.add(off).cast::<i32>(),
+                            ));
+                            let p0l = _mm256_maddubs_epi16(x0, w_lo);
+                            let p0h = _mm256_maddubs_epi16(x0, w_hi);
+                            a0l = _mm256_add_epi32(a0l, _mm256_madd_epi16(p0l, ones16));
+                            a0h = _mm256_add_epi32(a0h, _mm256_madd_epi16(p0h, ones16));
+
+                            let x1 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp1.add(off).cast::<i32>(),
+                            ));
+                            let p1l = _mm256_maddubs_epi16(x1, w_lo);
+                            let p1h = _mm256_maddubs_epi16(x1, w_hi);
+                            a1l = _mm256_add_epi32(a1l, _mm256_madd_epi16(p1l, ones16));
+                            a1h = _mm256_add_epi32(a1h, _mm256_madd_epi16(p1h, ones16));
+
+                            let x2 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp2.add(off).cast::<i32>(),
+                            ));
+                            let p2l = _mm256_maddubs_epi16(x2, w_lo);
+                            let p2h = _mm256_maddubs_epi16(x2, w_hi);
+                            a2l = _mm256_add_epi32(a2l, _mm256_madd_epi16(p2l, ones16));
+                            a2h = _mm256_add_epi32(a2h, _mm256_madd_epi16(p2h, ones16));
+
+                            let x3 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp3.add(off).cast::<i32>(),
+                            ));
+                            let p3l = _mm256_maddubs_epi16(x3, w_lo);
+                            let p3h = _mm256_maddubs_epi16(x3, w_hi);
+                            a3l = _mm256_add_epi32(a3l, _mm256_madd_epi16(p3l, ones16));
+                            a3h = _mm256_add_epi32(a3h, _mm256_madd_epi16(p3h, ones16));
+
+                            wp = wp.add(64);
+                        }
+                        let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                        let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                        let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                        let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                        store_row_full!(r, a0l, a0h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        store_row_full!(r + 1, a1l, a1h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        store_row_full!(r + 2, a2l, a2h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        store_row_full!(r + 3, a3l, a3h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        r += 4;
+                    }
+                    if r + 2 <= n {
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        let xp0 = x_base.add(r * k_pad4);
+                        let xp1 = x_base.add((r + 1) * k_pad4);
+                        let mut wp = wb;
+                        for kg in 0..k_groups {
+                            let w_lo = _mm256_loadu_si256(wp.cast());
+                            let w_hi = _mm256_loadu_si256(wp.add(32).cast());
+                            let off = kg * 4;
+
+                            let x0 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp0.add(off).cast::<i32>(),
+                            ));
+                            let p0l = _mm256_maddubs_epi16(x0, w_lo);
+                            let p0h = _mm256_maddubs_epi16(x0, w_hi);
+                            a0l = _mm256_add_epi32(a0l, _mm256_madd_epi16(p0l, ones16));
+                            a0h = _mm256_add_epi32(a0h, _mm256_madd_epi16(p0h, ones16));
+
+                            let x1 = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp1.add(off).cast::<i32>(),
+                            ));
+                            let p1l = _mm256_maddubs_epi16(x1, w_lo);
+                            let p1h = _mm256_maddubs_epi16(x1, w_hi);
+                            a1l = _mm256_add_epi32(a1l, _mm256_madd_epi16(p1l, ones16));
+                            a1h = _mm256_add_epi32(a1h, _mm256_madd_epi16(p1h, ones16));
+
+                            wp = wp.add(64);
+                        }
+                        let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                        let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                        let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                        let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                        store_row_full!(r, a0l, a0h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        store_row_full!(r + 1, a1l, a1h, ws_lo, ws_hi, wc_lo, wc_hi);
+                        r += 2;
+                    }
+                    if r < n {
+                        let mut alo = _mm256_setzero_si256();
+                        let mut ahi = _mm256_setzero_si256();
+                        let xp = x_base.add(r * k_pad4);
+                        let mut wp = wb;
+                        for kg in 0..k_groups {
+                            let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp.add(kg * 4).cast::<i32>(),
+                            ));
+                            let plo = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp.cast()));
+                            let phi = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp.add(32).cast()));
+                            alo = _mm256_add_epi32(alo, _mm256_madd_epi16(plo, ones16));
+                            ahi = _mm256_add_epi32(ahi, _mm256_madd_epi16(phi, ones16));
+                            wp = wp.add(64);
+                        }
+                        let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                        let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                        let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                        let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                        store_row_full!(r, alo, ahi, ws_lo, ws_hi, wc_lo, wc_hi);
+                    }
+                    ob += 1;
+                }
+
+                // Optional partial tail block (valid < 16).
+                if ob < o_blocks {
+                    let col = ob * 16;
+                    let valid = d_out - col;
                     let v_lo = valid.min(8);
                     let v_hi = valid.saturating_sub(8);
                     let wb = w_base.add(ob * block_bytes);
-                    let ws_lo = _mm256_loadu_ps(ws_base.add(col));
-                    let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
-                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
-                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
                     let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
                     let bp_hi = if b_base.is_null() || v_hi == 0 {
                         core::ptr::null()
@@ -11562,17 +12365,26 @@ pub(crate) mod w8_w4_nnz {
                             ahi = _mm256_add_epi32(ahi, _mm256_madd_epi16(phi, ones16));
                             wp = wp.add(64);
                         }
-                        let xs = _mm256_set1_ps(x_scales[r]);
-                        let xm = _mm256_set1_ps(x_mins[r]);
+                        let xs = _mm256_set1_ps(*x_scales.get_unchecked(r));
+                        let xm = _mm256_set1_ps(*x_mins.get_unchecked(r));
                         let op = out_f32.add(r * d_out + col);
-                        store_dequant_8::<ADD_RESIDUAL>(alo, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            alo,
+                            xs,
+                            xm,
+                            _mm256_loadu_ps(ws_base.add(col)),
+                            _mm256_loadu_ps(wc_base.add(col)),
+                            bp_lo,
+                            op,
+                            v_lo,
+                        );
                         if v_hi > 0 {
                             store_dequant_8::<ADD_RESIDUAL>(
                                 ahi,
                                 xs,
                                 xm,
-                                ws_hi,
-                                wc_hi,
+                                _mm256_loadu_ps(ws_base.add(col + 8)),
+                                _mm256_loadu_ps(wc_base.add(col + 8)),
                                 bp_hi,
                                 op.add(8),
                                 v_hi,
@@ -11610,18 +12422,154 @@ pub(crate) mod w8_w4_nnz {
             let nnz_base = nnz_idx.as_ptr();
             let out_f32 = out.as_mut_ptr();
             let ones16 = _mm256_set1_epi16(1);
+            assert!(
+                x_scales.len() >= n && x_mins.len() >= n,
+                "w8_avx2::gemm_nnz: x_scales/x_mins shorter than n"
+            );
 
             unsafe {
-                for ob in 0..o_blocks {
+                macro_rules! store_full_blk {
+                    ($al:expr, $ah:expr, $xs:expr, $xm:expr, $c:expr, $op:expr) => {{
+                        let c = $c;
+                        let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(c) };
+                        let bp_hi = if b_base.is_null() {
+                            core::ptr::null()
+                        } else {
+                            b_base.add(c + 8)
+                        };
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            $al,
+                            $xs,
+                            $xm,
+                            _mm256_loadu_ps(ws_base.add(c)),
+                            _mm256_loadu_ps(wc_base.add(c)),
+                            bp_lo,
+                            $op,
+                            8,
+                        );
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            $ah,
+                            $xs,
+                            $xm,
+                            _mm256_loadu_ps(ws_base.add(c + 8)),
+                            _mm256_loadu_ps(wc_base.add(c + 8)),
+                            bp_hi,
+                            $op.add(8),
+                            8,
+                        );
+                    }};
+                }
+
+                let mut ob = 0usize;
+                // 4-block (64-col) output tile: 8 YMM accs + ones16 + xv + 2 tmp = 12 YMMs <= 16.
+                // Shares kg lookup & activation broadcast across 64 outputs.
+                while ob + 4 <= o_blocks && (ob + 4) * 16 <= d_out {
+                    let col = ob * 16;
+                    let wb0 = w_base.add(ob * block_bytes);
+                    let wb1 = wb0.add(block_bytes);
+                    let wb2 = wb1.add(block_bytes);
+                    let wb3 = wb2.add(block_bytes);
+                    for r in 0..n {
+                        let count = *nnz_counts.get_unchecked(r);
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        let (mut a2l, mut a2h) = (z, z);
+                        let (mut a3l, mut a3h) = (z, z);
+                        if count > 0 {
+                            let xp = x_base.add(r * k_pad4);
+                            let np = nnz_base.add(r * nnz_row_stride);
+                            for t in 0..count {
+                                let kg = *np.add(t) as usize;
+                                let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                    xp.add(kg * 4).cast::<i32>(),
+                                ));
+                                let off = kg << 6;
+                                macro_rules! step16 {
+                                    ($al:ident, $ah:ident, $wb:ident) => {
+                                        let pl = _mm256_maddubs_epi16(
+                                            xv,
+                                            _mm256_loadu_si256($wb.add(off).cast()),
+                                        );
+                                        let ph = _mm256_maddubs_epi16(
+                                            xv,
+                                            _mm256_loadu_si256($wb.add(off + 32).cast()),
+                                        );
+                                        $al = _mm256_add_epi32($al, _mm256_madd_epi16(pl, ones16));
+                                        $ah = _mm256_add_epi32($ah, _mm256_madd_epi16(ph, ones16));
+                                    };
+                                }
+                                step16!(a0l, a0h, wb0);
+                                step16!(a1l, a1h, wb1);
+                                step16!(a2l, a2h, wb2);
+                                step16!(a3l, a3h, wb3);
+                            }
+                        }
+                        let xs = _mm256_set1_ps(*x_scales.get_unchecked(r));
+                        let xm = _mm256_set1_ps(*x_mins.get_unchecked(r));
+                        let op = out_f32.add(r * d_out + col);
+                        store_full_blk!(a0l, a0h, xs, xm, col, op);
+                        store_full_blk!(a1l, a1h, xs, xm, col + 16, op.add(16));
+                        store_full_blk!(a2l, a2h, xs, xm, col + 32, op.add(32));
+                        store_full_blk!(a3l, a3h, xs, xm, col + 48, op.add(48));
+                    }
+                    ob += 4;
+                }
+                // 2-block (32-col) tile: 4 YMM accs.
+                if ob + 2 <= o_blocks && (ob + 2) * 16 <= d_out {
+                    let col = ob * 16;
+                    let wb0 = w_base.add(ob * block_bytes);
+                    let wb1 = wb0.add(block_bytes);
+                    for r in 0..n {
+                        let count = *nnz_counts.get_unchecked(r);
+                        let z = _mm256_setzero_si256();
+                        let (mut a0l, mut a0h) = (z, z);
+                        let (mut a1l, mut a1h) = (z, z);
+                        if count > 0 {
+                            let xp = x_base.add(r * k_pad4);
+                            let np = nnz_base.add(r * nnz_row_stride);
+                            for t in 0..count {
+                                let kg = *np.add(t) as usize;
+                                let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                    xp.add(kg * 4).cast::<i32>(),
+                                ));
+                                let off = kg << 6;
+                                let p0l = _mm256_maddubs_epi16(
+                                    xv,
+                                    _mm256_loadu_si256(wb0.add(off).cast()),
+                                );
+                                let p0h = _mm256_maddubs_epi16(
+                                    xv,
+                                    _mm256_loadu_si256(wb0.add(off + 32).cast()),
+                                );
+                                a0l = _mm256_add_epi32(a0l, _mm256_madd_epi16(p0l, ones16));
+                                a0h = _mm256_add_epi32(a0h, _mm256_madd_epi16(p0h, ones16));
+                                let p1l = _mm256_maddubs_epi16(
+                                    xv,
+                                    _mm256_loadu_si256(wb1.add(off).cast()),
+                                );
+                                let p1h = _mm256_maddubs_epi16(
+                                    xv,
+                                    _mm256_loadu_si256(wb1.add(off + 32).cast()),
+                                );
+                                a1l = _mm256_add_epi32(a1l, _mm256_madd_epi16(p1l, ones16));
+                                a1h = _mm256_add_epi32(a1h, _mm256_madd_epi16(p1h, ones16));
+                            }
+                        }
+                        let xs = _mm256_set1_ps(*x_scales.get_unchecked(r));
+                        let xm = _mm256_set1_ps(*x_mins.get_unchecked(r));
+                        let op = out_f32.add(r * d_out + col);
+                        store_full_blk!(a0l, a0h, xs, xm, col, op);
+                        store_full_blk!(a1l, a1h, xs, xm, col + 16, op.add(16));
+                    }
+                    ob += 2;
+                }
+                while ob < o_blocks {
                     let col = ob * 16;
                     let valid = (d_out - col).min(16);
                     let v_lo = valid.min(8);
                     let v_hi = valid.saturating_sub(8);
                     let wb = w_base.add(ob * block_bytes);
-                    let ws_lo = _mm256_loadu_ps(ws_base.add(col));
-                    let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
-                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
-                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
                     let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
                     let bp_hi = if b_base.is_null() || v_hi == 0 {
                         core::ptr::null()
@@ -11647,23 +12595,33 @@ pub(crate) mod w8_w4_nnz {
                                 ahi = _mm256_add_epi32(ahi, _mm256_madd_epi16(phi, ones16));
                             }
                         }
-                        let xs = _mm256_set1_ps(x_scales[r]);
-                        let xm = _mm256_set1_ps(x_mins[r]);
+                        let xs = _mm256_set1_ps(*x_scales.get_unchecked(r));
+                        let xm = _mm256_set1_ps(*x_mins.get_unchecked(r));
                         let op = out_f32.add(r * d_out + col);
-                        store_dequant_8::<ADD_RESIDUAL>(alo, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        store_dequant_8::<ADD_RESIDUAL>(
+                            alo,
+                            xs,
+                            xm,
+                            _mm256_loadu_ps(ws_base.add(col)),
+                            _mm256_loadu_ps(wc_base.add(col)),
+                            bp_lo,
+                            op,
+                            v_lo,
+                        );
                         if v_hi > 0 {
                             store_dequant_8::<ADD_RESIDUAL>(
                                 ahi,
                                 xs,
                                 xm,
-                                ws_hi,
-                                wc_hi,
+                                _mm256_loadu_ps(ws_base.add(col + 8)),
+                                _mm256_loadu_ps(wc_base.add(col + 8)),
                                 bp_hi,
                                 op.add(8),
                                 v_hi,
                             );
                         }
                     }
+                    ob += 1;
                 }
             }
         }
@@ -12264,6 +13222,17 @@ pub(crate) mod w8_w4_nnz {
         use super::*;
 
         #[inline(always)]
+        #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+        unsafe fn load_scales_16_f16c(sp: *const u16) -> (__m256, __m256) {
+            unsafe {
+                (
+                    _mm256_cvtph_ps(_mm_loadu_si128(sp.cast::<__m128i>())),
+                    _mm256_cvtph_ps(_mm_loadu_si128(sp.add(8).cast::<__m128i>())),
+                )
+            }
+        }
+
+        #[inline(always)]
         #[target_feature(enable = "avx2,fma,avxvnni")]
         unsafe fn load_scales_16_soft(sp: *const u16) -> (__m256, __m256) {
             let mut buf = [0.0f32; 16];
@@ -12319,129 +13288,160 @@ pub(crate) mod w8_w4_nnz {
             }
         }
 
-        #[allow(clippy::too_many_arguments)]
-        #[target_feature(enable = "avx2,fma,avxvnni")]
-        pub(super) unsafe fn gemm_nnz<const ADD_RESIDUAL: bool>(
-            n: usize,
-            d_out: usize,
-            k_pad32: usize,
-            o_pad16: usize,
-            n_groups: usize,
-            nibbles: &[u8],
-            group_scales_f16: &[u16],
-            w_sum_scaled: &[f32],
-            x_u7: &[u8],
-            x_scales: &[f32],
-            x_mins: &[f32],
-            neg_gsum_x8: &[i32],
-            active_groups: &[u32],
-            group_counts: &[usize],
-            group_row_stride: usize,
-            bias: Option<&[f32]>,
-            out: &mut [f32],
-        ) {
-            let o_blocks = o_pad16 / 16;
-            let block_nib_bytes = n_groups * 256;
-            let block_sc_elems = n_groups * 16;
-            let w_base = nibbles.as_ptr();
-            let sc_base = group_scales_f16.as_ptr();
-            let wc_base = w_sum_scaled.as_ptr();
-            let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
-            let x_base = x_u7.as_ptr();
-            let ng_base = neg_gsum_x8.as_ptr();
-            let ag_base = active_groups.as_ptr();
-            let out_f32 = out.as_mut_ptr();
-            let mask_0f = _mm256_set1_epi8(0x0F);
+        macro_rules! define_w4_avx_vnni_gemm_nnz {
+            ($fn_name:ident, $features:literal, $load_scales:ident) => {
+                #[allow(clippy::too_many_arguments)]
+                #[target_feature(enable = $features)]
+                pub(super) unsafe fn $fn_name<const ADD_RESIDUAL: bool>(
+                    n: usize,
+                    d_out: usize,
+                    k_pad32: usize,
+                    o_pad16: usize,
+                    n_groups: usize,
+                    nibbles: &[u8],
+                    group_scales_f16: &[u16],
+                    w_sum_scaled: &[f32],
+                    x_u7: &[u8],
+                    x_scales: &[f32],
+                    x_mins: &[f32],
+                    neg_gsum_x8: &[i32],
+                    active_groups: &[u32],
+                    group_counts: &[usize],
+                    group_row_stride: usize,
+                    bias: Option<&[f32]>,
+                    out: &mut [f32],
+                ) {
+                    let o_blocks = o_pad16 / 16;
+                    let block_nib_bytes = n_groups * 256;
+                    let block_sc_elems = n_groups * 16;
+                    let w_base = nibbles.as_ptr();
+                    let sc_base = group_scales_f16.as_ptr();
+                    let wc_base = w_sum_scaled.as_ptr();
+                    let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+                    let x_base = x_u7.as_ptr();
+                    let ng_base = neg_gsum_x8.as_ptr();
+                    let ag_base = active_groups.as_ptr();
+                    let out_f32 = out.as_mut_ptr();
+                    let mask_0f = _mm256_set1_epi8(0x0F);
 
-            unsafe {
-                for ob in 0..o_blocks {
-                    let col = ob * 16;
-                    let valid = (d_out - col).min(16);
-                    let v_lo = valid.min(8);
-                    let v_hi = valid.saturating_sub(8);
-                    let wb = w_base.add(ob * block_nib_bytes);
-                    let sb = sc_base.add(ob * block_sc_elems);
-                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
-                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
-                    let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
-                    let bp_hi = if b_base.is_null() || v_hi == 0 {
-                        core::ptr::null()
-                    } else {
-                        b_base.add(col + 8)
-                    };
+                    unsafe {
+                        for ob in 0..o_blocks {
+                            let col = ob * 16;
+                            let valid = (d_out - col).min(16);
+                            let v_lo = valid.min(8);
+                            let v_hi = valid.saturating_sub(8);
+                            let wb = w_base.add(ob * block_nib_bytes);
+                            let sb = sc_base.add(ob * block_sc_elems);
+                            let bp_lo = if b_base.is_null() {
+                                core::ptr::null()
+                            } else {
+                                b_base.add(col)
+                            };
+                            let bp_hi = if b_base.is_null() || v_hi == 0 {
+                                core::ptr::null()
+                            } else {
+                                b_base.add(col + 8)
+                            };
 
-                    for r in 0..n {
-                        let ng_cnt = *group_counts.get_unchecked(r);
-                        let mut flo = _mm256_setzero_ps();
-                        let mut fhi = _mm256_setzero_ps();
-                        if ng_cnt > 0 {
-                            let xp = x_base.add(r * k_pad32);
-                            let ngp = ng_base.add(r * n_groups);
-                            let agp = ag_base.add(r * group_row_stride);
-                            for gi in 0..ng_cnt {
-                                let desc = *agp.add(gi);
-                                let g = (desc >> 8) as usize;
-                                let mask8 = desc & 0xFF;
-                                let init = _mm256_set1_epi32(*ngp.add(g));
-                                let mut alo = init;
-                                let mut ahi = init;
-                                let xpg = xp.add(g * 32);
-                                let g_off = g << 8;
-                                for p in 0..4usize {
-                                    let pb = (mask8 >> (2 * p)) & 3;
-                                    if pb == 0 {
-                                        continue;
-                                    }
-                                    let wp = wb.add(g_off + (p << 6));
-                                    let r_lo = _mm256_loadu_si256(wp.cast());
-                                    let r_hi = _mm256_loadu_si256(wp.add(32).cast());
-                                    if (pb & 1) != 0 {
-                                        let xa = _mm256_set1_epi32(core::ptr::read_unaligned(
-                                            xpg.add(p * 8).cast::<i32>(),
-                                        ));
-                                        alo = _mm256_dpbusd_epi32(alo, _mm256_and_si256(r_lo, mask_0f), xa);
-                                        ahi = _mm256_dpbusd_epi32(ahi, _mm256_and_si256(r_hi, mask_0f), xa);
-                                    }
-                                    if (pb & 2) != 0 {
-                                        let xb = _mm256_set1_epi32(core::ptr::read_unaligned(
-                                            xpg.add(p * 8 + 4).cast::<i32>(),
-                                        ));
-                                        alo = _mm256_dpbusd_epi32(
-                                            alo,
-                                            _mm256_and_si256(_mm256_srli_epi16(r_lo, 4), mask_0f),
-                                            xb,
-                                        );
-                                        ahi = _mm256_dpbusd_epi32(
-                                            ahi,
-                                            _mm256_and_si256(_mm256_srli_epi16(r_hi, 4), mask_0f),
-                                            xb,
-                                        );
+                            for r in 0..n {
+                                let ng_cnt = *group_counts.get_unchecked(r);
+                                let mut flo = _mm256_setzero_ps();
+                                let mut fhi = _mm256_setzero_ps();
+                                if ng_cnt > 0 {
+                                    let xp = x_base.add(r * k_pad32);
+                                    let ngp = ng_base.add(r * n_groups);
+                                    let agp = ag_base.add(r * group_row_stride);
+                                    for gi in 0..ng_cnt {
+                                        let desc = *agp.add(gi);
+                                        let g = (desc >> 8) as usize;
+                                        let mask8 = desc & 0xFF;
+                                        let init = _mm256_set1_epi32(*ngp.add(g));
+                                        let mut alo = init;
+                                        let mut ahi = init;
+                                        let xpg = xp.add(g * 32);
+                                        let g_off = g << 8;
+                                        for p in 0..4usize {
+                                            let pb = (mask8 >> (2 * p)) & 3;
+                                            if pb == 0 {
+                                                continue;
+                                            }
+                                            let wp = wb.add(g_off + (p << 6));
+                                            let r_lo = _mm256_loadu_si256(wp.cast());
+                                            let r_hi = _mm256_loadu_si256(wp.add(32).cast());
+                                            if (pb & 1) != 0 {
+                                                let xa = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                                    xpg.add(p * 8).cast::<i32>(),
+                                                ));
+                                                alo = _mm256_dpbusd_avx_epi32(
+                                                    alo,
+                                                    _mm256_and_si256(r_lo, mask_0f),
+                                                    xa,
+                                                );
+                                                ahi = _mm256_dpbusd_avx_epi32(
+                                                    ahi,
+                                                    _mm256_and_si256(r_hi, mask_0f),
+                                                    xa,
+                                                );
+                                            }
+                                            if (pb & 2) != 0 {
+                                                let xb = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                                    xpg.add(p * 8 + 4).cast::<i32>(),
+                                                ));
+                                                alo = _mm256_dpbusd_avx_epi32(
+                                                    alo,
+                                                    _mm256_and_si256(
+                                                        _mm256_srli_epi16(r_lo, 4),
+                                                        mask_0f,
+                                                    ),
+                                                    xb,
+                                                );
+                                                ahi = _mm256_dpbusd_avx_epi32(
+                                                    ahi,
+                                                    _mm256_and_si256(
+                                                        _mm256_srli_epi16(r_hi, 4),
+                                                        mask_0f,
+                                                    ),
+                                                    xb,
+                                                );
+                                            }
+                                        }
+                                        let (sc_lo, sc_hi) = $load_scales(sb.add(g * 16));
+                                        flo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(alo), sc_lo, flo);
+                                        fhi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ahi), sc_hi, fhi);
                                     }
                                 }
-                                let (sc_lo, sc_hi) = load_scales_16_soft(sb.add(g * 16));
-                                flo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(alo), sc_lo, flo);
-                                fhi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ahi), sc_hi, fhi);
+                                let xs = _mm256_set1_ps(x_scales[r]);
+                                let xm = _mm256_set1_ps(x_mins[r]);
+                                let op = out_f32.add(r * d_out + col);
+                                store_dequant_8::<ADD_RESIDUAL>(
+                                    flo,
+                                    xs,
+                                    xm,
+                                    _mm256_loadu_ps(wc_base.add(col)),
+                                    bp_lo,
+                                    op,
+                                    v_lo,
+                                );
+                                if v_hi > 0 {
+                                    store_dequant_8::<ADD_RESIDUAL>(
+                                        fhi,
+                                        xs,
+                                        xm,
+                                        _mm256_loadu_ps(wc_base.add(col + 8)),
+                                        bp_hi,
+                                        op.add(8),
+                                        v_hi,
+                                    );
+                                }
                             }
-                        }
-                        let xs = _mm256_set1_ps(x_scales[r]);
-                        let xm = _mm256_set1_ps(x_mins[r]);
-                        let op = out_f32.add(r * d_out + col);
-                        store_dequant_8::<ADD_RESIDUAL>(flo, xs, xm, wc_lo, bp_lo, op, v_lo);
-                        if v_hi > 0 {
-                            store_dequant_8::<ADD_RESIDUAL>(
-                                fhi,
-                                xs,
-                                xm,
-                                wc_hi,
-                                bp_hi,
-                                op.add(8),
-                                v_hi,
-                            );
                         }
                     }
                 }
-            }
+            };
         }
+
+        define_w4_avx_vnni_gemm_nnz!(gemm_nnz_f16c, "avx2,fma,f16c,avxvnni", load_scales_16_f16c);
+        define_w4_avx_vnni_gemm_nnz!(gemm_nnz_soft, "avx2,fma,avxvnni", load_scales_16_soft);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -12449,6 +13449,17 @@ pub(crate) mod w8_w4_nnz {
         use super::*;
 
         #[inline(always)]
+        #[target_feature(enable = "avx2,fma,f16c")]
+        unsafe fn load_scales_16_f16c(sp: *const u16) -> (__m256, __m256) {
+            unsafe {
+                (
+                    _mm256_cvtph_ps(_mm_loadu_si128(sp.cast::<__m128i>())),
+                    _mm256_cvtph_ps(_mm_loadu_si128(sp.add(8).cast::<__m128i>())),
+                )
+            }
+        }
+
+        #[inline(always)]
         #[target_feature(enable = "avx2,fma")]
         unsafe fn load_scales_16_soft(sp: *const u16) -> (__m256, __m256) {
             let mut buf = [0.0f32; 16];
@@ -12504,142 +13515,173 @@ pub(crate) mod w8_w4_nnz {
             }
         }
 
-        #[allow(clippy::too_many_arguments)]
-        #[target_feature(enable = "avx2,fma")]
-        pub(super) unsafe fn gemm_nnz<const ADD_RESIDUAL: bool>(
-            n: usize,
-            d_out: usize,
-            k_pad32: usize,
-            o_pad16: usize,
-            n_groups: usize,
-            nibbles: &[u8],
-            group_scales_f16: &[u16],
-            w_sum_scaled: &[f32],
-            x_u7: &[u8],
-            x_scales: &[f32],
-            x_mins: &[f32],
-            neg_gsum_x8: &[i32],
-            active_groups: &[u32],
-            group_counts: &[usize],
-            group_row_stride: usize,
-            bias: Option<&[f32]>,
-            out: &mut [f32],
-        ) {
-            let o_blocks = o_pad16 / 16;
-            let block_nib_bytes = n_groups * 256;
-            let block_sc_elems = n_groups * 16;
-            let w_base = nibbles.as_ptr();
-            let sc_base = group_scales_f16.as_ptr();
-            let wc_base = w_sum_scaled.as_ptr();
-            let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
-            let x_base = x_u7.as_ptr();
-            let ng_base = neg_gsum_x8.as_ptr();
-            let ag_base = active_groups.as_ptr();
-            let out_f32 = out.as_mut_ptr();
-            let mask_0f = _mm256_set1_epi8(0x0F);
-            let ones16 = _mm256_set1_epi16(1);
+        macro_rules! define_w4_avx2_gemm_nnz {
+            ($fn_name:ident, $features:literal, $load_scales:ident) => {
+                #[allow(clippy::too_many_arguments)]
+                #[target_feature(enable = $features)]
+                pub(super) unsafe fn $fn_name<const ADD_RESIDUAL: bool>(
+                    n: usize,
+                    d_out: usize,
+                    k_pad32: usize,
+                    o_pad16: usize,
+                    n_groups: usize,
+                    nibbles: &[u8],
+                    group_scales_f16: &[u16],
+                    w_sum_scaled: &[f32],
+                    x_u7: &[u8],
+                    x_scales: &[f32],
+                    x_mins: &[f32],
+                    neg_gsum_x8: &[i32],
+                    active_groups: &[u32],
+                    group_counts: &[usize],
+                    group_row_stride: usize,
+                    bias: Option<&[f32]>,
+                    out: &mut [f32],
+                ) {
+                    let o_blocks = o_pad16 / 16;
+                    let block_nib_bytes = n_groups * 256;
+                    let block_sc_elems = n_groups * 16;
+                    let w_base = nibbles.as_ptr();
+                    let sc_base = group_scales_f16.as_ptr();
+                    let wc_base = w_sum_scaled.as_ptr();
+                    let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+                    let x_base = x_u7.as_ptr();
+                    let ng_base = neg_gsum_x8.as_ptr();
+                    let ag_base = active_groups.as_ptr();
+                    let out_f32 = out.as_mut_ptr();
+                    let mask_0f = _mm256_set1_epi8(0x0F);
+                    let ones16 = _mm256_set1_epi16(1);
 
-            unsafe {
-                for ob in 0..o_blocks {
-                    let col = ob * 16;
-                    let valid = (d_out - col).min(16);
-                    let v_lo = valid.min(8);
-                    let v_hi = valid.saturating_sub(8);
-                    let wb = w_base.add(ob * block_nib_bytes);
-                    let sb = sc_base.add(ob * block_sc_elems);
-                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
-                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
-                    let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
-                    let bp_hi = if b_base.is_null() || v_hi == 0 {
-                        core::ptr::null()
-                    } else {
-                        b_base.add(col + 8)
-                    };
+                    unsafe {
+                        for ob in 0..o_blocks {
+                            let col = ob * 16;
+                            let valid = (d_out - col).min(16);
+                            let v_lo = valid.min(8);
+                            let v_hi = valid.saturating_sub(8);
+                            let wb = w_base.add(ob * block_nib_bytes);
+                            let sb = sc_base.add(ob * block_sc_elems);
+                            let bp_lo = if b_base.is_null() {
+                                core::ptr::null()
+                            } else {
+                                b_base.add(col)
+                            };
+                            let bp_hi = if b_base.is_null() || v_hi == 0 {
+                                core::ptr::null()
+                            } else {
+                                b_base.add(col + 8)
+                            };
 
-                    for r in 0..n {
-                        let ng_cnt = *group_counts.get_unchecked(r);
-                        let mut flo = _mm256_setzero_ps();
-                        let mut fhi = _mm256_setzero_ps();
-                        if ng_cnt > 0 {
-                            let xp = x_base.add(r * k_pad32);
-                            let ngp = ng_base.add(r * n_groups);
-                            let agp = ag_base.add(r * group_row_stride);
-                            for gi in 0..ng_cnt {
-                                let desc = *agp.add(gi);
-                                let g = (desc >> 8) as usize;
-                                let mask8 = desc & 0xFF;
-                                let mut slo = _mm256_setzero_si256();
-                                let mut shi = _mm256_setzero_si256();
-                                let xpg = xp.add(g * 32);
-                                let g_off = g << 8;
-                                for p in 0..4usize {
-                                    let pb = (mask8 >> (2 * p)) & 3;
-                                    if pb == 0 {
-                                        continue;
-                                    }
-                                    let wp = wb.add(g_off + (p << 6));
-                                    let r_lo = _mm256_loadu_si256(wp.cast());
-                                    let r_hi = _mm256_loadu_si256(wp.add(32).cast());
-                                    if (pb & 1) != 0 {
-                                        let xa = _mm256_set1_epi32(core::ptr::read_unaligned(
-                                            xpg.add(p * 8).cast::<i32>(),
-                                        ));
-                                        slo = _mm256_add_epi16(
-                                            slo,
-                                            _mm256_maddubs_epi16(_mm256_and_si256(r_lo, mask_0f), xa),
-                                        );
-                                        shi = _mm256_add_epi16(
-                                            shi,
-                                            _mm256_maddubs_epi16(_mm256_and_si256(r_hi, mask_0f), xa),
-                                        );
-                                    }
-                                    if (pb & 2) != 0 {
-                                        let xb = _mm256_set1_epi32(core::ptr::read_unaligned(
-                                            xpg.add(p * 8 + 4).cast::<i32>(),
-                                        ));
-                                        slo = _mm256_add_epi16(
-                                            slo,
-                                            _mm256_maddubs_epi16(
-                                                _mm256_and_si256(_mm256_srli_epi16(r_lo, 4), mask_0f),
-                                                xb,
-                                            ),
-                                        );
-                                        shi = _mm256_add_epi16(
-                                            shi,
-                                            _mm256_maddubs_epi16(
-                                                _mm256_and_si256(_mm256_srli_epi16(r_hi, 4), mask_0f),
-                                                xb,
-                                            ),
-                                        );
+                            for r in 0..n {
+                                let ng_cnt = *group_counts.get_unchecked(r);
+                                let mut flo = _mm256_setzero_ps();
+                                let mut fhi = _mm256_setzero_ps();
+                                if ng_cnt > 0 {
+                                    let xp = x_base.add(r * k_pad32);
+                                    let ngp = ng_base.add(r * n_groups);
+                                    let agp = ag_base.add(r * group_row_stride);
+                                    for gi in 0..ng_cnt {
+                                        let desc = *agp.add(gi);
+                                        let g = (desc >> 8) as usize;
+                                        let mask8 = desc & 0xFF;
+                                        let mut slo = _mm256_setzero_si256();
+                                        let mut shi = _mm256_setzero_si256();
+                                        let xpg = xp.add(g * 32);
+                                        let g_off = g << 8;
+                                        for p in 0..4usize {
+                                            let pb = (mask8 >> (2 * p)) & 3;
+                                            if pb == 0 {
+                                                continue;
+                                            }
+                                            let wp = wb.add(g_off + (p << 6));
+                                            let r_lo = _mm256_loadu_si256(wp.cast());
+                                            let r_hi = _mm256_loadu_si256(wp.add(32).cast());
+                                            if (pb & 1) != 0 {
+                                                let xa = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                                    xpg.add(p * 8).cast::<i32>(),
+                                                ));
+                                                slo = _mm256_add_epi16(
+                                                    slo,
+                                                    _mm256_maddubs_epi16(
+                                                        _mm256_and_si256(r_lo, mask_0f),
+                                                        xa,
+                                                    ),
+                                                );
+                                                shi = _mm256_add_epi16(
+                                                    shi,
+                                                    _mm256_maddubs_epi16(
+                                                        _mm256_and_si256(r_hi, mask_0f),
+                                                        xa,
+                                                    ),
+                                                );
+                                            }
+                                            if (pb & 2) != 0 {
+                                                let xb = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                                    xpg.add(p * 8 + 4).cast::<i32>(),
+                                                ));
+                                                slo = _mm256_add_epi16(
+                                                    slo,
+                                                    _mm256_maddubs_epi16(
+                                                        _mm256_and_si256(
+                                                            _mm256_srli_epi16(r_lo, 4),
+                                                            mask_0f,
+                                                        ),
+                                                        xb,
+                                                    ),
+                                                );
+                                                shi = _mm256_add_epi16(
+                                                    shi,
+                                                    _mm256_maddubs_epi16(
+                                                        _mm256_and_si256(
+                                                            _mm256_srli_epi16(r_hi, 4),
+                                                            mask_0f,
+                                                        ),
+                                                        xb,
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        let init = _mm256_set1_epi32(*ngp.add(g));
+                                        let alo =
+                                            _mm256_add_epi32(_mm256_madd_epi16(slo, ones16), init);
+                                        let ahi =
+                                            _mm256_add_epi32(_mm256_madd_epi16(shi, ones16), init);
+                                        let (sc_lo, sc_hi) = $load_scales(sb.add(g * 16));
+                                        flo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(alo), sc_lo, flo);
+                                        fhi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ahi), sc_hi, fhi);
                                     }
                                 }
-                                let init = _mm256_set1_epi32(*ngp.add(g));
-                                let alo = _mm256_add_epi32(_mm256_madd_epi16(slo, ones16), init);
-                                let ahi = _mm256_add_epi32(_mm256_madd_epi16(shi, ones16), init);
-                                let (sc_lo, sc_hi) = load_scales_16_soft(sb.add(g * 16));
-                                flo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(alo), sc_lo, flo);
-                                fhi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ahi), sc_hi, fhi);
+                                let xs = _mm256_set1_ps(x_scales[r]);
+                                let xm = _mm256_set1_ps(x_mins[r]);
+                                let op = out_f32.add(r * d_out + col);
+                                store_dequant_8::<ADD_RESIDUAL>(
+                                    flo,
+                                    xs,
+                                    xm,
+                                    _mm256_loadu_ps(wc_base.add(col)),
+                                    bp_lo,
+                                    op,
+                                    v_lo,
+                                );
+                                if v_hi > 0 {
+                                    store_dequant_8::<ADD_RESIDUAL>(
+                                        fhi,
+                                        xs,
+                                        xm,
+                                        _mm256_loadu_ps(wc_base.add(col + 8)),
+                                        bp_hi,
+                                        op.add(8),
+                                        v_hi,
+                                    );
+                                }
                             }
-                        }
-                        let xs = _mm256_set1_ps(x_scales[r]);
-                        let xm = _mm256_set1_ps(x_mins[r]);
-                        let op = out_f32.add(r * d_out + col);
-                        store_dequant_8::<ADD_RESIDUAL>(flo, xs, xm, wc_lo, bp_lo, op, v_lo);
-                        if v_hi > 0 {
-                            store_dequant_8::<ADD_RESIDUAL>(
-                                fhi,
-                                xs,
-                                xm,
-                                wc_hi,
-                                bp_hi,
-                                op.add(8),
-                                v_hi,
-                            );
                         }
                     }
                 }
-            }
+            };
         }
+
+        define_w4_avx2_gemm_nnz!(gemm_nnz_f16c, "avx2,fma,f16c", load_scales_16_f16c);
+        define_w4_avx2_gemm_nnz!(gemm_nnz_soft, "avx2,fma", load_scales_16_soft);
     }
 
     mod w4_scalar {
@@ -12739,6 +13781,70 @@ pub(crate) mod w8_w4_nnz {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn w4_avx2_test_f16c_vs_soft(
+        n: usize,
+        d_out: usize,
+        k_pad32: usize,
+        o_pad16: usize,
+        n_groups: usize,
+        nibbles: &[u8],
+        group_scales_f16: &[u16],
+        w_sum_scaled: &[f32],
+        x_u7: &[u8],
+        x_scales: &[f32],
+        x_mins: &[f32],
+        neg_gsum_x8: &[i32],
+        active_groups: &[u32],
+        group_counts: &[usize],
+        group_row_stride: usize,
+        bias: Option<&[f32]>,
+        out_f16c: &mut [f32],
+        out_soft: &mut [f32],
+    ) {
+        unsafe {
+            w4_avx2::gemm_nnz_f16c::<false>(
+                n,
+                d_out,
+                k_pad32,
+                o_pad16,
+                n_groups,
+                nibbles,
+                group_scales_f16,
+                w_sum_scaled,
+                x_u7,
+                x_scales,
+                x_mins,
+                neg_gsum_x8,
+                active_groups,
+                group_counts,
+                group_row_stride,
+                bias,
+                out_f16c,
+            );
+            w4_avx2::gemm_nnz_soft::<false>(
+                n,
+                d_out,
+                k_pad32,
+                o_pad16,
+                n_groups,
+                nibbles,
+                group_scales_f16,
+                w_sum_scaled,
+                x_u7,
+                x_scales,
+                x_mins,
+                neg_gsum_x8,
+                active_groups,
+                group_counts,
+                group_row_stride,
+                bias,
+                out_soft,
+            );
         }
     }
 }
@@ -13386,6 +14492,126 @@ mod wave32b_simd_tests {
                     old_med / new_med,
                     old_min / new_min,
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn wave46a_avx2_gemm_packed64_and_w4_f16c_vs_soft_bit_exact() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !std::arch::is_x86_feature_detected!("avx2")
+                || !std::arch::is_x86_feature_detected!("fma")
+            {
+                return;
+            }
+            let mut rng = SplitMix64::new(0x46A0_1111);
+
+            // 1. Direct 0-ULP parity for avx2::gemm_packed64 B=1 multi-acc vs avx512::gemm_packed64
+            // (and vs scalar FMA reference on AVX2-only hosts).
+            let ks = [1usize, 3, 4, 31, 32, 33, 64, 192, 512];
+            let os = [1usize, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 96, 112, 128];
+            for &k in &ks {
+                for &o in &os {
+                    let x: Vec<f32> = (0..k).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                    let w: Vec<f32> = (0..k * o).map(|_| rng.next_f32() * 0.5 - 0.25).collect();
+                    let b: Vec<f32> = (0..o).map(|_| rng.next_f32() * 0.4 - 0.2).collect();
+                    let wp = pack_matrix_o64(&w, k, o);
+                    let mut out_avx2 = vec![f32::NAN; o];
+                    unsafe {
+                        avx2::gemm_packed64(1, k, o, &x, wp.as_slice(), &b, &mut out_avx2);
+                    }
+                    // Exact scalar FMA reference in identical ascending K order.
+                    let mut out_ref = b.clone();
+                    for (i, &xi) in x.iter().enumerate() {
+                        let w_row = &w[i * o..(i + 1) * o];
+                        for j in 0..o {
+                            out_ref[j] = xi.mul_add(w_row[j], out_ref[j]);
+                        }
+                    }
+                    for j in 0..o {
+                        assert_eq!(
+                            out_avx2[j].to_bits(),
+                            out_ref[j].to_bits(),
+                            "avx2::gemm_packed64 B=1 0-ULP mismatch K={k} O={o} j={j}: {} vs {}",
+                            out_avx2[j],
+                            out_ref[j]
+                        );
+                    }
+                }
+            }
+
+            // 2. Direct 0-ULP parity of w4_avx2::gemm_nnz_f16c vs w4_avx2::gemm_nnz_soft (covers
+            // software fallback even on F16C-capable CPUs!).
+            if std::arch::is_x86_feature_detected!("f16c") {
+                for &(n, k_pad32, d_out) in &[(1usize, 64usize, 17usize), (5, 96, 48), (4, 128, 65)] {
+                    let o_pad16 = d_out.div_ceil(16) * 16;
+                    let n_groups = k_pad32 / 32;
+                    let o_blocks = o_pad16 / 16;
+                    let nibbles: Vec<u8> = (0..o_blocks * n_groups * 256)
+                        .map(|_| rng.next_u64() as u8)
+                        .collect();
+                    let scales: Vec<u16> = (0..o_blocks * n_groups * 16)
+                        .map(|_| {
+                            let v = (rng.next_f32() * 2.0 - 1.0) * 0.25;
+                            crate::v4_config::f32_to_f16(v)
+                        })
+                        .collect();
+                    let w_sum_scaled: Vec<f32> = (0..o_pad16)
+                        .map(|_| rng.next_f32() * 2.0 - 1.0)
+                        .collect();
+                    let x_u7: Vec<u8> = (0..n * k_pad32)
+                        .map(|_| (rng.next_u64() & 0x7F) as u8)
+                        .collect();
+                    let x_scales: Vec<f32> = (0..n).map(|_| 0.01 + rng.next_f32() * 0.1).collect();
+                    let x_mins: Vec<f32> = (0..n).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                    let neg_gsum: Vec<i32> = (0..n * n_groups)
+                        .map(|_| -((rng.next_u64() % 4096) as i32))
+                        .collect();
+                    let mut active_groups = vec![0u32; n * n_groups];
+                    let mut group_counts = vec![0usize; n];
+                    for r in 0..n {
+                        let mut cnt = 0usize;
+                        for g in 0..n_groups {
+                            let mask8 = ((rng.next_u64() & 0xFF) as u32).max(1);
+                            active_groups[r * n_groups + cnt] = ((g as u32) << 8) | mask8;
+                            cnt += 1;
+                        }
+                        group_counts[r] = cnt;
+                    }
+                    let bias: Vec<f32> = (0..d_out).map(|_| rng.next_f32() - 0.5).collect();
+                    let mut out_f16c = vec![0.0f32; n * d_out];
+                    let mut out_soft = vec![0.0f32; n * d_out];
+                    unsafe {
+                        w8_w4_nnz::w4_avx2_test_f16c_vs_soft(
+                            n,
+                            d_out,
+                            k_pad32,
+                            o_pad16,
+                            n_groups,
+                            &nibbles,
+                            &scales,
+                            &w_sum_scaled,
+                            &x_u7,
+                            &x_scales,
+                            &x_mins,
+                            &neg_gsum,
+                            &active_groups,
+                            &group_counts,
+                            n_groups,
+                            Some(&bias),
+                            &mut out_f16c,
+                            &mut out_soft,
+                        );
+                    }
+                    for idx in 0..n * d_out {
+                        assert_eq!(
+                            out_f16c[idx].to_bits(),
+                            out_soft[idx].to_bits(),
+                            "w4_avx2 f16c vs soft mismatch n={n} k={k_pad32} o={d_out} idx={idx}"
+                        );
+                    }
+                }
             }
         }
     }
