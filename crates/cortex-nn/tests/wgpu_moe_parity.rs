@@ -685,56 +685,139 @@ fn wgpu_wave39b_moe_ffn_edge_parity() {
         eprintln!("[Wave39B Frozen {freeze_mode:20}] Vulkan<u8> vs CPU PASS");
     }
 
-    // 4. Adapter `max_storage_buffer_binding_size` chunking & sub-row fallback guard parity.
-    for &(label, s_ff, e_ff, override_bytes) in &[
-        ("chunk_eq_16KiB", 64usize, 64usize, 16_384u64),
-        ("chunk_uneq_16KiB", 96, 64, 16_384u64),
-        ("subrow_fallback_64B", 64, 64, 64u64),
-    ] {
-        let base_cfg = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32);
-        let cfg = base_cfg.with_moe(8, 2, s_ff, e_ff);
+    // 4. Adapter `max_storage_buffer_binding_size` chunking & unsupported-shape rejection parity.
+    //    For T=512 ([16, 32, 64]), K=8, top_k=2, d=64, s_ff=64/96, e_ff=64:
+    //    - cubek-128-row-padded router_w [128, 128]*4 = 64 KiB, single_expert_w = 64 KiB,
+    //      io [512, 64]*4 = 128 KiB, w_gu_stack = 256 KiB (sparse row = 1 KiB -> max_chunk=256),
+    //      router/per-expert row = 512 B (192 KiB -> max_rows=384 -> 2 chunks).
+    {
+        let (b, n, d) = (16usize, 32usize, 64usize);
+        let x_v = rand_vec(b * n * d, 39_400, 0.5);
+        let wl_v = rand_vec(b * n * d, 39_401, 0.25);
+        let m_v = vec![1.0f32; b * n];
+
+        // (a) Valid chunked limits: sparse 2-chunk (256 KiB) and per-expert 2-chunk (192 KiB).
+        for &(label, s_ff, e_ff, override_bytes, expect_sparse_min_dispatches) in &[
+            ("chunk_eq_256KiB", 64usize, 64usize, 262_144u64, 2u64),
+            ("chunk_uneq_256KiB", 96, 64, 262_144u64, 2u64),
+            ("chunk_eq_192KiB", 64, 64, 196_608u64, 0u64),
+            ("chunk_uneq_192KiB", 96, 64, 196_608u64, 0u64),
+        ] {
+            let base_cfg =
+                V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, d, 2, 2, 128, 32);
+            let cfg = base_cfg.with_moe(8, 2, s_ff, e_ff);
+            let cpu_ffn = V4MoeFfn::<CpuAd>::new(&cfg, &cdev).unwrap().to_cpu_moe_ffn();
+
+            set_wgpu_moe_flash_pair_bias_switch(true);
+            set_wgpu_moe_sparse_enabled(true);
+            set_wgpu_moe_max_storage_bytes_override(0);
+            let ffn_ref = V4MoeFfn::<WgpuAd>::new(&cfg, wdev)
+                .unwrap()
+                .load_from_cpu_ffn(&cpu_ffn, wdev);
+            let x_ref =
+                Tensor::<WgpuAd, 3>::from_data(TensorData::new(x_v.clone(), [b, n, d]), wdev)
+                    .require_grad();
+            let m_ref = Tensor::<WgpuAd, 2>::from_data(TensorData::new(m_v.clone(), [b, n]), wdev);
+            let wl_ref =
+                Tensor::<WgpuAd, 3>::from_data(TensorData::new(wl_v.clone(), [b, n, d]), wdev);
+            let (y_ref, _) = ffn_ref.forward_device(x_ref.clone(), Some(&m_ref));
+            let y_ref_v = y_ref.clone().inner().into_data().to_vec::<f32>().unwrap();
+            let g_ref = (y_ref * wl_ref).sum().backward();
+            let dx_ref = x_ref.grad(&g_ref).unwrap().into_data().to_vec::<f32>().unwrap();
+            let dsg_ref = ffn_ref
+                .shared
+                .gate_up
+                .weight
+                .grad(&g_ref)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+
+            set_wgpu_moe_max_storage_bytes_override(override_bytes);
+            let before = wgpu_moe_sparse_dispatch_count();
+            let ffn_lim = V4MoeFfn::<WgpuAd>::new(&cfg, wdev)
+                .unwrap()
+                .load_from_cpu_ffn(&cpu_ffn, wdev);
+            let x_lim =
+                Tensor::<WgpuAd, 3>::from_data(TensorData::new(x_v.clone(), [b, n, d]), wdev)
+                    .require_grad();
+            let m_lim = Tensor::<WgpuAd, 2>::from_data(TensorData::new(m_v.clone(), [b, n]), wdev);
+            let wl_lim =
+                Tensor::<WgpuAd, 3>::from_data(TensorData::new(wl_v.clone(), [b, n, d]), wdev);
+            let (y_lim, _) = ffn_lim.forward_device(x_lim.clone(), Some(&m_lim));
+            let y_lim_v = y_lim.clone().inner().into_data().to_vec::<f32>().unwrap();
+            let g_lim = (y_lim * wl_lim).sum().backward();
+            let dx_lim = x_lim.grad(&g_lim).unwrap().into_data().to_vec::<f32>().unwrap();
+            let dsg_lim = ffn_lim
+                .shared
+                .gate_up
+                .weight
+                .grad(&g_lim)
+                .unwrap()
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            let dispatches = wgpu_moe_sparse_dispatch_count().saturating_sub(before);
+            set_wgpu_moe_max_storage_bytes_override(0);
+
+            if expect_sparse_min_dispatches > 0 {
+                assert!(
+                    dispatches >= expect_sparse_min_dispatches,
+                    "[{label}] expected >= {expect_sparse_min_dispatches} chunked sparse dispatches, got {dispatches}"
+                );
+            } else {
+                assert_eq!(
+                    dispatches, 0,
+                    "[{label}] expected 0 sparse dispatches under cap {override_bytes}B, got {dispatches}"
+                );
+            }
+            let e_y = max_abs_diff(&y_ref_v, &y_lim_v);
+            let e_dx = max_abs_diff(&dx_ref, &dx_lim);
+            let e_sg = max_abs_diff(&dsg_ref, &dsg_lim);
+            eprintln!(
+                "[Wave39B StorageGuard {label:20}] limit={override_bytes}B dispatches={dispatches} | fwd={e_y:.2e} dx={e_dx:.2e} dsg={e_sg:.2e}"
+            );
+            assert!(
+                e_y < 1e-4 && e_dx < 2e-4 && e_sg < 2e-4,
+                "[{label}] parity failed: fwd={e_y:.2e} dx={e_dx:.2e} dsg={e_sg:.2e}"
+            );
+        }
+
+        // (b) Unsupported limits (16 KiB and 64 B cannot fit the 64 KiB cubek-128-row-padded
+        //     router/single-expert weight): must reject explicitly instead of silently exceeding cap.
+        let base_cfg = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, d, 2, 2, 128, 32);
+        let cfg = base_cfg.with_moe(8, 2, 64, 64);
         let cpu_ffn = V4MoeFfn::<CpuAd>::new(&cfg, &cdev).unwrap().to_cpu_moe_ffn();
-        let x_v = rand_vec(4 * 10 * 64, 39_400, 0.7);
-        let wl_v = rand_vec(4 * 10 * 64, 39_401, 0.3);
-        let m_v = vec![1.0f32; 40];
-
-        set_wgpu_moe_flash_pair_bias_switch(true);
-        set_wgpu_moe_max_storage_bytes_override(0);
-        let ffn_ref = V4MoeFfn::<WgpuAd>::new(&cfg, wdev)
-            .unwrap()
-            .load_from_cpu_ffn(&cpu_ffn, wdev);
-        let x_ref = Tensor::<WgpuAd, 3>::from_data(TensorData::new(x_v.clone(), [4, 10, 64]), wdev)
-            .require_grad();
-        let m_ref = Tensor::<WgpuAd, 2>::from_data(TensorData::new(m_v.clone(), [4, 10]), wdev);
-        let wl_ref = Tensor::<WgpuAd, 3>::from_data(TensorData::new(wl_v.clone(), [4, 10, 64]), wdev);
-        let (y_ref, _) = ffn_ref.forward_device(x_ref.clone(), Some(&m_ref));
-        let y_ref_v = y_ref.clone().inner().into_data().to_vec::<f32>().unwrap();
-        let g_ref = (y_ref * wl_ref).sum().backward();
-        let dx_ref = x_ref.grad(&g_ref).unwrap().into_data().to_vec::<f32>().unwrap();
-        let dsg_ref = ffn_ref.shared.gate_up.weight.grad(&g_ref).unwrap().into_data().to_vec::<f32>().unwrap();
-
-        set_wgpu_moe_max_storage_bytes_override(override_bytes);
-        let ffn_lim = V4MoeFfn::<WgpuAd>::new(&cfg, wdev)
-            .unwrap()
-            .load_from_cpu_ffn(&cpu_ffn, wdev);
-        let x_lim = Tensor::<WgpuAd, 3>::from_data(TensorData::new(x_v, [4, 10, 64]), wdev)
-            .require_grad();
-        let m_lim = Tensor::<WgpuAd, 2>::from_data(TensorData::new(m_v, [4, 10]), wdev);
-        let wl_lim = Tensor::<WgpuAd, 3>::from_data(TensorData::new(wl_v, [4, 10, 64]), wdev);
-        let (y_lim, _) = ffn_lim.forward_device(x_lim.clone(), Some(&m_lim));
-        let y_lim_v = y_lim.clone().inner().into_data().to_vec::<f32>().unwrap();
-        let g_lim = (y_lim * wl_lim).sum().backward();
-        let dx_lim = x_lim.grad(&g_lim).unwrap().into_data().to_vec::<f32>().unwrap();
-        let dsg_lim = ffn_lim.shared.gate_up.weight.grad(&g_lim).unwrap().into_data().to_vec::<f32>().unwrap();
-        set_wgpu_moe_max_storage_bytes_override(0);
-
-        let e_y = max_abs_diff(&y_ref_v, &y_lim_v);
-        let e_dx = max_abs_diff(&dx_ref, &dx_lim);
-        let e_sg = max_abs_diff(&dsg_ref, &dsg_lim);
-        eprintln!(
-            "[Wave39B StorageGuard {label:20}] limit={override_bytes}B | fwd={e_y:.2e} dx={e_dx:.2e} dsg={e_sg:.2e}"
-        );
-        assert!(e_y < 1e-4 && e_dx < 2e-4 && e_sg < 2e-4);
+        for &(label, override_bytes) in &[
+            ("unsupported_16KiB", 16_384u64),
+            ("unsupported_64B", 64u64),
+        ] {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                set_wgpu_moe_flash_pair_bias_switch(true);
+                set_wgpu_moe_sparse_enabled(true);
+                set_wgpu_moe_max_storage_bytes_override(override_bytes);
+                let ffn_lim = V4MoeFfn::<WgpuAd>::new(&cfg, wdev)
+                    .unwrap()
+                    .load_from_cpu_ffn(&cpu_ffn, wdev);
+                let x_lim = Tensor::<WgpuAd, 3>::from_data(
+                    TensorData::new(x_v.clone(), [b, n, d]),
+                    wdev,
+                )
+                .require_grad();
+                let m_lim =
+                    Tensor::<WgpuAd, 2>::from_data(TensorData::new(m_v.clone(), [b, n]), wdev);
+                let _ = ffn_lim.forward_device(x_lim, Some(&m_lim));
+            }));
+            set_wgpu_moe_max_storage_bytes_override(0);
+            assert!(
+                res.is_err(),
+                "[{label}] limit={override_bytes}B must reject unsupported shape instead of silently exceeding cap"
+            );
+            eprintln!(
+                "[Wave39B StorageGuard {label:20}] limit={override_bytes}B rejected unsupported shape PASS"
+            );
+        }
     }
 }
 
