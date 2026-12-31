@@ -6451,9 +6451,9 @@ pub(crate) mod avx2 {
                         let mut c5 = _mm256_loadu_ps(bp.add(40));
                         let mut c6 = _mm256_loadu_ps(bp.add(48));
                         let mut c7 = _mm256_loadu_ps(bp.add(56));
-                        let mut wp = panel_ptr;
                         for i in 0..d_in {
                             let xv = _mm256_set1_ps(*xp.add(i));
+                            let wp = panel_ptr.add(i * 64);
                             c0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp), c0);
                             c1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(8)), c1);
                             c2 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(16)), c2);
@@ -6462,7 +6462,6 @@ pub(crate) mod avx2 {
                             c5 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(40)), c5);
                             c6 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(48)), c6);
                             c7 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(56)), c7);
-                            wp = wp.add(64);
                         }
                         let op = op_base.add(col);
                         _mm256_storeu_ps(op, c0);
@@ -6485,16 +6484,15 @@ pub(crate) mod avx2 {
                         let mut c3 = _mm256_loadu_ps(bp.add(24));
                         let mut c4 = _mm256_loadu_ps(bp.add(32));
                         let mut c5 = _mm256_loadu_ps(bp.add(40));
-                        let mut wp = panel_ptr;
                         for i in 0..d_in {
                             let xv = _mm256_set1_ps(*xp.add(i));
+                            let wp = panel_ptr.add(i * 64);
                             c0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp), c0);
                             c1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(8)), c1);
                             c2 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(16)), c2);
                             c3 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(24)), c3);
                             c4 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(32)), c4);
                             c5 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(40)), c5);
-                            wp = wp.add(64);
                         }
                         let op = op_base.add(col);
                         _mm256_storeu_ps(op, c0);
@@ -6510,14 +6508,13 @@ pub(crate) mod avx2 {
                         let mut c1 = _mm256_loadu_ps(bp.add(8));
                         let mut c2 = _mm256_loadu_ps(bp.add(16));
                         let mut c3 = _mm256_loadu_ps(bp.add(24));
-                        let mut wp = panel_ptr;
                         for i in 0..d_in {
                             let xv = _mm256_set1_ps(*xp.add(i));
+                            let wp = panel_ptr.add(i * 64);
                             c0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp), c0);
                             c1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(8)), c1);
                             c2 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(16)), c2);
                             c3 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(24)), c3);
-                            wp = wp.add(64);
                         }
                         let op = op_base.add(col);
                         _mm256_storeu_ps(op, c0);
@@ -6530,12 +6527,11 @@ pub(crate) mod avx2 {
                         let bp = b.as_ptr().add(col + sub);
                         let mut c0 = _mm256_loadu_ps(bp);
                         let mut c1 = _mm256_loadu_ps(bp.add(8));
-                        let mut wp = panel_ptr.add(sub);
                         for i in 0..d_in {
                             let xv = _mm256_set1_ps(*xp.add(i));
+                            let wp = panel_ptr.add(i * 64 + sub);
                             c0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp), c0);
                             c1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(8)), c1);
-                            wp = wp.add(64);
                         }
                         let op = op_base.add(col + sub);
                         _mm256_storeu_ps(op, c0);
@@ -6544,14 +6540,13 @@ pub(crate) mod avx2 {
                     }
                     if sub + 8 <= rem {
                         let mut c0 = _mm256_loadu_ps(b.as_ptr().add(col + sub));
-                        let mut wp = panel_ptr.add(sub);
                         for i in 0..d_in {
+                            let wp = panel_ptr.add(i * 64 + sub);
                             c0 = _mm256_fmadd_ps(
                                 _mm256_set1_ps(*xp.add(i)),
                                 _mm256_loadu_ps(wp),
                                 c0,
                             );
-                            wp = wp.add(64);
                         }
                         _mm256_storeu_ps(op_base.add(col + sub), c0);
                         sub += 8;
@@ -6593,7 +6588,6 @@ pub(crate) mod avx2 {
                         let x1p = x0p.add(d_in);
                         let x2p = x1p.add(d_in);
                         let x3p = x2p.add(d_in);
-                        let mut wp = panel_ptr.add(sub);
 
                         for i in 0..d_in {
                             let x0 = _mm256_set1_ps(*x0p.add(i));
@@ -6601,6 +6595,7 @@ pub(crate) mod avx2 {
                             let x2 = _mm256_set1_ps(*x2p.add(i));
                             let x3 = _mm256_set1_ps(*x3p.add(i));
 
+                            let wp = panel_ptr.add(i * 64 + sub);
                             let w0 = _mm256_loadu_ps(wp);
                             c00 = _mm256_fmadd_ps(x0, w0, c00);
                             c10 = _mm256_fmadd_ps(x1, w0, c10);
@@ -6612,8 +6607,6 @@ pub(crate) mod avx2 {
                             c11 = _mm256_fmadd_ps(x1, w1, c11);
                             c21 = _mm256_fmadd_ps(x2, w1, c21);
                             c31 = _mm256_fmadd_ps(x3, w1, c31);
-
-                            wp = wp.add(64);
                         }
 
                         let o0 = out.as_mut_ptr().add(row * d_out + col + sub);
@@ -6633,12 +6626,11 @@ pub(crate) mod avx2 {
                     while row < n {
                         let (mut c0, mut c1) = (b0, b1);
                         let xp = inputs.as_ptr().add(row * d_in);
-                        let mut wp = panel_ptr.add(sub);
                         for i in 0..d_in {
                             let xv = _mm256_set1_ps(*xp.add(i));
+                            let wp = panel_ptr.add(i * 64 + sub);
                             c0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp), c0);
                             c1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(8)), c1);
-                            wp = wp.add(64);
                         }
                         let op = out.as_mut_ptr().add(row * d_out + col + sub);
                         _mm256_storeu_ps(op, c0);
@@ -6656,14 +6648,12 @@ pub(crate) mod avx2 {
                         let x1p = x0p.add(d_in);
                         let x2p = x1p.add(d_in);
                         let x3p = x2p.add(d_in);
-                        let mut wp = panel_ptr.add(sub);
                         for i in 0..d_in {
-                            let w0 = _mm256_loadu_ps(wp);
+                            let w0 = _mm256_loadu_ps(panel_ptr.add(i * 64 + sub));
                             c0 = _mm256_fmadd_ps(_mm256_set1_ps(*x0p.add(i)), w0, c0);
                             c1 = _mm256_fmadd_ps(_mm256_set1_ps(*x1p.add(i)), w0, c1);
                             c2 = _mm256_fmadd_ps(_mm256_set1_ps(*x2p.add(i)), w0, c2);
                             c3 = _mm256_fmadd_ps(_mm256_set1_ps(*x3p.add(i)), w0, c3);
-                            wp = wp.add(64);
                         }
                         let o0 = out.as_mut_ptr().add(row * d_out + col + sub);
                         _mm256_storeu_ps(o0, c0);
@@ -6675,14 +6665,12 @@ pub(crate) mod avx2 {
                     while row < n {
                         let mut c0 = b0;
                         let xp = inputs.as_ptr().add(row * d_in);
-                        let mut wp = panel_ptr.add(sub);
                         for i in 0..d_in {
                             c0 = _mm256_fmadd_ps(
                                 _mm256_set1_ps(*xp.add(i)),
-                                _mm256_loadu_ps(wp),
+                                _mm256_loadu_ps(panel_ptr.add(i * 64 + sub)),
                                 c0,
                             );
-                            wp = wp.add(64);
                         }
                         _mm256_storeu_ps(out.as_mut_ptr().add(row * d_out + col + sub), c0);
                         row += 1;

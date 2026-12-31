@@ -3696,9 +3696,14 @@ mod tests {
                         assert!(u7_ref[3 * k_pad4..4 * k_pad4].iter().all(|&v| v == 0));
                     }
                     if n >= 5 {
-                        assert_eq!(sc_ref[4].to_bits(), 0.0f32.to_bits());
-                        assert_eq!(mn_ref[4].to_bits(), 0.0f32.to_bits());
-                        assert!(u7_ref[4 * k_pad4..5 * k_pad4].iter().all(|&v| v == 0));
+                        assert!(
+                            sc_ref[4].is_finite() && sc_ref[4] > 0.0,
+                            "wide finite span [-3e38, 3e38] must produce finite positive scale, got {}",
+                            sc_ref[4]
+                        );
+                        assert_eq!(mn_ref[4].to_bits(), (-3.0e38f32).to_bits());
+                        assert_eq!(u7_ref[4 * k_pad4], 0);
+                        assert_eq!(u7_ref[4 * k_pad4 + 1], 127);
                     }
 
                     let mut i32_ref = vec![0i32; n * o];

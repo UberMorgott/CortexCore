@@ -307,6 +307,92 @@ fn wave46a_w8_w4_bit_exact_all_k_o_b_sparsities_and_extremes() {
 }
 
 #[test]
+fn wave46a_u7_quant_wide_range_f32_max_no_overflow() {
+    let backends = supported_backends();
+    let mut rng = SplitMix64::new(0x46A0_F320);
+    let mut sc_ref = QuantLinearScratch::default();
+    let mut sc_got = QuantLinearScratch::default();
+
+    // Finite [-f32::MAX, +f32::MAX] overflows FP32 (max - min) -> +Inf; verify activations do NOT
+    // silently quantize to zero, outputs remain finite & non-zero with small weights, and all
+    // backends (Scalar, AVX2, AVX-VNNI, AVX-512 VNNI) match 0-ULP across W8/W4 dense + NNZ.
+    for &(rows, k, o) in &[(1usize, 4usize, 7usize), (3, 33, 17), (5, 64, 48), (4, 192, 65)] {
+        // Keep weights large enough that W4 FP16 group scales stay strictly normal (> 6.1e-5)
+        // yet small enough that dot(w, [-f32::MAX, +f32::MAX]) stays strictly finite.
+        let w = gen_vec(&mut rng, k * o, 1e-2 / (k as f32).sqrt());
+        let bias = gen_vec(&mut rng, o, 0.25);
+        let l_w8 = QuantLinearW8::from_f32_row_major(&w, Some(&bias), k, o);
+        let l_w4 = QuantLinearW4::from_f32_row_major(&w, Some(&bias), k, o);
+
+        let mut x = vec![0.0f32; rows * k];
+        for r in 0..rows {
+            let row = &mut x[r * k..(r + 1) * k];
+            for (i, slot) in row.iter_mut().enumerate() {
+                *slot = match (i + r) % 6 {
+                    0 => -f32::MAX,
+                    1 => f32::MAX,
+                    2 => -2.0e38,
+                    3 => 2.0e38,
+                    4 => 1.0e38,
+                    _ => 0.0,
+                };
+            }
+        }
+
+        let mut ref_w8 = vec![0.0f32; rows * o];
+        let mut ref_w4 = vec![0.0f32; rows * o];
+        let mut got = vec![0.0f32; rows * o];
+        l_w8.forward_with_backend(&x, rows, &mut sc_ref, &mut ref_w8, VnniBackend::Scalar);
+        l_w4.forward_with_backend(&x, rows, &mut sc_ref, &mut ref_w4, VnniBackend::Scalar);
+
+        // Must be strictly finite AND not silently zeroed to bias-only.
+        assert!(ref_w8.iter().all(|v| v.is_finite()), "W8 wide-range non-finite output");
+        assert!(ref_w4.iter().all(|v| v.is_finite()), "W4 wide-range non-finite output");
+        let max_w8_from_bias = ref_w8
+            .iter()
+            .enumerate()
+            .map(|(idx, &v)| (v - bias[idx % o]).abs())
+            .fold(0.0f32, f32::max);
+        let max_w4_from_bias = ref_w4
+            .iter()
+            .enumerate()
+            .map(|(idx, &v)| (v - bias[idx % o]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_w8_from_bias > 1e28,
+            "W8 [-f32::MAX, +f32::MAX] silently quantized to zero (max delta from bias={max_w8_from_bias})"
+        );
+        assert!(
+            max_w4_from_bias > 1e28,
+            "W4 [-f32::MAX, +f32::MAX] silently quantized to zero (max delta from bias={max_w4_from_bias})"
+        );
+
+        for &be in &backends {
+            got.fill(f32::NAN);
+            l_w8.forward_with_backend(&x, rows, &mut sc_got, &mut got, be);
+            for i in 0..got.len() {
+                assert_eq!(got[i].to_bits(), ref_w8[i].to_bits(), "W8 wide-range dense be={be:?} idx={i}");
+            }
+            got.fill(f32::NAN);
+            l_w8.forward_nnz_with_backend(&x, rows, &mut sc_got, &mut got, be);
+            for i in 0..got.len() {
+                assert_eq!(got[i].to_bits(), ref_w8[i].to_bits(), "W8 wide-range NNZ be={be:?} idx={i}");
+            }
+            got.fill(f32::NAN);
+            l_w4.forward_with_backend(&x, rows, &mut sc_got, &mut got, be);
+            for i in 0..got.len() {
+                assert_eq!(got[i].to_bits(), ref_w4[i].to_bits(), "W4 wide-range dense be={be:?} idx={i}");
+            }
+            got.fill(f32::NAN);
+            l_w4.forward_nnz_with_backend(&x, rows, &mut sc_got, &mut got, be);
+            for i in 0..got.len() {
+                assert_eq!(got[i].to_bits(), ref_w4[i].to_bits(), "W4 wide-range NNZ be={be:?} idx={i}");
+            }
+        }
+    }
+}
+
+#[test]
 fn wave46a_dense_net_fp32_head_and_quant_parity() {
     let tiers = supported_tiers();
     let backends = supported_backends();

@@ -467,6 +467,10 @@ impl PackedW4Linear {
     }
 }
 
+/// Below this `inv_scale`, `x_max - x_min` can overflow FP32 (`> f32::MAX`), so row quantization
+/// uses the overflow-safe split `(v * inv_scale) - (x_min * inv_scale)` instead of `(v - x_min) * inv_scale`.
+const U7_WIDE_RANGE_INV_THRESH: f32 = 4.0e-37;
+
 #[inline(always)]
 fn prepare_u7_quant(min: f32, max: f32) -> (f32, f32, f32) {
     let x_min = if min == 0.0 { 0.0 } else { min };
@@ -475,13 +479,50 @@ fn prepare_u7_quant(min: f32, max: f32) -> (f32, f32, f32) {
         return (0.0, 0.0, 0.0);
     }
     let range = x_max - x_min;
-    if !range.is_finite() {
-        return (0.0, 0.0, 0.0);
-    }
-    if range > 1e-12 {
-        (range / 127.0, x_min, 127.0 / range)
+    if range.is_finite() {
+        if range > 1e-12 {
+            (range / 127.0, x_min, 127.0 / range)
+        } else {
+            (0.0, x_min, 0.0)
+        }
     } else {
-        (0.0, x_min, 0.0)
+        let range_f64 = (x_max as f64) - (x_min as f64);
+        ((range_f64 / 127.0) as f32, x_min, (127.0 / range_f64) as f32)
+    }
+}
+
+/// Cold overflow-safe `u7` + `neg_gsum_x8` quantization for extreme finite spans
+/// (`max - min > f32::MAX`), shared across all backends for 0-ULP bit-exact parity.
+#[cold]
+#[inline(never)]
+unsafe fn quantize_row_u7_gsum_wide_range(
+    d_in: usize,
+    k_pad32: usize,
+    xp: *const f32,
+    x_min: f32,
+    inv_scale: f32,
+    dp: *mut u8,
+    gp: *mut i32,
+) {
+    let min_scaled = x_min * inv_scale;
+    let n_groups = k_pad32 / 32;
+    unsafe {
+        for g in 0..n_groups {
+            let base = g * 32;
+            let end = (base + 32).min(d_in);
+            let mut sum = 0i32;
+            for k in base..end {
+                let q = ((*xp.add(k) * inv_scale) - min_scaled)
+                    .round_ties_even()
+                    .clamp(0.0, 127.0) as u8;
+                *dp.add(k) = q;
+                sum += q as i32;
+            }
+            if end < base + 32 {
+                core::ptr::write_bytes(dp.add(end), 0, base + 32 - end);
+            }
+            *gp.add(g) = -(sum << 3);
+        }
     }
 }
 
@@ -505,6 +546,20 @@ mod quant_u7_gsum {
         dst: &mut [u8],
         neg_gsum: &mut [i32],
     ) {
+        if inv_scale < U7_WIDE_RANGE_INV_THRESH {
+            unsafe {
+                quantize_row_u7_gsum_wide_range(
+                    d_in,
+                    k_pad32,
+                    row.as_ptr(),
+                    x_min,
+                    inv_scale,
+                    dst.as_mut_ptr(),
+                    neg_gsum.as_mut_ptr(),
+                );
+            }
+            return;
+        }
         let n_groups = k_pad32 / 32;
         for (g, slot) in neg_gsum.iter_mut().enumerate().take(n_groups) {
             let base = g * 32;
@@ -619,6 +674,12 @@ mod quant_u7_gsum {
             dp: *mut u8,
             gp: *mut i32,
         ) {
+            if inv_scale < U7_WIDE_RANGE_INV_THRESH {
+                unsafe {
+                    quantize_row_u7_gsum_wide_range(d_in, k_pad32, xp, x_min, inv_scale, dp, gp);
+                }
+                return;
+            }
             let zero = _mm512_setzero_ps();
             let v127 = _mm512_set1_ps(127.0);
             let vmin = _mm512_set1_ps(x_min);
@@ -972,17 +1033,17 @@ mod quant_u7_gsum {
                         core::ptr::write_bytes(dp, 0, d_pad32);
                         core::ptr::write_bytes(ngp, 0, n_groups);
                     } else {
-                        let vmin = _mm512_set1_ps(x_min);
+                        let wide = inv_scale < U7_WIDE_RANGE_INV_THRESH;
+                        let vmin = _mm512_set1_ps(if wide { x_min * inv_scale } else { x_min });
                         let vinv = _mm512_set1_ps(inv_scale);
                         macro_rules! qstore {
                             ($rv:expr, $off:expr) => {{
-                                let qf = _mm512_min_ps(
-                                    _mm512_max_ps(
-                                        _mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv),
-                                        z,
-                                    ),
-                                    v127,
-                                );
+                                let scaled = if wide {
+                                    _mm512_sub_ps(_mm512_mul_ps($rv, vinv), vmin)
+                                } else {
+                                    _mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv)
+                                };
+                                let qf = _mm512_min_ps(_mm512_max_ps(scaled, z), v127);
                                 let qb = _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf));
                                 _mm_storeu_si128(dp.add($off).cast::<__m128i>(), qb);
                                 qb
@@ -1095,17 +1156,17 @@ mod quant_u7_gsum {
                         core::ptr::write_bytes(dp, 0, d_ff_pad32);
                         core::ptr::write_bytes(ngp, 0, n_groups);
                     } else {
-                        let vmin = _mm512_set1_ps(x_min);
+                        let wide = inv_scale < U7_WIDE_RANGE_INV_THRESH;
+                        let vmin = _mm512_set1_ps(if wide { x_min * inv_scale } else { x_min });
                         let vinv = _mm512_set1_ps(inv_scale);
                         macro_rules! qstore {
                             ($rv:expr, $off:expr) => {{
-                                let qf = _mm512_min_ps(
-                                    _mm512_max_ps(
-                                        _mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv),
-                                        z,
-                                    ),
-                                    v127,
-                                );
+                                let scaled = if wide {
+                                    _mm512_sub_ps(_mm512_mul_ps($rv, vinv), vmin)
+                                } else {
+                                    _mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv)
+                                };
+                                let qf = _mm512_min_ps(_mm512_max_ps(scaled, z), v127);
                                 let qb = _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf));
                                 _mm_storeu_si128(dp.add($off).cast::<__m128i>(), qb);
                                 qb
@@ -1401,17 +1462,17 @@ mod quant_u7_gsum {
                             *ngp.add(g) = 0;
                         }
                     } else {
-                        let vmin = _mm512_set1_ps(x_min);
+                        let wide = inv_scale < U7_WIDE_RANGE_INV_THRESH;
+                        let vmin = _mm512_set1_ps(if wide { x_min * inv_scale } else { x_min });
                         let vinv = _mm512_set1_ps(inv_scale);
                         macro_rules! qstore {
                             ($rv:expr, $off:expr) => {{
-                                let qf = _mm512_min_ps(
-                                    _mm512_max_ps(
-                                        _mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv),
-                                        z,
-                                    ),
-                                    v127,
-                                );
+                                let scaled = if wide {
+                                    _mm512_sub_ps(_mm512_mul_ps($rv, vinv), vmin)
+                                } else {
+                                    _mm512_mul_ps(_mm512_sub_ps($rv, vmin), vinv)
+                                };
+                                let qf = _mm512_min_ps(_mm512_max_ps(scaled, z), v127);
                                 let qb = _mm512_cvtusepi32_epi8(_mm512_cvtps_epi32(qf));
                                 _mm_storeu_si128(dp.add($off).cast::<__m128i>(), qb);
                                 qb
@@ -1489,6 +1550,16 @@ mod quant_u7_gsum {
                         for g in 0..n_groups {
                             *ngp.add(g) = 0;
                         }
+                    } else if inv_scale < U7_WIDE_RANGE_INV_THRESH {
+                        quantize_row_u7_gsum_wide_range(
+                            d,
+                            d_pad32,
+                            xp_base.add(i * d),
+                            x_min,
+                            inv_scale,
+                            dp,
+                            ngp,
+                        );
                     } else {
                         let xp = xp_base.add(i * d);
                         let vmin = _mm512_set1_ps(x_min);
@@ -1610,6 +1681,12 @@ mod quant_u7_gsum {
             dp: *mut u8,
             gp: *mut i32,
         ) {
+            if inv_scale < U7_WIDE_RANGE_INV_THRESH {
+                unsafe {
+                    quantize_row_u7_gsum_wide_range(d_in, k_pad32, xp, x_min, inv_scale, dp, gp);
+                }
+                return;
+            }
             let zero = _mm256_setzero_ps();
             let v127 = _mm256_set1_ps(127.0);
             let vmin = _mm256_set1_ps(x_min);
