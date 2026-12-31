@@ -151,6 +151,7 @@ fn cosine_and_mae(reference: &[f32], actual: &[f32]) -> (f64, f32, f32) {
     let mut sum_abs = 0.0_f64;
     let mut max_abs = 0.0_f32;
     for (&r, &a) in reference.iter().zip(actual.iter()) {
+        assert!(r.is_finite(), "non-finite reference {r} vs actual {a}");
         assert!(a.is_finite(), "non-finite output {a} vs ref {r}");
         let d = (r - a).abs();
         max_abs = max_abs.max(d);
@@ -603,17 +604,75 @@ fn cuda_wave45a_fp8_quantizer_and_linear_parity() {
             assert_eq!(iso.dispatch_count(), 1);
         }
 
-        // Verify V4Model<Cuda<f32, i32>>::prepare_fp8_inference helper + QAT fallback guard.
+        // Verify V4Model<Cuda<f32, i32>>::prepare_fp8_inference helper, QAT fallback guard
+        // (both CudaBf16 and CudaF32), and PreparedTrunk::CudaFused eligibility prechecks.
         let cfg_small = V4Config::tactical_192x3();
         let m_f32 = V4Model::<CudaF32>::new(cfg_small, &device);
         let prep_from_f32 = m_f32.prepare_fp8_inference(V4Fp8Mode::MxBlock32, &device);
         assert_eq!(prep_from_f32.active_mode(), Some(V4Fp8Mode::MxBlock32));
+        assert_eq!(
+            _bench_hooks::packed_matrix_count(&prep_from_f32),
+            cfg_small.n_layers * 4,
+            "eligible model must allocate exactly n_layers * 4 FP8 packs"
+        );
+
         let mut m_qat = m_f32.cast_to_bf16_inference(&device);
         m_qat.set_qat(true);
         let prep_qat = m_qat.prepare_fp8_inference(V4Fp8Mode::Rowwise);
-        assert_eq!(prep_qat.active_mode(), None, "QAT model must fall back to BF16");
+        assert_eq!(prep_qat.active_mode(), None, "CudaBf16 QAT model must fall back to BF16");
+        assert_eq!(_bench_hooks::packed_matrix_count(&prep_qat), 0);
 
-        println!("  [OK] Non-finite weight rejection, unsupported-shape/QAT fallback, f32 helper & NaN act propagation");
+        let mut m_f32_qat = V4Model::<CudaF32>::new(cfg_small, &device);
+        m_f32_qat.set_qat(true);
+        for mode in [V4Fp8Mode::Rowwise, V4Fp8Mode::MxBlock32] {
+            let prep_f32_qat = m_f32_qat.prepare_fp8_inference(mode, &device);
+            assert_eq!(
+                prep_f32_qat.active_mode(),
+                None,
+                "CudaF32 QAT model ({mode:?}) must fall back to BF16"
+            );
+            assert_eq!(
+                _bench_hooks::packed_matrix_count(&prep_f32_qat),
+                0,
+                "CudaF32 QAT fallback ({mode:?}) must allocate 0 FP8 packs"
+            );
+        }
+
+        // Ineligible PreparedTrunk::CudaFused configs (head_dim != 32, pair_buckets > 64) must
+        // return active_mode() == None with 0 FP8 packs allocated (zero wasted VRAM).
+        let mut cfg_hd64 = cfg_small;
+        cfg_hd64.n_heads = 3; // d_model=192 / 3 => head_dim=64 != 32
+        let m_hd64 = V4Model::<CudaF32>::new(cfg_hd64, &device).cast_to_bf16_inference(&device);
+        let mut cfg_pb80 = cfg_small;
+        cfg_pb80.pair_buckets = 80; // > 64
+        let m_pb80 = V4Model::<CudaF32>::new(cfg_pb80, &device).cast_to_bf16_inference(&device);
+        for mode in [V4Fp8Mode::Rowwise, V4Fp8Mode::MxBlock32] {
+            let prep_hd = m_hd64.prepare_fp8_inference(mode);
+            assert_eq!(
+                prep_hd.active_mode(),
+                None,
+                "head_dim=64 ({mode:?}) must fall back to BF16"
+            );
+            assert_eq!(
+                _bench_hooks::packed_matrix_count(&prep_hd),
+                0,
+                "head_dim=64 fallback ({mode:?}) must allocate 0 FP8 packs"
+            );
+
+            let prep_pb = m_pb80.prepare_fp8_inference(mode);
+            assert_eq!(
+                prep_pb.active_mode(),
+                None,
+                "pair_buckets=80 ({mode:?}) must fall back to BF16"
+            );
+            assert_eq!(
+                _bench_hooks::packed_matrix_count(&prep_pb),
+                0,
+                "pair_buckets=80 fallback ({mode:?}) must allocate 0 FP8 packs"
+            );
+        }
+
+        println!("  [OK] Non-finite weight rejection, unsupported-shape/QAT/ineligible-config fallback, f32 helper & NaN act propagation");
     }
 
     // --- 1C. Isolated 4-Projection Parity & Synced A/B vs Production linear_forward_3d_impl ---
@@ -925,9 +984,12 @@ fn cuda_wave45a_v4_fp8_quality_gate() {
                     .map(bf16::to_f32)
                     .collect();
 
-                assert!(fp8_hl.iter().all(|v| v.is_finite()), "non-finite HL logits");
-                assert!(fp8_pol.iter().all(|v| v.is_finite()), "non-finite policy logits");
-                assert!(fp8_q.iter().all(|v| v.is_finite()), "non-finite sibling Q");
+                assert!(ref_hl.iter().all(|v| v.is_finite()), "non-finite ref HL logits");
+                assert!(ref_pol.iter().all(|v| v.is_finite()), "non-finite ref policy logits");
+                assert!(ref_q.iter().all(|v| v.is_finite()), "non-finite ref sibling Q");
+                assert!(fp8_hl.iter().all(|v| v.is_finite()), "non-finite fp8 HL logits");
+                assert!(fp8_pol.iter().all(|v| v.is_finite()), "non-finite fp8 policy logits");
+                assert!(fp8_q.iter().all(|v| v.is_finite()), "non-finite fp8 sibling Q");
 
                 for bi in 0..b {
                     let lm = &legal_masks[bi];
@@ -974,9 +1036,11 @@ fn cuda_wave45a_v4_fp8_quality_gate() {
                 }
             }
 
-            assert!(
-                prep.fp8_dispatch_count() > 0,
-                "{variant_name}/{mode_name} had 0 FP8 dispatches"
+            let expected_dispatches = (batches_per_cfg * cfg.n_layers * 4) as u64;
+            assert_eq!(
+                prep.fp8_dispatch_count(),
+                expected_dispatches,
+                "{variant_name}/{mode_name} FP8 dispatch count mismatch"
             );
             let top1_pct = 100.0 * top1_agree as f64 / total_states as f64;
             let gap_pct = if gap_states > 0 {
@@ -1003,6 +1067,15 @@ fn cuda_wave45a_v4_fp8_quality_gate() {
                 q_mae
             );
 
+            assert!(
+                top1_pct.is_finite()
+                    && gap_pct.is_finite()
+                    && mean_kl.is_finite()
+                    && val_mae.is_finite()
+                    && val_p99.is_finite()
+                    && q_mae.is_finite(),
+                "{variant_name}/{mode_name} produced non-finite quality metric"
+            );
             if top1_pct < 98.0 {
                 failures.push(format!("{variant_name}/{mode_name} top1 {top1_pct:.2}% < 98%"));
             }
@@ -1196,9 +1269,17 @@ fn cuda_wave45a_v4_fp8_e2e_ab_bench() {
             row_ratios.push(row_x);
             mx_ratios.push(mx_x);
 
+            let expected_dispatches = (2 * bench_iters * cfg.n_layers * 4) as u64;
             let disp_row = prep_row.fp8_dispatch_count();
             let disp_mx = prep_mx.fp8_dispatch_count();
-            assert!(disp_row > 0 && disp_mx > 0, "expected real FP8 dispatches");
+            assert_eq!(
+                disp_row, expected_dispatches,
+                "{variant} N={n} Rowwise FP8 dispatch count mismatch"
+            );
+            assert_eq!(
+                disp_mx, expected_dispatches,
+                "{variant} N={n} MxBlock32 FP8 dispatch count mismatch"
+            );
 
             println!(
                 "{:<14} | {:>6.0}/{:<6.0} | {:>6.0}/{:<6.0} ({:>5.2}x) | {:>6.0}/{:<6.0} ({:>5.2}x) | {:>4}/{:<4}",

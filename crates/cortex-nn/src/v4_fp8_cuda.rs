@@ -10,12 +10,16 @@
 //! - Queries actual CUDA compute capability via `cudarc` and requires **CC 12.0 (`sm_120`)**
 //!   plus CubeCL `MmaConfig` / `ScaledMmaConfig` (`e4m3 x e4m3 -> f32, 16x8x32`), Warp-32, and
 //!   sufficient shared memory BEFORE compiling or launching any FP8 kernel.
+//! - Requires `PreparedTrunk::CudaFused` model-config eligibility (`head_dim == 32`,
+//!   `1 <= pair_buckets <= 64`, `1 <= n_heads <= 65_535`) BEFORE allocating any FP8 weight packs,
+//!   returning a clean BF16 fallback (`active_mode() == None`, zero VRAM allocated) otherwise.
 //! - Rejects non-finite weights cleanly during preparation, falling back to BF16 (`active_mode() == None`).
 //! - Propagates non-finite activations (`NaN` / `±Inf`) via bit-level IEEE-754 exponent checks so
 //!   `clamp` / `plane_max` can never mask NaN.
 //! - Enforces strict unchecked-launch whitelists (`M % 128 == 0`, `K % 64 == 0`, `O % 64 == 0`,
 //!   same device, `DType::BF16`, contiguous aligned buffers, checked grid/byte products),
-//!   transparently falling back to Burn's BF16 path for any unsupported shape.
+//!   transparently falling back to Burn's BF16 path for any unsupported shape (including runtime
+//!   sequence lengths `N > 64` or `B > 65_535`, which take the non-fused BF16 trunk).
 
 #![cfg(feature = "gpu-cuda")]
 
@@ -124,8 +128,13 @@ pub(crate) struct V4Fp8PreparedTrunk {
 /// Immutable Blackwell `sm_120a` FP8/MXFP8 prepared inference snapshot of `V4Model<Cuda<bf16, i32>>`.
 ///
 /// If the target GPU is not exact `sm_120` (CC 12.0), lacks the required FP8/MXFP8 MMA feature,
-/// or any trunk weight is non-finite or incompatible, `active_mode()` returns `None` and
+/// the model config is ineligible for `PreparedTrunk::CudaFused` (`head_dim != 32` or
+/// `pair_buckets` outside `1..=64`), QAT is enabled, or any trunk weight is non-finite or
+/// incompatible, `active_mode()` returns `None` (with zero FP8 weight packs allocated) and
 /// `forward(...)` transparently executes the existing pure-BF16 CUDA path.
+///
+/// At runtime, inputs with `N > 64` (or `B > 65_535`, or `B * N` not a positive multiple of `128`)
+/// transparently fall back to the pure-BF16 trunk.
 #[derive(Debug, Clone)]
 pub struct V4Fp8PreparedInfer {
     model: V4Model<CudaBf16>,
@@ -167,6 +176,9 @@ impl V4Fp8PreparedInfer {
 
     /// Identical forward contract to `V4Model<Cuda<bf16, i32>>::forward`, accelerating eligible
     /// trunk linear projections via Blackwell `sm_120a` FP8/MXFP8 Tensor Core MMA.
+    ///
+    /// Runtime calls with `N > 64` (outside `PreparedTrunk::CudaFused`), `B > 65_535`, or
+    /// `(B * N) % 128 != 0` transparently fall back to the pure-BF16 trunk.
     #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
@@ -195,9 +207,11 @@ impl V4Model<CudaBf16> {
     /// Creates an immutable FP8/MXFP8 inference snapshot of this pure-BF16 CUDA model.
     ///
     /// Queries exact CUDA compute capability (`sm_120` = CC 12.0) and CubeCL MMA support once
-    /// before compiling or launching any FP8 kernel. Falls back cleanly to BF16
-    /// (`active_mode() == None`) on unsupported GPUs, incompatible shapes, QAT models, or
-    /// non-finite weights.
+    /// before compiling or launching any FP8 kernel. Requires `PreparedTrunk::CudaFused`
+    /// eligibility (`head_dim == 32`, `1 <= pair_buckets <= 64`) before allocating FP8 weight
+    /// packs; falls back cleanly to BF16 (`active_mode() == None`) on unsupported GPUs,
+    /// incompatible configs/shapes, QAT models, or non-finite weights. Runtime calls with `N > 64`
+    /// fall back to the BF16 trunk.
     pub fn prepare_fp8_inference(&self, mode: V4Fp8Mode) -> V4Fp8PreparedInfer {
         prepare_fp8_inference_with_mask(self, mode, V4Fp8ProjMask::for_mode(mode))
     }
@@ -206,11 +220,25 @@ impl V4Model<CudaBf16> {
 impl V4Model<CudaF32> {
     /// Convenience helper: casts this FP32 CUDA model to pure `Cuda<bf16, i32>` via
     /// [`V4Model::cast_to_bf16_inference`] and packs its trunk linear layers for FP8/MXFP8 inference.
+    ///
+    /// Obeys the exact same BF16 fallback contract as [`V4Model<CudaBf16>::prepare_fp8_inference`]:
+    /// QAT models (`self.qat == true`) and ineligible configs return `active_mode() == None` with
+    /// zero FP8 weight packs allocated, and runtime calls with `N > 64` fall back to the BF16 trunk.
     pub fn prepare_fp8_inference(
         &self,
         mode: V4Fp8Mode,
         device: &CudaDevice,
     ) -> V4Fp8PreparedInfer {
+        if self.qat {
+            let mut model_bf16 = self.cast_to_bf16_inference(device);
+            model_bf16.set_qat(true);
+            return V4Fp8PreparedInfer {
+                model: model_bf16,
+                active_mode: None,
+                trunk: None,
+                dispatch_count: Arc::new(AtomicU64::new(0)),
+            };
+        }
         self.cast_to_bf16_inference(device)
             .prepare_fp8_inference(mode)
     }
@@ -722,7 +750,7 @@ fn fp8_tiled_gemm_w45a_kernel<O: Float>(
 /// (`16x8x32, 1X`, `e4m3 + ue8m0 -> f32 -> O`).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn mxfp8_tiled_gemm_w45a_kernel<O: Float>(
+fn mxfp8_tiled_gemm_w45a2_kernel<O: Float>(
     a: &Array<Vector<e4m3, Const<4>>>,
     b_t: &Array<Vector<e4m3, Const<4>>>,
     scales_a: &Array<ue8m0>,
@@ -805,8 +833,9 @@ fn mxfp8_tiled_gemm_w45a_kernel<O: Float>(
     }
     sync_cube();
 
-    let mut sa_reg = Vector::<ue8m0, Const<4>>::empty();
-    let mut sb_reg = Vector::<ue8m0, Const<4>>::empty();
+    // Zero-initialize all 4 scale lanes so bytes 1..3 are deterministic when passed to scaled MMA.
+    let mut sa_reg = Vector::<ue8m0, Const<4>>::new(comptime!(ue8m0::from_bits(0)));
+    let mut sb_reg = Vector::<ue8m0, Const<4>>::new(comptime!(ue8m0::from_bits(0)));
 
     for k_tile in 0..k_tiles {
         let cur_stage = k_tile & 1usize;
@@ -1191,7 +1220,18 @@ pub(crate) fn prepare_fp8_inference_with_mask(
         dispatch_count,
     };
 
-    if snapshot.qat || snapshot.layers.is_empty() || !mask.any_enabled() {
+    let n_heads = snapshot.config.n_heads;
+    let cuda_fused_eligible = n_heads > 0
+        && snapshot.config.d_model.is_multiple_of(n_heads)
+        && crate::v4_cuda_kernels::can_fused_flash_pair_bias::<CudaBf16>(
+            1,
+            1,
+            n_heads,
+            snapshot.config.d_model / n_heads,
+            snapshot.config.pair_buckets,
+            true,
+        );
+    if snapshot.qat || snapshot.layers.is_empty() || !mask.any_enabled() || !cuda_fused_eligible {
         return fallback(snapshot, dispatch_count);
     }
 
@@ -1381,7 +1421,7 @@ impl Operation<CudaRt> for Fp8LinearFwdOp {
                 let sa = client.empty(sa_blocks);
                 launch_quant_mxfp8_raw(&client, x.into_array_arg(), a_fp8.clone(), sa.clone(), m, k);
                 unsafe {
-                    mxfp8_tiled_gemm_w45a_kernel::launch_unchecked::<bf16, CudaRuntime>(
+                    mxfp8_tiled_gemm_w45a2_kernel::launch_unchecked::<bf16, CudaRuntime>(
                         &client,
                         cube_count,
                         cube_dim,
@@ -1616,6 +1656,22 @@ pub mod _bench_hooks {
                 down,
             },
         )
+    }
+
+    /// Returns the total number of GPU-resident packed FP8 matrices owned by `prep` (`0` on fallback).
+    pub fn packed_matrix_count(prep: &V4Fp8PreparedInfer) -> usize {
+        prep.trunk.as_ref().map_or(0, |trunk| {
+            trunk
+                .layers
+                .iter()
+                .map(|l| {
+                    usize::from(l.qkv.is_some())
+                        + usize::from(l.o_proj.is_some())
+                        + usize::from(l.gate_up.is_some())
+                        + usize::from(l.down.is_some())
+                })
+                .sum()
+        })
     }
 
     /// Returns `(bytes_in_use, bytes_reserved)` from CubeCL's CUDA allocator for `device`.
