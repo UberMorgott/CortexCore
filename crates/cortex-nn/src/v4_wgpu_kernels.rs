@@ -210,6 +210,715 @@ fn wgpu_d_mode(d: usize) -> (u32, bool) {
     }
 }
 
+#[inline]
+fn is_wgpu_backend<B: Backend>() -> bool {
+    TypeId::of::<B>() == TypeId::of::<AdWgpu<u32>>()
+        || TypeId::of::<B>() == TypeId::of::<AdWgpu<u8>>()
+        || TypeId::of::<B>() == TypeId::of::<WgpuB<u32>>()
+        || TypeId::of::<B>() == TypeId::of::<WgpuB<u8>>()
+}
+
+#[inline]
+fn is_wgpu_autodiff<B: Backend>() -> bool {
+    TypeId::of::<B>() == TypeId::of::<AdWgpu<u32>>()
+        || TypeId::of::<B>() == TypeId::of::<AdWgpu<u8>>()
+}
+
+// ============================================================================
+// Wave 46E: Centralized ncnn-Inspired Vulkan/WGPU Device Capability Dispatch Guard
+// ============================================================================
+
+// Storage buffers + 1 CubeCL metadata/info binding per kernel family.
+const W35A_SWIGLU_FWD_MIN_BINDINGS: u32 = 4;
+const W35A_SWIGLU_BWD_MIN_BINDINGS: u32 = 6;
+const W35A_RMSNORM_FWD_MIN_BINDINGS: u32 = 8;
+const W35A_RMSNORM_BWD_MIN_BINDINGS: u32 = 9;
+const W35A_RMSNORM_FWD_SMEM_BYTES: usize = 256;
+
+const W38A_FWD_SMEM_BK16: usize = 7_680;
+const W38A_FWD_SMEM_BK32: usize = 12_800;
+const W38A_FWD_SMEM_BK64: usize = 23_040;
+const W38A_BWD_SMEM_BYTES: usize = 14_080;
+const W38A_FWD_MIN_BINDINGS: u32 = 7;
+const W38A_BWD_MIN_BINDINGS: u32 = 10;
+
+const W39A_GATHER_MIN_BINDINGS: u32 = 7;
+const W39A_GATHER_BWD_SMEM_BYTES: usize = 512;
+
+const W39A_XATTN_FWD_SMEM_BK16: usize = 7_424;
+const W39A_XATTN_FWD_SMEM_BK32: usize = 12_544;
+const W39A_XATTN_FWD_SMEM_BK64: usize = 22_784;
+const W39A_XATTN_BWD_SMEM_BYTES: usize = 12_800;
+const W39A_XATTN_FWD_MIN_BINDINGS: u32 = 7;
+const W39A_XATTN_BWD_MIN_BINDINGS: u32 = 11;
+
+const W39A_EXTRACT_ROW0_MIN_BINDINGS: u32 = 4;
+
+const W39A_SMOLGEN_FWD_MIN_BINDINGS: u32 = 5;
+const W39A_SMOLGEN_BWD_MIN_BINDINGS: u32 = 6;
+const W39A_SMOLGEN_BWD_SMEM_BYTES: usize = 2_048;
+
+const W43A_SCAN_THREADS: usize = 64;
+const W43A_SCAN_ITERS: usize = 16;
+const W43A_SCAN_CHUNK: usize = W43A_SCAN_THREADS * W43A_SCAN_ITERS; // 1024 tokens / WG
+const W43A_BM: usize = 64;
+const W43A_BN: usize = 64;
+const W43A_BK: usize = 16;
+const W43A_SA_STRIDE: usize = 66; // 66 % 32 == 2 -> zero bank conflicts on transposed 4-wide write
+const W43A_GU_SMEM_BYTES: usize =
+    (W43A_BK * W43A_SA_STRIDE + 2 * W43A_BK * W43A_BN + 2 * W43A_BM) * 4;
+const W43A_BWD_DW_SMEM_BYTES: usize = (W43A_BK * W43A_BM + W43A_BK * W43A_BN) * 4;
+const W43A_MIN_BINDINGS: u32 = 8; // max 7 storage buffers (with save_gu) + 1 CubeCL metadata binding
+
+/// Pure, testable snapshot of WGPU/Vulkan compute device capabilities populated from CubeCL's
+/// `ComputeClient::properties()` (`hardware`, `memory`, `features`).
+///
+/// Every custom fused kernel entry point in `v4_wgpu_kernels` validates workgroup geometry,
+/// shared memory, grid dimensions, binding count, F32 storage support, and buffer byte sizes
+/// against `WgpuKernelCaps` before dispatching; any violation cleanly falls back to portable
+/// Burn/CubeCL stock ops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WgpuKernelCaps {
+    pub(crate) max_bindings: u32,
+    pub(crate) max_compute_invocations_per_workgroup: u32,
+    pub(crate) max_compute_workgroup_size_x: u32,
+    pub(crate) max_compute_workgroup_size_y: u32,
+    pub(crate) max_compute_workgroup_size_z: u32,
+    pub(crate) max_compute_workgroups_per_dimension: u32,
+    pub(crate) max_compute_workgroup_storage_size: usize,
+    pub(crate) max_storage_buffer_binding_size: u64,
+    pub(crate) max_buffer_size: u64,
+    pub(crate) supports_f32_storage: bool,
+}
+
+impl WgpuKernelCaps {
+    #[inline]
+    pub(crate) fn from_device(device: &WgpuDevice) -> Self {
+        let client = WgpuRuntime::client(device);
+        let props = client.properties();
+        let hw = &props.hardware;
+
+        #[cfg(test)]
+        let max_bindings = {
+            let ov = W38A_MAX_BINDINGS_OVERRIDE.load(Ordering::Relaxed);
+            if ov > 0 { ov } else { hw.max_bindings }
+        };
+        #[cfg(not(test))]
+        let max_bindings = hw.max_bindings;
+
+        #[cfg(test)]
+        let max_smem = {
+            let ov = W38A_MAX_SMEM_OVERRIDE.load(Ordering::Relaxed);
+            if ov > 0 {
+                ov
+            } else {
+                hw.max_shared_memory_size
+            }
+        };
+        #[cfg(not(test))]
+        let max_smem = hw.max_shared_memory_size;
+
+        #[cfg(test)]
+        let max_cnt_y = {
+            let ov = W39A_MAX_CNT_Y_OVERRIDE.load(Ordering::Relaxed);
+            if ov > 0 { ov } else { hw.max_cube_count.1 }
+        };
+        #[cfg(not(test))]
+        let max_cnt_y = hw.max_cube_count.1;
+
+        let max_grid = hw.max_cube_count.0.min(max_cnt_y).min(hw.max_cube_count.2);
+        // CubeCL 0.10 exposes `MemoryDeviceProperties::max_page_size` (derived from WebGPU
+        // `max_storage_buffer_binding_size` or Vulkan device-local heap cap).
+        let max_page_bytes = props.memory.max_page_size;
+        let supports_f32_storage = props
+            .type_usage(cubecl::ir::StorageType::Scalar(
+                cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F32),
+            ))
+            .contains(cubecl::features::TypeUsage::Buffer);
+
+        Self {
+            max_bindings,
+            max_compute_invocations_per_workgroup: hw.max_units_per_cube,
+            max_compute_workgroup_size_x: hw.max_cube_dim.0,
+            max_compute_workgroup_size_y: hw.max_cube_dim.1,
+            max_compute_workgroup_size_z: hw.max_cube_dim.2,
+            max_compute_workgroups_per_dimension: max_grid,
+            max_compute_workgroup_storage_size: max_smem,
+            max_storage_buffer_binding_size: max_page_bytes,
+            max_buffer_size: max_page_bytes,
+            supports_f32_storage,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn effective_storage_limit(&self) -> u64 {
+        if self.max_storage_buffer_binding_size < self.max_buffer_size {
+            self.max_storage_buffer_binding_size
+        } else {
+            self.max_buffer_size
+        }
+    }
+
+    #[inline]
+    pub(crate) fn checked_bytes_4(dims: &[usize]) -> Option<u64> {
+        let mut elems: u64 = 1;
+        for &d in dims {
+            elems = elems.checked_mul(u64::try_from(d).ok()?)?;
+        }
+        elems.checked_mul(4)
+    }
+
+    #[inline]
+    pub(crate) fn buffer_bytes_ok(&self, bytes: u64) -> bool {
+        bytes <= self.effective_storage_limit()
+    }
+
+    #[inline]
+    pub(crate) fn tensor_bytes_4_ok(&self, dims: &[usize]) -> bool {
+        Self::checked_bytes_4(dims).is_some_and(|bytes| self.buffer_bytes_ok(bytes))
+    }
+
+    #[inline]
+    pub(crate) fn launch_ok(
+        &self,
+        cube_dim: (u32, u32, u32),
+        grid: (usize, usize, usize),
+        smem_bytes: usize,
+        req_bindings: u32,
+    ) -> bool {
+        if !self.supports_f32_storage || self.max_bindings < req_bindings {
+            return false;
+        }
+        if cube_dim.0 == 0
+            || cube_dim.1 == 0
+            || cube_dim.2 == 0
+            || cube_dim.0 > self.max_compute_workgroup_size_x
+            || cube_dim.1 > self.max_compute_workgroup_size_y
+            || cube_dim.2 > self.max_compute_workgroup_size_z
+        {
+            return false;
+        }
+        let Some(invocations) = cube_dim
+            .0
+            .checked_mul(cube_dim.1)
+            .and_then(|xy| xy.checked_mul(cube_dim.2))
+        else {
+            return false;
+        };
+        if invocations > self.max_compute_invocations_per_workgroup
+            || smem_bytes > self.max_compute_workgroup_storage_size
+        {
+            return false;
+        }
+        let max_grid = self.max_compute_workgroups_per_dimension as usize;
+        grid.0 > 0
+            && grid.1 > 0
+            && grid.2 > 0
+            && grid.0 <= max_grid
+            && grid.1 <= max_grid
+            && grid.2 <= max_grid
+    }
+
+    /// Exact worst-case shared memory bytes allocated by `wgpu_rmsnorm_film_bwd_kernel`.
+    #[inline]
+    pub(crate) fn rmsnorm_bwd_smem_bytes(d: usize, has_film: bool) -> usize {
+        let smem_stride = match wgpu_d_mode(d).0 {
+            0 => 64usize,
+            1 => 128usize,
+            2 => 192usize,
+            _ => 256usize,
+        };
+        let s_dot = 256usize;
+        let s_a = 4usize * smem_stride;
+        let s_fb = if has_film { 4usize * smem_stride } else { 1usize };
+        (s_dot + s_a + s_fb) * 4
+    }
+
+    #[inline]
+    pub(crate) fn can_swiglu(&self, dims: [usize; 3], is_ad: bool) -> bool {
+        let Some(len_bytes) = Self::checked_bytes_4(&dims) else {
+            return false;
+        };
+        if len_bytes == 0 || !self.buffer_bytes_ok(len_bytes) {
+            return false;
+        }
+        let Ok(len) = usize::try_from(len_bytes / 4) else {
+            return false;
+        };
+        let vec_size = pick_vec_size(len) as usize;
+        let len_vec = len / vec_size;
+        let grid_x = len_vec.div_ceil(256).min(65_535);
+        let req_bindings = if is_ad {
+            W35A_SWIGLU_BWD_MIN_BINDINGS
+        } else {
+            W35A_SWIGLU_FWD_MIN_BINDINGS
+        };
+        self.launch_ok((256, 1, 1), (grid_x, 1, 1), 0, req_bindings)
+    }
+
+    #[inline]
+    pub(crate) fn can_rmsnorm(
+        &self,
+        b: usize,
+        n: usize,
+        d: usize,
+        has_film: bool,
+        is_ad: bool,
+    ) -> bool {
+        if b == 0 || n == 0 || d == 0 || d > 256 {
+            return false;
+        }
+        if !self.tensor_bytes_4_ok(&[b, n, d])
+            || !self.tensor_bytes_4_ok(&[d])
+            || (has_film && !self.tensor_bytes_4_ok(&[b, 2, d]))
+        {
+            return false;
+        }
+        if !self.launch_ok(
+            (64, 1, 1),
+            (n, b, 1),
+            W35A_RMSNORM_FWD_SMEM_BYTES,
+            W35A_RMSNORM_FWD_MIN_BINDINGS,
+        ) {
+            return false;
+        }
+        if is_ad {
+            let bwd_smem = Self::rmsnorm_bwd_smem_bytes(d, has_film);
+            if !self.tensor_bytes_4_ok(&[b, n])
+                || !self.tensor_bytes_4_ok(&[b, d])
+                || !self.launch_ok((256, 1, 1), (b, 1, 1), bwd_smem, W35A_RMSNORM_BWD_MIN_BINDINGS)
+            {
+                return false;
+            }
+            if b > 1 && !self.launch_ok((64, 1, 1), (d, 1, 1), W35A_RMSNORM_FWD_SMEM_BYTES, 3) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn can_flash_pair_bias(
+        &self,
+        batch: usize,
+        n: usize,
+        n_heads: usize,
+        head_dim: usize,
+        pair_buckets: usize,
+        is_ad: bool,
+    ) -> bool {
+        if head_dim != 32
+            || !(1..=64).contains(&n)
+            || !(1..=64).contains(&pair_buckets)
+            || batch == 0
+            || n_heads == 0
+            || n_heads.checked_mul(pair_buckets).is_none()
+            || batch.checked_mul(n_heads).is_none()
+        {
+            return false;
+        }
+        // Check all forward/backward storage bindings (`qkv` is largest at `[B, N, 3*H*32]`).
+        if !self.tensor_bytes_4_ok(&[batch, n, 3, n_heads, 32])
+            || !self.tensor_bytes_4_ok(&[batch, n, n])
+            || !self.tensor_bytes_4_ok(&[batch, n_heads, pair_buckets])
+            || !self.tensor_bytes_4_ok(&[batch, n])
+        {
+            return false;
+        }
+        let fwd_smem = if n <= 16 {
+            W38A_FWD_SMEM_BK16
+        } else {
+            W38A_FWD_SMEM_BK32
+        };
+        if !self.launch_ok((256, 1, 1), (n_heads, batch, 1), fwd_smem, W38A_FWD_MIN_BINDINGS) {
+            return false;
+        }
+        if is_ad
+            && (!self.tensor_bytes_4_ok(&[batch, n_heads, n, 2])
+                || !self.launch_ok(
+                    (256, 1, 1),
+                    (n_heads, batch, 1),
+                    W38A_BWD_SMEM_BYTES,
+                    W38A_BWD_MIN_BINDINGS,
+                )
+                || !self.launch_ok((64, 1, 1), (n_heads, pair_buckets, 1), 256, 3))
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn can_gather_pair_add(
+        &self,
+        b: usize,
+        a: usize,
+        n: usize,
+        d: usize,
+        is_ad: bool,
+    ) -> bool {
+        if b == 0
+            || a == 0
+            || n == 0
+            || d == 0
+            || n > (i32::MAX as usize)
+            || a > (u32::MAX as usize)
+            || d > (u32::MAX as usize)
+        {
+            return false;
+        }
+        if !self.tensor_bytes_4_ok(&[b, a, d])
+            || !self.tensor_bytes_4_ok(&[b, n, d])
+            || !self.tensor_bytes_4_ok(&[b, a])
+        {
+            return false;
+        }
+        if !self.launch_ok((256, 1, 1), (a.div_ceil(8), b, 1), 0, W39A_GATHER_MIN_BINDINGS) {
+            return false;
+        }
+        if is_ad
+            && !self.launch_ok(
+                (256, 1, 1),
+                (d.div_ceil(32), n.div_ceil(8), b),
+                W39A_GATHER_BWD_SMEM_BYTES,
+                6,
+            )
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn can_policy_cross_attn(
+        &self,
+        batch: usize,
+        a: usize,
+        n: usize,
+        n_heads: usize,
+        head_dim: usize,
+        is_ad: bool,
+    ) -> bool {
+        if head_dim != 32
+            || !(1..=64).contains(&a)
+            || !(1..=64).contains(&n)
+            || batch == 0
+            || n_heads == 0
+            || batch.checked_mul(n_heads).is_none()
+        {
+            return false;
+        }
+        if !self.tensor_bytes_4_ok(&[batch, a, n_heads, 32])
+            || !self.tensor_bytes_4_ok(&[batch, n, n_heads, 32])
+            || !self.tensor_bytes_4_ok(&[batch, n])
+        {
+            return false;
+        }
+        let fwd_smem = if n <= 16 {
+            W39A_XATTN_FWD_SMEM_BK16
+        } else {
+            W39A_XATTN_FWD_SMEM_BK32
+        };
+        if !self.launch_ok(
+            (256, 1, 1),
+            (n_heads, batch, 1),
+            fwd_smem,
+            W39A_XATTN_FWD_MIN_BINDINGS,
+        ) {
+            return false;
+        }
+        if is_ad
+            && (!self.tensor_bytes_4_ok(&[batch, n_heads, a, 2])
+                || !self.launch_ok(
+                    (256, 1, 1),
+                    (n_heads, batch, 1),
+                    W39A_XATTN_BWD_SMEM_BYTES,
+                    W39A_XATTN_BWD_MIN_BINDINGS,
+                ))
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn can_extract_row0(
+        &self,
+        b: usize,
+        n: usize,
+        d: usize,
+        is_ad: bool,
+    ) -> bool {
+        if b == 0
+            || n == 0
+            || d == 0
+            || b > (u32::MAX as usize)
+            || n > (u32::MAX as usize)
+        {
+            return false;
+        }
+        let d_vec = d / (pick_vec_size(d) as usize);
+        if d_vec > (u32::MAX as usize)
+            || !self.tensor_bytes_4_ok(&[b, n, d])
+            || !self.tensor_bytes_4_ok(&[b, d])
+        {
+            return false;
+        }
+        if !self.launch_ok(
+            (256, 1, 1),
+            (d_vec.div_ceil(32), b.div_ceil(8), 1),
+            0,
+            W39A_EXTRACT_ROW0_MIN_BINDINGS,
+        ) {
+            return false;
+        }
+        if is_ad
+            && !self.launch_ok(
+                (256, 1, 1),
+                (d_vec.div_ceil(32), n.div_ceil(8), b),
+                0,
+                3,
+            )
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub(crate) fn can_smolgen_blend(
+        &self,
+        b: usize,
+        nh: usize,
+        pb: usize,
+        is_ad: bool,
+    ) -> bool {
+        if b == 0
+            || nh == 0
+            || pb == 0
+            || b > (u32::MAX as usize)
+            || nh > (u32::MAX as usize)
+            || pb > (u32::MAX as usize)
+        {
+            return false;
+        }
+        if !self.tensor_bytes_4_ok(&[b, nh, pb])
+            || !self.tensor_bytes_4_ok(&[b, 2, nh])
+            || !self.tensor_bytes_4_ok(&[nh, pb])
+        {
+            return false;
+        }
+        if !self.launch_ok(
+            (256, 1, 1),
+            (nh, b.div_ceil(8), 1),
+            0,
+            W39A_SMOLGEN_FWD_MIN_BINDINGS,
+        ) {
+            return false;
+        }
+        if is_ad
+            && (!self.launch_ok(
+                (256, 1, 1),
+                (nh, b.div_ceil(8), 1),
+                W39A_SMOLGEN_BWD_SMEM_BYTES,
+                W39A_SMOLGEN_BWD_MIN_BINDINGS,
+            ) || !self.launch_ok((256, 1, 1), (pb, nh, 1), W39A_SMOLGEN_BWD_SMEM_BYTES, 5))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Computes the maximum safe token chunk size for portable WGPU sparse MoE given this
+    /// device's capability limits and an optional caller storage cap (`0` = use device cap).
+    /// Returns `0` when hardware limits or static weights cannot fit even a single token.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_sparse_max_chunk_tokens(
+        &self,
+        d: usize,
+        k: usize,
+        top_k: usize,
+        e_ff: usize,
+        s_ff: usize,
+        is_ad: bool,
+        caller_limit_bytes: u64,
+    ) -> usize {
+        if d == 0
+            || e_ff == 0
+            || s_ff == 0
+            || !d.is_multiple_of(4)
+            || !e_ff.is_multiple_of(4)
+            || k == 0
+            || k > 64
+            || top_k == 0
+            || top_k > k
+        {
+            return 0;
+        }
+        let Some(two_e_ff) = e_ff.checked_mul(2) else {
+            return 0;
+        };
+        let Some(two_s_ff) = s_ff.checked_mul(2) else {
+            return 0;
+        };
+        let Some(d_pad128) = d.checked_next_multiple_of(128) else {
+            return 0;
+        };
+        let Some(s_ff_pad128) = s_ff.checked_next_multiple_of(128) else {
+            return 0;
+        };
+
+        let n_tiles_max = two_e_ff.div_ceil(W43A_BN).max(d.div_ceil(W43A_BN));
+        // Validate every distinct workgroup shape used across the sparse MoE pipeline:
+        // 1D 256 (extract/scatter/reduce), 2D 16x16 (grouped GEMMs + 12.9 KiB SMEM), 2D 64x4 (unpermute).
+        if !self.launch_ok((256, 1, 1), (1, 1, 1), 0, W43A_MIN_BINDINGS)
+            || !self.launch_ok(
+                (16, 16, 1),
+                (1, n_tiles_max, 1),
+                W43A_GU_SMEM_BYTES,
+                W43A_MIN_BINDINGS,
+            )
+            || !self.launch_ok((64, 4, 1), (1, 1, 1), 0, 5)
+        {
+            return 0;
+        }
+        if is_ad {
+            let Some(dw_gu_tiles) = d
+                .div_ceil(W43A_BM)
+                .checked_mul(two_e_ff.div_ceil(W43A_BN))
+            else {
+                return 0;
+            };
+            let Some(dw_dn_tiles) = e_ff.div_ceil(W43A_BM).checked_mul(d.div_ceil(W43A_BN)) else {
+                return 0;
+            };
+            if !self.launch_ok(
+                (16, 16, 1),
+                (dw_gu_tiles.max(dw_dn_tiles), k, 1),
+                W43A_BWD_DW_SMEM_BYTES,
+                6,
+            ) {
+                return 0;
+            }
+        }
+
+        let dev_limit = self.effective_storage_limit();
+        if dev_limit == 0 {
+            return 0;
+        }
+        let limit_bytes = if caller_limit_bytes > 0 {
+            caller_limit_bytes.min(dev_limit)
+        } else {
+            dev_limit
+        };
+
+        // Static weight & fixed buffer storage checks (overflow-safe `u64`).
+        let Some(w_gu_bytes) = Self::checked_bytes_4(&[k, d, two_e_ff]) else {
+            return 0;
+        };
+        let Some(w_dn_bytes) = Self::checked_bytes_4(&[k, e_ff, d]) else {
+            return 0;
+        };
+        let Some(w_s_raw) = Self::checked_bytes_4(&[d, two_s_ff]) else {
+            return 0;
+        };
+        let Some(w_s_padded) = Self::checked_bytes_4(&[d_pad128, s_ff_pad128]) else {
+            return 0;
+        };
+        if w_gu_bytes > limit_bytes
+            || w_dn_bytes > limit_bytes
+            || w_s_raw.max(w_s_padded) > limit_bytes
+        {
+            return 0;
+        }
+
+        // Largest per-token dynamic buffer (`gu_perm`/`dgu_perm`, `h_perm`/`y_perm`, `weights`, shared).
+        let per_slot_cols = if is_ad { two_e_ff.max(d) } else { e_ff.max(d) };
+        let Some(sparse_row_bytes) = Self::checked_bytes_4(&[top_k, per_slot_cols]) else {
+            return 0;
+        };
+        let Some(weights_row_bytes) = Self::checked_bytes_4(&[k]) else {
+            return 0;
+        };
+        let Some(shared_row_bytes) = Self::checked_bytes_4(&[s_ff_pad128.max(d_pad128)]) else {
+            return 0;
+        };
+        let dyn_sparse_row = sparse_row_bytes.max(weights_row_bytes);
+        if dyn_sparse_row == 0 || shared_row_bytes == 0 {
+            return 0;
+        }
+
+        let max_t_sparse = (limit_bytes / dyn_sparse_row).min(usize::MAX as u64) as usize;
+        let max_t_shared_raw = (limit_bytes / shared_row_bytes).min(usize::MAX as u64) as usize;
+        let max_t_shared = if is_ad {
+            if max_t_shared_raw >= 128 {
+                max_t_shared_raw & !127
+            } else if max_t_shared_raw >= 1 {
+                // Odd M=1 is never padded to 128 by `cubek_k_pad_dim`.
+                1
+            } else {
+                0
+            }
+        } else {
+            max_t_shared_raw
+        };
+        let max_t_storage = max_t_sparse.min(max_t_shared);
+
+        // Grid-X caps for `max_tiles`, `num_blocks`, and `unperm_grid_x`.
+        let max_grid = self.max_compute_workgroups_per_dimension as usize;
+        let max_tiles_cap = max_grid.min(65_535);
+        let max_t_grid = max_tiles_cap
+            .saturating_mul(W43A_BM)
+            .saturating_sub(k * (W43A_BM - 1))
+            / top_k;
+        let max_t_scan = max_grid.saturating_mul(W43A_SCAN_CHUNK);
+        let max_t_unperm = if max_grid < 65_535 {
+            max_grid.saturating_mul(4)
+        } else {
+            usize::MAX
+        };
+
+        // `tile_table` (`(1 + max_tiles * 3) * 4`) and `block_counts` (`num_blocks * k * 4`) limits.
+        let max_t_tt = if limit_bytes >= 16 {
+            let max_tt_tiles =
+                (((limit_bytes / 4).saturating_sub(1)) / 3).min(usize::MAX as u64) as usize;
+            max_tt_tiles
+                .saturating_mul(W43A_BM)
+                .saturating_sub(k * (W43A_BM - 1))
+                / top_k
+        } else {
+            0
+        };
+        let max_t_blocks = ((limit_bytes / weights_row_bytes).min(usize::MAX as u64) as usize)
+            .saturating_mul(W43A_SCAN_CHUNK);
+
+        max_t_storage
+            .min(max_t_grid)
+            .min(max_t_scan)
+            .min(max_t_unperm)
+            .min(max_t_tt)
+            .min(max_t_blocks)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn can_moe_sparse(
+        &self,
+        t: usize,
+        d: usize,
+        k: usize,
+        top_k: usize,
+        e_ff: usize,
+        s_ff: usize,
+        is_ad: bool,
+        caller_limit_bytes: u64,
+    ) -> bool {
+        t > 0
+            && self.moe_sparse_max_chunk_tokens(d, k, top_k, e_ff, s_ff, is_ad, caller_limit_bytes)
+                >= t
+    }
+}
+
 // ============================================================================
 // Portable 1D Shared-Memory Reduction Helpers (ZERO plane_sum / Wave32 assumptions)
 // ============================================================================
@@ -674,7 +1383,19 @@ pub(crate) fn try_wgpu_fused_swiglu<B: Backend>(
     gate: Tensor<B, 3>,
     up: Tensor<B, 3>,
 ) -> Result<Tensor<B, 3>, (Tensor<B, 3>, Tensor<B, 3>)> {
-    if !swiglu_enabled() || gate.dtype() != DType::F32 || up.dtype() != DType::F32 {
+    if !swiglu_enabled()
+        || !is_wgpu_backend::<B>()
+        || gate.dtype() != DType::F32
+        || up.dtype() != DType::F32
+        || gate.dims() != up.dims()
+    {
+        return Err((gate, up));
+    }
+    let dev = gate.device();
+    let Some(wdev) = (&dev as &dyn Any).downcast_ref::<WgpuDevice>() else {
+        return Err((gate, up));
+    };
+    if !WgpuKernelCaps::from_device(wdev).can_swiglu(gate.dims(), is_wgpu_autodiff::<B>()) {
         return Err((gate, up));
     }
     if TypeId::of::<B>() == TypeId::of::<AdWgpu<u32>>() {
@@ -1787,23 +2508,20 @@ impl<BT: BoolElement> Backward<WgpuB<BT>, 3> for WgpuRmsNormFilm3Bwd {
 }
 
 #[inline]
-fn is_wgpu_backend<B: Backend>() -> bool {
-    TypeId::of::<B>() == TypeId::of::<AdWgpu<u32>>()
-        || TypeId::of::<B>() == TypeId::of::<AdWgpu<u8>>()
-        || TypeId::of::<B>() == TypeId::of::<WgpuB<u32>>()
-        || TypeId::of::<B>() == TypeId::of::<WgpuB<u8>>()
-}
-
-#[inline]
-fn can_wgpu_rmsnorm<B: Backend>(b: usize, n: usize, d: usize) -> bool {
-    rmsnorm_enabled()
-        && is_wgpu_backend::<B>()
-        && b > 0
-        && n > 0
-        && d > 0
-        && d <= 256
-        && b <= 65_535
-        && n <= 65_535
+fn can_wgpu_rmsnorm<B: Backend>(
+    device: &B::Device,
+    b: usize,
+    n: usize,
+    d: usize,
+    has_film: bool,
+) -> bool {
+    if !rmsnorm_enabled() || !is_wgpu_backend::<B>() {
+        return false;
+    }
+    let Some(wdev) = (device as &dyn Any).downcast_ref::<WgpuDevice>() else {
+        return false;
+    };
+    WgpuKernelCaps::from_device(wdev).can_rmsnorm(b, n, d, has_film, is_wgpu_autodiff::<B>())
 }
 
 fn dispatch_res_rmsnorm_film_ad<B: Backend, BT: BoolElement>(
@@ -1930,7 +2648,7 @@ pub(crate) fn try_wgpu_fused_res_rmsnorm_film<B: Backend>(
     let film_ok = film
         .as_ref()
         .is_none_or(|f| f.dims() == [b, 2 * d] && f.dtype() == DType::F32);
-    let valid = can_wgpu_rmsnorm::<B>(b, n, d)
+    let valid = can_wgpu_rmsnorm::<B>(&x.device(), b, n, d, film.is_some())
         && res.dims() == [b, n, d]
         && gamma.dims() == [d]
         && x.dtype() == DType::F32
@@ -2055,7 +2773,7 @@ pub(crate) fn try_wgpu_fused_rmsnorm_film<B: Backend>(
     let film_ok = film
         .as_ref()
         .is_none_or(|f| f.dims() == [b, 2 * d] && f.dtype() == DType::F32);
-    let valid = can_wgpu_rmsnorm::<B>(b, n, d)
+    let valid = can_wgpu_rmsnorm::<B>(&x.device(), b, n, d, film.is_some())
         && gamma.dims() == [d]
         && x.dtype() == DType::F32
         && gamma.dtype() == DType::F32
@@ -2185,7 +2903,7 @@ pub(crate) fn try_wgpu_fused_res_rmsnorm_only<B: Backend>(
     eps: f32,
 ) -> Result<Tensor<B, 3>, (Tensor<B, 3>, Tensor<B, 3>, Tensor<B, 1>)> {
     let [b, n, d] = x.dims();
-    let valid = can_wgpu_rmsnorm::<B>(b, n, d)
+    let valid = can_wgpu_rmsnorm::<B>(&x.device(), b, n, d, false)
         && res.dims() == [b, n, d]
         && gamma.dims() == [d]
         && x.dtype() == DType::F32
@@ -2216,70 +2934,6 @@ pub(crate) fn try_wgpu_fused_res_rmsnorm_only<B: Backend>(
 //   - Separate Stage-2 d_weff batch reduction for static broadcast w_eff ([1, H, pb])
 //   - 100% wave-agnostic: 1D SharedMemory trees + uniform sync_cube(), ZERO plane_* ops
 // ============================================================================
-
-const W38A_FWD_SMEM_BK16: usize = 7_680;
-const W38A_FWD_SMEM_BK32: usize = 12_800;
-const W38A_FWD_SMEM_BK64: usize = 23_040;
-const W38A_BWD_SMEM_BYTES: usize = 14_080;
-// Storage buffers + 1 CubeCL metadata/info binding.
-const W38A_FWD_MIN_BINDINGS: u32 = 7;
-const W38A_BWD_MIN_BINDINGS: u32 = 10;
-
-#[derive(Clone, Copy, Debug)]
-struct WgpuHwLimits {
-    max_bindings: u32,
-    max_smem: usize,
-    max_units: u32,
-    max_dim_x: u32,
-    max_dim_y: u32,
-    max_cnt_x: u32,
-    max_cnt_y: u32,
-    max_cnt_z: u32,
-}
-
-#[inline]
-fn wgpu_hw_limits(device: &WgpuDevice) -> WgpuHwLimits {
-    let client = WgpuRuntime::client(device);
-    let hw = &client.properties().hardware;
-    #[cfg(test)]
-    let max_bindings = {
-        let ov = W38A_MAX_BINDINGS_OVERRIDE.load(Ordering::Relaxed);
-        if ov > 0 { ov } else { hw.max_bindings }
-    };
-    #[cfg(not(test))]
-    let max_bindings = hw.max_bindings;
-
-    #[cfg(test)]
-    let max_smem = {
-        let ov = W38A_MAX_SMEM_OVERRIDE.load(Ordering::Relaxed);
-        if ov > 0 {
-            ov
-        } else {
-            hw.max_shared_memory_size
-        }
-    };
-    #[cfg(not(test))]
-    let max_smem = hw.max_shared_memory_size;
-
-    #[cfg(test)]
-    let max_cnt_y = {
-        let ov = W39A_MAX_CNT_Y_OVERRIDE.load(Ordering::Relaxed);
-        if ov > 0 { ov } else { hw.max_cube_count.1 }
-    };
-    #[cfg(not(test))]
-    let max_cnt_y = hw.max_cube_count.1;
-
-    WgpuHwLimits {
-        max_bindings,
-        max_smem,
-        max_units: hw.max_units_per_cube,
-        max_dim_x: hw.max_cube_dim.0,
-        max_dim_y: hw.max_cube_dim.1,
-        max_cnt_x: hw.max_cube_count.0,
-        max_cnt_y,
-        max_cnt_z: hw.max_cube_count.2,
-    }
-}
 
 #[cube]
 fn clamp_pair_code_w38a(code_i32: i32, max_code_i32: i32) -> u32 {
@@ -3180,7 +3834,7 @@ impl Operation<WgpuRt> for WgpuFlashPairPackedFwdOp {
 
         if batch > 0 && self.n_heads > 0 && n > 0 && pb > 0 {
             let save_lse = lse_tensor.is_some();
-            let max_smem = wgpu_hw_limits(&qkv.device).max_smem;
+            let max_smem = WgpuKernelCaps::from_device(&qkv.device).max_compute_workgroup_storage_size;
             let bk_mode: u32 = if n <= 16 {
                 0
             } else if n <= 32 || max_smem < W38A_FWD_SMEM_BK64 {
@@ -3597,7 +4251,7 @@ impl<BT: BoolElement> Backward<WgpuB<BT>, 2> for WgpuFlashPairPackedBwd {
 }
 
 /// Returns `true` when Wave 38A portable WGPU packed-QKV PairBias FlashAttention can run on `B`
-/// with the reported device limits (`max_bindings`, `max_shared_memory_size`, workgroup/grid dims).
+/// with the reported device limits (`WgpuKernelCaps`).
 #[inline]
 pub(crate) fn can_wgpu_fused_flash_pair_bias<B: Backend>(
     device: &B::Device,
@@ -3610,41 +4264,17 @@ pub(crate) fn can_wgpu_fused_flash_pair_bias<B: Backend>(
     if !flash_attn_switch() || !is_wgpu_backend::<B>() {
         return false;
     }
-    if head_dim != 32
-        || !(1..=64).contains(&n)
-        || !(1..=64).contains(&pair_buckets)
-        || batch == 0
-        || n_heads == 0
-        || n_heads.checked_mul(pair_buckets).is_none()
-        || batch.checked_mul(n_heads).is_none()
-    {
-        return false;
-    }
     let Some(wdev) = (device as &dyn Any).downcast_ref::<WgpuDevice>() else {
         return false;
     };
-    let is_ad = TypeId::of::<B>() == TypeId::of::<AdWgpu<u32>>()
-        || TypeId::of::<B>() == TypeId::of::<AdWgpu<u8>>();
-    let req_bindings = if is_ad {
-        W38A_BWD_MIN_BINDINGS
-    } else {
-        W38A_FWD_MIN_BINDINGS
-    };
-    let req_smem = if is_ad {
-        W38A_BWD_SMEM_BYTES
-    } else if n <= 16 {
-        W38A_FWD_SMEM_BK16
-    } else {
-        W38A_FWD_SMEM_BK32
-    };
-    let hw = wgpu_hw_limits(wdev);
-    hw.max_bindings >= req_bindings
-        && hw.max_smem >= req_smem
-        && hw.max_units >= 256
-        && hw.max_dim_x >= 256
-        && n_heads <= (hw.max_cnt_x as usize)
-        && batch <= (hw.max_cnt_y as usize)
-        && (!is_ad || pair_buckets <= (hw.max_cnt_y as usize))
+    WgpuKernelCaps::from_device(wdev).can_flash_pair_bias(
+        batch,
+        n,
+        n_heads,
+        head_dim,
+        pair_buckets,
+        is_wgpu_autodiff::<B>(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3854,9 +4484,6 @@ pub(crate) fn try_wgpu_fused_flash_pair_bias_attn_packed_qkv<B: Backend>(
 //     in SharedMemory (512 B), cleanly accumulating duplicate indices without float atomics.
 //   - Zero-copy d_act_e = d_out.clone().
 // ============================================================================
-
-const W39A_GATHER_MIN_BINDINGS: u32 = 7;
-const W39A_GATHER_BWD_SMEM_BYTES: usize = 512;
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -4270,25 +4897,10 @@ pub(crate) fn can_wgpu_fused_gather_pair_add<B: Backend>(
     if !gather_pair_add_enabled() || !is_wgpu_backend::<B>() {
         return false;
     }
-    if b == 0 || a == 0 || n == 0 || d == 0 || n > (i32::MAX as usize) {
-        return false;
-    }
     let Some(wdev) = (device as &dyn Any).downcast_ref::<WgpuDevice>() else {
         return false;
     };
-    let is_ad = TypeId::of::<B>() == TypeId::of::<AdWgpu<u32>>()
-        || TypeId::of::<B>() == TypeId::of::<AdWgpu<u8>>();
-    let hw = wgpu_hw_limits(wdev);
-    hw.max_bindings >= W39A_GATHER_MIN_BINDINGS
-        && hw.max_units >= 256
-        && hw.max_dim_x >= 256
-        && a.div_ceil(8) <= (hw.max_cnt_x as usize)
-        && b <= (hw.max_cnt_y as usize)
-        && (!is_ad
-            || (hw.max_smem >= W39A_GATHER_BWD_SMEM_BYTES
-                && d.div_ceil(32) <= (hw.max_cnt_x as usize)
-                && n.div_ceil(8) <= (hw.max_cnt_y as usize)
-                && b <= (hw.max_cnt_z as usize)))
+    WgpuKernelCaps::from_device(wdev).can_gather_pair_add(b, a, n, d, is_wgpu_autodiff::<B>())
 }
 
 fn dispatch_gather_pair_add_ad<B: Backend, BT: BoolElement>(
@@ -4435,13 +5047,6 @@ pub(crate) fn try_wgpu_fused_gather_pair_add<B: Backend>(
 //   - Bit-aligned `dot * scale + pad` order between forward LSE and backward recomputation.
 //   - 16 KiB WebGPU SMEM floor (BK=32 2-tile online softmax) + 48 KiB Vulkan single-tile BK=64.
 // ============================================================================
-
-const W39A_XATTN_FWD_SMEM_BK16: usize = 7_424;
-const W39A_XATTN_FWD_SMEM_BK32: usize = 12_544;
-const W39A_XATTN_FWD_SMEM_BK64: usize = 22_784;
-const W39A_XATTN_BWD_SMEM_BYTES: usize = 12_800;
-const W39A_XATTN_FWD_MIN_BINDINGS: u32 = 7;
-const W39A_XATTN_BWD_MIN_BINDINGS: u32 = 11;
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
@@ -5090,7 +5695,7 @@ impl Operation<WgpuRt> for WgpuPolicyCrossAttnFwdOp {
 
         if batch > 0 && self.n_heads > 0 && a > 0 && n > 0 {
             let save_lse = lse_tensor.is_some();
-            let max_smem = wgpu_hw_limits(&q.device).max_smem;
+            let max_smem = WgpuKernelCaps::from_device(&q.device).max_compute_workgroup_storage_size;
             let bk_mode: u32 = if n <= 16 {
                 0
             } else if n <= 32 || max_smem < W39A_XATTN_FWD_SMEM_BK64 {
@@ -5482,39 +6087,17 @@ pub(crate) fn can_wgpu_fused_policy_cross_attn<B: Backend>(
     if !policy_xattn_enabled() || !is_wgpu_backend::<B>() {
         return false;
     }
-    if head_dim != 32
-        || !(1..=64).contains(&a)
-        || !(1..=64).contains(&n)
-        || batch == 0
-        || n_heads == 0
-        || batch.checked_mul(n_heads).is_none()
-    {
-        return false;
-    }
     let Some(wdev) = (device as &dyn Any).downcast_ref::<WgpuDevice>() else {
         return false;
     };
-    let is_ad = TypeId::of::<B>() == TypeId::of::<AdWgpu<u32>>()
-        || TypeId::of::<B>() == TypeId::of::<AdWgpu<u8>>();
-    let req_bindings = if is_ad {
-        W39A_XATTN_BWD_MIN_BINDINGS
-    } else {
-        W39A_XATTN_FWD_MIN_BINDINGS
-    };
-    let req_smem = if is_ad {
-        W39A_XATTN_BWD_SMEM_BYTES
-    } else if n <= 16 {
-        W39A_XATTN_FWD_SMEM_BK16
-    } else {
-        W39A_XATTN_FWD_SMEM_BK32
-    };
-    let hw = wgpu_hw_limits(wdev);
-    hw.max_bindings >= req_bindings
-        && hw.max_smem >= req_smem
-        && hw.max_units >= 256
-        && hw.max_dim_x >= 256
-        && n_heads <= (hw.max_cnt_x as usize)
-        && batch <= (hw.max_cnt_y as usize)
+    WgpuKernelCaps::from_device(wdev).can_policy_cross_attn(
+        batch,
+        a,
+        n,
+        n_heads,
+        head_dim,
+        is_wgpu_autodiff::<B>(),
+    )
 }
 
 fn dispatch_policy_cross_attn_ad<B: Backend, BT: BoolElement>(
@@ -6026,24 +6609,14 @@ pub(crate) fn try_wgpu_fused_extract_row0<B: Backend>(
         return Err(x);
     }
     let [b, n, d] = x.dims();
-    if b == 0 || n == 0 || d == 0 || x.dtype() != DType::F32 {
+    if x.dtype() != DType::F32 {
         return Err(x);
     }
     let dev = x.device();
     let Some(wdev) = (&dev as &dyn Any).downcast_ref::<WgpuDevice>() else {
         return Err(x);
     };
-    let is_ad = TypeId::of::<B>() == TypeId::of::<AdWgpu<u32>>()
-        || TypeId::of::<B>() == TypeId::of::<AdWgpu<u8>>();
-    let d_vec = d / pick_vec_size(d) as usize;
-    let hw = wgpu_hw_limits(wdev);
-    let ok = hw.max_bindings >= 4
-        && hw.max_units >= 256
-        && hw.max_dim_x >= 256
-        && d_vec.div_ceil(32) <= (hw.max_cnt_x as usize)
-        && b.div_ceil(8) <= (hw.max_cnt_y as usize)
-        && (!is_ad || (n.div_ceil(8) <= (hw.max_cnt_y as usize) && b <= (hw.max_cnt_z as usize)));
-    if !ok {
+    if !WgpuKernelCaps::from_device(wdev).can_extract_row0(b, n, d, is_wgpu_autodiff::<B>()) {
         return Err(x);
     }
 
@@ -6066,9 +6639,6 @@ pub(crate) fn try_wgpu_fused_extract_row0<B: Backend>(
 //   w_eff[b, h, p] = w1[0, h, p] * (1 + 0.5*tanh(alpha)) + w2[0, h, p] * (0.5*tanh(beta))
 //   - 100% wave-agnostic: 1D SharedMemory tree reductions + uniform sync_cube(), ZERO plane_sum.
 // ============================================================================
-
-const W39A_SMOLGEN_BWD_MIN_BINDINGS: u32 = 6;
-const W39A_SMOLGEN_BWD_SMEM_BYTES: usize = 2_048;
 
 #[cube(launch_unchecked)]
 fn wgpu_smolgen_blend_fwd_w39a_kernel(
@@ -6609,19 +7179,7 @@ pub(crate) fn try_wgpu_fused_smolgen_blend<B: Backend>(
     let Some(wdev) = (&dev as &dyn Any).downcast_ref::<WgpuDevice>() else {
         return Err((ab, w1, w2));
     };
-    let is_ad = TypeId::of::<B>() == TypeId::of::<AdWgpu<u32>>()
-        || TypeId::of::<B>() == TypeId::of::<AdWgpu<u8>>();
-    let hw = wgpu_hw_limits(wdev);
-    let ok = hw.max_bindings >= W39A_SMOLGEN_BWD_MIN_BINDINGS
-        && hw.max_units >= 256
-        && hw.max_dim_x >= 256
-        && nh <= (hw.max_cnt_x as usize)
-        && b.div_ceil(8) <= (hw.max_cnt_y as usize)
-        && (!is_ad
-            || (hw.max_smem >= W39A_SMOLGEN_BWD_SMEM_BYTES
-                && pb <= (hw.max_cnt_x as usize)
-                && nh <= (hw.max_cnt_y as usize)));
-    if !ok {
+    if !WgpuKernelCaps::from_device(wdev).can_smolgen_blend(b, nh, pb, is_wgpu_autodiff::<B>()) {
         return Err((ab, w1, w2));
     }
 
@@ -6648,16 +7206,6 @@ pub(crate) fn try_wgpu_fused_smolgen_blend<B: Backend>(
 //   - Grouped Down GEMM (`BM=64, BN=64, BK=16`, `16x16` WG, `8.1 KiB` SMEM) + deterministic
 //     ascending-slot unpermute+add (+ optional shared expert output).
 // ============================================================================
-
-const W43A_SCAN_THREADS: usize = 64;
-const W43A_SCAN_ITERS: usize = 16;
-const W43A_SCAN_CHUNK: usize = W43A_SCAN_THREADS * W43A_SCAN_ITERS; // 1024 tokens / WG
-const W43A_BM: usize = 64;
-const W43A_BN: usize = 64;
-const W43A_BK: usize = 16;
-const W43A_SA_STRIDE: usize = 66; // 66 % 32 == 2 -> zero bank conflicts on transposed 4-wide write
-const W43A_GU_SMEM_BYTES: usize = (W43A_BK * W43A_SA_STRIDE + 2 * W43A_BK * W43A_BN + 2 * W43A_BM) * 4;
-const W43A_MIN_BINDINGS: u32 = 8; // max 7 storage buffers (with save_gu) + 1 CubeCL metadata binding
 
 #[cube(launch_unchecked)]
 #[allow(clippy::eq_op)]
@@ -7839,28 +8387,12 @@ fn can_wgpu_sparse_moe_stage0(
     k: usize,
     top_k: usize,
 ) -> bool {
-    if d_dim == 0
-        || f_dim == 0
-        || !d_dim.is_multiple_of(4)
-        || !f_dim.is_multiple_of(4)
-        || k == 0
-        || k > 64
-        || top_k == 0
-        || top_k > k
-    {
-        return false;
+    let caps = WgpuKernelCaps::from_device(device);
+    if t_len == 0 {
+        caps.moe_sparse_max_chunk_tokens(d_dim, k, top_k, f_dim, 1, false, 0) > 0
+    } else {
+        caps.can_moe_sparse(t_len, d_dim, k, top_k, f_dim, 1, false, 0)
     }
-    let hw = wgpu_hw_limits(device);
-    let max_tiles = (t_len * top_k + k * (W43A_BM - 1)).div_ceil(W43A_BM).max(1);
-    let n_tiles_max = f_dim.div_ceil(W43A_BN).max(d_dim.div_ceil(W43A_BN));
-    let num_blocks = t_len.div_ceil(W43A_SCAN_CHUNK).max(1);
-    hw.max_bindings >= W43A_MIN_BINDINGS
-        && hw.max_smem >= W43A_GU_SMEM_BYTES
-        && hw.max_units >= 256
-        && hw.max_dim_x >= 64
-        && max_tiles <= (hw.max_cnt_x as usize)
-        && num_blocks <= (hw.max_cnt_x as usize)
-        && n_tiles_max <= (hw.max_cnt_y as usize)
 }
 
 #[cfg(all(test, feature = "burn-ndarray"))]
@@ -9001,7 +9533,13 @@ impl Operation<WgpuRt> for WgpuMoeSparseRoutedBwdOp {
         let m_cap = (t_len * top_k).max(1);
         let client = x.client.clone();
         let device = x.device.clone();
-        let hw = wgpu_hw_limits(&device);
+        let caps = WgpuKernelCaps::from_device(&device);
+        let max_grid_x = caps.max_compute_workgroups_per_dimension as usize;
+        let effective_storage_bytes = if self.max_storage_bytes > 0 {
+            self.max_storage_bytes.min(caps.effective_storage_limit())
+        } else {
+            caps.effective_storage_limit()
+        };
 
         let d_x = self.d_x.as_ref().map(|ir| {
             empty_device_contiguous_dtype(
@@ -9055,8 +9593,8 @@ impl Operation<WgpuRt> for WgpuMoeSparseRoutedBwdOp {
                     f_dim,
                     d_dim,
                     m_tiles * n_tiles,
-                    hw.max_cnt_z,
-                    self.max_storage_bytes,
+                    caps.max_compute_workgroups_per_dimension,
+                    effective_storage_bytes,
                 );
                 if split_k == 1 {
                     unsafe {
@@ -9086,7 +9624,7 @@ impl Operation<WgpuRt> for WgpuMoeSparseRoutedBwdOp {
                         Shape::from([split_k, num_experts, f_dim, d_dim]),
                         DType::F32,
                     );
-                    let red_grid_x = total_elems.div_ceil(256).min(65_535) as u32;
+                    let red_grid_x = total_elems.div_ceil(256).min(max_grid_x).min(65_535) as u32;
                     unsafe {
                         wgpu_moe_sparse_dw_w43a_bwd_kernel::launch_unchecked(
                             &client,
@@ -9178,7 +9716,7 @@ impl Operation<WgpuRt> for WgpuMoeSparseRoutedBwdOp {
                         DType::F32,
                     )
                 };
-                let sw_grid_x = m_cap.min(hw.max_cnt_x as usize).min(65_535) as u32;
+                let sw_grid_x = m_cap.min(max_grid_x).min(65_535) as u32;
                 unsafe {
                     wgpu_moe_sparse_weighted_swiglu_w45b_bwd_kernel::launch_unchecked(
                         &client,
@@ -9199,7 +9737,7 @@ impl Operation<WgpuRt> for WgpuMoeSparseRoutedBwdOp {
                 }
 
                 if let Some(ref dw_t) = d_weights {
-                    let sc_grid_x = t_len.div_ceil(256).min(65_535) as u32;
+                    let sc_grid_x = t_len.div_ceil(256).min(max_grid_x).min(65_535) as u32;
                     unsafe {
                         wgpu_moe_sparse_scatter_dw_w43a_bwd_kernel::launch_unchecked(
                             &client,
@@ -9226,8 +9764,8 @@ impl Operation<WgpuRt> for WgpuMoeSparseRoutedBwdOp {
                         d_dim,
                         2 * f_dim,
                         m_tiles * n_tiles,
-                        hw.max_cnt_z,
-                        self.max_storage_bytes,
+                        caps.max_compute_workgroups_per_dimension,
+                        effective_storage_bytes,
                     );
                     if split_k == 1 {
                         unsafe {
@@ -9257,7 +9795,8 @@ impl Operation<WgpuRt> for WgpuMoeSparseRoutedBwdOp {
                             Shape::from([split_k, num_experts, d_dim, 2 * f_dim]),
                             DType::F32,
                         );
-                        let red_grid_x = total_elems.div_ceil(256).min(65_535) as u32;
+                        let red_grid_x =
+                            total_elems.div_ceil(256).min(max_grid_x).min(65_535) as u32;
                         unsafe {
                             wgpu_moe_sparse_dw_w43a_bwd_kernel::launch_unchecked(
                                 &client,
@@ -9310,7 +9849,8 @@ impl Operation<WgpuRt> for WgpuMoeSparseRoutedBwdOp {
                     );
                     let vec_size = pick_vec_size(d_dim);
                     let d_vec = d_dim / (vec_size as usize);
-                    let unperm_grid_x = t_len.div_ceil(4).min(65_535) as u32;
+                    let unperm_grid_x =
+                        t_len.div_ceil(4).min(max_grid_x).min(65_535) as u32;
                     unsafe {
                         wgpu_moe_sparse_btrans_gemm_w43a_bwd_kernel::launch_unchecked(
                             &client,
@@ -9808,8 +10348,8 @@ fn w43a_wgpu_backend_kind<B: Backend>() -> (bool, bool) {
 
 /// Computes the maximum safe token chunk size `chunk_t` for portable WGPU sparse MoE so EVERY
 /// intermediate (`gu_perm`, `dgu_perm`, `h_perm`, `y_perm`, `dx_perm`, `tile_table`, shared FFN
-/// buffers, and `dW` weights) fits within `limit_bytes` and hardware grid limits.
-/// Returns `0` when the static weights or a single token exceed `limit_bytes` (caller falls back).
+/// buffers, and `dW` weights) fits within `limit_bytes` and hardware limits (`WgpuKernelCaps`).
+/// Returns `0` when the static weights or a single token exceed limits (caller falls back).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn wgpu_moe_sparse_max_chunk_tokens<B: Backend>(
     device: &B::Device,
@@ -9822,107 +10362,21 @@ pub(crate) fn wgpu_moe_sparse_max_chunk_tokens<B: Backend>(
     limit_bytes: u64,
 ) -> usize {
     let (is_wgpu, is_ad) = w43a_wgpu_backend_kind::<B>();
-    if !is_wgpu
-        || !moe_sparse_switch()
-        || x_dt != DType::F32
-        || d == 0
-        || e_ff == 0
-        || s_ff == 0
-        || !d.is_multiple_of(4)
-        || !e_ff.is_multiple_of(4)
-        || k == 0
-        || k > 64
-        || top_k == 0
-        || top_k > k
-    {
+    if !is_wgpu || !moe_sparse_switch() || x_dt != DType::F32 {
         return 0;
     }
     let Some(wdev) = (device as &dyn Any).downcast_ref::<WgpuDevice>() else {
         return 0;
     };
-    let hw = wgpu_hw_limits(wdev);
-    let n_tiles_max = (2 * e_ff).div_ceil(W43A_BN).max(d.div_ceil(W43A_BN));
-    let dw_mn_tiles_max = d.div_ceil(W43A_BM) * (2 * e_ff).div_ceil(W43A_BN);
-    if hw.max_bindings < W43A_MIN_BINDINGS
-        || hw.max_smem < W43A_GU_SMEM_BYTES
-        || hw.max_units < 256
-        || hw.max_dim_x < 256
-        || hw.max_dim_y < 16
-        || n_tiles_max > (hw.max_cnt_y as usize)
-        || (is_ad && (k > (hw.max_cnt_y as usize) || dw_mn_tiles_max > (hw.max_cnt_x as usize)))
-    {
-        return 0;
-    }
-
-    // Static weight & fixed buffer storage check (`[K, D, 2*e_ff]` f32 and cubek 128-padded
-    // shared-expert weights `[pad128(D), pad128(s_ff)]`).
-    let w_gu_bytes = (k as u64)
-        .saturating_mul(d as u64)
-        .saturating_mul((2 * e_ff) as u64)
-        .saturating_mul(4);
-    let d_pad128 = d.next_multiple_of(128);
-    let s_ff_pad128 = s_ff.next_multiple_of(128);
-    let w_s_raw = (d as u64)
-        .saturating_mul((2 * s_ff) as u64)
-        .saturating_mul(4);
-    let w_s_padded = (d_pad128 as u64)
-        .saturating_mul(s_ff_pad128 as u64)
-        .saturating_mul(4);
-    let w_s_bytes = w_s_raw.max(w_s_padded);
-    if limit_bytes > 0 && (w_gu_bytes > limit_bytes || w_s_bytes > limit_bytes) {
-        return 0;
-    }
-
-    // Largest per-token dynamic buffer:
-    // - Autodiff: `gu_perm` / `dgu_perm` = `[T * top_k, 2 * e_ff]`, `y_perm` / `dx_perm` = `[T * top_k, D]`,
-    //   shared expert `gate`/`up` = `[pad128(T), pad128(max(s_ff, D))]`.
-    // - Plain: `h_perm` = `[T * top_k, e_ff]`, `y_perm` = `[T * top_k, D]`, shared = `[T, pad128(max(s_ff, D))]`.
-    let per_slot_cols = if is_ad { (2 * e_ff).max(d) } else { e_ff.max(d) };
-    let sparse_row_bytes = (top_k as u64)
-        .saturating_mul(per_slot_cols as u64)
-        .saturating_mul(4);
-    let shared_row_bytes = (s_ff_pad128.max(d_pad128) as u64).saturating_mul(4);
-    if sparse_row_bytes == 0 || shared_row_bytes == 0 {
-        return 0;
-    }
-
-    let max_t_storage = if limit_bytes > 0 {
-        let max_t_sparse = (limit_bytes / sparse_row_bytes) as usize;
-        let max_t_shared_raw = (limit_bytes / shared_row_bytes) as usize;
-        let max_t_shared = if is_ad {
-            if max_t_shared_raw >= 128 {
-                max_t_shared_raw & !127
-            } else if max_t_shared_raw >= 1 {
-                // Odd M=1 is never padded to 128 by `cubek_k_pad_dim`.
-                1
-            } else {
-                0
-            }
-        } else {
-            max_t_shared_raw
-        };
-        max_t_sparse.min(max_t_shared)
-    } else {
-        usize::MAX
-    };
-    // Grid-X limit for `max_tiles = ceil((T * top_k + K*(BM-1)) / BM) <= hw.max_cnt_x`.
-    let max_tiles_cap = (hw.max_cnt_x as usize).min(65_535);
-    let max_slots_grid = max_tiles_cap
-        .saturating_mul(W43A_BM)
-        .saturating_sub(k * (W43A_BM - 1) + (W43A_BM - 1));
-    let max_t_grid = max_slots_grid / top_k;
-    // Also ensure `tile_table` (`(1 + max_tiles * 3) * 4`) fits in `limit_bytes`.
-    let max_t_tt = if limit_bytes >= 16 {
-        let max_tt_tiles = ((limit_bytes / 4 - 1) / 3) as usize;
-        max_tt_tiles
-            .saturating_mul(W43A_BM)
-            .saturating_sub(k * (W43A_BM - 1) + (W43A_BM - 1))
-            / top_k
-    } else {
-        0
-    };
-
-    max_t_storage.min(max_t_grid).min(max_t_tt)
+    WgpuKernelCaps::from_device(wdev).moe_sparse_max_chunk_tokens(
+        d,
+        k,
+        top_k,
+        e_ff,
+        s_ff,
+        is_ad,
+        limit_bytes,
+    )
 }
 
 /// Differentiable portable WGPU sparse grouped routed expert FFN (`Autodiff<Wgpu/Vulkan>` + plain
@@ -9950,7 +10404,25 @@ pub(crate) fn try_wgpu_fused_moe_sparse_routed<B: Backend>(
     let [t_w, k] = weights.dims();
     let [k_gu, d_gu, f2] = w_gu.dims();
     let [k_dn, f, d_dn] = w_dn.dims();
-    let valid = t > 0
+    let (is_wgpu, is_ad) = w43a_wgpu_backend_kind::<B>();
+    let dev = x.device();
+    let caps_ok = is_wgpu
+        && moe_sparse_switch()
+        && (&dev as &dyn Any)
+            .downcast_ref::<WgpuDevice>()
+            .is_some_and(|wdev| {
+                WgpuKernelCaps::from_device(wdev).can_moe_sparse(
+                    t,
+                    d,
+                    k,
+                    top_k,
+                    f,
+                    1,
+                    is_ad,
+                    max_storage_bytes,
+                )
+            });
+    let valid = caps_ok
         && t_w == t
         && k_gu == k
         && d_gu == d
@@ -9962,8 +10434,7 @@ pub(crate) fn try_wgpu_fused_moe_sparse_routed<B: Backend>(
         && weights.dtype() == DType::F32
         && w_gu.dtype() == DType::F32
         && w_dn.dtype() == DType::F32
-        && y_shared.dtype() == DType::F32
-        && wgpu_moe_sparse_max_chunk_tokens::<B>(&x.device(), d, k, top_k, f, 1, x.dtype(), max_storage_bytes) >= t;
+        && y_shared.dtype() == DType::F32;
     if !valid {
         return Err((x, weights, w_gu, w_dn, y_shared));
     }
@@ -10640,10 +11111,18 @@ mod tests {
         let cdev = NdArrayDevice::default();
 
         // 0. Guard verification: hardware max_bindings & SMEM overrides + unsupported shapes.
-        let hw = wgpu_hw_limits(&wdev);
+        let hw = WgpuKernelCaps::from_device(&wdev);
         eprintln!(
-            "[Wave38A isolated] hw limits: max_bindings={} max_smem={} max_units={} max_dim_x={} max_cnt=({}, {}, {})",
-            hw.max_bindings, hw.max_smem, hw.max_units, hw.max_dim_x, hw.max_cnt_x, hw.max_cnt_y, hw.max_cnt_z
+            "[Wave38A isolated] hw limits: max_bindings={} max_smem={} max_units={} max_dim=({}, {}, {}) max_grid={} max_storage={} f32_storage={}",
+            hw.max_bindings,
+            hw.max_compute_workgroup_storage_size,
+            hw.max_compute_invocations_per_workgroup,
+            hw.max_compute_workgroup_size_x,
+            hw.max_compute_workgroup_size_y,
+            hw.max_compute_workgroup_size_z,
+            hw.max_compute_workgroups_per_dimension,
+            hw.max_storage_buffer_binding_size,
+            hw.supports_f32_storage
         );
         assert!(can_wgpu_fused_flash_pair_bias::<WgpuAd>(&wdev, 4, 64, 6, 32, 32));
         assert!(!can_wgpu_fused_flash_pair_bias::<WgpuAd>(&wdev, 4, 65, 6, 32, 32));
@@ -12268,5 +12747,409 @@ mod tests {
             "[W43A VRAM Probe] mode={mode:6} T={t} D={d} F={f} K={k} tk={top_k} cubecl_reserved={reserved_mib:.1} MiB cubecl_in_use={in_use_mib:.1} MiB allocs={} | {desc}",
             mem.number_allocs
         );
+    }
+}
+
+// ============================================================================
+// Wave 46E: CPU-Only Synthetic Device Capability Dispatch Unit Tests
+//   Runs under `cargo test -p cortex-nn --features gpu-wgpu --lib wave46_caps`
+//   with ZERO live GPU initialization.
+// ============================================================================
+
+#[cfg(test)]
+mod wave46_caps {
+    use super::*;
+
+    const KIB: usize = 1024;
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// Strict WebGPU minimum specification (`maxStorageBuffersPerShaderStage = 8` -> `7` after
+    /// CubeCL's reserved metadata slot, `256` invocations, `16 KiB` SMEM, `128 MiB` binding,
+    /// `256 MiB` buffer, `65535` grid dim).
+    fn profile_webgpu_min_strict() -> WgpuKernelCaps {
+        WgpuKernelCaps {
+            max_bindings: 7,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroup_size_x: 256,
+            max_compute_workgroup_size_y: 256,
+            max_compute_workgroup_size_z: 64,
+            max_compute_workgroups_per_dimension: 65_535,
+            max_compute_workgroup_storage_size: 16 * KIB,
+            max_storage_buffer_binding_size: 128 * MIB,
+            max_buffer_size: 256 * MIB,
+            supports_f32_storage: true,
+        }
+    }
+
+    /// WebGPU minimum compute/SMEM/binding limits (`256` invocations, `16 KiB` SMEM, `128 MiB`
+    /// storage binding, `65535` grid dim) with desktop storage-binding slots (`12`).
+    fn profile_webgpu_min_desktop_bindings() -> WgpuKernelCaps {
+        WgpuKernelCaps {
+            max_bindings: 12,
+            ..profile_webgpu_min_strict()
+        }
+    }
+
+    /// Restricted weak iGPU (`128` invocations, `8 KiB` SMEM, `64 MiB` binding, `8` bindings).
+    fn profile_weak_igpu() -> WgpuKernelCaps {
+        WgpuKernelCaps {
+            max_bindings: 8,
+            max_compute_invocations_per_workgroup: 128,
+            max_compute_workgroup_size_x: 128,
+            max_compute_workgroup_size_y: 128,
+            max_compute_workgroup_size_z: 64,
+            max_compute_workgroups_per_dimension: 65_535,
+            max_compute_workgroup_storage_size: 8 * KIB,
+            max_storage_buffer_binding_size: 64 * MIB,
+            max_buffer_size: 128 * MIB,
+            supports_f32_storage: true,
+        }
+    }
+
+    /// Modern high-limit Vulkan GPU (AMD RDNA4 / NVIDIA Blackwell class).
+    fn profile_modern_vulkan() -> WgpuKernelCaps {
+        WgpuKernelCaps {
+            max_bindings: 64,
+            max_compute_invocations_per_workgroup: 1024,
+            max_compute_workgroup_size_x: 1024,
+            max_compute_workgroup_size_y: 1024,
+            max_compute_workgroup_size_z: 64,
+            max_compute_workgroups_per_dimension: 65_535,
+            max_compute_workgroup_storage_size: 48 * KIB,
+            max_storage_buffer_binding_size: 4 * GIB,
+            max_buffer_size: 16 * GIB,
+            supports_f32_storage: true,
+        }
+    }
+
+    #[test]
+    fn modern_and_webgpu_profiles_accept_valid_shapes_and_strict_bindings_gate() {
+        let modern = profile_modern_vulkan();
+        let webgpu = profile_webgpu_min_desktop_bindings();
+        let strict = profile_webgpu_min_strict();
+
+        // Modern & desktop-bindings WebGPU accept every fused kernel family (fwd + bwd) for
+        // canonical tactical shapes (`B=16, N=32, A=32, D=192, H=6, pb=32, K=8, top_k=2`).
+        for caps in [modern, webgpu] {
+            for is_ad in [false, true] {
+                assert!(caps.can_swiglu([16, 32, 384], is_ad));
+                assert!(caps.can_rmsnorm(16, 32, 192, true, is_ad));
+                assert!(caps.can_rmsnorm(16, 32, 256, true, is_ad));
+                assert!(caps.can_flash_pair_bias(16, 32, 6, 32, 32, is_ad));
+                assert!(caps.can_gather_pair_add(16, 32, 32, 192, is_ad));
+                assert!(caps.can_policy_cross_attn(16, 32, 32, 4, 32, is_ad));
+                assert!(caps.can_extract_row0(16, 32, 192, is_ad));
+                assert!(caps.can_smolgen_blend(16, 6, 32, is_ad));
+                assert!(caps.can_moe_sparse(512, 192, 8, 2, 128, 128, is_ad, 0));
+            }
+        }
+
+        // Strict 7-binding WebGPU floor allows <=7-binding kernels and cleanly rejects >=8-binding ones.
+        assert!(strict.can_swiglu([16, 32, 384], false));
+        assert!(strict.can_swiglu([16, 32, 384], true));
+        assert!(!strict.can_rmsnorm(16, 32, 192, false, false)); // 8 bindings
+        assert!(!strict.can_rmsnorm(16, 32, 192, true, true)); // 9 bindings
+        assert!(strict.can_flash_pair_bias(16, 32, 6, 32, 32, false)); // 7 bindings
+        assert!(!strict.can_flash_pair_bias(16, 32, 6, 32, 32, true)); // 10 bindings
+        assert!(strict.can_gather_pair_add(16, 32, 32, 192, false)); // 7 bindings
+        assert!(strict.can_gather_pair_add(16, 32, 32, 192, true)); // 7 fwd / 6 bwd
+        assert!(strict.can_policy_cross_attn(16, 32, 32, 4, 32, false)); // 7 bindings
+        assert!(!strict.can_policy_cross_attn(16, 32, 32, 4, 32, true)); // 11 bindings
+        assert!(strict.can_extract_row0(16, 32, 192, true)); // 4 bindings
+        assert!(strict.can_smolgen_blend(16, 6, 32, true)); // 6 bindings
+        assert!(!strict.can_moe_sparse(512, 192, 8, 2, 128, 128, false, 0)); // 8 bindings
+    }
+
+    #[test]
+    fn weak_igpu_128_invocations_and_8kib_smem_rejection() {
+        let igpu = profile_weak_igpu();
+        // Plain RMSNorm forward uses 64 threads & 256 B SMEM & 8 bindings -> fits weak iGPU.
+        assert!(igpu.can_rmsnorm(16, 32, 192, true, false));
+        // Autodiff RMSNorm uses 256 threads (and 9 bindings) -> cleanly rejected on 128-unit iGPU.
+        assert!(!igpu.can_rmsnorm(16, 32, 192, true, true));
+
+        // All 256-thread kernel families cleanly reject on 128-invocation iGPU.
+        assert!(!igpu.can_swiglu([16, 32, 384], false));
+        assert!(!igpu.can_flash_pair_bias(4, 16, 4, 32, 32, false));
+        assert!(!igpu.can_gather_pair_add(4, 16, 16, 128, false));
+        assert!(!igpu.can_policy_cross_attn(4, 16, 16, 4, 32, false));
+        assert!(!igpu.can_extract_row0(4, 16, 128, false));
+        assert!(!igpu.can_smolgen_blend(4, 4, 32, false));
+        assert!(!igpu.can_moe_sparse(64, 128, 4, 2, 64, 64, false, 0));
+
+        // Raise invocations/dim_x to 256 + bindings to 12 while keeping 8 KiB SMEM to isolate SMEM gates.
+        let smem_8k = WgpuKernelCaps {
+            max_bindings: 12,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroup_size_x: 256,
+            ..igpu
+        };
+        // RMSNorm bwd SMEM: d=192+FiLM = 7,168 B (fits), d=256 no-FiLM = 5,124 B (fits), d=256+FiLM = 9,216 B (rejects).
+        assert!(smem_8k.can_rmsnorm(8, 32, 192, true, true));
+        assert!(smem_8k.can_rmsnorm(8, 32, 256, false, true));
+        assert!(!smem_8k.can_rmsnorm(8, 32, 256, true, true));
+        // FlashPairBias: BK16 fwd = 7,680 B (fits), BK32 fwd = 12,800 B (rejects), bwd = 14,080 B (rejects).
+        assert!(smem_8k.can_flash_pair_bias(4, 16, 4, 32, 32, false));
+        assert!(!smem_8k.can_flash_pair_bias(4, 17, 4, 32, 32, false));
+        assert!(!smem_8k.can_flash_pair_bias(4, 16, 4, 32, 32, true));
+        // PolicyCrossAttn: BK16 fwd = 7,424 B (fits), BK32 fwd = 12,544 B (rejects), bwd = 12,800 B (rejects).
+        assert!(smem_8k.can_policy_cross_attn(4, 16, 16, 4, 32, false));
+        assert!(!smem_8k.can_policy_cross_attn(4, 16, 17, 4, 32, false));
+        assert!(!smem_8k.can_policy_cross_attn(4, 16, 16, 4, 32, true));
+        // Sparse MoE: GU kernel = 12,928 B (rejects on 8 KiB).
+        assert!(!smem_8k.can_moe_sparse(64, 128, 4, 2, 64, 64, false, 0));
+    }
+
+    #[test]
+    fn f32_storage_disabled_rejects_every_kernel_family() {
+        let no_f32 = WgpuKernelCaps {
+            supports_f32_storage: false,
+            ..profile_modern_vulkan()
+        };
+        for is_ad in [false, true] {
+            assert!(!no_f32.can_swiglu([4, 8, 64], is_ad));
+            assert!(!no_f32.can_rmsnorm(4, 8, 64, false, is_ad));
+            assert!(!no_f32.can_flash_pair_bias(2, 8, 2, 32, 32, is_ad));
+            assert!(!no_f32.can_gather_pair_add(2, 8, 8, 64, is_ad));
+            assert!(!no_f32.can_policy_cross_attn(2, 8, 8, 2, 32, is_ad));
+            assert!(!no_f32.can_extract_row0(2, 8, 64, is_ad));
+            assert!(!no_f32.can_smolgen_blend(2, 2, 32, is_ad));
+            assert_eq!(no_f32.moe_sparse_max_chunk_tokens(64, 4, 2, 64, 64, is_ad, 0), 0);
+        }
+    }
+
+    #[test]
+    fn exact_workgroup_and_smem_boundaries_across_all_families() {
+        let base = profile_modern_vulkan();
+
+        // Workgroup invocations & per-axis X/Y/Z exact boundaries.
+        let mut c = base;
+        c.max_compute_invocations_per_workgroup = 256;
+        assert!(c.can_swiglu([2, 4, 64], false));
+        c.max_compute_invocations_per_workgroup = 255;
+        assert!(!c.can_swiglu([2, 4, 64], false));
+        assert!(!c.can_flash_pair_bias(2, 16, 2, 32, 32, false));
+        assert!(!c.can_gather_pair_add(2, 8, 8, 64, false));
+        assert!(!c.can_policy_cross_attn(2, 8, 8, 2, 32, false));
+        assert!(!c.can_extract_row0(2, 8, 64, false));
+        assert!(!c.can_smolgen_blend(2, 2, 32, false));
+        assert!(!c.can_moe_sparse(32, 64, 4, 2, 64, 64, false, 0));
+
+        // 2D workgroup Y boundary (`16x16` in MoE GEMM, `64x4` in MoE unpermute).
+        let mut y_cap = base;
+        y_cap.max_compute_workgroup_size_y = 16;
+        assert!(y_cap.can_moe_sparse(32, 64, 4, 2, 64, 64, false, 0));
+        y_cap.max_compute_workgroup_size_y = 15;
+        assert!(!y_cap.can_moe_sparse(32, 64, 4, 2, 64, 64, false, 0));
+
+        // Workgroup Z == 0 rejects via launch_ok.
+        let mut z_zero = base;
+        z_zero.max_compute_workgroup_size_z = 0;
+        assert!(!z_zero.can_swiglu([2, 4, 64], false));
+
+        // RMSNorm & all SMEM-using kernels exact boundaries.
+        let check_smem = |req: usize, f: &dyn Fn(WgpuKernelCaps) -> bool| {
+            let mut ok = base;
+            ok.max_compute_workgroup_storage_size = req;
+            assert!(f(ok), "expected accept at exact smem={req}");
+            let mut fail = base;
+            fail.max_compute_workgroup_storage_size = req - 1;
+            assert!(!f(fail), "expected reject at smem={}", req - 1);
+        };
+        check_smem(W35A_RMSNORM_FWD_SMEM_BYTES, &|k| {
+            k.can_rmsnorm(2, 8, 64, false, false)
+        });
+        check_smem(WgpuKernelCaps::rmsnorm_bwd_smem_bytes(256, true), &|k| {
+            k.can_rmsnorm(2, 8, 256, true, true)
+        });
+        check_smem(WgpuKernelCaps::rmsnorm_bwd_smem_bytes(256, false), &|k| {
+            k.can_rmsnorm(2, 8, 256, false, true)
+        });
+        check_smem(W38A_FWD_SMEM_BK16, &|k| {
+            k.can_flash_pair_bias(2, 16, 2, 32, 32, false)
+        });
+        check_smem(W38A_FWD_SMEM_BK32, &|k| {
+            k.can_flash_pair_bias(2, 32, 2, 32, 32, false)
+        });
+        check_smem(W38A_BWD_SMEM_BYTES, &|k| {
+            k.can_flash_pair_bias(2, 16, 2, 32, 32, true)
+        });
+        check_smem(W39A_GATHER_BWD_SMEM_BYTES, &|k| {
+            k.can_gather_pair_add(2, 8, 8, 64, true)
+        });
+        check_smem(W39A_XATTN_FWD_SMEM_BK16, &|k| {
+            k.can_policy_cross_attn(2, 8, 16, 2, 32, false)
+        });
+        check_smem(W39A_XATTN_FWD_SMEM_BK32, &|k| {
+            k.can_policy_cross_attn(2, 8, 32, 2, 32, false)
+        });
+        check_smem(W39A_XATTN_BWD_SMEM_BYTES, &|k| {
+            k.can_policy_cross_attn(2, 8, 16, 2, 32, true)
+        });
+        check_smem(W39A_SMOLGEN_BWD_SMEM_BYTES, &|k| {
+            k.can_smolgen_blend(2, 4, 32, true)
+        });
+        check_smem(W43A_GU_SMEM_BYTES, &|k| {
+            k.can_moe_sparse(32, 64, 4, 2, 64, 64, false, 0)
+        });
+    }
+
+    #[test]
+    fn exact_grid_and_storage_binding_boundaries_across_all_families() {
+        let base = profile_modern_vulkan();
+
+        let check_grid = |req: u32, f: &dyn Fn(WgpuKernelCaps) -> bool| {
+            let mut ok = base;
+            ok.max_compute_workgroups_per_dimension = req;
+            assert!(f(ok), "expected accept at exact grid={req}");
+            let mut fail = base;
+            fail.max_compute_workgroups_per_dimension = req - 1;
+            assert!(!f(fail), "expected reject at grid={}", req - 1);
+        };
+
+        // SwiGLU: len = 1024 * 4 = 4096, vec4 -> len_vec = 1024 -> grid_x = 4.
+        check_grid(4, &|k| k.can_swiglu([1, 16, 256], false));
+        // RMSNorm: fwd grid (n=20, b=12), bwd stage-2 grid_x = d=64.
+        check_grid(20, &|k| k.can_rmsnorm(12, 20, 64, false, false));
+        check_grid(64, &|k| k.can_rmsnorm(12, 20, 64, false, true));
+        // FlashPairBias: fwd (H=6, B=10), bwd stage-2 (H=6, pb=32).
+        check_grid(10, &|k| k.can_flash_pair_bias(10, 16, 6, 32, 32, false));
+        check_grid(32, &|k| k.can_flash_pair_bias(10, 16, 6, 32, 32, true));
+        // GatherPairAdd: fwd (ceil(a/8)=5, b=4), bwd (ceil(d/32)=6, ceil(n/8)=4, b=4).
+        check_grid(5, &|k| k.can_gather_pair_add(4, 40, 32, 192, false));
+        check_grid(6, &|k| k.can_gather_pair_add(4, 40, 32, 192, true));
+        // PolicyCrossAttn: (H=8, B=12).
+        check_grid(12, &|k| k.can_policy_cross_attn(12, 16, 16, 8, 32, true));
+        // ExtractRow0: d=256 vec4 -> d_vec=64 -> ceil(64/32)=2; b=24 -> fwd ceil(24/8)=3, bwd grid_z=24.
+        check_grid(3, &|k| k.can_extract_row0(24, 16, 256, false));
+        check_grid(24, &|k| k.can_extract_row0(24, 16, 256, true));
+        // SmolgenBlend: fwd (nh=6, ceil(b/8)=5), bwd_w (pb=32, nh=6).
+        check_grid(6, &|k| k.can_smolgen_blend(40, 6, 32, false));
+        check_grid(32, &|k| k.can_smolgen_blend(40, 6, 32, true));
+        // Sparse MoE: d=192, e_ff=128 -> two_e_ff=256 -> dw_gu_tiles = ceil(192/64)*ceil(256/64) = 3*4 = 12.
+        check_grid(12, &|k| k.can_moe_sparse(16, 192, 8, 2, 128, 128, true, 0));
+
+        // Exact storage buffer binding size AND max_buffer_size boundaries (testing both fields!).
+        let check_bytes = |req: u64, f: &dyn Fn(WgpuKernelCaps) -> bool| {
+            let mut ok_bind = base;
+            ok_bind.max_storage_buffer_binding_size = req;
+            assert!(f(ok_bind), "expected accept at exact binding_size={req}");
+            let mut fail_bind = base;
+            fail_bind.max_storage_buffer_binding_size = req - 1;
+            assert!(!f(fail_bind), "expected reject at binding_size={}", req - 1);
+
+            let mut ok_buf = base;
+            ok_buf.max_buffer_size = req;
+            assert!(f(ok_buf), "expected accept at exact max_buffer_size={req}");
+            let mut fail_buf = base;
+            fail_buf.max_buffer_size = req - 1;
+            assert!(!f(fail_buf), "expected reject at max_buffer_size={}", req - 1);
+        };
+
+        // SwiGLU: [4, 8, 64] -> 2048 * 4 = 8,192 B.
+        check_bytes(4 * 8 * 64 * 4, &|k| k.can_swiglu([4, 8, 64], true));
+        // RMSNorm with n=1 & FiLM: film [4, 2*64] = 2,048 B is 2x larger than x [4, 1, 64] = 1,024 B!
+        check_bytes(4 * 2 * 64 * 4, &|k| k.can_rmsnorm(4, 1, 64, true, false));
+        // FlashPairBias: qkv [4, 16, 3*4*32] = 98,304 B.
+        check_bytes(4 * 16 * 3 * 4 * 32 * 4, &|k| {
+            k.can_flash_pair_bias(4, 16, 4, 32, 32, true)
+        });
+        // GatherPairAdd: actor_e [4, 32, 64] = 32,768 B (> act_e [4, 8, 64]).
+        check_bytes(4 * 32 * 64 * 4, &|k| {
+            k.can_gather_pair_add(4, 8, 32, 64, true)
+        });
+        // PolicyCrossAttn: k [4, 32, 4*32] = 65,536 B (> q [4, 8, 4*32]).
+        check_bytes(4 * 32 * 4 * 32 * 4, &|k| {
+            k.can_policy_cross_attn(4, 8, 32, 4, 32, true)
+        });
+        // ExtractRow0: x [4, 16, 64] = 16,384 B.
+        check_bytes(4 * 16 * 64 * 4, &|k| k.can_extract_row0(4, 16, 64, true));
+        // SmolgenBlend: out [8, 6, 32] = 6,144 B.
+        check_bytes(8 * 6 * 32 * 4, &|k| k.can_smolgen_blend(8, 6, 32, true));
+
+        // WebGPU 128 MiB storage binding rejects oversized SwiGLU tensor (128 MiB + 4 B).
+        let webgpu = profile_webgpu_min_desktop_bindings();
+        assert!(webgpu.can_swiglu([1024, 128, 256], false)); // exactly 128 MiB
+        assert!(!webgpu.can_swiglu([1025, 128, 256], false)); // 128.125 MiB -> fallback!
+
+        // Sparse MoE static weight boundary (`w_gu` = [K=8, D=192, 2*128] * 4 = 1,572,864 B).
+        let w_gu_bytes = 8u64 * 192 * 256 * 4;
+        let mut moe_ok = base;
+        moe_ok.max_storage_buffer_binding_size = w_gu_bytes;
+        assert!(moe_ok.moe_sparse_max_chunk_tokens(192, 8, 2, 128, 128, false, 0) > 0);
+        let mut moe_small = base;
+        moe_small.max_storage_buffer_binding_size = w_gu_bytes - 1;
+        assert_eq!(
+            moe_small.moe_sparse_max_chunk_tokens(192, 8, 2, 128, 128, false, 0),
+            0
+        );
+        // Caller cap smaller than device cap further restricts chunking; caller cap larger than
+        // device cap is clamped to device cap (never exceeds device limit).
+        let capped = base.moe_sparse_max_chunk_tokens(192, 8, 2, 128, 128, false, w_gu_bytes);
+        let clamped = moe_ok.moe_sparse_max_chunk_tokens(192, 8, 2, 128, 128, false, 16 * GIB);
+        assert_eq!(capped, clamped);
+    }
+
+    #[test]
+    fn overflow_safety_and_zero_dim_rejection() {
+        let modern = profile_modern_vulkan();
+        let big = usize::MAX;
+        let huge = 1usize << 60;
+
+        assert_eq!(WgpuKernelCaps::checked_bytes_4(&[big, 2]), None);
+        assert_eq!(WgpuKernelCaps::checked_bytes_4(&[huge, 16]), None);
+        assert_eq!(WgpuKernelCaps::checked_bytes_4(&[huge, 4]), None);
+
+        // Zero dims & arithmetic overflow must return `false` / `0` with ZERO panics.
+        for is_ad in [false, true] {
+            assert!(!modern.can_swiglu([0, 4, 64], is_ad));
+            assert!(!modern.can_swiglu([big, 2, 4], is_ad));
+            assert!(!modern.can_swiglu([huge, 16, 1], is_ad));
+
+            assert!(!modern.can_rmsnorm(0, 8, 64, false, is_ad));
+            assert!(!modern.can_rmsnorm(big, 8, 64, true, is_ad));
+            assert!(!modern.can_rmsnorm(4, 8, 257, false, is_ad));
+
+            assert!(!modern.can_flash_pair_bias(0, 16, 4, 32, 32, is_ad));
+            assert!(!modern.can_flash_pair_bias(big, 16, 4, 32, 32, is_ad));
+            assert!(!modern.can_flash_pair_bias(4, 65, 4, 32, 32, is_ad));
+            assert!(!modern.can_flash_pair_bias(4, 16, big, 32, 32, is_ad));
+
+            assert!(!modern.can_gather_pair_add(0, 8, 8, 64, is_ad));
+            assert!(!modern.can_gather_pair_add(big, 8, 8, 64, is_ad));
+            assert!(!modern.can_gather_pair_add(4, big, 8, 64, is_ad));
+            assert!(!modern.can_gather_pair_add(4, 8, (i32::MAX as usize) + 1, 64, is_ad));
+
+            assert!(!modern.can_policy_cross_attn(0, 8, 8, 4, 32, is_ad));
+            assert!(!modern.can_policy_cross_attn(big, 8, 8, 4, 32, is_ad));
+            assert!(!modern.can_policy_cross_attn(4, 65, 8, 4, 32, is_ad));
+
+            assert!(!modern.can_extract_row0(0, 8, 64, is_ad));
+            assert!(!modern.can_extract_row0(big, 8, 64, is_ad));
+            assert!(!modern.can_extract_row0(4, 8, big, is_ad));
+
+            assert!(!modern.can_smolgen_blend(0, 4, 32, is_ad));
+            assert!(!modern.can_smolgen_blend(big, 4, 32, is_ad));
+            assert!(!modern.can_smolgen_blend(4, big, 32, is_ad));
+
+            assert_eq!(modern.moe_sparse_max_chunk_tokens(big, 8, 2, 128, 128, is_ad, 0), 0);
+            assert_eq!(modern.moe_sparse_max_chunk_tokens(192, 8, 2, big, 128, is_ad, 0), 0);
+            assert_eq!(modern.moe_sparse_max_chunk_tokens(192, 8, 2, 128, big, is_ad, 0), 0);
+            assert_eq!(
+                modern.moe_sparse_max_chunk_tokens(usize::MAX - 3, 8, 2, 128, 128, is_ad, 0),
+                0
+            );
+            assert!(!modern.can_moe_sparse(0, 192, 8, 2, 128, 128, is_ad, 0));
+            assert!(!modern.can_moe_sparse(big, 192, 8, 2, 128, 128, is_ad, 0));
+        }
+
+        // Huge u64 storage limits must never truncate or panic in MoE chunking.
+        let max_u64_caps = WgpuKernelCaps {
+            max_storage_buffer_binding_size: u64::MAX,
+            max_buffer_size: u64::MAX,
+            ..modern
+        };
+        assert!(max_u64_caps.moe_sparse_max_chunk_tokens(192, 8, 2, 128, 128, true, 0) > 0);
     }
 }
