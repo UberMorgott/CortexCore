@@ -748,11 +748,10 @@ pub fn dapo_clipped_surrogate_loss_burn<B: burn_core::tensor::backend::Backend>(
     );
 
     // Reject non-finite masks (`NaN`, `+Inf`, `-Inf`) consistently with CPU checked DAPO.
+    // Exact IEEE-754 finiteness across F64/F32/BF16/F16: finite `x - x == 0.0`, while `Inf - Inf` and `NaN - NaN` are `NaN != 0.0`.
     if dims[0] > 0 {
-        let mask_finite = mask
-            .clone()
-            .greater_equal_elem(-f32::MAX)
-            .bool_and(mask.clone().lower_equal_elem(f32::MAX));
+        let m = mask.clone().detach();
+        let mask_finite = (m.clone() - m).equal_elem(0.0f32);
         let all_finite = mask_finite
             .all()
             .into_data()

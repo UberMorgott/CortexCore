@@ -363,6 +363,7 @@ struct TensorEntry {
 struct FixtureExporter {
     root: PathBuf,
     manifest_files: Vec<(String, String, String)>, // (suite, workload, manifest_file)
+    written: std::collections::HashSet<String>,
 }
 
 impl FixtureExporter {
@@ -371,10 +372,11 @@ impl FixtureExporter {
         Self {
             root: root.to_path_buf(),
             manifest_files: Vec::new(),
+            written: std::collections::HashSet::new(),
         }
     }
 
-    fn write_f32(&self, role: &str, name: &str, shape: &[usize], data: &[f32]) -> TensorEntry {
+    fn write_f32(&mut self, role: &str, name: &str, shape: &[usize], data: &[f32]) -> TensorEntry {
         let file = format!("{name}.f32le");
         let mut bytes = Vec::with_capacity(data.len() * 4);
         for &v in data {
@@ -382,8 +384,8 @@ impl FixtureExporter {
         }
         let sha256 = sha256_hex(&bytes);
         let fnv1a64 = fnv1a64_hex(&bytes);
-        let path = self.root.join(&file);
-        if !path.exists() {
+        if self.written.insert(file.clone()) {
+            let path = self.root.join(&file);
             fs::write(&path, &bytes).expect("write f32 fixture blob");
         }
         TensorEntry {
@@ -398,7 +400,7 @@ impl FixtureExporter {
         }
     }
 
-    fn write_u32(&self, role: &str, name: &str, shape: &[usize], data: &[u32]) -> TensorEntry {
+    fn write_u32(&mut self, role: &str, name: &str, shape: &[usize], data: &[u32]) -> TensorEntry {
         let file = format!("{name}.u32le");
         let mut bytes = Vec::with_capacity(data.len() * 4);
         for &v in data {
@@ -406,8 +408,8 @@ impl FixtureExporter {
         }
         let sha256 = sha256_hex(&bytes);
         let fnv1a64 = fnv1a64_hex(&bytes);
-        let path = self.root.join(&file);
-        if !path.exists() {
+        if self.written.insert(file.clone()) {
+            let path = self.root.join(&file);
             fs::write(&path, &bytes).expect("write u32 fixture blob");
         }
         TensorEntry {
@@ -792,17 +794,15 @@ fn run_abba_group(
     let mut rounds_done = vec![0usize; n];
 
     for round in 0..MAX_ROUNDS {
-        let any_needed = if round < MIN_ROUNDS {
-            true
-        } else {
-            timed_elapsed_ns.iter().any(|&el| el < MIN_TOTAL_NS)
-        };
-        if !any_needed {
+        let active: Vec<bool> = (0..n)
+            .map(|i| round < MIN_ROUNDS || timed_elapsed_ns[i] < MIN_TOTAL_NS)
+            .collect();
+        if !active.iter().any(|&a| a) {
             break;
         }
         // A-pass: 0..n
         for i in 0..n {
-            if round >= MIN_ROUNDS && timed_elapsed_ns[i] >= MIN_TOTAL_NS {
+            if !active[i] {
                 continue;
             }
             let half_a = samples_per_round[i].div_ceil(2);
@@ -823,7 +823,7 @@ fn run_abba_group(
         }
         // B-pass: (0..n).rev()
         for i in (0..n).rev() {
-            if round >= MIN_ROUNDS && timed_elapsed_ns[i] >= MIN_TOTAL_NS {
+            if !active[i] {
                 continue;
             }
             let half_b = samples_per_round[i] / 2;
