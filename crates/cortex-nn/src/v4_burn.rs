@@ -58,6 +58,7 @@ fn fake_quant_weight_i8<B: Backend>(w: Tensor<B, 2>) -> Tensor<B, 2> {
 /// subject to `cubek-matmul 0.2.0`'s odd-stage-K double-buffering OOB read bug.
 /// Compiles to a constant `bool` per monomorphized `B` (0 ns overhead).
 #[inline]
+#[allow(clippy::extra_unused_type_parameters)]
 pub(crate) fn is_cubek_gpu_backend<B: Backend>() -> bool {
     #[cfg(not(feature = "gpu-cubecl"))]
     {
@@ -174,6 +175,7 @@ pub(crate) fn cubek_k_pad_dim<B: Backend>(
 /// for which `is_require_grad()` returns `false` even though backward GEMMs still run.
 /// Compiles to a constant `bool` per monomorphized `B` (0 ns overhead).
 #[inline]
+#[allow(clippy::extra_unused_type_parameters)]
 pub(crate) fn is_cubek_autodiff_backend<B: Backend>() -> bool {
     #[cfg(not(feature = "gpu-cubecl"))]
     {
@@ -519,7 +521,7 @@ pub(crate) fn linear_forward_3d_impl<B: Backend>(
 /// Slices a packed `[d_in, K * part_dim]` weight matrix (and optional bias) into `K` `[d_in, part_dim]`
 /// projections instead of slicing `[B, seq, K * part_dim]` activations, avoiding Burn's `zeros +
 /// slice_assign` activation-slice backward buffers while keeping `lin.weight` as a single `Param`.
-#[cfg(all(test, feature = "burn-ndarray"))]
+#[cfg(all(test, any(feature = "burn-ndarray", feature = "gpu-cuda")))]
 #[inline]
 pub(crate) fn linear_split_3d<B: Backend, const K: usize>(
     lin: &Linear<B>,
@@ -622,7 +624,7 @@ pub(crate) fn linear_split_3d_impl<B: Backend, const K: usize>(
 
 /// Projects one shared `[B, seq, d_in]` tensor through `K` linear layers, reusing a single
 /// grouped/2D reshape and (when `qat == true` or `use_bf16 == true`) a single input transform.
-#[cfg(all(test, feature = "burn-ndarray"))]
+#[cfg(all(test, any(feature = "burn-ndarray", feature = "gpu-cuda")))]
 #[inline]
 pub(crate) fn linear_multi_3d<B: Backend, const K: usize>(
     lins: [&Linear<B>; K],
@@ -720,7 +722,7 @@ pub(crate) fn linear_multi_3d_impl<B: Backend, const K: usize>(
     }
 }
 
-#[cfg(all(test, feature = "burn-ndarray"))]
+#[cfg(all(test, any(feature = "burn-ndarray", feature = "gpu-cuda")))]
 #[inline]
 pub(crate) fn linear_forward_3d_legacy<B: Backend>(
     lin: &Linear<B>,
@@ -1183,7 +1185,7 @@ impl<B: Backend> V4TransformerBlock<B> {
 
     /// Computes factorized Smolgen `[B, H, N, N]` pair bias from pre-layer `h0: [B, D]`,
     /// untracked `indicator: [B, N*N, pb]`, and per-layer basis weights `w1_l, w2_l: [1, H, pb]`.
-    #[cfg(all(test, feature = "burn-ndarray"))]
+    #[cfg(all(test, any(feature = "burn-ndarray", feature = "gpu-cuda")))]
     pub(crate) fn smolgen_pair_bias_factorized(
         &self,
         h0: Tensor<B, 2>,
@@ -1711,7 +1713,7 @@ impl<B: Backend> V4TransformerBlock<B> {
     }
 
     /// Pre-Wave-17 3D packed-activation reference used by parity tests and before/after benchmarks.
-    #[cfg(all(test, feature = "burn-ndarray"))]
+    #[cfg(all(test, any(feature = "burn-ndarray", feature = "gpu-cuda")))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_with_eff_pair_bias_legacy_3d(
         &self,
@@ -2880,7 +2882,7 @@ impl<B: Backend> V4Model<B> {
 
     /// Pre-Wave-17 3D packed-activation reference forward (keeps Wave 15B factorized Smolgen
     /// so Wave 17 parity & benchmarks isolate the exact Wave 17 changes).
-    #[cfg(all(test, feature = "burn-ndarray"))]
+    #[cfg(all(test, any(feature = "burn-ndarray", feature = "gpu-cuda")))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_legacy_3d_ref(
         &self,
