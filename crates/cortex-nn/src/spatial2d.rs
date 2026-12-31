@@ -26,6 +26,19 @@ pub const CBIN_SPATIAL2D_VERSION: u32 = 1;
 pub const CBIN_SPATIAL2D_LAYOUT_NHWC: u8 = 0;
 pub const CBIN_SPATIAL2D_HEADER_BYTES: usize = 48;
 
+/// Contiguous image rows processed per PW1x1 / conservative-flux streaming strip.
+/// Bounds double-buffered rolling flux (`2 * STRIP_ROWS * W * 4 * C`, zero halo copies)
+/// and `QuantLinearScratch` (`STRIP_ROWS * W`) to L2 cache while preserving bit-exact outputs.
+const STRIP_ROWS: usize = 4;
+
+const _: () = assert!(STRIP_ROWS >= 2);
+
+#[inline]
+const fn flux_buf_rows(h: usize) -> usize {
+    let max_rows = 2 * STRIP_ROWS;
+    if h < max_rows { h } else { max_rows }
+}
+
 /// Boundary condition for the 3×3 depthwise spatial stencil.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
@@ -1226,7 +1239,32 @@ fn apply_flux_row_generic<const HAS_TOP: bool, const HAS_BOT: bool>(
     }
 }
 
-/// Applies exact shared-face conservative divergence update `out = x0 - div(F)` for one `(h, w, c)` image.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn apply_flux_row<const HAS_TOP: bool, const HAS_BOT: bool>(
+    x0_row: &[f32],
+    top_f_row: &[f32],
+    cur_f_row: &[f32],
+    bot_f_row: &[f32],
+    out_row: &mut [f32],
+    w: usize,
+    c: usize,
+    use_c16: bool,
+    n16: usize,
+) {
+    if use_c16 {
+        apply_flux_row_c16::<HAS_TOP, HAS_BOT>(
+            x0_row, top_f_row, cur_f_row, bot_f_row, out_row, w, n16,
+        );
+    } else {
+        apply_flux_row_generic::<HAS_TOP, HAS_BOT>(
+            x0_row, top_f_row, cur_f_row, bot_f_row, out_row, w, c,
+        );
+    }
+}
+
+/// Applies exact shared-face conservative divergence update `out = x0 - div(F)` for one `(h, w, c)`
+/// image from a full-frame flux buffer (used by the unchunked reference path).
 fn apply_conservative_flux_image(
     x0: &[f32],
     flux: &[f32],
@@ -1245,57 +1283,272 @@ fn apply_conservative_flux_image(
     let n16 = c / 16;
 
     if h == 1 {
-        if use_c16 {
-            apply_flux_row_c16::<false, false>(x0, &[], flux, &[], out, w, n16);
-        } else {
-            apply_flux_row_generic::<false, false>(x0, &[], flux, &[], out, w, c);
-        }
+        apply_flux_row::<false, false>(x0, &[], flux, &[], out, w, c, use_c16, n16);
         return;
     }
 
     // Top row (y = 0, HAS_TOP = false, HAS_BOT = true)
-    {
-        let cur_f = &flux[0..flux_row_c];
-        let bot_f = &flux[flux_row_c..2 * flux_row_c];
-        let x0_r = &x0[0..row_c];
-        let out_r = &mut out[0..row_c];
-        if use_c16 {
-            apply_flux_row_c16::<false, true>(x0_r, &[], cur_f, bot_f, out_r, w, n16);
-        } else {
-            apply_flux_row_generic::<false, true>(x0_r, &[], cur_f, bot_f, out_r, w, c);
-        }
-    }
+    apply_flux_row::<false, true>(
+        &x0[..row_c],
+        &[],
+        &flux[..flux_row_c],
+        &flux[flux_row_c..2 * flux_row_c],
+        &mut out[..row_c],
+        w,
+        c,
+        use_c16,
+        n16,
+    );
 
     // Interior rows (y = 1..h-1, HAS_TOP = true, HAS_BOT = true)
     for y in 1..(h - 1) {
         let r_off = y * row_c;
         let f_off = y * flux_row_c;
-        let top_f = &flux[f_off - flux_row_c..f_off];
-        let cur_f = &flux[f_off..f_off + flux_row_c];
-        let bot_f = &flux[f_off + flux_row_c..f_off + 2 * flux_row_c];
-        let x0_r = &x0[r_off..r_off + row_c];
-        let out_r = &mut out[r_off..r_off + row_c];
-        if use_c16 {
-            apply_flux_row_c16::<true, true>(x0_r, top_f, cur_f, bot_f, out_r, w, n16);
-        } else {
-            apply_flux_row_generic::<true, true>(x0_r, top_f, cur_f, bot_f, out_r, w, c);
-        }
+        apply_flux_row::<true, true>(
+            &x0[r_off..r_off + row_c],
+            &flux[f_off - flux_row_c..f_off],
+            &flux[f_off..f_off + flux_row_c],
+            &flux[f_off + flux_row_c..f_off + 2 * flux_row_c],
+            &mut out[r_off..r_off + row_c],
+            w,
+            c,
+            use_c16,
+            n16,
+        );
     }
 
     // Bottom row (y = h - 1, HAS_TOP = true, HAS_BOT = false)
-    {
+    let y = h - 1;
+    let r_off = y * row_c;
+    let f_off = y * flux_row_c;
+    apply_flux_row::<true, false>(
+        &x0[r_off..r_off + row_c],
+        &flux[f_off - flux_row_c..f_off],
+        &flux[f_off..f_off + flux_row_c],
+        &[],
+        &mut out[r_off..r_off + row_c],
+        w,
+        c,
+        use_c16,
+        n16,
+    );
+}
+
+/// Streams PW1x1 flux projection in `STRIP_ROWS`-row strips through a zero-copy
+/// ping-pong `2 * STRIP_ROWS`-row buffer, emitting exact shared-face conservative
+/// divergence rows immediately as strips complete.
+#[allow(clippy::too_many_arguments)]
+fn stream_conservative_flux_image(
+    pw: &PointwiseLinear,
+    tier: SimdTier,
+    backend: VnniBackend,
+    fused_strip_silu: bool,
+    x0_img: &[f32],
+    z_img: &mut [f32],
+    out_img: &mut [f32],
+    flux_buf: &mut [f32],
+    q_sc: &mut QuantLinearScratch,
+    h: usize,
+    w: usize,
+    c: usize,
+) {
+    if h == 1 && w == 1 {
+        out_img.copy_from_slice(x0_img);
+        return;
+    }
+    let row_c = w * c;
+    let flux_row_c = w * 4 * c;
+    let use_c16 = c.is_multiple_of(16);
+    let n16 = c / 16;
+
+    // First strip (y = 0..sh0) writes into the lower half of flux_buf ([0..sh0]).
+    let sh0 = STRIP_ROWS.min(h);
+    let z0 = &mut z_img[..sh0 * row_c];
+    if fused_strip_silu {
+        simd::silu_inplace(tier, z0);
+    }
+    pw.forward_into(
+        tier,
+        backend,
+        z0,
+        sh0 * w,
+        q_sc,
+        &mut flux_buf[..sh0 * flux_row_c],
+    );
+
+    if h == 1 {
+        apply_flux_row::<false, false>(
+            &x0_img[..row_c],
+            &[],
+            &flux_buf[..flux_row_c],
+            &[],
+            &mut out_img[..row_c],
+            w,
+            c,
+            use_c16,
+            n16,
+        );
+        return;
+    }
+
+    // Top row (y = 0, HAS_TOP = false, HAS_BOT = true); sh0 >= 2 since h >= 2 and STRIP_ROWS >= 2.
+    apply_flux_row::<false, true>(
+        &x0_img[..row_c],
+        &[],
+        &flux_buf[..flux_row_c],
+        &flux_buf[flux_row_c..2 * flux_row_c],
+        &mut out_img[..row_c],
+        w,
+        c,
+        use_c16,
+        n16,
+    );
+
+    // Interior rows completed within first strip: y = 1..sh0 - 1.
+    for y in 1..(sh0 - 1) {
+        let r_off = y * row_c;
+        let f_off = y * flux_row_c;
+        apply_flux_row::<true, true>(
+            &x0_img[r_off..r_off + row_c],
+            &flux_buf[f_off - flux_row_c..f_off],
+            &flux_buf[f_off..f_off + flux_row_c],
+            &flux_buf[f_off + flux_row_c..f_off + 2 * flux_row_c],
+            &mut out_img[r_off..r_off + row_c],
+            w,
+            c,
+            use_c16,
+            n16,
+        );
+    }
+
+    if sh0 == h {
         let y = h - 1;
         let r_off = y * row_c;
         let f_off = y * flux_row_c;
-        let top_f = &flux[f_off - flux_row_c..f_off];
-        let cur_f = &flux[f_off..f_off + flux_row_c];
-        let x0_r = &x0[r_off..r_off + row_c];
-        let out_r = &mut out[r_off..r_off + row_c];
-        if use_c16 {
-            apply_flux_row_c16::<true, false>(x0_r, top_f, cur_f, &[], out_r, w, n16);
-        } else {
-            apply_flux_row_generic::<true, false>(x0_r, top_f, cur_f, &[], out_r, w, c);
+        apply_flux_row::<true, false>(
+            &x0_img[r_off..r_off + row_c],
+            &flux_buf[f_off - flux_row_c..f_off],
+            &flux_buf[f_off..f_off + flux_row_c],
+            &[],
+            &mut out_img[r_off..r_off + row_c],
+            w,
+            c,
+            use_c16,
+            n16,
+        );
+        return;
+    }
+
+    // Subsequent strips ping-pong between the two STRIP_ROWS-row halves with zero halo copies.
+    let half = STRIP_ROWS * flux_row_c;
+    let prev_top_off = (STRIP_ROWS - 2) * flux_row_c;
+    let prev_cur_off = (STRIP_ROWS - 1) * flux_row_c;
+    let mut cur_is_hi = true;
+    let mut y0 = sh0;
+
+    while y0 < h {
+        let sh = STRIP_ROWS.min(h - y0);
+        let (lo, hi) = flux_buf.split_at_mut(half);
+        let (prev_buf, cur_buf): (&[f32], &mut [f32]) = if cur_is_hi { (lo, hi) } else { (hi, lo) };
+
+        let z_off = y0 * row_c;
+        let z_strip = &mut z_img[z_off..z_off + sh * row_c];
+        if fused_strip_silu {
+            simd::silu_inplace(tier, z_strip);
         }
+        pw.forward_into(
+            tier,
+            backend,
+            z_strip,
+            sh * w,
+            q_sc,
+            &mut cur_buf[..sh * flux_row_c],
+        );
+
+        let prev_top = &prev_buf[prev_top_off..prev_cur_off];
+        let prev_cur = &prev_buf[prev_cur_off..half];
+
+        // Emit pending boundary row y = y0 - 1 (always interior: y0 >= STRIP_ROWS >= 2 and y0 < h).
+        let y_prev = y0 - 1;
+        let r_prev = y_prev * row_c;
+        apply_flux_row::<true, true>(
+            &x0_img[r_prev..r_prev + row_c],
+            prev_top,
+            prev_cur,
+            &cur_buf[..flux_row_c],
+            &mut out_img[r_prev..r_prev + row_c],
+            w,
+            c,
+            use_c16,
+            n16,
+        );
+
+        if sh == 1 {
+            // Single-row tail strip: y0 == h - 1 is the bottom row.
+            let r_off = y0 * row_c;
+            apply_flux_row::<true, false>(
+                &x0_img[r_off..r_off + row_c],
+                prev_cur,
+                &cur_buf[..flux_row_c],
+                &[],
+                &mut out_img[r_off..r_off + row_c],
+                w,
+                c,
+                use_c16,
+                n16,
+            );
+        } else {
+            // First row of current strip (y = y0, interior since sh >= 2).
+            let r0 = y0 * row_c;
+            apply_flux_row::<true, true>(
+                &x0_img[r0..r0 + row_c],
+                prev_cur,
+                &cur_buf[..flux_row_c],
+                &cur_buf[flux_row_c..2 * flux_row_c],
+                &mut out_img[r0..r0 + row_c],
+                w,
+                c,
+                use_c16,
+                n16,
+            );
+
+            // Remaining interior rows within current strip: r = 1..sh - 1.
+            for r in 1..(sh - 1) {
+                let r_off = (y0 + r) * row_c;
+                let f_off = r * flux_row_c;
+                apply_flux_row::<true, true>(
+                    &x0_img[r_off..r_off + row_c],
+                    &cur_buf[f_off - flux_row_c..f_off],
+                    &cur_buf[f_off..f_off + flux_row_c],
+                    &cur_buf[f_off + flux_row_c..f_off + 2 * flux_row_c],
+                    &mut out_img[r_off..r_off + row_c],
+                    w,
+                    c,
+                    use_c16,
+                    n16,
+                );
+            }
+
+            if y0 + sh == h {
+                let y = h - 1;
+                let r_off = y * row_c;
+                let f_off = (sh - 1) * flux_row_c;
+                apply_flux_row::<true, false>(
+                    &x0_img[r_off..r_off + row_c],
+                    &cur_buf[f_off - flux_row_c..f_off],
+                    &cur_buf[f_off..f_off + flux_row_c],
+                    &[],
+                    &mut out_img[r_off..r_off + row_c],
+                    w,
+                    c,
+                    use_c16,
+                    n16,
+                );
+            }
+        }
+
+        cur_is_hi = !cur_is_hi;
+        y0 += sh;
     }
 }
 
@@ -1327,13 +1580,6 @@ impl Spatial2dScratch {
         max_w: usize,
     ) -> Self {
         let mut sc = Self::new();
-        let pixels = max_b
-            .checked_mul(max_h)
-            .and_then(|v| v.checked_mul(max_w))
-            .expect("Spatial2dScratch::for_shape: max_b * max_h * max_w overflow");
-        let n_elems = pixels
-            .checked_mul(cfg.channels)
-            .expect("Spatial2dScratch::for_shape: pixels * channels overflow");
         let film_elems = if cfg.cond_dim > 0 {
             let film_out = cfg
                 .checked_film_out_dim()
@@ -1345,8 +1591,9 @@ impl Spatial2dScratch {
             0
         };
         sc.ensure_capacity(
-            n_elems,
-            pixels,
+            max_b,
+            max_h,
+            max_w,
             cfg.channels,
             film_elems,
             quant_mode,
@@ -1355,8 +1602,66 @@ impl Spatial2dScratch {
         sc
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn ensure_capacity(
+        &mut self,
+        b: usize,
+        h: usize,
+        w: usize,
+        channels: usize,
+        film_elems: usize,
+        quant_mode: Spatial2dQuantMode,
+        step_mode: Spatial2dStepMode,
+    ) {
+        let hw = h
+            .checked_mul(w)
+            .expect("Spatial2dScratch::ensure_capacity: h * w overflow");
+        let pixels = b
+            .checked_mul(hw)
+            .expect("Spatial2dScratch::ensure_capacity: b * h * w overflow");
+        let n_elems = pixels
+            .checked_mul(channels)
+            .expect("Spatial2dScratch::ensure_capacity: pixels * channels overflow");
+        let strip_h = STRIP_ROWS.min(h);
+        let strip_pixels = if b > 0 {
+            strip_h
+                .checked_mul(w)
+                .expect("Spatial2dScratch::ensure_capacity: strip_h * w overflow")
+        } else {
+            0
+        };
+        let need_pw_tmp = if n_elems == 0 {
+            0
+        } else {
+            match step_mode {
+                Spatial2dStepMode::ConservativeFlux => flux_buf_rows(h)
+                    .checked_mul(w)
+                    .and_then(|v| v.checked_mul(4))
+                    .and_then(|v| v.checked_mul(channels))
+                    .expect("Spatial2dScratch::ensure_capacity: flux strip overflow"),
+                Spatial2dStepMode::DirectResidual => {
+                    if quant_mode == Spatial2dQuantMode::Fp32 {
+                        strip_pixels
+                            .checked_mul(channels)
+                            .expect("Spatial2dScratch::ensure_capacity: strip_pixels * channels overflow")
+                    } else {
+                        0
+                    }
+                }
+            }
+        };
+        if self.z.len() < n_elems || self.pw_tmp.len() < need_pw_tmp || self.film.len() < film_elems
+        {
+            self.grow_cold(n_elems, need_pw_tmp, film_elems);
+        }
+        if quant_mode != Spatial2dQuantMode::Fp32 && strip_pixels > 0 {
+            self.quant.ensure_capacity(strip_pixels, channels);
+        }
+    }
+
+    #[inline]
+    fn ensure_capacity_full_frame(
         &mut self,
         n_elems: usize,
         pixels: usize,
@@ -1368,7 +1673,7 @@ impl Spatial2dScratch {
         let need_pw_tmp = match step_mode {
             Spatial2dStepMode::ConservativeFlux => n_elems
                 .checked_mul(4)
-                .expect("Spatial2dScratch::ensure_capacity: 4 * n_elems overflow"),
+                .expect("Spatial2dScratch::ensure_capacity_full_frame: 4 * n_elems overflow"),
             Spatial2dStepMode::DirectResidual => {
                 if quant_mode == Spatial2dQuantMode::Fp32 {
                     n_elems
@@ -1599,6 +1904,36 @@ impl CpuSpatial2dNet {
         out_nhwc: &mut [f32],
         scratch: &mut Spatial2dScratch,
     ) -> Result<(), String> {
+        self.forward_into_impl::<true>(input_nhwc, b, h, w, cond_opt, out_nhwc, scratch)
+    }
+
+    /// Unchunked full-frame reference path for bit-exact parity tests and interleaved benchmarks.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_into_full_frame_ref(
+        &self,
+        input_nhwc: &[f32],
+        b: usize,
+        h: usize,
+        w: usize,
+        cond_opt: Option<&[f32]>,
+        out_nhwc: &mut [f32],
+        scratch: &mut Spatial2dScratch,
+    ) -> Result<(), String> {
+        self.forward_into_impl::<false>(input_nhwc, b, h, w, cond_opt, out_nhwc, scratch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_into_impl<const STREAM_STRIPS: bool>(
+        &self,
+        input_nhwc: &[f32],
+        b: usize,
+        h: usize,
+        w: usize,
+        cond_opt: Option<&[f32]>,
+        out_nhwc: &mut [f32],
+        scratch: &mut Spatial2dScratch,
+    ) -> Result<(), String> {
         let cfg = &self.config;
         let c = cfg.channels;
         match (cfg.cond_dim > 0, cond_opt) {
@@ -1667,17 +2002,22 @@ impl CpuSpatial2dNet {
         let film_elems = b
             .checked_mul(film_stride)
             .ok_or_else(|| "b * film_out overflow".to_string())?;
-        scratch.ensure_capacity(
-            n_elems,
-            pixels,
-            c,
-            film_elems,
-            self.quant_mode,
-            cfg.step_mode,
-        );
+        if STREAM_STRIPS {
+            scratch.ensure_capacity(b, h, w, c, film_elems, self.quant_mode, cfg.step_mode);
+        } else {
+            scratch.ensure_capacity_full_frame(
+                n_elems,
+                pixels,
+                c,
+                film_elems,
+                self.quant_mode,
+                cfg.step_mode,
+            );
+        }
 
         let tier = self.fp32_tier;
         let backend = self.backend;
+        let row_c = w * c;
         let img_elems = hw * c;
         let in_slice = &input_nhwc[..n_elems];
 
@@ -1694,6 +2034,10 @@ impl CpuSpatial2dNet {
         }
 
         let has_film = self.film_linear.is_some();
+        // Per-strip SiLU is 0-ULP bit-exact with full-frame SiLU iff every row length is a
+        // multiple of 16 floats (AVX-512/AVX2 vector width boundary).
+        let fused_strip_silu = STREAM_STRIPS && row_c.is_multiple_of(16);
+
         for (blk_idx, blk) in self.blocks.iter().enumerate() {
             let is_flux_head = is_conservative && blk_idx == last_idx;
             let src_state: &[f32] = if is_flux_head && self.blocks.len() == 1 {
@@ -1741,9 +2085,63 @@ impl CpuSpatial2dNet {
                 }
             }
 
-            simd::silu_inplace(tier, z_slice);
+            if !fused_strip_silu {
+                simd::silu_inplace(tier, z_slice);
+            }
 
-            if is_flux_head {
+            if STREAM_STRIPS {
+                if is_flux_head {
+                    let flux_buf_len = flux_buf_rows(h) * w * 4 * c;
+                    let flux_buf = &mut scratch.pw_tmp[..flux_buf_len];
+                    for bi in 0..b {
+                        let img_off = bi * img_elems;
+                        stream_conservative_flux_image(
+                            &blk.pw,
+                            tier,
+                            backend,
+                            fused_strip_silu,
+                            &in_slice[img_off..img_off + img_elems],
+                            &mut z_slice[img_off..img_off + img_elems],
+                            &mut out_slice[img_off..img_off + img_elems],
+                            flux_buf,
+                            &mut scratch.quant,
+                            h,
+                            w,
+                            c,
+                        );
+                    }
+                } else {
+                    for bi in 0..b {
+                        let img_off = bi * img_elems;
+                        let mut y0 = 0usize;
+                        while y0 < h {
+                            let sh = STRIP_ROWS.min(h - y0);
+                            let s_pixels = sh * w;
+                            let s_elems = s_pixels * c;
+                            let s_off = img_off + y0 * row_c;
+                            let z_strip = &mut z_slice[s_off..s_off + s_elems];
+                            if fused_strip_silu {
+                                simd::silu_inplace(tier, z_strip);
+                            }
+                            let pw_tmp = if self.quant_mode == Spatial2dQuantMode::Fp32 {
+                                &mut scratch.pw_tmp[..s_elems]
+                            } else {
+                                &mut [][..]
+                            };
+                            blk.pw.forward_add_residual(
+                                tier,
+                                backend,
+                                z_strip,
+                                s_pixels,
+                                &mut scratch.quant,
+                                pw_tmp,
+                                &mut out_slice[s_off..s_off + s_elems],
+                            );
+                            y0 += sh;
+                        }
+                    }
+                }
+            } else if is_flux_head {
                 let flux_slice = &mut scratch.pw_tmp[..4 * n_elems];
                 blk.pw.forward_into(
                     tier,
