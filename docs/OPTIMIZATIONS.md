@@ -1776,3 +1776,28 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | `smolgen 512×64×16` | `140.07 / 139.09` | **`1.100× / 1.074×`** | `31.77 / 31.86` | **`1.065× / 1.080×`** |
 
 - **Separate-process CubeCL reserved VRAM (`B=512, N=64, A=16`)**: `5,428.7 MiB` static / `5,428.8 MiB` smolgen (`0.0 MiB` delta; MoE expert buffers set allocator pool high-water mark).
+
+
+---
+
+## 64. Wave 43C — Universal Compact Factory: `Spatial2d` 3×3 Depthwise Stencil + 1×1 Pointwise + FiLM (`spatial2d.rs`, `spatial2d_burn.rs`)
+
+- **Goal**: Add a reusable, zero-alloc 2D spatial/surface neural primitive (`HxWxC` fields for learned fluid/sand/cloth/surface residuals) to the Universal Compact Factory with zero new dependencies and zero Burn/CubeCL in `default=[]`.
+- **Changes**:
+  - **`spatial2d.rs` (0 `unsafe`, `default=[]`)**: `Spatial2dConfig` (`channels`, `blocks`, `cond_dim`, `Spatial2dBoundary::{ZeroPad, ClampEdge}`, `schema_hash`), `CpuSpatial2dNet` (`Spatial2dQuantMode::{Fp32, PointwiseW8}`), `Spatial2dScratch`, `forward_into` (direct channel-vectorized NHWC depthwise 3×3 cross-correlation splitting branch-free interior from borders + fused `(1+γ)z+β` FiLM/SiLU + residual `PW1×1` reusing `QuantLinearW8` `W8/u7`), and versioned `CSP2` v1 `.cbin` codec with non-finite/schema/corruption rejection.
+  - **`spatial2d_burn.rs` (`#[cfg(feature = "burn-backend")]`)**: Differentiable `Spatial2dBurn<B>` with NHWC public API, identity FiLM zero-init, `load_from_fp32_weights`, `flatten_weights`, `export_cpu`, and `save_cbin`.
+- **Parity & Zero-Alloc (`spatial2d_parity.rs`, `spatial2d_zero_alloc.rs`)**:
+  - `CpuSpatial2dNet` FP32 vs `f64` ref: `1.192e-7`; Scalar vs AVX2/AVX-512: `2.384e-7`; `PointwiseW8` across all `VnniBackend` tiers: **0-ULP bit-exact**.
+  - `Spatial2dBurn<NdArray>` vs `CpuSpatial2dNet` FP32: `2.384e-7`; central FD grads (`ZeroPad`/`ClampEdge`): `dX 5.25e-7/8.46e-7`, `dCond 1.08e-6/6.21e-7`, `dDW 1.41e-6/2.28e-6`, `dPW 1.74e-6/1.51e-6`; 3-step AdamW `0.7726 → 0.6513 → 0.6081`.
+  - `C=64` `PointwiseW8`: **`-62.7%` weight payload**, 1-step MAE `0.00027` (`cos=1.000000`), 16-step rollout MAE `0.00240`.
+  - `--release` `spatial2d_zero_alloc`: **0 heap allocs / 0 bytes** across FP32 & W8, `cond=None/Some`, `ZeroPad/ClampEdge`.
+- **60 Hz Zen-5 1T Microbenchmark (`blocks=2, cond_dim=8, ZeroPad`, `RUSTFLAGS="-C target-cpu=native"`, `--release`)**:
+
+| Shape `(H×W×C)` | Mode | Run 1 / Run 2 (`ms`) | **Throughput (FPS)** | **60 Hz Budget** | **Model RAM (KB)** |
+|---|---|---:|---:|---:|---:|
+| `32×32×16` | `FP32` | `0.0326 / 0.0301` | **`33,196`** | **`0.18%`** | `11.6` |
+| `32×32×16` | `PointwiseW8` | `0.0381 / 0.0368` | **`27,148`** | **`0.22%`** | `4.4` |
+| `64×64×32` | `FP32` | `0.2498 / 0.2427` | **`4,120`** | **`1.46%`** | `23.2` |
+| `64×64×32` | `PointwiseW8` | `0.2338 / 0.2468` | **`4,278`** | **`1.40%`** | `9.8` |
+| `64×64×64` | `FP32` | `0.5753 / 0.5810` | **`1,738`** | **`3.45%`** | `46.5` |
+| `64×64×64` | `PointwiseW8` | `0.4736 / 0.4935` | **`2,112`** | **`2.84%`** | `23.5` |

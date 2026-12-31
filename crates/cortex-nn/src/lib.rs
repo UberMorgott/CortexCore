@@ -12,6 +12,7 @@ pub mod layer0_delta_cache;
 pub mod legacy;
 pub mod math;
 pub mod simd;
+pub mod spatial2d;
 pub mod v4_config;
 pub mod v4_cpu;
 pub mod v4_moe;
@@ -24,6 +25,9 @@ pub mod burn_model;
 
 #[cfg(feature = "burn-backend")]
 pub mod dense_burn;
+
+#[cfg(feature = "burn-backend")]
+pub mod spatial2d_burn;
 
 #[cfg(feature = "burn-backend")]
 pub mod v4_burn;
@@ -74,6 +78,12 @@ pub use math::{
     hl_gauss_target_into, router_entropy, sigmoid_f32, silu_f32,
 };
 pub use simd::{SimdTier, active_tier};
+pub use spatial2d::{
+    CBIN_SPATIAL2D_HEADER_BYTES, CBIN_SPATIAL2D_LAYOUT_NHWC, CBIN_SPATIAL2D_MAGIC,
+    CBIN_SPATIAL2D_VERSION, CpuSpatial2dNet, Spatial2dBoundary, Spatial2dCbinHeader,
+    Spatial2dConfig, Spatial2dQuantMode, Spatial2dScratch, parse_spatial2d_cbin_header,
+    read_spatial2d_cbin_header,
+};
 pub use v4_config::{
     CBIN_V4_MAGIC, CBIN_V4_VERSION, CBIN_V5_FLAG_FMT_MASK, CBIN_V5_FLAG_FMT_W4G32,
     CBIN_V5_FLAG_FMT_W8, CBIN_V5_FLAG_SMOLGEN, CBIN_V5_VERSION, CbinFormat,
@@ -119,6 +129,9 @@ pub use burn_model::{
 
 #[cfg(feature = "burn-backend")]
 pub use dense_burn::{DenseMlp, SimBaFilmNet};
+
+#[cfg(feature = "burn-backend")]
+pub use spatial2d_burn::{Spatial2dBlockBurn, Spatial2dBurn};
 
 #[cfg(feature = "burn-backend")]
 pub use v4_burn::{
