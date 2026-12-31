@@ -1734,3 +1734,14 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 - **Separate-process CubeCL reserved VRAM (`192x3 K=8 top_k=2 128/128`, `N=64`)**:
   - `B=256 static/smolgen`: `8,194.0 MiB → 2,945.1 MiB` (**`-5,248.9 MiB / -5.13 GiB / -64.1%`**).
   - `B=512 static`: `12,864.4 MiB → 5,428.7 MiB` (**`-7,435.7 MiB / -7.26 GiB / -57.8%`**).
+
+
+---
+
+## 62. Wave 42C — Standalone Feature-Matrix Compilation & Zero-Warning Clippy Hygiene (`v4_burn.rs`)
+
+- **Goal**: Ensure every single Burn backend feature (`burn-ndarray`, `gpu-cuda`, `gpu-wgpu`) compiles and passes `clippy --all-targets -- -D warnings` independently (not just under combined feature unification).
+- **Changes (`crates/cortex-nn/src/v4_burn.rs`, `+8/-6`)**:
+  - Widened 6 `#[cfg(all(test, feature = "burn-ndarray"))]` helper gates (`linear_split_3d`, `linear_multi_3d`, `linear_forward_3d_legacy`, `smolgen_pair_bias_factorized`, `forward_with_eff_pair_bias_legacy_3d`, `forward_legacy_3d_ref`) to `#[cfg(all(test, any(feature = "burn-ndarray", feature = "gpu-cuda")))]` so standalone `--features gpu-cuda` test targets compile cleanly.
+  - Added `#[allow(clippy::extra_unused_type_parameters)]` on `is_cubek_gpu_backend` and `is_cubek_autodiff_backend` (matching `is_cubek_cuda_backend`) for standalone `--features burn-ndarray` Clippy `-D warnings`.
+- **Verification**: Independent `cargo test --no-run` + `cargo clippy --all-targets -- -D warnings` PASS across `burn-ndarray`, `gpu-cuda`, `gpu-wgpu`, combined `burn-ndarray,gpu-wgpu,gpu-cuda`, and workspace default, plus `v4_burn` NdArray tests (4/4 PASS).
