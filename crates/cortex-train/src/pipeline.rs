@@ -1080,6 +1080,113 @@ impl BatchPrefetcher {
     }
 }
 
+/// Warmup–Stable–Decay (`WSD`) learning-rate schedule with `1 - sqrt(t)` cooldown
+/// (Hägele et al., NeurIPS 2024, `arXiv:2404.06395`).
+///
+/// - **Warmup** (`step < warmup_steps`): linear ramp `base_lr * (step + 1) / warmup_steps`.
+/// - **Stable plateau** (`warmup_steps <= step < cooldown_start`): constant `base_lr`, allowing
+///   arbitrary horizon extension or multi-horizon branching before decay.
+/// - **Cooldown** (`step >= cooldown_start`): `min_lr + (base_lr - min_lr) * (1 - sqrt(t))`
+///   where `t = ((step - cooldown_start) / cooldown_steps).clamp(0, 1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WsdLrSchedule {
+    pub warmup_steps: usize,
+    pub total_steps: usize,
+    /// Fraction of `total_steps` allocated to the trailing `1 - sqrt(t)` cooldown phase (`[0.0, 1.0]`).
+    pub cooldown_frac: f64,
+    pub base_lr: f64,
+    pub min_lr: f64,
+}
+
+impl WsdLrSchedule {
+    #[inline]
+    pub fn new(
+        warmup_steps: usize,
+        total_steps: usize,
+        cooldown_frac: f64,
+        base_lr: f64,
+        min_lr: f64,
+    ) -> Self {
+        Self {
+            warmup_steps,
+            total_steps,
+            cooldown_frac,
+            base_lr,
+            min_lr,
+        }
+    }
+
+    /// Number of trailing cooldown steps (clamped so cooldown never overlaps warmup).
+    #[inline]
+    pub fn cooldown_steps(&self) -> usize {
+        let total = self.total_steps.max(1);
+        let warmup = self.warmup_steps.min(total);
+        let frac = if self.cooldown_frac.is_finite() {
+            self.cooldown_frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let raw = ((total as f64) * frac).round() as usize;
+        raw.min(total.saturating_sub(warmup))
+    }
+
+    /// Step index at which the `1 - sqrt(t)` cooldown phase begins.
+    #[inline]
+    pub fn cooldown_start(&self) -> usize {
+        self.total_steps.max(1).saturating_sub(self.cooldown_steps())
+    }
+
+    /// Evaluates the WSD learning rate at 0-indexed `step`.
+    #[inline]
+    pub fn lr_at(&self, step: usize) -> f64 {
+        let total = self.total_steps.max(1);
+        let warmup = self.warmup_steps.min(total);
+        let base = if self.base_lr.is_finite() {
+            self.base_lr.max(0.0)
+        } else {
+            0.0
+        };
+        let min_lr = if self.min_lr.is_finite() {
+            self.min_lr.clamp(0.0, base)
+        } else {
+            0.0
+        };
+
+        if warmup > 0 && step < warmup {
+            return base * ((step + 1) as f64 / warmup as f64);
+        }
+        let cd_steps = self.cooldown_steps();
+        let cd_start = total.saturating_sub(cd_steps);
+        if cd_steps == 0 || step < cd_start {
+            return base;
+        }
+        let t = ((step - cd_start) as f64 / cd_steps as f64).clamp(0.0, 1.0);
+        min_lr + (base - min_lr) * (1.0 - t.sqrt())
+    }
+
+    /// Evaluates the WSD learning rate with optional post-resume rewarm (`0.25 -> 1.0` ramp).
+    #[inline]
+    pub fn lr_at_with_rewarm(
+        &self,
+        step: usize,
+        resume_rewarm_start: Option<usize>,
+        rewarm_steps: usize,
+    ) -> f64 {
+        let base = self.lr_at(step);
+        if let Some(start) = resume_rewarm_start
+            && rewarm_steps > 0
+            && step >= start
+        {
+            let elapsed = step - start;
+            if elapsed < rewarm_steps {
+                let frac = elapsed as f64 / rewarm_steps as f64;
+                return base * (0.25 + 0.75 * frac);
+            }
+        }
+        base
+    }
+}
+
 /// Cosine learning-rate schedule with linear initial warmup and optional post-resume rewarm.
 ///
 /// - Initial warmup ramps linearly `(step + 1) / warmup_steps` up to `peak_lr`.
@@ -1242,6 +1349,51 @@ mod tests {
             256,
         );
         assert!((rw_done - base_done).abs() < 1e-12);
+    }
+
+    #[test]
+    fn wsd_lr_schedule_warmup_plateau_1_minus_sqrt_cooldown() {
+        let sched = WsdLrSchedule::new(1_000, 10_000, 0.20, 4e-4, 4e-5);
+        assert_eq!(sched.cooldown_steps(), 2_000);
+        assert_eq!(sched.cooldown_start(), 8_000);
+
+        // Warmup ramp.
+        assert!((sched.lr_at(0) - 4e-7).abs() < 1e-12);
+        assert!((sched.lr_at(999) - 4e-4).abs() < 1e-12);
+
+        // Stable plateau across [1000, 8000].
+        assert!((sched.lr_at(1_000) - 4e-4).abs() < 1e-12);
+        assert!((sched.lr_at(5_000) - 4e-4).abs() < 1e-12);
+        assert!((sched.lr_at(7_999) - 4e-4).abs() < 1e-12);
+        // C0 continuous at cooldown start (t = 0 -> 1 - sqrt(0) = 1).
+        assert!((sched.lr_at(8_000) - 4e-4).abs() < 1e-12);
+
+        // 1 - sqrt(t) cooldown checks: at t = 0.25 -> 1 - 0.5 = 0.5 of span!
+        let lr_qtr = sched.lr_at(8_500);
+        let expected_qtr = 4e-5 + (4e-4 - 4e-5) * 0.5;
+        assert!((lr_qtr - expected_qtr).abs() < 1e-12);
+
+        // Monotonic non-increasing across cooldown down to exact min_lr.
+        let mut prev = sched.lr_at(8_000);
+        for s in (8_001..=10_000).step_by(25) {
+            let cur = sched.lr_at(s);
+            assert!(cur <= prev + 1e-15, "non-monotonic at step {s}: {cur} > {prev}");
+            prev = cur;
+        }
+        assert!((sched.lr_at(10_000) - 4e-5).abs() < 1e-12);
+        assert!((sched.lr_at(12_000) - 4e-5).abs() < 1e-12);
+
+        // Post-resume rewarm check.
+        let rw0 = sched.lr_at_with_rewarm(4_000, Some(4_000), 100);
+        assert!((rw0 - 1e-4).abs() < 1e-12);
+        let rw_done = sched.lr_at_with_rewarm(4_100, Some(4_000), 100);
+        assert!((rw_done - 4e-4).abs() < 1e-12);
+
+        // Edge case: cooldown_frac == 0 stays flat; warmup == 0 starts at base_lr.
+        let flat = WsdLrSchedule::new(0, 100, 0.0, 1e-3, 1e-4);
+        assert_eq!(flat.cooldown_steps(), 0);
+        assert!((flat.lr_at(0) - 1e-3).abs() < 1e-12);
+        assert!((flat.lr_at(100) - 1e-3).abs() < 1e-12);
     }
 
     #[test]

@@ -15,6 +15,12 @@ pub use cortex_nn::masked_t2_kl_loss;
 /// Default strict CI promotion threshold (`eval_ci_lo >= 0.99 * teacher_score`).
 pub const DEFAULT_MIN_TEACHER_RATIO: f64 = 0.99;
 
+/// Default lower clip bound `eps_low` for DAPO asymmetric Clip-Higher (`arXiv:2503.14476`).
+pub const DAPO_DEFAULT_EPS_LOW: f32 = 0.20;
+
+/// Default upper clip bound `eps_high` for DAPO asymmetric Clip-Higher (`arXiv:2503.14476`).
+pub const DAPO_DEFAULT_EPS_HIGH: f32 = 0.28;
+
 /// Checkpoint storage format tracked on the compression Pareto frontier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckpointFormat {
@@ -586,6 +592,167 @@ pub fn distill_q_mse_f32(
     action_mask: &[f32],
 ) -> f32 {
     distill_q_mse_f32_checked(student_q, teacher_q, action_mask).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Checked zero-allocation DAPO asymmetric clipped surrogate loss (`arXiv:2503.14476`,
+/// Clip-Higher `[1 - eps_low, 1 + eps_high]`, typically `[0.80, 1.28]`):
+///
+/// `loss = mean_{mask_i > 0} (-min(r_i * A_i, clamp(r_i, 1 - eps_low, 1 + eps_high) * A_i))`
+/// where `r_i = exp((log_probs[i] - old_log_probs[i]).clamp(-20.0, 20.0))`.
+///
+/// Returns `Ok(0.0)` when no entries have `mask[i] > 0.0`. Rejects length mismatches, invalid
+/// negative/non-finite clip epsilons, and non-finite masks or active entries.
+pub fn dapo_clipped_surrogate_loss_checked(
+    log_probs: &[f32],
+    old_log_probs: &[f32],
+    advantages: &[f32],
+    mask: &[f32],
+    eps_low: f32,
+    eps_high: f32,
+) -> Result<f32, DistillError> {
+    let n = log_probs.len();
+    if old_log_probs.len() != n {
+        return Err(length_mismatch_err(
+            "old_log_probs",
+            None,
+            n,
+            old_log_probs.len(),
+        ));
+    }
+    if advantages.len() != n {
+        return Err(length_mismatch_err("advantages", None, n, advantages.len()));
+    }
+    if mask.len() != n {
+        return Err(length_mismatch_err("mask", None, n, mask.len()));
+    }
+    if !eps_low.is_finite() || eps_low < 0.0 {
+        return Err(non_finite_err("eps_low", None, 0));
+    }
+    if !eps_high.is_finite() || eps_high < 0.0 {
+        return Err(non_finite_err("eps_high", None, 0));
+    }
+
+    let lo = (1.0f32 - eps_low).max(0.0);
+    let hi = 1.0f32 + eps_high;
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for i in 0..n {
+        let m = mask[i];
+        if !m.is_finite() {
+            return Err(non_finite_err("mask", None, i));
+        }
+        if m > 0.0 {
+            let lp = log_probs[i];
+            let olp = old_log_probs[i];
+            let adv = advantages[i];
+            if !lp.is_finite() {
+                return Err(non_finite_err("log_probs", None, i));
+            }
+            if !olp.is_finite() {
+                return Err(non_finite_err("old_log_probs", None, i));
+            }
+            if !adv.is_finite() {
+                return Err(non_finite_err("advantages", None, i));
+            }
+            let ratio = (lp - olp).clamp(-20.0, 20.0).exp();
+            let clipped = ratio.clamp(lo, hi);
+            let surr = (ratio * adv).min(clipped * adv);
+            sum += (-surr) as f64;
+            count += 1;
+        }
+    }
+    Ok(if count > 0 {
+        (sum / count as f64) as f32
+    } else {
+        0.0
+    })
+}
+
+/// Pure-Rust zero-allocation DAPO asymmetric clipped surrogate loss (`arXiv:2503.14476`).
+///
+/// # Panics
+/// Panics on length mismatches, invalid clip bounds, or non-finite mask / active inputs.
+/// Use [`dapo_clipped_surrogate_loss_checked`] for fallible evaluation.
+pub fn dapo_clipped_surrogate_loss(
+    log_probs: &[f32],
+    old_log_probs: &[f32],
+    advantages: &[f32],
+    mask: &[f32],
+    eps_low: f32,
+    eps_high: f32,
+) -> f32 {
+    dapo_clipped_surrogate_loss_checked(
+        log_probs,
+        old_log_probs,
+        advantages,
+        mask,
+        eps_low,
+        eps_high,
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Differentiable Burn tensor DAPO asymmetric clipped surrogate loss (`[1 - eps_low, 1 + eps_high]`).
+#[cfg(feature = "burn-backend")]
+pub fn dapo_clipped_surrogate_loss_burn<B: burn_core::tensor::backend::Backend>(
+    log_probs: burn_core::tensor::Tensor<B, 1>,
+    old_log_probs: burn_core::tensor::Tensor<B, 1>,
+    advantages: burn_core::tensor::Tensor<B, 1>,
+    mask: burn_core::tensor::Tensor<B, 1>,
+    eps_low: f32,
+    eps_high: f32,
+) -> burn_core::tensor::Tensor<B, 1> {
+    let lo = (1.0f32 - eps_low.max(0.0)).max(0.0);
+    let hi = 1.0f32 + eps_high.max(0.0);
+    let ratio = (log_probs - old_log_probs).clamp(-20.0f32, 20.0f32).exp();
+    let clipped = ratio.clone().clamp(lo, hi);
+    let surr1 = ratio * advantages.clone();
+    let surr2 = clipped * advantages;
+    let obj = surr1.min_pair(surr2);
+    let active = mask.greater_elem(0.0f32).float();
+    let denom = active.clone().sum().clamp_min(1.0f32);
+    (obj.neg() * active).sum() / denom
+}
+
+/// DAPO Dynamic Sampling zero-variance rollout group filter (`arXiv:2503.14476`).
+///
+/// Given a rollout group's scalar rewards `rewards`, computes zero-mean unit-std advantages
+/// `(r_i - mean) / std` in-place into caller-owned `adv_out` (0 allocations when
+/// `adv_out.capacity() >= rewards.len()`).
+///
+/// Returns `true` iff the group has `rewards.len() >= 2`, all finite rewards, and reward
+/// standard deviation strictly greater than `min_std`. Returns `false` and leaves `adv_out`
+/// empty for all-win, all-loss, constant, singleton, empty, or non-finite groups so callers
+/// drop zero-advantage rollouts before policy updates.
+pub fn filter_zero_variance_group(rewards: &[f32], min_std: f32, adv_out: &mut Vec<f32>) -> bool {
+    adv_out.clear();
+    let n = rewards.len();
+    if n < 2 || !min_std.is_finite() || min_std < 0.0 {
+        return false;
+    }
+    let mut sum = 0.0f64;
+    for &r in rewards {
+        if !r.is_finite() {
+            return false;
+        }
+        sum += r as f64;
+    }
+    let mean = sum / (n as f64);
+    let mut var_sum = 0.0f64;
+    for &r in rewards {
+        let d = (r as f64) - mean;
+        var_sum += d * d;
+    }
+    let std = (var_sum / (n as f64)).sqrt();
+    if !std.is_finite() || std <= (min_std as f64) {
+        return false;
+    }
+    let inv_std = 1.0 / std;
+    adv_out.resize(n, 0.0);
+    for (dst, &r) in adv_out.iter_mut().zip(rewards.iter()) {
+        *dst = (((r as f64) - mean) * inv_std) as f32;
+    }
+    true
 }
 
 /// Quantization / student calibration metrics comparing candidate predictions against a reference
@@ -1829,6 +1996,102 @@ mod tests {
         assert_eq!(got.pol_top1.to_bits(), expected.pol_top1.to_bits());
         assert_eq!(got.q_spearman.to_bits(), expected.q_spearman.to_bits());
         assert_eq!(got.q_top1.to_bits(), expected.q_top1.to_bits());
+    }
+
+    #[test]
+    fn dapo_asymmetric_clip_and_zero_variance_group_filter() {
+        // 1. Asymmetric clip [1 - 0.20, 1 + 0.28] = [0.80, 1.28]:
+        //    Positive advantage with ratio=1.25 is NOT clipped (unlike symmetric PPO 1.20!),
+        //    whereas ratio=1.50 IS clipped to 1.28.
+        let old_lp = [-1.0f32, -1.0, -1.0, -1.0];
+        let lp = [
+            -1.0 + 1.25f32.ln(), // r = 1.25, adv = +1.0 -> unclipped: -1.25
+            -1.0 + 1.50f32.ln(), // r = 1.50, adv = +1.0 -> clipped to 1.28: -1.28
+            -1.0 + 0.60f32.ln(), // r = 0.60, adv = -1.0 -> clipped to 0.80: -min(-0.60, -0.80) = +0.80
+            -1.0 + 0.60f32.ln(), // masked out -> ignored (even with huge adv)
+        ];
+        let adv = [1.0f32, 1.0, -1.0, 999.0];
+        let mask = [1.0f32, 1.0, 1.0, 0.0];
+        let loss = dapo_clipped_surrogate_loss(
+            &lp,
+            &old_lp,
+            &adv,
+            &mask,
+            DAPO_DEFAULT_EPS_LOW,
+            DAPO_DEFAULT_EPS_HIGH,
+        );
+        let expected = (-1.25f64 - 1.28 + 0.80) / 3.0;
+        assert!(
+            (loss as f64 - expected).abs() < 1e-5,
+            "DAPO loss={loss}, expected={expected}"
+        );
+
+        // Compare against symmetric [0.20, 0.20] to confirm Clip-Higher actually permits r=1.25.
+        let sym_loss = dapo_clipped_surrogate_loss(&lp, &old_lp, &adv, &mask, 0.20, 0.20);
+        let expected_sym = (-1.20f64 - 1.20 + 0.80) / 3.0;
+        assert!((sym_loss as f64 - expected_sym).abs() < 1e-5);
+        assert!(loss < sym_loss, "Clip-Higher must yield lower loss on high-ratio positive adv");
+
+        // All-masked returns 0.0; non-finite active rejected cleanly.
+        assert_eq!(
+            dapo_clipped_surrogate_loss_checked(&[f32::NAN], &[0.0], &[1.0], &[0.0], 0.2, 0.28)
+                .unwrap(),
+            0.0
+        );
+        assert!(
+            dapo_clipped_surrogate_loss_checked(&[f32::NAN], &[0.0], &[1.0], &[1.0], 0.2, 0.28)
+                .is_err()
+        );
+        assert!(
+            dapo_clipped_surrogate_loss_checked(&[0.0], &[0.0, 0.0], &[1.0], &[1.0], 0.2, 0.28)
+                .is_err()
+        );
+
+        // 2. Burn tensor parity when `burn-ndarray` is enabled.
+        #[cfg(feature = "burn-ndarray")]
+        {
+            use burn_core::tensor::{Tensor, TensorData};
+            use burn_ndarray::NdArray;
+            type B = NdArray<f32>;
+            let dev = Default::default();
+            let b_loss = dapo_clipped_surrogate_loss_burn(
+                Tensor::<B, 1>::from_data(TensorData::new(lp.to_vec(), [4]), &dev),
+                Tensor::<B, 1>::from_data(TensorData::new(old_lp.to_vec(), [4]), &dev),
+                Tensor::<B, 1>::from_data(TensorData::new(adv.to_vec(), [4]), &dev),
+                Tensor::<B, 1>::from_data(TensorData::new(mask.to_vec(), [4]), &dev),
+                DAPO_DEFAULT_EPS_LOW,
+                DAPO_DEFAULT_EPS_HIGH,
+            )
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()[0];
+            assert!((b_loss - loss).abs() < 1e-6, "Burn DAPO {b_loss} != f32 {loss}");
+        }
+
+        // 3. Zero-variance rollout group filter (all-win, all-loss, constant large, NaN, singleton, valid).
+        let mut scratch = Vec::with_capacity(16);
+        let init_ptr = scratch.as_ptr();
+        let init_cap = scratch.capacity();
+
+        assert!(!filter_zero_variance_group(&[1.0, 1.0, 1.0, 1.0], 1e-6, &mut scratch));
+        assert!(scratch.is_empty());
+        assert!(!filter_zero_variance_group(&[0.0, 0.0, 0.0, 0.0], 1e-6, &mut scratch));
+        assert!(scratch.is_empty());
+        assert!(!filter_zero_variance_group(&[100.0, 100.0, 100.0], 1e-6, &mut scratch));
+        assert!(!filter_zero_variance_group(&[1.0], 1e-6, &mut scratch));
+        assert!(!filter_zero_variance_group(&[], 1e-6, &mut scratch));
+        assert!(!filter_zero_variance_group(&[0.0, f32::NAN, 1.0], 1e-6, &mut scratch));
+
+        assert!(filter_zero_variance_group(&[0.0, 1.0, 0.0, 1.0], 1e-6, &mut scratch));
+        assert_eq!(scratch.len(), 4);
+        assert_eq!(scratch.as_ptr(), init_ptr, "zero-alloc scratch reallocated");
+        assert_eq!(scratch.capacity(), init_cap);
+        let mean: f32 = scratch.iter().sum::<f32>() / 4.0;
+        let var: f32 = scratch.iter().map(|&x| (x - mean) * (x - mean)).sum::<f32>() / 4.0;
+        assert!(mean.abs() < 1e-6);
+        assert!((var - 1.0).abs() < 1e-5);
+        assert!((scratch[0] - (-1.0)).abs() < 1e-6);
+        assert!((scratch[1] - 1.0).abs() < 1e-6);
     }
 
     #[test]
