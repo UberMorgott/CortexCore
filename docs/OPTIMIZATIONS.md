@@ -1935,3 +1935,73 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 - **Separate-Process Full `V4MoeModel` CubeCL Reserved VRAM (`B=512, N=64, A=16`)**:
   - `static`: `5,428.7 MiB → 2,628.2 MiB` (**`-2,800.5 MiB / -2.73 GiB / -51.6% / 2.07×` lower**; cumulative vs pre-39B: `12,864.4 → 2,628.2 MiB` = **`4.89×` lower, `-10.0 GiB` saved!**).
   - `smolgen`: `5,428.8 MiB → 2,628.3 MiB` (**`-2,800.5 MiB / -2.73 GiB / -51.6% / 2.07×` lower**).
+
+
+---
+
+## 71. Wave 45B — Audit Hardening Across Waves 44F, 44D & 43A WGPU Sparse MoE (`af93c56`)
+
+- **Goal**: Resolve all adversarial audit findings across Wave 44F (recursive V4 / Spatial2d), Wave 44D (`C-AdamW` / `CWD`, `WsdLrSchedule`, `DAPO`, `PowerEmaBank`), and Wave 43A WGPU Sparse MoE.
+- **Changes**:
+  - **`v4_vnni.rs`, `v4_cpu.rs`, `v4_w4_vnni.rs`**: Tightened recursive refinement invariants, cache-key hygiene, and VNNI/FP32 edge checks.
+  - **`v4_optim_cuda.rs`, `v4_moe_burn.rs`, `v4_wgpu_kernels.rs`**: Hardened `C-AdamW`/`CWD` CubeCL kernels, WGPU MoE fallback paths, and `wgpu_moe_parity.rs` edge coverage.
+  - **`pipeline.rs`, `distill.rs`, `power_ema.rs`**: Hardened `WsdLrSchedule`, `DAPO` checked/Burn loss validation, and `PowerEmaBank` synthesis/serialization edge cases (`spatial2d_parity.rs`, `nextgen_optim_bakeoff.rs`).
+
+
+---
+
+## 72. Wave 46A & Wave 46F — Clean-Room `ncnn`-Inspired AVX2/FMA/F16C/AVX-VNNI Microkernels & Audit Hardening (`4a53044`, `ca84eae`)
+
+- **Goal**: Bring register-blocked AVX2/FMA/F16C dense and activation-sparse (`NNZ`) microkernels to `simd.rs` with 0-ULP `Scalar` parity and zero inner-loop YMM spills, then resolve all Wave 46A/46D audit findings (Wave 46F: 1 P0, 4 P1, 5 P2).
+- **Changes (`simd.rs`, `v4_vnni.rs`, `v4_w4_vnni.rs`, `wave46a_avx2.rs`)**:
+  - Added F16C `_mm256_cvtph_ps` W4 NNZ microkernels (**`2.48–4.73×`** faster on AVX2), W8 dense `4×16`/`1×64` + W8 NNZ `1×64`/`1×32`/`1×16` (**`1.12–2.32×`**), `B=1` FP32 narrow-head kernels (**`1.43–2.23×`**), lifting end-to-end `DenseFactory 96→64→48` by **`1.31–1.43×`** on AVX2.
+  - Fixed latent AVX-VNNI `_mm256_dpbusd_avx_epi32` SIGILL by gating strictly on `avxvnni` rather than plain `avx2`; verified **0-ULP bit-exact** parity vs `Scalar` and **0 inner-loop YMM spills** in release ASM.
+  - Wave 46F (`ca84eae`): hardened `V4` VNNI/W4 backend setters, SIMD bounds checks, and `wave46_hashgrid` / `wave46d_hashgrid_parity.rs` edge cases.
+
+
+---
+
+## 73. Wave 46B — `Spatial2d` Lifetime-Bounded 4-Row Strip Streaming (`dcbe5d1`)
+
+- **Goal**: Capture the peak-RAM benefit of static buffer planning (ExecuTorch track) without adding an unsafe byte arena by streaming `Spatial2d` depthwise/FiLM/pointwise passes in 4-row strips.
+- **Changes (`spatial2d.rs`, `wave46b_spatial_stream.rs`)**:
+  - Replaced full-frame intermediate scratch with bounded 4-row strip buffers (`0 unsafe`, `0` steady-state heap allocs).
+  - **`256×256×16` `ConservativeFlux` scratch**: W8/W4 **`26.00 → 4.59 MiB` (`4,817,152 B`, `-82.3%`)**; FP32 **`20.00 → 4.50 MiB` (`4,718,848 B`, `-77.5%`)**; **`64×64×64` Flux**: **`-72.5%`** (`1.54 MiB` W8/W4, `1.50 MiB` FP32).
+  - **Verification**: `4,556/4,556` **0-bit exact parity** vs `forward_into_full_frame_ref`, worst 256-step relative mass drift **`3.019e-7`** (`< 1e-5`), `(0, 0)` steady-state allocs across all shapes/modes/precisions including `256×256×16`.
+
+
+---
+
+## 74. Wave 46D — Clean-Room Multiresolution `HashGrid` + Tiny MLP (`8acbe8a`, `ca84eae`)
+
+- **Goal**: Evaluate a clean-room 2D/3D multiresolution `HashGrid` + tiny MLP (`W=32`) inspired by `tiny-cuda-nn v2.0` on coordinate-field workloads (explicitly distinct from wide `768→1344` dense models).
+- **Verified Results (`AMD Ryzen 7 9800X3D`, FP32 1T CPU infer, `burn-ndarray` 600-step `V4FusedAdamW` train, `8,192` held-out)**:
+  - **3D CSG/SDF** (`HashGrid(T=2K)+MLP32`, `100,196 B` logical / `114,404 B` resident vs `Fourier-128` `157,700 B` / `189,956 B`): **`-45.8%` L1** (`0.01346 → 0.00730`), **`-45.0%` RMSE** (`0.01786 → 0.00983`), **`+9.95 pp` IoU** (`85.41% → 95.36%`), `99.58%` sign accuracy, **`2.69–5.01×`** faster (`B=1..65536`; `5.01×` at `B=4096`).
+  - **2D Material** (`HashGrid(T=4K)+MLP32`, `112,684 B` / `126,636 B` vs `Fourier-128` `150,540 B` / `181,772 B`): **`-11.1%` L1** (`0.06242 → 0.05552`), **`-8.3%` RMSE**, **`6.37–12.81×`** faster vs `Fourier-128` (`3.67–4.36×` vs `Fourier-64`, `10.64×` at `B=4096`).
+  - **Zero-Alloc & Caveat**: `(0, 0)` steady-state CPU allocs (2D `B=64` & 3D `B=4096`), default 3D grid `831,568 B` (`0.793 MiB <= 1.0 MiB`); explicit caveat that GPU `burn-cubecl` `select_assign` backward currently scales serially per feature on large batches.
+
+
+---
+
+## 75. Wave 46E — Centralized `WgpuKernelCaps` Device Capability Dispatch Guards (`4db5a0a`)
+
+- **Goal**: Prevent invalid WGPU/Vulkan compute dispatches on constrained WebGPU/iGPU adapters by unifying capability checks across all 7 custom fused kernel families (`v4_wgpu_kernels.rs`).
+- **Changes**:
+  - Added pure, testable `WgpuKernelCaps` (`from_device`, `launch_ok`, `can_swiglu`, `can_rmsnorm`, `can_flash_pair_bias`, `can_gather_pair_add`, `can_policy_cross_attn`, `can_extract_row0`, `can_smolgen_blend`, `moe_sparse_max_chunk_tokens`) enforcing workgroup dimensions, invocations, shared memory, grid limits, binding counts, F32 storage support, and buffer byte limits with automatic fallback to stock Burn ops.
+  - Added **6 synthetic device-profile boundary unit tests** covering modern/WebGPU profiles, weak 128-invocation / 8 KiB SMEM iGPUs, disabled F32 storage, exact workgroup/SMEM/grid/storage boundaries, and overflow/zero-dim rejection.
+
+
+---
+
+## 76. Waves 46C, 45C & 46H — Clean-Room Competitive Benchmark Harness, Runtime ISA/Audit Hardening & Cross-Generation Silicon Sweep (`db273ae`, `1293cb7`, `011c8e0`)
+
+- **Goal**: Build a zero-external-dependency competitive benchmark & parity suite (`wave46_compete`, `wave46_fixture_parity`, `benchmarks/wave46/{refs.json,run.ps1,README.md}`), resolve all 15 Wave 45C/46C audit findings, and publish cross-generation CPU silicon results in [`COMPETITIVE_BENCHMARK_2026.md`](./COMPETITIVE_BENCHMARK_2026.md).
+- **Changes**:
+  - **Wave 46C (`db273ae`)**: Independent Stock Burn `0.21.0` (`burn-ndarray`) FP32 baselines from identical `SplitMix64` weights across 158 rows (`dense`, `nnz`, `spatial`, `v4`), cold/warmed separation, pre-timing parity gates, TLS zero-alloc check, and `--export-fixtures` SHA-256/FNV-1a manifests (`ncnn`/`ExecuTorch`/`tiny-cuda-nn` strictly `external_unavailable`).
+  - **Wave 45C (`1293cb7`)**: Hardened MoE CPU ISA setter guards (`with_tier`/`with_fp32_tier`/`with_backend` rejecting unsupported tiers on live hardware), WGPU MoE chunking invariants, `v4_optim_cuda.rs`, `DAPO`, `PowerEmaBank`, and Wave 46C ABBA `>= 1.0s` floor + `git_head`/`Cargo.lock` provenance + resident vs construction-peak RAM accounting.
+  - **Wave 46H (`011c8e0`)**: Exact IEEE-754 `(m - m) == 0.0` DAPO mask finiteness across `F64`/`F32`/`BF16`/`F16`, symmetric ABBA timing snapshot, and per-run fixture overwrite dedup.
+- **3-CPU Verified Silicon Summary (`d309d93`, `158/158` rows `>=1.0s` & `>=5` ABBA rounds, `120/120` CortexCore rows `0` allocs, `FP32 max_err <= 2.73e-5`, `W8 cos >= 0.999801`, `W4 cos >= 0.991563`)**:
+  - **Intel Core i5-12600K (`Avx2`+`F16C`, uncontended)**: Dense `B=1` **`38.7–67.8×`**, `B=64` **`3.0–5.1×`**; Wide `768→1344→32` `B=1` **`17.1–48.6×`**, sparse W8-NNZ **`1.49–1.74×`** over W8-Dense; `Spatial2d` **`4.65–12.99×`**; `V4 192×3` **`3.44–4.72×`** (`N=16`, W4 `679.85 µs`) & **`2.15–2.76×`** (`N=64`, W4 `2,942.30 µs`).
+  - **2× Intel Xeon Silver 4110 (mixed `Avx512` FP32 + `Avx2` VNNI, uncontended)**: Dense `B=1` **`63.3–86.0×`**, `B=64` **`4.35–8.62×`**; Wide `768→1344→32` `B=1` **`17.8–96.9×`**; `Spatial2d` **`8.27–25.41×`**; `V4 192×3` **`8.90–11.81×`** (`N=16`, W8 `913.70 µs`) & **`4.76–6.38×`** (`N=64`, W8 `3,750.50 µs`).
+  - **AMD Ryzen 7 9800X3D (`Avx512` + `Avx512Vnni`, `-C target-cpu=native`)**: CortexCore 1T latencies reach **`0.83 µs`** (`SimBaFilm` W4/W8-NNZ `B=1`), **`6.60 µs`** (`768→1344→32` W4 `B=1`), **`0.13 µs`** (`192→512` 95% clustered W8-NNZ, `5.33×` over dense), **`72.87 µs`** (`V4 192×3 N=16` W8), and **`380.37 µs`** (`V4 192×3 N=64` W8). (Concurrent local training contended multi-threaded Burn Rayon pools on Zen-5; uncontended Burn ratios are anchored on i5-12600K and Xeon Silver 4110.)
+
