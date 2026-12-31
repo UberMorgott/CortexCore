@@ -1086,8 +1086,10 @@ impl BatchPrefetcher {
 /// - **Warmup** (`step < warmup_steps`): linear ramp `base_lr * (step + 1) / warmup_steps`.
 /// - **Stable plateau** (`warmup_steps <= step < cooldown_start`): constant `base_lr`, allowing
 ///   arbitrary horizon extension or multi-horizon branching before decay.
-/// - **Cooldown** (`step >= cooldown_start`): `min_lr + (base_lr - min_lr) * (1 - sqrt(t))`
-///   where `t = ((step - cooldown_start) / cooldown_steps).clamp(0, 1)`.
+/// - **Cooldown** (`step >= cooldown_start` over `0..total_steps`):
+///   `min_lr + (base_lr - min_lr) * (1 - sqrt(t))` where
+///   `t = ((step - cooldown_start + 1) / cooldown_steps).clamp(0, 1)`, so the final executed step
+///   `total_steps - 1` reaches exact `min_lr` (including a 1-step cooldown).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WsdLrSchedule {
     pub warmup_steps: usize,
@@ -1160,7 +1162,7 @@ impl WsdLrSchedule {
         if cd_steps == 0 || step < cd_start {
             return base;
         }
-        let t = ((step - cd_start) as f64 / cd_steps as f64).clamp(0.0, 1.0);
+        let t = ((step - cd_start + 1) as f64 / cd_steps as f64).clamp(0.0, 1.0);
         min_lr + (base - min_lr) * (1.0 - t.sqrt())
     }
 
@@ -1361,27 +1363,33 @@ mod tests {
         assert!((sched.lr_at(0) - 4e-7).abs() < 1e-12);
         assert!((sched.lr_at(999) - 4e-4).abs() < 1e-12);
 
-        // Stable plateau across [1000, 8000].
+        // Stable plateau across [1000, 7999].
         assert!((sched.lr_at(1_000) - 4e-4).abs() < 1e-12);
         assert!((sched.lr_at(5_000) - 4e-4).abs() < 1e-12);
         assert!((sched.lr_at(7_999) - 4e-4).abs() < 1e-12);
-        // C0 continuous at cooldown start (t = 0 -> 1 - sqrt(0) = 1).
-        assert!((sched.lr_at(8_000) - 4e-4).abs() < 1e-12);
 
-        // 1 - sqrt(t) cooldown checks: at t = 0.25 -> 1 - 0.5 = 0.5 of span!
-        let lr_qtr = sched.lr_at(8_500);
+        // 1 - sqrt(t) cooldown over 0..total_steps: step 8499 -> t = 500/2000 = 0.25 -> 1 - 0.5 = 0.5!
+        let lr_qtr = sched.lr_at(8_499);
         let expected_qtr = 4e-5 + (4e-4 - 4e-5) * 0.5;
         assert!((lr_qtr - expected_qtr).abs() < 1e-12);
 
-        // Monotonic non-increasing across cooldown down to exact min_lr.
-        let mut prev = sched.lr_at(8_000);
-        for s in (8_001..=10_000).step_by(25) {
+        // Monotonic non-increasing across cooldown down to exact min_lr on final step total_steps - 1.
+        let mut prev = sched.lr_at(7_999);
+        for s in (8_000..=9_999).step_by(25) {
             let cur = sched.lr_at(s);
             assert!(cur <= prev + 1e-15, "non-monotonic at step {s}: {cur} > {prev}");
             prev = cur;
         }
+        assert!((sched.lr_at(9_999) - 4e-5).abs() < 1e-12);
         assert!((sched.lr_at(10_000) - 4e-5).abs() < 1e-12);
         assert!((sched.lr_at(12_000) - 4e-5).abs() < 1e-12);
+
+        // 1-step cooldown edge case: final executed step total_steps - 1 hits exact min_lr.
+        let cd1 = WsdLrSchedule::new(2, 10, 0.10, 1e-3, 1e-4);
+        assert_eq!(cd1.cooldown_steps(), 1);
+        assert_eq!(cd1.cooldown_start(), 9);
+        assert!((cd1.lr_at(8) - 1e-3).abs() < 1e-12);
+        assert!((cd1.lr_at(9) - 1e-4).abs() < 1e-12);
 
         // Post-resume rewarm check.
         let rw0 = sched.lr_at_with_rewarm(4_000, Some(4_000), 100);

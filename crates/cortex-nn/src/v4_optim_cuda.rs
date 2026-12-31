@@ -497,7 +497,24 @@ impl<B: AutodiffBackend> V4FusedAdamW<B> {
                 self.total_params += 1;
                 let tensor = param.val();
                 if let Some(grad) = self.grads.take_grad(param.id, &tensor) {
-                    let p_c: Tensor<Cuda, D> = cubecl_impl::cast_exact(tensor.inner());
+                    let inner_p = tensor.inner();
+                    assert_eq!(
+                        grad.dims(),
+                        inner_p.dims(),
+                        "V4FusedAdamW: gradient shape {:?} != parameter shape {:?} for param {:?}",
+                        grad.dims(),
+                        inner_p.dims(),
+                        param.id
+                    );
+                    assert_eq!(
+                        grad.device(),
+                        inner_p.device(),
+                        "V4FusedAdamW: gradient device {:?} != parameter device {:?} for param {:?}",
+                        grad.device(),
+                        inner_p.device(),
+                        param.id
+                    );
+                    let p_c: Tensor<Cuda, D> = cubecl_impl::cast_exact(inner_p);
                     let g_c: Tensor<Cuda, D> = cubecl_impl::cast_exact(grad);
                     let dims = p_c.dims().to_vec();
                     let p_f = p_c.into_primitive().tensor();
@@ -552,13 +569,22 @@ impl<B: AutodiffBackend> V4FusedAdamW<B> {
             };
             let scalars = StepScalars::new(&self.config, lr, next_step, ema_eff_decay);
 
+            let p_device = entry.p_f.client.device();
             let can_group = len > 0
                 && len <= max_grouped_elems
+                && entry.p_f.shape == entry.g_f.shape
+                && entry.g_f.client.device() == p_device
                 && entry.p_f.dtype == DType::F32
                 && entry.g_f.dtype == DType::F32
-                && m_in.as_ref().is_none_or(|t| t.dtype() == DType::F32)
-                && v_in.as_ref().is_none_or(|t| t.dtype() == DType::F32)
-                && ema_in.as_ref().is_none_or(|t| t.dtype() == DType::F32);
+                && m_in
+                    .as_ref()
+                    .is_none_or(|t| t.dtype() == DType::F32 && t.dims() == [len])
+                && v_in
+                    .as_ref()
+                    .is_none_or(|t| t.dtype() == DType::F32 && t.dims() == [len])
+                && ema_in
+                    .as_ref()
+                    .is_none_or(|t| t.dtype() == DType::F32 && t.dims() == [len]);
 
             if can_group {
                 let device = entry.p_f.client.device().clone();
@@ -1179,6 +1205,22 @@ impl<B: AutodiffBackend, G: GradProvider<B>> ModuleMapper<B> for FusedStepMapper
             Some(grad) => {
                 let is_require_grad = tensor.is_require_grad();
                 let inner_p = tensor.inner();
+                assert_eq!(
+                    grad.dims(),
+                    inner_p.dims(),
+                    "V4FusedAdamW: gradient shape {:?} != parameter shape {:?} for param {:?}",
+                    grad.dims(),
+                    inner_p.dims(),
+                    id
+                );
+                assert_eq!(
+                    grad.device(),
+                    inner_p.device(),
+                    "V4FusedAdamW: gradient device {:?} != parameter device {:?} for param {:?}",
+                    grad.device(),
+                    inner_p.device(),
+                    id
+                );
                 let dims = inner_p.dims().to_vec();
 
                 let prev_state = self.states.remove(&id);
@@ -1274,41 +1316,58 @@ fn dispatch_adamw_step<Inner: Backend, const D: usize>(
 ) {
     #[cfg(feature = "gpu-cubecl")]
     if use_cubecl_fused {
-        let len: usize = p.dims().iter().product();
+        let p_dims = p.dims();
+        let len: usize = p_dims.iter().product();
+        let p_dev = p.device();
+        let valid_fused = grad.dims() == p_dims
+            && grad.device() == p_dev
+            && p.dtype() == DType::F32
+            && grad.dtype() == DType::F32
+            && m_in
+                .as_ref()
+                .is_none_or(|t| t.dtype() == DType::F32 && t.dims() == [len] && t.device() == p_dev)
+            && v_in
+                .as_ref()
+                .is_none_or(|t| t.dtype() == DType::F32 && t.dims() == [len] && t.device() == p_dev)
+            && ema_in
+                .as_ref()
+                .is_none_or(|t| t.dtype() == DType::F32 && t.dims() == [len] && t.device() == p_dev);
         let has_ema = scalars.ema_eff_decay.is_some();
         let required_bindings = cubecl_impl::single_required_bindings(len, has_ema);
-        #[cfg(feature = "gpu-cuda")]
-        if TypeId::of::<Inner>() == TypeId::of::<Cuda>()
-            && cubecl_impl::has_bindings_for_tensor::<Inner, CudaRuntime, i32, u8, D>(
-                &p,
-                required_bindings,
-            )
-        {
-            return cubecl_impl::step_param_cube::<Inner, CudaRuntime, i32, u8, D>(
-                p, grad, m_in, v_in, ema_in, scalars,
-            );
-        }
-        #[cfg(feature = "gpu-wgpu")]
-        {
-            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u32>>()
-                && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u32, D>(
+        if valid_fused {
+            #[cfg(feature = "gpu-cuda")]
+            if TypeId::of::<Inner>() == TypeId::of::<Cuda>()
+                && cubecl_impl::has_bindings_for_tensor::<Inner, CudaRuntime, i32, u8, D>(
                     &p,
                     required_bindings,
                 )
             {
-                return cubecl_impl::step_param_cube::<Inner, WgpuRuntime, i32, u32, D>(
+                return cubecl_impl::step_param_cube::<Inner, CudaRuntime, i32, u8, D>(
                     p, grad, m_in, v_in, ema_in, scalars,
                 );
             }
-            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u8>>()
-                && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u8, D>(
-                    &p,
-                    required_bindings,
-                )
+            #[cfg(feature = "gpu-wgpu")]
             {
-                return cubecl_impl::step_param_cube::<Inner, WgpuRuntime, i32, u8, D>(
-                    p, grad, m_in, v_in, ema_in, scalars,
-                );
+                if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u32>>()
+                    && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u32, D>(
+                        &p,
+                        required_bindings,
+                    )
+                {
+                    return cubecl_impl::step_param_cube::<Inner, WgpuRuntime, i32, u32, D>(
+                        p, grad, m_in, v_in, ema_in, scalars,
+                    );
+                }
+                if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u8>>()
+                    && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u8, D>(
+                        &p,
+                        required_bindings,
+                    )
+                {
+                    return cubecl_impl::step_param_cube::<Inner, WgpuRuntime, i32, u8, D>(
+                        p, grad, m_in, v_in, ema_in, scalars,
+                    );
+                }
             }
         }
     }
@@ -1327,38 +1386,45 @@ fn dispatch_ema_only<Inner: Backend, const D: usize>(
     #[cfg(feature = "gpu-cubecl")]
     if use_cubecl_fused {
         const EMA_ONLY_BINDINGS: u32 = 3;
-        #[cfg(feature = "gpu-cuda")]
-        if TypeId::of::<Inner>() == TypeId::of::<Cuda>()
-            && cubecl_impl::has_bindings_for_tensor::<Inner, CudaRuntime, i32, u8, D>(
-                &p,
-                EMA_ONLY_BINDINGS,
-            )
-        {
-            return cubecl_impl::ema_only_cube::<Inner, CudaRuntime, i32, u8, D>(
-                ema_in, p, eff_decay,
-            );
-        }
-        #[cfg(feature = "gpu-wgpu")]
-        {
-            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u32>>()
-                && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u32, D>(
+        let len: usize = p.dims().iter().product();
+        let valid_fused = ema_in.dtype() == DType::F32
+            && p.dtype() == DType::F32
+            && ema_in.device() == p.device()
+            && ema_in.dims() == [len];
+        if valid_fused {
+            #[cfg(feature = "gpu-cuda")]
+            if TypeId::of::<Inner>() == TypeId::of::<Cuda>()
+                && cubecl_impl::has_bindings_for_tensor::<Inner, CudaRuntime, i32, u8, D>(
                     &p,
                     EMA_ONLY_BINDINGS,
                 )
             {
-                return cubecl_impl::ema_only_cube::<Inner, WgpuRuntime, i32, u32, D>(
+                return cubecl_impl::ema_only_cube::<Inner, CudaRuntime, i32, u8, D>(
                     ema_in, p, eff_decay,
                 );
             }
-            if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u8>>()
-                && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u8, D>(
-                    &p,
-                    EMA_ONLY_BINDINGS,
-                )
+            #[cfg(feature = "gpu-wgpu")]
             {
-                return cubecl_impl::ema_only_cube::<Inner, WgpuRuntime, i32, u8, D>(
-                    ema_in, p, eff_decay,
-                );
+                if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u32>>()
+                    && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u32, D>(
+                        &p,
+                        EMA_ONLY_BINDINGS,
+                    )
+                {
+                    return cubecl_impl::ema_only_cube::<Inner, WgpuRuntime, i32, u32, D>(
+                        ema_in, p, eff_decay,
+                    );
+                }
+                if TypeId::of::<Inner>() == TypeId::of::<Wgpu<f32, i32, u8>>()
+                    && cubecl_impl::has_bindings_for_tensor::<Inner, WgpuRuntime, i32, u8, D>(
+                        &p,
+                        EMA_ONLY_BINDINGS,
+                    )
+                {
+                    return cubecl_impl::ema_only_cube::<Inner, WgpuRuntime, i32, u8, D>(
+                        ema_in, p, eff_decay,
+                    );
+                }
             }
         }
     }
@@ -3759,6 +3825,30 @@ mod cubecl_impl {
             let flat_shape = self.m_out.shape.clone();
             let len = p_shape.num_elements();
 
+            assert_eq!(
+                grad.meta.shape, p_in.meta.shape,
+                "FusedAdamWOp: grad shape {:?} != param shape {:?}",
+                grad.meta.shape, p_in.meta.shape
+            );
+            assert_eq!(
+                grad.device, p_in.device,
+                "FusedAdamWOp: grad device != param device"
+            );
+            assert_eq!(p_in.dtype, DType::F32, "FusedAdamWOp: param dtype must be F32");
+            assert_eq!(grad.dtype, DType::F32, "FusedAdamWOp: grad dtype must be F32");
+            for (name, st) in [("m_in", m_in.as_ref()), ("v_in", v_in.as_ref()), ("ema_in", ema_in.as_ref())] {
+                if let Some(t) = st {
+                    assert_eq!(
+                        t.meta.shape.num_elements(),
+                        len,
+                        "FusedAdamWOp: {name} len {} != param len {len}",
+                        t.meta.shape.num_elements()
+                    );
+                    assert_eq!(t.device, p_in.device, "FusedAdamWOp: {name} device mismatch");
+                    assert_eq!(t.dtype, DType::F32, "FusedAdamWOp: {name} dtype must be F32");
+                }
+            }
+
             let p_out = empty_device_contiguous_dtype(
                 p_in.client.clone(),
                 p_in.device.clone(),
@@ -4279,8 +4369,19 @@ mod cubecl_impl {
         let len = p_shape.num_elements();
         let required = single_required_bindings(len, scalars.ema_eff_decay.is_some());
         let device = p_f.client.device().clone();
-        if p_f.dtype != DType::F32
+        if p_f.shape != g_f.shape
+            || g_f.client.device() != &device
+            || p_f.dtype != DType::F32
             || g_f.dtype != DType::F32
+            || m_in
+                .as_ref()
+                .is_some_and(|t| t.dtype() != DType::F32 || t.dims() != [len])
+            || v_in
+                .as_ref()
+                .is_some_and(|t| t.dtype() != DType::F32 || t.dims() != [len])
+            || ema_in
+                .as_ref()
+                .is_some_and(|t| t.dtype() != DType::F32 || t.dims() != [len])
             || effective_max_bindings::<CudaRuntime>(&device) < required
         {
             return Err((g_f, m_in, v_in, ema_in));
@@ -4413,12 +4514,17 @@ mod cubecl_impl {
         cautious_wd: bool,
     }
 
+    #[cfg(all(test, feature = "gpu-cuda"))]
+    pub(super) static CUDA_GROUPED_DISPATCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
     #[cfg(feature = "gpu-cuda")]
     impl Operation<FusionCubeRuntime<CudaRuntime>> for FusedAdamWGroupedOp {
         fn execute(
             &self,
             handles: &mut HandleContainer<<InnerCube<CudaRuntime> as burn_ir::BackendIr>::Handle>,
         ) {
+            #[cfg(test)]
+            CUDA_GROUPED_DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed);
             let num_slots = self.slots.len();
             let mut p_ins_args = Vec::with_capacity(num_slots);
             let mut grads_args = Vec::with_capacity(num_slots);
@@ -4457,6 +4563,29 @@ mod cubecl_impl {
                 let p_shape = slot.p_out.shape.clone();
                 let flat_shape = slot.m_out.shape.clone();
                 let len = p_shape.num_elements();
+                assert_eq!(
+                    grad.meta.shape, p_in.meta.shape,
+                    "FusedAdamWGroupedOp: grad shape {:?} != param shape {:?}",
+                    grad.meta.shape, p_in.meta.shape
+                );
+                assert_eq!(
+                    grad.device, p_in.device,
+                    "FusedAdamWGroupedOp: grad device != param device"
+                );
+                assert_eq!(p_in.dtype, DType::F32, "FusedAdamWGroupedOp: param dtype must be F32");
+                assert_eq!(grad.dtype, DType::F32, "FusedAdamWGroupedOp: grad dtype must be F32");
+                for (name, st) in [("m_in", m_in.as_ref()), ("v_in", v_in.as_ref()), ("ema_in", ema_in.as_ref())] {
+                    if let Some(t) = st {
+                        assert_eq!(
+                            t.meta.shape.num_elements(),
+                            len,
+                            "FusedAdamWGroupedOp: {name} len {} != param len {len}",
+                            t.meta.shape.num_elements()
+                        );
+                        assert_eq!(t.device, p_in.device, "FusedAdamWGroupedOp: {name} device mismatch");
+                        assert_eq!(t.dtype, DType::F32, "FusedAdamWGroupedOp: {name} dtype must be F32");
+                    }
+                }
                 let len_vec = len / self.vec_size;
 
                 let p_out = empty_device_contiguous_dtype(
@@ -5211,7 +5340,7 @@ mod tests {
     /// AND the portable Burn fallback (`use_cubecl_fused(false)`).
     fn verify_cautious_and_cwd_parity<B: AutodiffBackend>(device: &B::Device, tol: f32) {
         let combos = [(false, false), (true, false), (false, true), (true, true)];
-        let lengths = [3usize, 16, 63, 4096, 4097, 5003];
+        let lengths = [3usize, 16, 63, 4096, 4097, 4098, 4100, 5003, 32768];
 
         for &(cautious, cautious_wd) in &combos {
             for (li, &len) in lengths.iter().enumerate() {
@@ -5308,14 +5437,21 @@ mod tests {
                             "cautious={cautious} cwd={cautious_wd} len={len} clip={clip_opt:?} ema={ema_opt:?} fb_err={fb_err:.2e} ref_err={ref_err:.2e}"
                         );
 
+                        let snap_f = o_fused.state_snapshot(m_fused.w.id).unwrap();
+                        let snap_b = o_burn.state_snapshot(m_burn.w.id).unwrap();
+                        assert!(max_abs_diff(&snap_f.m, &snap_b.m) < tol);
+                        assert!(max_abs_diff(&snap_f.v, &snap_b.v) < tol);
+                        assert!(max_abs_diff(&snap_f.m, &ref_m) < tol);
+                        assert!(max_abs_diff(&snap_f.v, &ref_v) < tol);
                         if ema_opt.is_some() {
-                            let ef = o_fused.state_snapshot(m_fused.w.id).unwrap().ema.unwrap();
-                            let eb = o_burn.state_snapshot(m_burn.w.id).unwrap().ema.unwrap();
-                            assert!(max_abs_diff(&ef, &eb) < tol);
-                            assert!(max_abs_diff(&ef, &ref_ema) < tol);
+                            let ef = snap_f.ema.as_ref().unwrap();
+                            let eb = snap_b.ema.as_ref().unwrap();
+                            assert!(max_abs_diff(ef, eb) < tol);
+                            assert!(max_abs_diff(ef, &ref_ema) < tol);
                         }
 
-                        // Edge case: inject NaN, +Inf, and overflow (1e20) -> fused == burn fallback & all finite!
+                        // Edge case: inject NaN, +Inf, and overflow (1e20) -> fused == burn fallback
+                        // across `p`, `m`, `v`, AND `ema`, all strictly finite!
                         let mut g_bad = rand_vec(len, 44_999 + li as u64, 0.3);
                         g_bad[0] = f32::NAN;
                         if len > 1 {
@@ -5342,12 +5478,219 @@ mod tests {
                         let bad_err = max_abs_diff(&p_f_bad, &p_b_bad);
                         assert!(
                             bad_err < tol,
-                            "bad-grad parity cautious={cautious} cwd={cautious_wd} len={len} clip={clip_opt:?} err={bad_err:.2e}"
+                            "bad-grad p parity cautious={cautious} cwd={cautious_wd} len={len} clip={clip_opt:?} err={bad_err:.2e}"
                         );
+                        let bad_sf = o_fused.state_snapshot(m_fused.w.id).unwrap();
+                        let bad_sb = o_burn.state_snapshot(m_burn.w.id).unwrap();
+                        assert!(
+                            max_abs_diff(&bad_sf.m, &bad_sb.m) < tol
+                                && max_abs_diff(&bad_sf.v, &bad_sb.v) < tol,
+                            "bad-grad m/v parity failed cautious={cautious} cwd={cautious_wd} len={len} clip={clip_opt:?}"
+                        );
+                        if ema_opt.is_some() {
+                            let ef = bad_sf.ema.as_ref().unwrap();
+                            let eb = bad_sb.ema.as_ref().unwrap();
+                            assert!(
+                                max_abs_diff(ef, eb) < tol,
+                                "bad-grad ema parity failed cautious={cautious} cwd={cautious_wd} len={len} clip={clip_opt:?}"
+                            );
+                        }
                     }
                 }
             }
         }
+    }
+
+    #[derive(burn_core::module::Module, Debug)]
+    struct EightParamModule<B: Backend> {
+        p0: Param<Tensor<B, 1>>,
+        p1: Param<Tensor<B, 1>>,
+        p2: Param<Tensor<B, 1>>,
+        p3: Param<Tensor<B, 1>>,
+        p4: Param<Tensor<B, 1>>,
+        p5: Param<Tensor<B, 1>>,
+        p6: Param<Tensor<B, 1>>,
+        p7: Param<Tensor<B, 1>>,
+    }
+
+    impl<B: Backend> EightParamModule<B> {
+        fn params(&self) -> [&Param<Tensor<B, 1>>; 8] {
+            [
+                &self.p0, &self.p1, &self.p2, &self.p3, &self.p4, &self.p5, &self.p6, &self.p7,
+            ]
+        }
+    }
+
+    /// Exercises 8 active same-bucket parameters simultaneously so grouped `G=8` CUDA dispatch
+    /// genuinely executes across `vec_size ∈ {4, 2, 1}`, all 4 `(cautious, cautious_wd)` combos,
+    /// clip/EMA toggles, and poisoned gradients (`p`, `m`, `v`, `ema` parity).
+    fn verify_grouped_g8_cautious_and_cwd_parity<B: AutodiffBackend>(
+        device: &B::Device,
+        tol: f32,
+    ) {
+        let buckets: &[(&str, [usize; 8])] = &[
+            ("vec4", [4, 8, 16, 32, 64, 128, 256, 512]),
+            ("vec2", [2, 6, 10, 14, 18, 22, 26, 30]),
+            ("vec1", [1, 3, 5, 7, 9, 11, 13, 15]),
+        ];
+        let combos = [(false, false), (true, false), (false, true), (true, true)];
+
+        for &(btag, lens) in buckets {
+            for &(cautious, cautious_wd) in &combos {
+                for &clip_opt in &[Some(0.75f32), None] {
+                    for &ema_opt in &[Some(0.95f32), None] {
+                        let cfg = V4FusedAdamWConfig::new()
+                            .with_beta1(0.9)
+                            .with_beta2(0.999)
+                            .with_eps(1e-8)
+                            .with_weight_decay(0.05)
+                            .with_max_grad_norm(clip_opt)
+                            .with_ema_decay(ema_opt)
+                            .with_cautious(cautious)
+                            .with_cautious_wd(cautious_wd);
+
+                        let inits: Vec<Vec<f32>> = lens
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &l)| rand_vec(l, 45_100 + i as u64, 0.8))
+                            .collect();
+                        let make_mod = || {
+                            let mk = |i: usize| {
+                                Param::from_tensor(
+                                    Tensor::<B, 1>::from_data(
+                                        TensorData::new(inits[i].clone(), [lens[i]]),
+                                        device,
+                                    )
+                                    .require_grad(),
+                                )
+                            };
+                            EightParamModule::<B> {
+                                p0: mk(0),
+                                p1: mk(1),
+                                p2: mk(2),
+                                p3: mk(3),
+                                p4: mk(4),
+                                p5: mk(5),
+                                p6: mk(6),
+                                p7: mk(7),
+                            }
+                        };
+
+                        let mut m_fused = make_mod();
+                        let mut m_burn = make_mod();
+                        let mut o_fused = cfg.init::<B>().with_cubecl_fused(true);
+                        let mut o_burn = cfg.init::<B>().with_cubecl_fused(false);
+
+                        let lr = 5e-3f64;
+                        for step in 1..=4u64 {
+                            let mut gp_f = MapGradProvider::<B::InnerBackend> { map: HashMap::new() };
+                            let mut gp_b = MapGradProvider::<B::InnerBackend> { map: HashMap::new() };
+                            let pf = m_fused.params();
+                            let pb = m_burn.params();
+                            for i in 0..8 {
+                                let len = lens[i];
+                                let mut g_vec = match step {
+                                    1 => vec![0.8f32; len],
+                                    2 => vec![-0.01f32; len],
+                                    3 => rand_vec(len, 45_200 + i as u64, 2.5),
+                                    _ => {
+                                        let mut g = rand_vec(len, 45_300 + i as u64, 0.3);
+                                        if i % 2 == 0 {
+                                            g[0] = f32::NAN;
+                                            if len > 1 {
+                                                g[1] = f32::INFINITY;
+                                            }
+                                            if len > 2 {
+                                                g[2] = 1e20f32;
+                                            }
+                                        }
+                                        g
+                                    }
+                                };
+                                if step == 2 && i == 7 {
+                                    g_vec.fill(0.0);
+                                }
+                                let gt = Tensor::<B::InnerBackend, 1>::from_data(
+                                    TensorData::new(g_vec, [len]),
+                                    device,
+                                );
+                                gp_f.map.insert(pf[i].id, gt.clone());
+                                gp_b.map.insert(pb[i].id, gt);
+                            }
+                            m_fused = o_fused.step_with(lr, m_fused, &mut gp_f);
+                            m_burn = o_burn.step_with(lr, m_burn, &mut gp_b);
+                        }
+
+                        let pf = m_fused.params();
+                        let pb = m_burn.params();
+                        for i in 0..8 {
+                            let vf = pf[i].val().inner().into_data().to_vec::<f32>().unwrap();
+                            let vb = pb[i].val().inner().into_data().to_vec::<f32>().unwrap();
+                            assert!(
+                                max_abs_diff(&vf, &vb) < tol,
+                                "G=8 {btag} slot={i} cautious={cautious} cwd={cautious_wd} clip={clip_opt:?} ema={ema_opt:?} p mismatch"
+                            );
+                            let sf = o_fused.state_snapshot(pf[i].id).unwrap();
+                            let sb = o_burn.state_snapshot(pb[i].id).unwrap();
+                            assert!(
+                                max_abs_diff(&sf.m, &sb.m) < tol
+                                    && max_abs_diff(&sf.v, &sb.v) < tol,
+                                "G=8 {btag} slot={i} m/v mismatch"
+                            );
+                            if ema_opt.is_some() {
+                                assert!(
+                                    max_abs_diff(sf.ema.as_ref().unwrap(), sb.ema.as_ref().unwrap())
+                                        < tol,
+                                    "G=8 {btag} slot={i} ema mismatch"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn verify_mismatched_grad_shape_panics<B: AutodiffBackend>(device: &B::Device) {
+        struct BadShapeGradProvider<Inner: Backend> {
+            id: ParamId,
+            grad: Option<Tensor<Inner, 1>>,
+        }
+        impl<B: AutodiffBackend> GradProvider<B> for BadShapeGradProvider<B::InnerBackend> {
+            fn take_grad<const D: usize>(
+                &mut self,
+                id: ParamId,
+                _tensor: &Tensor<B, D>,
+            ) -> Option<Tensor<B::InnerBackend, D>> {
+                if id != self.id {
+                    return None;
+                }
+                let g = self.grad.take()?;
+                let mut dims = [1usize; D];
+                dims[0] = g.dims()[0];
+                Some(g.reshape(dims))
+            }
+        }
+
+        let model = DummyParamModule::<B> {
+            w: Param::from_tensor(
+                Tensor::<B, 1>::from_data(TensorData::new(vec![0.5f32; 8], [8]), device)
+                    .require_grad(),
+            ),
+            frozen: Param::from_tensor(
+                Tensor::<B, 1>::from_data(TensorData::new(vec![0.25f32; 4], [4]), device)
+                    .require_grad(),
+            ),
+        };
+        let mut optim = V4FusedAdamWConfig::new().init::<B>().with_cubecl_fused(true);
+        let mut gp = BadShapeGradProvider {
+            id: model.w.id,
+            grad: Some(Tensor::<B::InnerBackend, 1>::from_data(
+                TensorData::new(vec![0.1f32; 2], [2]),
+                device,
+            )),
+        };
+        let _ = optim.step_with(1e-3, model, &mut gp);
     }
 
     #[cfg(feature = "burn-ndarray")]
@@ -5357,6 +5700,17 @@ mod tests {
         type B = Autodiff<NdArray<f32>>;
         let device = Default::default();
         verify_cautious_and_cwd_parity::<B>(&device, 1e-5);
+        verify_grouped_g8_cautious_and_cwd_parity::<B>(&device, 1e-5);
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    #[should_panic(expected = "gradient shape")]
+    fn v4_optim_ndarray_rejects_mismatched_grad_shape() {
+        use burn_ndarray::NdArray;
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+        verify_mismatched_grad_shape_panics::<B>(&device);
     }
 
     #[cfg(feature = "burn-ndarray")]
@@ -5474,6 +5828,11 @@ mod tests {
         type AdWgpu = Autodiff<Wgpu<f32, i32>, NoCheckpointing>;
         let device = WgpuDevice::default();
         verify_cautious_and_cwd_parity::<AdWgpu>(&device, 1e-5);
+        verify_grouped_g8_cautious_and_cwd_parity::<AdWgpu>(&device, 1e-5);
+        let mismatch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            verify_mismatched_grad_shape_panics::<AdWgpu>(&device);
+        }));
+        assert!(mismatch.is_err(), "WGPU fused step must reject mismatched grad shape");
     }
 
     #[cfg(feature = "gpu-wgpu")]
@@ -5699,13 +6058,25 @@ mod tests {
             let _guard = Wave36bOptimGuard::new();
             let device = CudaDevice::default();
 
-            // 1. Single-CTA (`<= 4096`) and Large 2-stage (`> 4096`) parity vs Burn fallback & CPU ref.
+            // 1. Single-CTA (`<= 4096`) and Large 2-stage (`> 4096`, incl. even 4098/4100/32768)
+            //    parity vs Burn fallback & CPU ref.
             set_wave36b_adamw_group_size(1);
             verify_cautious_and_cwd_parity::<AdCuda>(&device, 1e-5);
 
-            // 2. Grouped G=8 parity vs Burn fallback across all 4 `(cautious, cautious_wd)` combos.
+            // 2. Real Grouped G=8 (8 active same-bucket params) parity across all 4
+            //    `(cautious, cautious_wd)` combos, asserting grouped CUDA dispatch actually runs!
             set_wave36b_adamw_group_size(8);
-            verify_cautious_and_cwd_parity::<AdCuda>(&device, 1e-5);
+            let before = cubecl_impl::CUDA_GROUPED_DISPATCH_COUNT.load(Ordering::Relaxed);
+            verify_grouped_g8_cautious_and_cwd_parity::<AdCuda>(&device, 1e-5);
+            let after = cubecl_impl::CUDA_GROUPED_DISPATCH_COUNT.load(Ordering::Relaxed);
+            assert!(
+                after > before,
+                "expected CUDA grouped G=8 kernel to actually execute (before={before}, after={after})"
+            );
+            let mismatch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                verify_mismatched_grad_shape_panics::<AdCuda>(&device);
+            }));
+            assert!(mismatch.is_err(), "CUDA fused step must reject mismatched grad shape");
             set_wave36b_adamw_group_size(DEFAULT_CUDA_GROUPED_SMALL_ARITY);
         }
 

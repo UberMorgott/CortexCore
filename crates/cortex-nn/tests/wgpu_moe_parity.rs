@@ -29,6 +29,7 @@ use cortex_nn::v4_moe::{CpuV4MoeNet, CpuV4MoeScratch};
 use cortex_nn::v4_moe_burn::{
     set_wgpu_moe_flash_pair_bias_switch, set_wgpu_moe_max_storage_bytes_override,
     set_wgpu_moe_sparse_enabled, wgpu_moe_max_storage_buffer_bytes,
+    wgpu_moe_sparse_dispatch_count,
 };
 use cortex_nn::{
     PAIR_BUCKETS_TACTICAL, PAIR_JOINT_COUNT_TACTICAL, V4Config, V4FusedAdamWConfig, V4MoeConfig,
@@ -111,12 +112,34 @@ fn rand_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
         .collect()
 }
 
+#[inline]
+fn max_finite(a: f32, b: f32) -> f32 {
+    assert!(
+        a.is_finite() && b.is_finite(),
+        "non-finite error value: a={a}, b={b}"
+    );
+    a.max(b)
+}
+
+fn counts_f32_to_u64_exact(vals: Vec<f32>, label: &str) -> Vec<u64> {
+    vals.into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            assert!(
+                v.is_finite() && v >= 0.0 && (v - v.round()).abs() <= 1e-4,
+                "[{label}] routing count[{i}] is not a non-negative exact integer: {v}"
+            );
+            v.round() as u64
+        })
+        .collect()
+}
+
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     let mut m = 0.0f32;
     for (&x, &y) in a.iter().zip(b.iter()) {
         assert!(x.is_finite() && y.is_finite(), "non-finite value: x={x}, y={y}");
-        m = m.max((x - y).abs());
+        m = max_finite(m, (x - y).abs());
     }
     m
 }
@@ -457,14 +480,10 @@ fn wgpu_wave39b_moe_ffn_edge_parity() {
         let wl_c = Tensor::<CpuAd, 3>::from_data(TensorData::new(w_loss_v.clone(), [b, n, d]), &cdev);
         let (y_c, cnt_c) = ffn_c.forward_device(x_c.clone(), Some(&m_c));
         let y_c_v = y_c.clone().inner().into_data().to_vec::<f32>().unwrap();
-        let cnt_c_u64: Vec<u64> = cnt_c
-            .inner()
-            .into_data()
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .map(|v| v.round() as u64)
-            .collect();
+        let cnt_c_u64 = counts_f32_to_u64_exact(
+            cnt_c.inner().into_data().to_vec::<f32>().unwrap(),
+            label,
+        );
         let g_c = (y_c * wl_c).sum().backward();
         let dx_c = x_c.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap();
         let drw_c = ffn_c.router.weight.grad(&g_c).unwrap().into_data().to_vec::<f32>().unwrap();
@@ -488,14 +507,10 @@ fn wgpu_wave39b_moe_ffn_edge_parity() {
         let wl_w = Tensor::<WgpuAd, 3>::from_data(TensorData::new(w_loss_v.clone(), [b, n, d]), wdev);
         let (y_w, cnt_w) = ffn_w.forward_device(x_w.clone(), Some(&m_w));
         let yf = y_w.clone().inner().into_data().to_vec::<f32>().unwrap();
-        let cf: Vec<u64> = cnt_w
-            .inner()
-            .into_data()
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .map(|v| v.round() as u64)
-            .collect();
+        let cf = counts_f32_to_u64_exact(
+            cnt_w.inner().into_data().to_vec::<f32>().unwrap(),
+            label,
+        );
         let g_w = (y_w * wl_w).sum().backward();
         let dxf = x_w.grad(&g_w).unwrap().into_data().to_vec::<f32>().unwrap();
         let drwf = ffn_w.router.weight.grad(&g_w).unwrap().into_data().to_vec::<f32>().unwrap();
@@ -513,11 +528,13 @@ fn wgpu_wave39b_moe_ffn_edge_parity() {
         }
 
         let ef_c = max_abs_diff(&yf, &y_c_v);
-        let g_fc = max_abs_diff(&dxf, &dx_c)
-            .max(max_abs_diff(&drwf, &drw_c))
-            .max(max_abs_diff(&dsgf, &dsg_c))
-            .max(max_abs_diff(&dr0f, &dr0_c))
-            .max(max_abs_diff(&drlf, &drlast_c));
+        let g_fc = max_finite(
+            max_finite(
+                max_finite(max_abs_diff(&dxf, &dx_c), max_abs_diff(&drwf, &drw_c)),
+                max_abs_diff(&dsgf, &dsg_c),
+            ),
+            max_finite(max_abs_diff(&dr0f, &dr0_c), max_abs_diff(&drlf, &drlast_c)),
+        );
         eprintln!(
             "[Wave39B FFN {label:18}] K={k:2} top_k={top_k} {s_ff:3}/{e_ff:3} | vs CPU: fwd={ef_c:.2e} grad={g_fc:.2e} | counts_sum={}",
             cf.iter().sum::<u64>()
@@ -540,14 +557,10 @@ fn wgpu_wave39b_moe_ffn_edge_parity() {
         let x_w = Tensor::<WgpuAd, 3>::from_data(TensorData::new(x_v.clone(), [2, 10, 64]), wdev);
         let m_w = Tensor::<WgpuAd, 2>::from_data(TensorData::new(m_v.clone(), [2, 10]), wdev);
         let (y_w, c_w) = ffn_w.forward_device(x_w, Some(&m_w));
-        let counts: Vec<u64> = c_w
-            .inner()
-            .into_data()
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .map(|v| v.round() as u64)
-            .collect();
+        let counts = counts_f32_to_u64_exact(
+            c_w.inner().into_data().to_vec::<f32>().unwrap(),
+            "det_tie",
+        );
         assert_eq!(counts, vec![18, 18, 0, 0, 0, 0, 0, 0], "deterministic tie-break failed");
         let cpu_ffn = ffn_w.to_cpu_moe_ffn();
         let mut sc = CpuV4MoeScratch::for_config(&cfg, 20);
@@ -840,19 +853,7 @@ fn wgpu_wave39b_v4_moe_model_5step_adamw_parity() {
                 ti.clone(),
             );
             let fwd0 = o0.tokens.clone().inner().into_data().to_vec::<f32>().unwrap();
-            let counts0: Vec<Vec<u64>> = lc0
-                .iter()
-                .map(|c| {
-                    c.clone()
-                        .inner()
-                        .into_data()
-                        .to_vec::<f32>()
-                        .unwrap()
-                        .into_iter()
-                        .map(|v| v.round() as u64)
-                        .collect()
-                })
-                .collect();
+            let counts0 = counts_ad_to_u64(&lc0);
             let l0 = masked_t2_kl_loss(o0.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
                 + o0.value.hl_logits.powf_scalar(2.0).mean()
                 + o0.policy_q.sibling_q.powf_scalar(2.0).mean()
@@ -915,19 +916,7 @@ fn wgpu_wave39b_v4_moe_model_5step_adamw_parity() {
                 ti.clone(),
             );
             let fwd0 = o0.tokens.clone().inner().into_data().to_vec::<f32>().unwrap();
-            let counts0: Vec<Vec<u64>> = lc0
-                .iter()
-                .map(|c| {
-                    c.clone()
-                        .inner()
-                        .into_data()
-                        .to_vec::<f32>()
-                        .unwrap()
-                        .into_iter()
-                        .map(|v| v.round() as u64)
-                        .collect()
-                })
-                .collect();
+            let counts0 = counts_ad_to_u64(&lc0);
             let l0 = masked_t2_kl_loss(o0.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
                 + o0.value.hl_logits.powf_scalar(2.0).mean()
                 + o0.policy_q.sibling_q.powf_scalar(2.0).mean()
@@ -1009,18 +998,7 @@ fn wgpu_wave39b_v4_moe_model_5step_adamw_parity() {
         );
         let vk_err = max_abs_diff(&tok_vk.into_data().to_vec::<f32>().unwrap(), &fwd_c);
         assert!(vk_err < 5e-4, "[{label}] VulkanPlain err={vk_err:.2e}");
-        let vk_counts: Vec<Vec<u64>> = lc_vk
-            .iter()
-            .map(|c| {
-                c.clone()
-                    .into_data()
-                    .to_vec::<f32>()
-                    .unwrap()
-                    .into_iter()
-                    .map(|v| v.round() as u64)
-                    .collect()
-            })
-            .collect();
+        let vk_counts = counts_to_u64(&lc_vk);
         assert_eq!(vk_counts, counts_c, "[{label}] VulkanPlain counts mismatch");
     }
 }
@@ -1480,31 +1458,33 @@ fn freeze_moe_experts<B: AutodiffBackend>(model: &mut V4MoeModel<B>, mode: u8) {
 
 fn counts_to_u64<B: Backend>(lc: &[Tensor<B, 1>]) -> Vec<Vec<u64>> {
     lc.iter()
-        .map(|c| {
-            c.clone()
-                .into_data()
-                .convert::<f32>()
-                .to_vec::<f32>()
-                .expect("counts f32")
-                .into_iter()
-                .map(|v| v.round() as u64)
-                .collect()
+        .enumerate()
+        .map(|(li, c)| {
+            counts_f32_to_u64_exact(
+                c.clone()
+                    .into_data()
+                    .convert::<f32>()
+                    .to_vec::<f32>()
+                    .expect("counts f32"),
+                &format!("layer_{li}"),
+            )
         })
         .collect()
 }
 
 fn counts_ad_to_u64<B: AutodiffBackend>(lc: &[Tensor<B, 1>]) -> Vec<Vec<u64>> {
     lc.iter()
-        .map(|c| {
-            c.clone()
-                .inner()
-                .into_data()
-                .convert::<f32>()
-                .to_vec::<f32>()
-                .expect("counts f32")
-                .into_iter()
-                .map(|v| v.round() as u64)
-                .collect()
+        .enumerate()
+        .map(|(li, c)| {
+            counts_f32_to_u64_exact(
+                c.clone()
+                    .inner()
+                    .into_data()
+                    .convert::<f32>()
+                    .to_vec::<f32>()
+                    .expect("counts f32"),
+                &format!("ad_layer_{li}"),
+            )
         })
         .collect()
 }
@@ -1899,16 +1879,16 @@ fn wgpu_wave42a_v4_moe_policy_and_outside_edge_parity() {
         let (grad_fu, worst_fu) = compare_grads_opt(&grads_f, &grads_u);
         let fwd_fc = max_abs_diff(&fwd_f, &fwd_c);
         let (grad_fc, worst_fc) = compare_grads_opt(&grads_f, &grads_c);
-        let fwd_vk_u = max_abs_diff(&fwd_vk, &fwd_u).max(max_abs_diff(&val_vk, &val_u));
+        let fwd_vk_u = max_finite(max_abs_diff(&fwd_vk, &fwd_u), max_abs_diff(&val_vk, &val_u));
         let (grad_vk_u, worst_vk) = compare_grads_opt(&grads_vk, &grads_u);
 
-        worst_fu_fwd = worst_fu_fwd.max(fwd_fu);
-        worst_fu_val = worst_fu_val.max(val_fu);
-        worst_fu_grad = worst_fu_grad.max(grad_fu);
-        worst_fc_fwd = worst_fc_fwd.max(fwd_fc);
-        worst_fc_grad = worst_fc_grad.max(grad_fc);
-        worst_vk_fwd = worst_vk_fwd.max(fwd_vk_u);
-        worst_vk_grad = worst_vk_grad.max(grad_vk_u);
+        worst_fu_fwd = max_finite(worst_fu_fwd, fwd_fu);
+        worst_fu_val = max_finite(worst_fu_val, val_fu);
+        worst_fu_grad = max_finite(worst_fu_grad, grad_fu);
+        worst_fc_fwd = max_finite(worst_fc_fwd, fwd_fc);
+        worst_fc_grad = max_finite(worst_fc_grad, grad_fc);
+        worst_vk_fwd = max_finite(worst_vk_fwd, fwd_vk_u);
+        worst_vk_grad = max_finite(worst_vk_grad, grad_vk_u);
 
         eprintln!(
             "[Wave42A Edge {label:24}] vs WGPU-unfused: fwd={fwd_fu:.2e} val={val_fu:.2e} grad={grad_fu:.2e} ({worst_fu}) | Vulkan<u8>: fwd={fwd_vk_u:.2e} grad={grad_vk_u:.2e} ({worst_vk}) | vs CPU: fwd={fwd_fc:.2e} grad={grad_fc:.2e} ({worst_fc}) | counts=EXACT"
@@ -2580,6 +2560,9 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
         ("k32_tk1_empty", 3, 16, 32, 1, 64, 64, true, false, 43_107),
         ("k32_tk2_uneq", 3, 16, 32, 2, 96, 64, true, false, 43_108),
         ("k32_tk4_eq", 3, 16, 32, 4, 64, 64, false, false, 43_109),
+        // Cross-32-chunk expert counts (`k_base = 0, 32`) + iterative top-k selection (K > 32)
+        ("k33_tk2_cross_chunk", 3, 16, 33, 2, 64, 64, true, false, 43_111),
+        ("k64_tk2_cross_chunk", 3, 16, 64, 2, 64, 64, true, false, 43_112),
         // Multi-block scan (T=1280 > 1024) + Split-K dW (>1024 active rows)
         ("k8_tk2_splitk_t1280", 40, 32, 8, 2, 64, 64, true, false, 43_110),
     ];
@@ -2612,6 +2595,7 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
 
         let run_wgpu = |sparse: bool| {
             set_wgpu_moe_sparse_enabled(sparse);
+            let before_cnt = wgpu_moe_sparse_dispatch_count();
             let ffn_w = V4MoeFfn::<WgpuAd>::new(&cfg, wdev)
                 .unwrap()
                 .load_from_cpu_ffn(&cpu_ffn, wdev);
@@ -2621,14 +2605,10 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
             let wl_w = Tensor::<WgpuAd, 3>::from_data(TensorData::new(wl_v.clone(), [b, n, d]), wdev);
             let (y_w, cnt_w) = ffn_w.forward_device(x_w.clone(), Some(&m_w));
             let yv = y_w.clone().inner().into_data().to_vec::<f32>().unwrap();
-            let cv: Vec<u64> = cnt_w
-                .inner()
-                .into_data()
-                .to_vec::<f32>()
-                .unwrap()
-                .into_iter()
-                .map(|v| v.round() as u64)
-                .collect();
+            let cv = counts_f32_to_u64_exact(
+                cnt_w.inner().into_data().to_vec::<f32>().unwrap(),
+                label,
+            );
             let g = (y_w * wl_w).sum().backward();
             let dx = x_w.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
             let drw = ffn_w.router.weight.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
@@ -2638,6 +2618,18 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
             let dr0d = ffn_w.routed[0].down.weight.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
             let drlg = ffn_w.routed[k - 1].gate_up.weight.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
             let drld = ffn_w.routed[k - 1].down.weight.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
+            let after_cnt = wgpu_moe_sparse_dispatch_count();
+            if sparse {
+                assert!(
+                    after_cnt > before_cnt,
+                    "[{label}] expected WGPU sparse MoE kernel to actually dispatch (before={before_cnt}, after={after_cnt})"
+                );
+            } else {
+                assert_eq!(
+                    after_cnt, before_cnt,
+                    "[{label}] dense baseline must not dispatch WGPU sparse MoE kernel"
+                );
+            }
             (yv, cv, dx, drw, dsg, dsd, dr0g, dr0d, drlg, drld)
         };
 
@@ -2657,17 +2649,104 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
         let e_fwd = max_abs_diff(&ys, &yd);
         let e_dx = max_abs_diff(&dxs, &dxd);
         let e_drw = max_abs_diff(&drws, &drwd);
-        let e_ds = max_abs_diff(&dsgs, &dsgd).max(max_abs_diff(&dsds, &dsdd));
-        let e_dr = max_abs_diff(&dr0gs, &dr0gd)
-            .max(max_abs_diff(&dr0ds, &dr0dd))
-            .max(max_abs_diff(&drlgs, &drlgd))
-            .max(max_abs_diff(&drlds, &drldd));
+        let e_ds = max_finite(max_abs_diff(&dsgs, &dsgd), max_abs_diff(&dsds, &dsdd));
+        let e_dr = max_finite(
+            max_finite(max_abs_diff(&dr0gs, &dr0gd), max_abs_diff(&dr0ds, &dr0dd)),
+            max_finite(max_abs_diff(&drlgs, &drlgd), max_abs_diff(&drlds, &drldd)),
+        );
         eprintln!(
             "[W43A FFN {label:20}] K={k:2} tk={top_k} {s_ff:3}/{e_ff:3} T={t:4} | fwd={e_fwd:.2e} dx={e_dx:.2e} drw={e_drw:.2e} ds={e_ds:.2e} dr={e_dr:.2e}"
         );
         let gtol = if t >= 1024 { 2e-3 } else { 3e-4 };
         assert!(e_fwd < 2e-4, "[{label}] fwd err={e_fwd:.2e}");
         assert!(e_dx < gtol && e_drw < gtol && e_ds < gtol && e_dr < gtol, "[{label}] grad err exceeded {gtol:.1e}");
+    }
+
+    // 1b. NaN routing weight propagation parity (poisoned NaN router logit/weight must
+    //     propagate NaN identically to dense instead of being silently dropped by `w > 0.0`).
+    {
+        let base_cfg = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32);
+        let cfg = base_cfg.with_moe(8, 2, 64, 64);
+        let cpu_ffn = V4MoeFfn::<CpuAd>::new(&cfg, &cdev).unwrap().to_cpu_moe_ffn();
+        let (b, n, d) = (2usize, 8usize, 64usize);
+        let mut x_v = rand_vec(b * n * d, 43_199, 0.5);
+        // Poison token 3's input with NaN so router logits/weights become NaN on token 3 only.
+        x_v[3 * d] = f32::NAN;
+        let m_v = vec![1.0f32; b * n];
+
+        let eval_nan = |sparse: bool| -> Vec<f32> {
+            set_wgpu_moe_sparse_enabled(sparse);
+            let before = wgpu_moe_sparse_dispatch_count();
+            let ffn = V4MoeFfn::<WgpuPlain>::new(&cfg, wdev)
+                .unwrap()
+                .load_from_cpu_ffn(&cpu_ffn, wdev);
+            let xt = Tensor::<WgpuPlain, 3>::from_data(TensorData::new(x_v.clone(), [b, n, d]), wdev);
+            let mt = Tensor::<WgpuPlain, 2>::from_data(TensorData::new(m_v.clone(), [b, n]), wdev);
+            let (yt, _) = ffn.forward_device(xt, Some(&mt));
+            let out = yt.into_data().to_vec::<f32>().unwrap();
+            let after = wgpu_moe_sparse_dispatch_count();
+            if sparse {
+                assert!(after > before, "NaN propagation test must dispatch sparse kernel");
+            }
+            out
+        };
+
+        let y_dense = eval_nan(false);
+        let y_sparse = eval_nan(true);
+        set_wgpu_moe_sparse_enabled(true);
+
+        assert!(
+            y_dense[3 * d..(3 + 1) * d].iter().all(|v| v.is_nan()),
+            "dense reference should propagate NaN on poisoned token 3"
+        );
+        assert!(
+            y_sparse[3 * d..(3 + 1) * d].iter().all(|v| v.is_nan()),
+            "sparse kernel must propagate NaN on poisoned token 3 (never silently drop NaN weights)"
+        );
+        for tok in 0..(b * n) {
+            if tok == 3 {
+                continue;
+            }
+            let e = max_abs_diff(&y_sparse[tok * d..(tok + 1) * d], &y_dense[tok * d..(tok + 1) * d]);
+            assert!(e < 2e-4, "clean token {tok} mismatch in NaN routing test: {e:.2e}");
+        }
+        eprintln!("[W43A NaN Routing Propagation] sparse == dense PASS");
+    }
+
+    // 1c. Grid-stride weighted-SwiGLU backward (`m_cap = 66_048 > 65_535` grid_x cap) verifying
+    //     shared-memory reuse barrier (`sync_cube()`) in `wgpu_moe_sparse_weighted_swiglu_w45b_bwd_kernel`!
+    {
+        let base_cfg = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32);
+        let cfg = base_cfg.with_moe(4, 2, 16, 16);
+        let cpu_ffn = V4MoeFfn::<CpuAd>::new(&cfg, &cdev).unwrap().to_cpu_moe_ffn();
+        let (b, n, d) = (1032usize, 32usize, 64usize); // T = 33_024 -> m_cap = 66_048 > 65_535!
+        let t = b * n;
+        let x_v = rand_vec(t * d, 43_250, 0.3);
+        let wl_v = rand_vec(t * d, 43_251, 0.15);
+        let run_gs = |sparse: bool| {
+            set_wgpu_moe_sparse_enabled(sparse);
+            let before = wgpu_moe_sparse_dispatch_count();
+            let ffn = V4MoeFfn::<WgpuAd>::new(&cfg, wdev)
+                .unwrap()
+                .load_from_cpu_ffn(&cpu_ffn, wdev);
+            let xt = Tensor::<WgpuAd, 3>::from_data(TensorData::new(x_v.clone(), [b, n, d]), wdev)
+                .require_grad();
+            let wlt = Tensor::<WgpuAd, 3>::from_data(TensorData::new(wl_v.clone(), [b, n, d]), wdev);
+            let (yt, _) = ffn.forward_device(xt.clone(), None);
+            let g = (yt * wlt).sum().backward();
+            let drw = ffn.router.weight.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
+            let after = wgpu_moe_sparse_dispatch_count();
+            if sparse {
+                assert!(after > before, "grid-stride bwd test must dispatch sparse kernel");
+            }
+            drw
+        };
+        let drw_d = run_gs(false);
+        let drw_s = run_gs(true);
+        set_wgpu_moe_sparse_enabled(true);
+        let err = max_abs_diff(&drw_s, &drw_d);
+        eprintln!("[W43A Grid-Stride SwiGLU Bwd m_cap=66048 > 65535] drw_err={err:.2e}");
+        assert!(err < 1e-2, "grid-stride SwiGLU bwd drw mismatch: {err:.2e}");
     }
 
     // 2. Deterministic ties (all-zero router -> exact smaller-index selection 0..top_k)
@@ -2684,14 +2763,10 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
         let x_w = Tensor::<WgpuAd, 3>::from_data(TensorData::new(x_v.clone(), [2, 10, 64]), wdev);
         let m_w = Tensor::<WgpuAd, 2>::from_data(TensorData::new(m_v.clone(), [2, 10]), wdev);
         let (y_w, c_w) = ffn_w.forward_device(x_w, Some(&m_w));
-        let counts: Vec<u64> = c_w
-            .inner()
-            .into_data()
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .map(|v| v.round() as u64)
-            .collect();
+        let counts = counts_f32_to_u64_exact(
+            c_w.inner().into_data().to_vec::<f32>().unwrap(),
+            "det_tie",
+        );
         assert_eq!(counts, vec![18, 18, 0, 0, 0, 0, 0, 0], "deterministic tie-break failed");
         let cpu_ffn = ffn_w.to_cpu_moe_ffn();
         let mut sc = CpuV4MoeScratch::for_config(&cfg, 20);
@@ -2900,28 +2975,28 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
             p[idx] += h_fd;
             m[idx] -= h_fd;
             let num = ((eval_loss(&p, &rw0, &gu0, &dn0) - eval_loss(&m, &rw0, &gu0, &dn0)) / (2.0 * h_fd as f64)) as f32;
-            max_fd = max_fd.max((num - ad_dx[idx]).abs());
+            max_fd = max_finite(max_fd, (num - ad_dx[idx]).abs());
         }
         for &idx in &[0usize, 13, rw0.len() - 1] {
             let (mut p, mut m) = (rw0.clone(), rw0.clone());
             p[idx] += h_fd;
             m[idx] -= h_fd;
             let num = ((eval_loss(&x_v, &p, &gu0, &dn0) - eval_loss(&x_v, &m, &gu0, &dn0)) / (2.0 * h_fd as f64)) as f32;
-            max_fd = max_fd.max((num - ad_drw[idx]).abs());
+            max_fd = max_finite(max_fd, (num - ad_drw[idx]).abs());
         }
         for &idx in &[0usize, 131, gu0.len() - 1] {
             let (mut p, mut m) = (gu0.clone(), gu0.clone());
             p[idx] += h_fd;
             m[idx] -= h_fd;
             let num = ((eval_loss(&x_v, &rw0, &p, &dn0) - eval_loss(&x_v, &rw0, &m, &dn0)) / (2.0 * h_fd as f64)) as f32;
-            max_fd = max_fd.max((num - ad_gu0[idx]).abs());
+            max_fd = max_finite(max_fd, (num - ad_gu0[idx]).abs());
         }
         for &idx in &[0usize, 99, dn0.len() - 1] {
             let (mut p, mut m) = (dn0.clone(), dn0.clone());
             p[idx] += h_fd;
             m[idx] -= h_fd;
             let num = ((eval_loss(&x_v, &rw0, &gu0, &p) - eval_loss(&x_v, &rw0, &gu0, &m)) / (2.0 * h_fd as f64)) as f32;
-            max_fd = max_fd.max((num - ad_dn0[idx]).abs());
+            max_fd = max_finite(max_fd, (num - ad_dn0[idx]).abs());
         }
         eprintln!("[W43A Central FD V4MoeFfn] max_fd_err={max_fd:.2e}");
         assert!(max_fd < 5e-3, "W43A central FD err={max_fd:.2e}");
@@ -3029,7 +3104,7 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
                 let mut fwd0 = o0.policy_q.policy_logits.clone().inner().into_data().to_vec::<f32>().unwrap();
                 fwd0.extend(o0.policy_q.sibling_q.clone().inner().into_data().to_vec::<f32>().unwrap());
                 fwd0.extend(o0.value.hl_logits.clone().inner().into_data().to_vec::<f32>().unwrap());
-                let cnt0: Vec<Vec<u64>> = lc0.iter().map(|c| c.clone().inner().into_data().to_vec::<f32>().unwrap().into_iter().map(|v| v.round() as u64).collect()).collect();
+                let cnt0 = counts_ad_to_u64(&lc0);
                 let l0 = masked_t2_kl_loss(o0.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
                     + o0.value.hl_logits.powf_scalar(2.0).mean()
                     + o0.policy_q.sibling_q.powf_scalar(2.0).mean()
@@ -3072,7 +3147,7 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
                 let mut fwd0 = o0.policy_q.policy_logits.clone().inner().into_data().to_vec::<f32>().unwrap();
                 fwd0.extend(o0.policy_q.sibling_q.clone().inner().into_data().to_vec::<f32>().unwrap());
                 fwd0.extend(o0.value.hl_logits.clone().inner().into_data().to_vec::<f32>().unwrap());
-                let cnt0: Vec<Vec<u64>> = lc0.iter().map(|c| c.clone().inner().into_data().to_vec::<f32>().unwrap().into_iter().map(|v| v.round() as u64).collect()).collect();
+                let cnt0 = counts_ad_to_u64(&lc0);
                 let l0 = masked_t2_kl_loss(o0.policy_q.policy_logits, t_pol.clone(), a_mask.clone(), 2.0)
                     + o0.value.hl_logits.powf_scalar(2.0).mean()
                     + o0.policy_q.sibling_q.powf_scalar(2.0).mean()
@@ -3110,11 +3185,11 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
         assert_eq!(rb5_s, rb5_d, "[{label}] Wgpu sparse vs dense 5-step routing_bias");
         assert_eq!(rb5_vk, rb5_d, "[{label}] Vulkan sparse vs dense 5-step routing_bias");
 
-        let fwd_err = max_abs_diff(&fwd_s, &fwd_d).max(max_abs_diff(&fwd_vk, &fwd_d));
+        let fwd_err = max_finite(max_abs_diff(&fwd_s, &fwd_d), max_abs_diff(&fwd_vk, &fwd_d));
         let (grad_err, worst_g) = compare_grads(&grads_s, &grads_d);
         let (grad_vk_err, _) = compare_grads(&grads_vk, &grads_d);
-        let w5_mae = mae_diff(&w5_s, &w5_d).max(mae_diff(&w5_vk, &w5_d));
-        let l4_err = (loss4_s - loss4_d).abs().max((loss4_vk - loss4_d).abs());
+        let w5_mae = max_finite(mae_diff(&w5_s, &w5_d), mae_diff(&w5_vk, &w5_d));
+        let l4_err = max_finite((loss4_s - loss4_d).abs(), (loss4_vk - loss4_d).abs());
 
         eprintln!(
             "[W43A 5-step {label:23}] Wgpu+Vulkan sparse vs dense: fwd={fwd_err:.2e} grad={grad_err:.2e} (vk={grad_vk_err:.2e}, {worst_g}) l4={l4_err:.2e} w5_mae={w5_mae:.2e} | counts/rb5=EXACT"

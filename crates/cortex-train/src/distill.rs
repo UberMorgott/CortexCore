@@ -632,8 +632,8 @@ pub fn dapo_clipped_surrogate_loss_checked(
         return Err(non_finite_err("eps_high", None, 0));
     }
 
-    let lo = (1.0f32 - eps_low).max(0.0);
-    let hi = 1.0f32 + eps_high;
+    let lo = (1.0f64 - eps_low as f64).max(0.0);
+    let hi = 1.0f64 + eps_high as f64;
     let mut sum = 0.0f64;
     let mut count = 0usize;
     for i in 0..n {
@@ -654,18 +654,28 @@ pub fn dapo_clipped_surrogate_loss_checked(
             if !adv.is_finite() {
                 return Err(non_finite_err("advantages", None, i));
             }
-            let ratio = (lp - olp).clamp(-20.0, 20.0).exp();
+            let ratio = ((lp as f64) - (olp as f64)).clamp(-20.0, 20.0).exp();
             let clipped = ratio.clamp(lo, hi);
-            let surr = (ratio * adv).min(clipped * adv);
-            sum += (-surr) as f64;
+            let surr = (ratio * (adv as f64)).min(clipped * (adv as f64));
+            if !surr.is_finite() {
+                return Err(non_finite_err("dapo_surrogate", None, i));
+            }
+            sum += -surr;
+            if !sum.is_finite() {
+                return Err(non_finite_err("dapo_loss_sum", None, i));
+            }
             count += 1;
         }
     }
-    Ok(if count > 0 {
-        (sum / count as f64) as f32
-    } else {
-        0.0
-    })
+    if count == 0 {
+        return Ok(0.0);
+    }
+    let loss_f64 = sum / (count as f64);
+    let loss_f32 = loss_f64 as f32;
+    if !loss_f64.is_finite() || !loss_f32.is_finite() {
+        return Err(non_finite_err("dapo_loss", None, 0));
+    }
+    Ok(loss_f32)
 }
 
 /// Pure-Rust zero-allocation DAPO asymmetric clipped surrogate loss (`arXiv:2503.14476`).
@@ -693,6 +703,10 @@ pub fn dapo_clipped_surrogate_loss(
 }
 
 /// Differentiable Burn tensor DAPO asymmetric clipped surrogate loss (`[1 - eps_low, 1 + eps_high]`).
+///
+/// # Panics
+/// Panics if tensor shapes do not match exactly (no silent singleton broadcast) or if
+/// `eps_low` / `eps_high` is non-finite or negative.
 #[cfg(feature = "burn-backend")]
 pub fn dapo_clipped_surrogate_loss_burn<B: burn_core::tensor::backend::Backend>(
     log_probs: burn_core::tensor::Tensor<B, 1>,
@@ -702,14 +716,52 @@ pub fn dapo_clipped_surrogate_loss_burn<B: burn_core::tensor::backend::Backend>(
     eps_low: f32,
     eps_high: f32,
 ) -> burn_core::tensor::Tensor<B, 1> {
-    let lo = (1.0f32 - eps_low.max(0.0)).max(0.0);
-    let hi = 1.0f32 + eps_high.max(0.0);
-    let ratio = (log_probs - old_log_probs).clamp(-20.0f32, 20.0f32).exp();
+    let dims = log_probs.dims();
+    assert_eq!(
+        old_log_probs.dims(),
+        dims,
+        "dapo_clipped_surrogate_loss_burn: old_log_probs dims {:?} != log_probs dims {:?}",
+        old_log_probs.dims(),
+        dims
+    );
+    assert_eq!(
+        advantages.dims(),
+        dims,
+        "dapo_clipped_surrogate_loss_burn: advantages dims {:?} != log_probs dims {:?}",
+        advantages.dims(),
+        dims
+    );
+    assert_eq!(
+        mask.dims(),
+        dims,
+        "dapo_clipped_surrogate_loss_burn: mask dims {:?} != log_probs dims {:?}",
+        mask.dims(),
+        dims
+    );
+    assert!(
+        eps_low.is_finite() && eps_low >= 0.0,
+        "dapo_clipped_surrogate_loss_burn: invalid eps_low {eps_low}"
+    );
+    assert!(
+        eps_high.is_finite() && eps_high >= 0.0,
+        "dapo_clipped_surrogate_loss_burn: invalid eps_high {eps_high}"
+    );
+
+    let active_bool = mask.greater_elem(0.0f32);
+    let inactive_bool = active_bool.clone().bool_not();
+    // Sanitize inactive lanes BEFORE subtraction/exp/mul so `NaN * 0` cannot poison fwd or bwd.
+    let safe_lp = log_probs.mask_fill(inactive_bool.clone(), 0.0f32);
+    let safe_olp = old_log_probs.mask_fill(inactive_bool.clone(), 0.0f32);
+    let safe_adv = advantages.mask_fill(inactive_bool, 0.0f32);
+
+    let lo = (1.0f32 - eps_low).max(0.0);
+    let hi = 1.0f32 + eps_high;
+    let ratio = (safe_lp - safe_olp).clamp(-20.0f32, 20.0f32).exp();
     let clipped = ratio.clone().clamp(lo, hi);
-    let surr1 = ratio * advantages.clone();
-    let surr2 = clipped * advantages;
+    let surr1 = ratio * safe_adv.clone();
+    let surr2 = clipped * safe_adv;
     let obj = surr1.min_pair(surr2);
-    let active = mask.greater_elem(0.0f32).float();
+    let active = active_bool.float();
     let denom = active.clone().sum().clamp_min(1.0f32);
     (obj.neg() * active).sum() / denom
 }
@@ -2207,5 +2259,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave45b_cpu_dapo_f64_rejects_overflowing_f32_loss() {
+        let err = dapo_clipped_surrogate_loss_checked(
+            &[0.0f32],
+            &[-20.0f32],
+            &[-1e31f32],
+            &[1.0f32],
+            0.2,
+            0.28,
+        )
+        .expect_err("unrepresentable f32 DAPO loss must return Err(NonFinite), not Ok(+Inf)");
+        assert!(matches!(err, DistillError::NonFinite { .. }), "got {err:?}");
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn wave45b_burn_dapo_sanitizes_inactive_nan_fwd_and_bwd() {
+        use burn_autodiff::Autodiff;
+        use burn_core::tensor::{Tensor, TensorData};
+        use burn_ndarray::NdArray;
+        type B = Autodiff<NdArray<f32>>;
+        let dev = Default::default();
+
+        // Single inactive NaN lane: forward == 0.0 AND gradient == 0.0 (no NaN*0 poisoning).
+        let lp = Tensor::<B, 1>::from_data(TensorData::new(vec![0.5f32], [1]), &dev).require_grad();
+        let olp = Tensor::<B, 1>::from_data(TensorData::new(vec![f32::INFINITY], [1]), &dev);
+        let adv = Tensor::<B, 1>::from_data(TensorData::new(vec![f32::NAN], [1]), &dev);
+        let mask = Tensor::<B, 1>::from_data(TensorData::new(vec![0.0f32], [1]), &dev);
+        let loss = dapo_clipped_surrogate_loss_burn(lp.clone(), olp, adv, mask, 0.2, 0.28);
+        let loss_v = loss.clone().inner().into_data().to_vec::<f32>().unwrap();
+        assert_eq!(loss_v, vec![0.0f32]);
+        let grads = loss.backward();
+        let g_lp = lp.grad(&grads).unwrap().into_data().to_vec::<f32>().unwrap();
+        assert_eq!(g_lp, vec![0.0f32]);
+
+        // Mixed active + inactive NaN lanes match CPU checked DAPO and zero inactive grad.
+        let lp2 = Tensor::<B, 1>::from_data(TensorData::new(vec![-0.4f32, f32::NAN], [2]), &dev)
+            .require_grad();
+        let olp2 = Tensor::<B, 1>::from_data(TensorData::new(vec![-0.5f32, f32::NAN], [2]), &dev);
+        let adv2 = Tensor::<B, 1>::from_data(TensorData::new(vec![1.25f32, f32::NAN], [2]), &dev);
+        let mask2 = Tensor::<B, 1>::from_data(TensorData::new(vec![1.0f32, 0.0f32], [2]), &dev);
+        let loss2 = dapo_clipped_surrogate_loss_burn(lp2.clone(), olp2, adv2, mask2, 0.2, 0.28);
+        let cpu_ref =
+            dapo_clipped_surrogate_loss_checked(&[-0.4], &[-0.5], &[1.25], &[1.0], 0.2, 0.28)
+                .unwrap();
+        let lv2 = loss2.clone().inner().into_data().to_vec::<f32>().unwrap()[0];
+        assert!((lv2 - cpu_ref).abs() < 1e-6, "lv2={lv2} ref={cpu_ref}");
+        let grads2 = loss2.backward();
+        let g_lp2 = lp2.grad(&grads2).unwrap().into_data().to_vec::<f32>().unwrap();
+        assert!(g_lp2[0].is_finite() && g_lp2[0] != 0.0);
+        assert_eq!(g_lp2[1], 0.0f32);
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    #[should_panic(expected = "dims")]
+    fn wave45b_burn_dapo_rejects_broadcast_shape_mismatch() {
+        use burn_core::tensor::{Tensor, TensorData};
+        use burn_ndarray::NdArray;
+        type B = NdArray<f32>;
+        let dev = Default::default();
+        let lp = Tensor::<B, 1>::from_data(TensorData::new(vec![0.1f32, 0.2], [2]), &dev);
+        let olp = Tensor::<B, 1>::from_data(TensorData::new(vec![0.1f32], [1]), &dev);
+        let adv = Tensor::<B, 1>::from_data(TensorData::new(vec![1.0f32, 1.0], [2]), &dev);
+        let mask = Tensor::<B, 1>::from_data(TensorData::new(vec![1.0f32, 1.0], [2]), &dev);
+        let _ = dapo_clipped_surrogate_loss_burn(lp, olp, adv, mask, 0.2, 0.28);
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    #[should_panic(expected = "invalid eps")]
+    fn wave45b_burn_dapo_rejects_negative_or_nan_eps() {
+        use burn_core::tensor::{Tensor, TensorData};
+        use burn_ndarray::NdArray;
+        type B = NdArray<f32>;
+        let dev = Default::default();
+        let t = Tensor::<B, 1>::from_data(TensorData::new(vec![0.1f32], [1]), &dev);
+        let _ = dapo_clipped_surrogate_loss_burn(t.clone(), t.clone(), t.clone(), t, -0.1, 0.2);
     }
 }

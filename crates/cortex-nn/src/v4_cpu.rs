@@ -1567,8 +1567,12 @@ impl CpuV4Net {
     }
 
     /// Forces a specific SIMD tier (`Scalar`, `Avx2`, `Avx512`) for parity testing.
+    ///
+    /// # Panics
+    /// Panics if the requested tier is not supported by the host CPU.
     #[inline]
     pub fn with_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         if self.tier != tier {
             self.tier = tier;
             self.model_gen = next_model_gen();
@@ -1576,8 +1580,13 @@ impl CpuV4Net {
         self
     }
 
+    /// Forces a specific SIMD tier (`Scalar`, `Avx2`, `Avx512`) for parity testing.
+    ///
+    /// # Panics
+    /// Panics if the requested tier is not supported by the host CPU.
     #[inline]
     pub fn set_tier(&mut self, tier: SimdTier) {
+        tier.assert_supported();
         if self.tier != tier {
             self.tier = tier;
             self.model_gen = next_model_gen();

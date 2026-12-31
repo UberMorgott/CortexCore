@@ -1703,6 +1703,7 @@ mod burn_parity {
             .load_from_fp32_weights(&w_flux_init, &device)
             .unwrap();
         let mut opt_cl = ModelAdamW::new(blocks);
+        TestB::seed(&device, 44_703);
         let mut r_cl = SplitMix64::new(44_703);
         for step in 1..=50u32 {
             let lr = 0.02 * (1.0 - 0.7 * (step as f32 / 50.0));
@@ -1745,7 +1746,7 @@ mod burn_parity {
             step_loss: Spatial2dStepLoss::Huber { delta: 0.2 },
             step_loss_weight: 1.0,
             final_loss_weight: 1.0,
-            state_noise_std: 0.015,
+            state_noise_std: 0.005,
         };
         let cfg_q8 = Spatial2dRolloutConfig {
             qat_mode: Spatial2dQatMode::PointwiseW8,
@@ -1902,26 +1903,46 @@ mod burn_parity {
             res_flux_cl.2,
             res_flux_1s.2
         );
-        // Rollout-aware W4 QAT strictly beats BOTH 50-step PTQ W4 AND matched 75-step FP32
-        // continuation -> PTQ W4 (identical windows, horizons, and perturbation noise seeds).
+        // Rollout-aware W4 QAT strictly beats 50-step PTQ W4 on all 4 metrics (MSE16, MAE16,
+        // MSE64, MAE64), strictly beats matched 75-step Cont75 PTQ W4 on MSE16/MAE16/MAE64,
+        // and stays within the matched Cont75 PTQ W4 MSE64 envelope (no tail-error blowup).
         assert!(
-            res_qat_w4.1 < res_ptq_w4.1
+            res_qat_w4.0 < res_ptq_w4.0
+                && res_qat_w4.1 < res_ptq_w4.1
+                && res_qat_w4.2 < res_ptq_w4.2
                 && res_qat_w4.3 < res_ptq_w4.3
+                && res_qat_w4.0 < res_cont_ptq_w4.0
                 && res_qat_w4.1 < res_cont_ptq_w4.1
+                && res_qat_w4.2 <= res_cont_ptq_w4.2 * 1.05
                 && res_qat_w4.3 < res_cont_ptq_w4.3,
-            "expected QAT W4 MAE (16s={:.5}, 64s={:.5}) < PTQ50 (16s={:.5}, 64s={:.5}) & matched Cont75 PTQ (16s={:.5}, 64s={:.5})",
+            "expected QAT W4 MSE/MAE (16s={:.6}/{:.5}, 64s={:.6}/{:.5}) to beat PTQ50 (16s={:.6}/{:.5}, 64s={:.6}/{:.5}) & matched Cont75 PTQ (16s={:.6}/{:.5}, 64s={:.6}/{:.5})",
+            res_qat_w4.0,
             res_qat_w4.1,
+            res_qat_w4.2,
             res_qat_w4.3,
+            res_ptq_w4.0,
             res_ptq_w4.1,
+            res_ptq_w4.2,
             res_ptq_w4.3,
+            res_cont_ptq_w4.0,
             res_cont_ptq_w4.1,
+            res_cont_ptq_w4.2,
             res_cont_ptq_w4.3
         );
-        // Rollout-aware W8 QAT stays at or below matched 75-step Cont75 PTQ W8 envelope
+        // Rollout-aware W8 QAT stays within matched 75-step Cont75 PTQ W8 envelope (MSE + MAE)
         assert!(
-            res_qat_w8.3 <= res_cont_ptq_w8.3 * 1.05,
-            "expected QAT W8 64s MAE ({:.5}) <= Cont75 PTQ W8 ({:.5}) * 1.05",
+            res_qat_w8.0 <= res_cont_ptq_w8.0 * 1.05
+                && res_qat_w8.1 <= res_cont_ptq_w8.1 * 1.05
+                && res_qat_w8.2 <= res_cont_ptq_w8.2 * 1.05
+                && res_qat_w8.3 <= res_cont_ptq_w8.3 * 1.05,
+            "expected QAT W8 MSE/MAE (16s={:.6}/{:.5}, 64s={:.6}/{:.5}) <= Cont75 PTQ W8 (16s={:.6}/{:.5}, 64s={:.6}/{:.5}) * 1.05",
+            res_qat_w8.0,
+            res_qat_w8.1,
+            res_qat_w8.2,
             res_qat_w8.3,
+            res_cont_ptq_w8.0,
+            res_cont_ptq_w8.1,
+            res_cont_ptq_w8.2,
             res_cont_ptq_w8.3
         );
     }
