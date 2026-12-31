@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 /// (`gamma = 0` uniform average over `[0, t]`: `1 / sqrt(12)`).
 pub const MAX_POWER_EMA_REL_WIDTH: f64 = 0.288_675_134_594_812_87;
 
+/// Minimum supported relative standard deviation `sigma_rel` before clamping to the sharp-EMA
+/// exponent bound (`gamma = 1e6`) so `1 / sigma_rel^2` never overflows in Newton-Raphson.
+pub const MIN_POWER_EMA_REL_WIDTH: f64 = 1e-6;
+
 /// Power-function EMA profile `p_gamma(x) = (gamma + 1) * x^gamma` on `x in [0, 1]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PowerEmaProfile {
@@ -57,7 +61,7 @@ impl PowerEmaProfile {
     /// Clamps `sigma_rel >= MAX_POWER_EMA_REL_WIDTH` to `gamma = 0.0` and tiny/non-positive values
     /// to a safe large exponent.
     pub fn gamma_for_rel_width(sigma_rel: f64) -> f64 {
-        if !sigma_rel.is_finite() || sigma_rel <= 0.0 {
+        if !sigma_rel.is_finite() || sigma_rel <= MIN_POWER_EMA_REL_WIDTH {
             return 1e6;
         }
         if sigma_rel >= MAX_POWER_EMA_REL_WIDTH {
@@ -159,18 +163,21 @@ impl PowerEmaBank {
         &self.snapshots
     }
 
-    /// Advances the bank by one training step using `live_weights` (zero allocations).
-    ///
-    /// # Panics
-    /// Panics if `live_weights.len() != self.param_count()`.
-    pub fn update(&mut self, live_weights: &[f32]) {
+    /// Fallible zero-allocation step update validating length and finiteness of `live_weights`
+    /// BEFORE incrementing `self.step` or mutating any snapshot.
+    pub fn try_update(&mut self, live_weights: &[f32]) -> Result<(), String> {
         let n = self.param_count();
-        assert_eq!(
-            live_weights.len(),
-            n,
-            "PowerEmaBank::update length mismatch: expected {n}, got {}",
-            live_weights.len()
-        );
+        if live_weights.len() != n {
+            return Err(format!(
+                "PowerEmaBank::update length mismatch: expected {n}, got {}",
+                live_weights.len()
+            ));
+        }
+        if let Some(idx) = live_weights.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "PowerEmaBank::update: non-finite live weight at index {idx}"
+            ));
+        }
         self.step = self.step.saturating_add(1);
         let t = self.step;
         for snap in &mut self.snapshots {
@@ -178,13 +185,23 @@ impl PowerEmaBank {
             if t == 1 {
                 snap.weights.copy_from_slice(live_weights);
             } else {
-                let beta = PowerEmaProfile::beta_at_step(t, snap.profile.gamma) as f32;
-                let one_minus = 1.0f32 - beta;
+                let beta = PowerEmaProfile::beta_at_step(t, snap.profile.gamma);
+                let one_minus = 1.0 - beta;
                 for (dst, &src) in snap.weights.iter_mut().zip(live_weights.iter()) {
-                    *dst = (*dst) * beta + src * one_minus;
+                    *dst = ((*dst as f64) * beta + (src as f64) * one_minus) as f32;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Advances the bank by one training step using `live_weights` (zero allocations).
+    ///
+    /// # Panics
+    /// Panics if `live_weights.len() != self.param_count()` or if any live weight is non-finite.
+    pub fn update(&mut self, live_weights: &[f32]) {
+        self.try_update(live_weights)
+            .unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// Offline synthesis of any `target_sigma_rel` into caller-owned `out` (zero allocations when
@@ -220,13 +237,174 @@ fn power_profile_inner_product(gamma_i: f64, t_i: u64, gamma_j: f64, t_j: u64) -
     m * ((a_short / (a_short + 1.0)) - ratio_long * tail_diff)
 }
 
+/// Solves the reduced affine Gram system on deduplicated, well-separated `profiles` (`u >= 1`),
+/// using purely stack-allocated scratch for `u <= 8` (zero heap allocations).
+fn solve_reduced_unique_weights(
+    profiles: &[(f64, u64)],
+    target_gamma: f64,
+    target_step: u64,
+    weights_out: &mut [f64],
+) {
+    let u = profiles.len();
+    if u == 1 {
+        weights_out[0] = 1.0;
+        return;
+    }
+
+    // Substitute w_{u-1} = 1 - sum_{i < u-1} w_i so sum(w) == 1 holds identically.
+    let m = u - 1;
+    let (gk, tk) = profiles[m];
+    let g_kk = power_profile_inner_product(gk, tk, gk, tk);
+    let b_k = power_profile_inner_product(gk, tk, target_gamma, target_step);
+
+    if u == 2 {
+        let (g0, t0) = profiles[0];
+        let g_00 = power_profile_inner_product(g0, t0, g0, t0);
+        let g_01 = power_profile_inner_product(g0, t0, gk, tk);
+        let b_0 = power_profile_inner_product(g0, t0, target_gamma, target_step);
+        let a00 = g_00 - 2.0 * g_01 + g_kk;
+        let c0 = b_0 - b_k - g_01 + g_kk;
+        let scale = (g_00 + g_kk).max(1e-18);
+        let w0 = if a00 > 1e-8 * scale {
+            let cand = c0 / a00;
+            if cand.is_finite() { cand } else { 0.5 }
+        } else {
+            0.5
+        };
+        weights_out[0] = w0;
+        weights_out[1] = 1.0 - w0;
+        return;
+    }
+
+    if u == 3 {
+        let mut a = [[0.0f64; 2]; 2];
+        let mut c = [0.0f64; 2];
+        for i in 0..2 {
+            let (gi, ti) = profiles[i];
+            let g_ik = power_profile_inner_product(gi, ti, gk, tk);
+            let b_i = power_profile_inner_product(gi, ti, target_gamma, target_step);
+            c[i] = b_i - b_k - g_ik + g_kk;
+            for j in 0..2 {
+                let (gj, tj) = profiles[j];
+                let g_ij = power_profile_inner_product(gi, ti, gj, tj);
+                let g_jk = power_profile_inner_product(gj, tj, gk, tk);
+                a[i][j] = g_ij - g_ik - g_jk + g_kk;
+            }
+        }
+        let diag_sum = (a[0][0] + a[1][1]).max(1e-18);
+        let ridge = 1e-14 * diag_sum;
+        let a00 = a[0][0] + ridge;
+        let a11 = a[1][1] + ridge;
+        let a01 = a[0][1];
+        let det = a00 * a11 - a01 * a01;
+        if det <= 1e-10 * (a00 * a11).max(1e-30) {
+            weights_out.fill(1.0 / 3.0);
+        } else {
+            let w0 = (a11 * c[0] - a01 * c[1]) / det;
+            let w1 = (a00 * c[1] - a01 * c[0]) / det;
+            if w0.is_finite() && w1.is_finite() {
+                weights_out[0] = w0;
+                weights_out[1] = w1;
+                weights_out[2] = 1.0 - w0 - w1;
+            } else {
+                weights_out.fill(1.0 / 3.0);
+            }
+        }
+        return;
+    }
+
+    // General u >= 4: Gaussian elimination with partial pivoting on m x m SPD reduced Gram matrix.
+    // Stack arrays for u <= 8 (m <= 7) -> genuinely 0 heap allocations!
+    let mut a_stack = [0.0f64; 49];
+    let mut c_stack = [0.0f64; 7];
+    let mut a_heap = Vec::new();
+    let mut c_heap = Vec::new();
+    let (a, c): (&mut [f64], &mut [f64]) = if m <= 7 {
+        (&mut a_stack[..m * m], &mut c_stack[..m])
+    } else {
+        a_heap.resize(m * m, 0.0f64);
+        c_heap.resize(m, 0.0f64);
+        (&mut a_heap, &mut c_heap)
+    };
+
+    let mut trace = 0.0f64;
+    for i in 0..m {
+        let (gi, ti) = profiles[i];
+        let g_ik = power_profile_inner_product(gi, ti, gk, tk);
+        let b_i = power_profile_inner_product(gi, ti, target_gamma, target_step);
+        c[i] = b_i - b_k - g_ik + g_kk;
+        for j in 0..m {
+            let (gj, tj) = profiles[j];
+            let g_ij = power_profile_inner_product(gi, ti, gj, tj);
+            let g_jk = power_profile_inner_product(gj, tj, gk, tk);
+            let val = g_ij - g_ik - g_jk + g_kk;
+            a[i * m + j] = val;
+            if i == j {
+                trace += val;
+            }
+        }
+    }
+    let diag_scale = (trace / m as f64).max(1e-18);
+    let ridge = 1e-13 * diag_scale;
+    for i in 0..m {
+        a[i * m + i] += ridge;
+    }
+
+    for col in 0..m {
+        let mut piv = col;
+        let mut best = a[col * m + col].abs();
+        for row in (col + 1)..m {
+            let v = a[row * m + col].abs();
+            if v > best {
+                best = v;
+                piv = row;
+            }
+        }
+        if piv != col {
+            for j in col..m {
+                a.swap(col * m + j, piv * m + j);
+            }
+            c.swap(col, piv);
+        }
+        let diag = a[col * m + col];
+        if !diag.is_finite() || diag.abs() <= 1e-10 * diag_scale {
+            weights_out.fill(1.0 / u as f64);
+            return;
+        }
+        for row in (col + 1)..m {
+            let f = a[row * m + col] / diag;
+            a[row * m + col] = 0.0;
+            for j in (col + 1)..m {
+                a[row * m + j] -= f * a[col * m + j];
+            }
+            c[row] -= f * c[col];
+        }
+    }
+
+    let mut sum_w = 0.0f64;
+    for row in (0..m).rev() {
+        let mut rhs = c[row];
+        for j in (row + 1)..m {
+            rhs -= a[row * m + j] * weights_out[j];
+        }
+        let val = rhs / a[row * m + row];
+        if !val.is_finite() {
+            weights_out.fill(1.0 / u as f64);
+            return;
+        }
+        weights_out[row] = val;
+        sum_w += val;
+    }
+    weights_out[m] = 1.0 - sum_w;
+}
+
 /// Solves affine-constrained (`sum(w) = 1`) least-squares synthesis weights `w` minimizing
 /// `|| sum_i w_i p_{gamma_i, t_i} - p_{target_gamma, target_step} ||_2^2` in `f64` with zero
 /// external dependencies.
 ///
-/// Uses exact 1×1 (`K=2`) and 2×2 (`K=3`) closed-form solves on the reduced affine basis
-/// `d_i = p_i - p_{K-1}` (preserving constant parameters bit-for-bit!) and Gaussian elimination
-/// with partial pivoting for `K >= 4`.
+/// Merges degenerate near-identical profiles (`|gamma_i - gamma_j| <= 1e-4 * max(1, gamma_i)` at
+/// the same step) to prevent catastrophic cancellation, checks relative conditioning of the
+/// reduced Gram matrix, and uses strictly stack-only scratch for `K <= 8` (zero heap allocs).
 pub fn solve_post_hoc_ema_weights(
     profiles: &[(f64, u64)],
     target_gamma: f64,
@@ -260,126 +438,64 @@ pub fn solve_post_hoc_ema_weights(
         return Ok(());
     }
 
-    // Substitute w_{k-1} = 1 - sum_{i < k-1} w_i so sum(w) == 1 holds identically.
-    let m = k - 1;
-    let (gk, tk) = profiles[m];
-    let g_kk = power_profile_inner_product(gk, tk, gk, tk);
-    let b_k = power_profile_inner_product(gk, tk, target_gamma, target_step);
+    // Merge degenerate near-identical profiles into representative clusters (stack-only for k <= 8).
+    let mut rep_stack = [(0.0f64, 0u64); 8];
+    let mut cnt_stack = [0usize; 8];
+    let mut assign_stack = [0usize; 8];
+    let mut w_rep_stack = [0.0f64; 8];
 
-    if k == 2 {
-        let (g0, t0) = profiles[0];
-        let g_00 = power_profile_inner_product(g0, t0, g0, t0);
-        let g_01 = power_profile_inner_product(g0, t0, gk, tk);
-        let b_0 = power_profile_inner_product(g0, t0, target_gamma, target_step);
-        let a00 = g_00 - 2.0 * g_01 + g_kk;
-        let c0 = b_0 - b_k - g_01 + g_kk;
-        let w0 = if a00.abs() > 1e-18 { c0 / a00 } else { 0.5 };
-        weights_out[0] = w0;
-        weights_out[1] = 1.0 - w0;
-        return Ok(());
-    }
+    let mut rep_heap = Vec::new();
+    let mut cnt_heap = Vec::new();
+    let mut assign_heap = Vec::new();
+    let mut w_rep_heap = Vec::new();
 
-    if k == 3 {
-        let mut a = [[0.0f64; 2]; 2];
-        let mut c = [0.0f64; 2];
-        for i in 0..2 {
-            let (gi, ti) = profiles[i];
-            let g_ik = power_profile_inner_product(gi, ti, gk, tk);
-            let b_i = power_profile_inner_product(gi, ti, target_gamma, target_step);
-            c[i] = b_i - b_k - g_ik + g_kk;
-            for j in 0..2 {
-                let (gj, tj) = profiles[j];
-                let g_ij = power_profile_inner_product(gi, ti, gj, tj);
-                let g_jk = power_profile_inner_product(gj, tj, gk, tk);
-                a[i][j] = g_ij - g_ik - g_jk + g_kk;
+    let (reps, cnts, assigns, w_reps) = if k <= 8 {
+        (
+            &mut rep_stack[..k],
+            &mut cnt_stack[..k],
+            &mut assign_stack[..k],
+            &mut w_rep_stack[..k],
+        )
+    } else {
+        rep_heap.resize(k, (0.0f64, 0u64));
+        cnt_heap.resize(k, 0usize);
+        assign_heap.resize(k, 0usize);
+        w_rep_heap.resize(k, 0.0f64);
+        (
+            rep_heap.as_mut_slice(),
+            cnt_heap.as_mut_slice(),
+            assign_heap.as_mut_slice(),
+            w_rep_heap.as_mut_slice(),
+        )
+    };
+
+    let mut u = 0usize;
+    for (i, &(gi, ti)) in profiles.iter().enumerate() {
+        let mut found = None;
+        for (c_idx, &(gr, tr)) in reps.iter().enumerate().take(u) {
+            if tr == ti && (gi - gr).abs() <= 1e-4 * gi.max(gr).max(1.0) {
+                found = Some(c_idx);
+                break;
             }
         }
-        let ridge = 1e-14 * (a[0][0] + a[1][1]).max(1e-18);
-        let a00 = a[0][0] + ridge;
-        let a11 = a[1][1] + ridge;
-        let a01 = a[0][1];
-        let det = a00 * a11 - a01 * a01;
-        if det.abs() <= 1e-30 {
-            let w = 1.0 / 3.0;
-            weights_out.fill(w);
+        if let Some(c_idx) = found {
+            let prev_n = cnts[c_idx] as f64;
+            reps[c_idx].0 = (reps[c_idx].0 * prev_n + gi) / (prev_n + 1.0);
+            cnts[c_idx] += 1;
+            assigns[i] = c_idx;
         } else {
-            let w0 = (a11 * c[0] - a01 * c[1]) / det;
-            let w1 = (a00 * c[1] - a01 * c[0]) / det;
-            weights_out[0] = w0;
-            weights_out[1] = w1;
-            weights_out[2] = 1.0 - w0 - w1;
-        }
-        return Ok(());
-    }
-
-    // General K >= 4: Gaussian elimination with partial pivoting on m x m SPD reduced Gram matrix.
-    let mut a = vec![0.0f64; m * m];
-    let mut c = vec![0.0f64; m];
-    let mut trace = 0.0f64;
-    for i in 0..m {
-        let (gi, ti) = profiles[i];
-        let g_ik = power_profile_inner_product(gi, ti, gk, tk);
-        let b_i = power_profile_inner_product(gi, ti, target_gamma, target_step);
-        c[i] = b_i - b_k - g_ik + g_kk;
-        for j in 0..m {
-            let (gj, tj) = profiles[j];
-            let g_ij = power_profile_inner_product(gi, ti, gj, tj);
-            let g_jk = power_profile_inner_product(gj, tj, gk, tk);
-            let val = g_ij - g_ik - g_jk + g_kk;
-            a[i * m + j] = val;
-            if i == j {
-                trace += val;
-            }
-        }
-    }
-    let ridge = 1e-13 * (trace / m as f64).max(1e-18);
-    for i in 0..m {
-        a[i * m + i] += ridge;
-    }
-
-    for col in 0..m {
-        let mut piv = col;
-        let mut best = a[col * m + col].abs();
-        for row in (col + 1)..m {
-            let v = a[row * m + col].abs();
-            if v > best {
-                best = v;
-                piv = row;
-            }
-        }
-        if piv != col {
-            for j in col..m {
-                a.swap(col * m + j, piv * m + j);
-            }
-            c.swap(col, piv);
-        }
-        let diag = a[col * m + col];
-        if diag.abs() <= 1e-30 {
-            let w = 1.0 / k as f64;
-            weights_out.fill(w);
-            return Ok(());
-        }
-        for row in (col + 1)..m {
-            let f = a[row * m + col] / diag;
-            a[row * m + col] = 0.0;
-            for j in (col + 1)..m {
-                a[row * m + j] -= f * a[col * m + j];
-            }
-            c[row] -= f * c[col];
+            reps[u] = (gi, ti);
+            cnts[u] = 1;
+            assigns[i] = u;
+            u += 1;
         }
     }
 
-    let mut sum_w = 0.0f64;
-    for row in (0..m).rev() {
-        let mut rhs = c[row];
-        for j in (row + 1)..m {
-            rhs -= a[row * m + j] * weights_out[j];
-        }
-        let val = rhs / a[row * m + row];
-        weights_out[row] = val;
-        sum_w += val;
+    solve_reduced_unique_weights(&reps[..u], target_gamma, target_step, &mut w_reps[..u]);
+    for i in 0..k {
+        let c_idx = assigns[i];
+        weights_out[i] = w_reps[c_idx] / (cnts[c_idx] as f64);
     }
-    weights_out[m] = 1.0 - sum_w;
     Ok(())
 }
 
@@ -387,7 +503,8 @@ pub fn solve_post_hoc_ema_weights(
 /// `snapshots`, writing the reconstructed weights into `out`.
 ///
 /// Uses stack-only scratch for `snapshots.len() <= 8` (zero heap allocations when
-/// `out.capacity() >= param_count`).
+/// `out.capacity() >= param_count`). Rejects non-finite snapshot weights BEFORE mutating `out`
+/// and accumulates affine differences in `f64` for bit-exact constant preservation.
 pub fn synthesize_post_hoc_ema(
     snapshots: &[PowerEmaSnapshot],
     target_sigma_rel: f64,
@@ -401,6 +518,11 @@ pub fn synthesize_post_hoc_ema(
     if step == 0 {
         return Err("synthesize_post_hoc_ema: step must be >= 1".into());
     }
+    if !target_sigma_rel.is_finite() || target_sigma_rel <= 0.0 {
+        return Err(format!(
+            "synthesize_post_hoc_ema: invalid target_sigma_rel: {target_sigma_rel}"
+        ));
+    }
     let n = snapshots[0].weights.len();
     for (idx, snap) in snapshots.iter().enumerate() {
         if snap.weights.len() != n {
@@ -412,6 +534,11 @@ pub fn synthesize_post_hoc_ema(
         if snap.step == 0 {
             return Err(format!(
                 "synthesize_post_hoc_ema: snapshot #{idx} has uninitialized step 0"
+            ));
+        }
+        if let Some(elem_idx) = snap.weights.iter().position(|v| !v.is_finite()) {
+            return Err(format!(
+                "synthesize_post_hoc_ema: snapshot #{idx} has non-finite weight at index {elem_idx}"
             ));
         }
     }
@@ -445,11 +572,14 @@ pub fn synthesize_post_hoc_ema(
 
     out.clear();
     out.resize(n, 0.0f32);
-    for (snap, &w) in snapshots.iter().zip(coeffs.iter()) {
-        let wf = w as f32;
-        for (dst, &src) in out.iter_mut().zip(snap.weights.iter()) {
-            *dst += src * wf;
+    let base_weights = &snapshots[k - 1].weights;
+    for idx in 0..n {
+        let base = base_weights[idx] as f64;
+        let mut acc = base;
+        for j in 0..(k - 1) {
+            acc += coeffs[j] * ((snapshots[j].weights[idx] as f64) - base);
         }
+        out[idx] = acc as f32;
     }
     Ok(())
 }
@@ -619,7 +749,77 @@ mod tests {
         }
         const_bank.synthesize_into(0.08, &mut synth).unwrap();
         for &v in &synth {
-            assert!((v - 3.25).abs() < 1e-6, "constant invariance broken: {v}");
+            assert_eq!(v, 3.25f32, "constant invariance broken: {v}");
         }
+    }
+
+    #[test]
+    fn wave45b_power_ema_conditioning_finiteness_tiny_sigma_and_k8_stack() {
+        // 1. Near-identical profiles `[1.0, 1.000001]` with constant 3.25 must NOT blow up
+        //    to -2.15M cancellation; must produce exact 3.25 and bounded weights!
+        let snaps = vec![
+            PowerEmaSnapshot {
+                profile: PowerEmaProfile::from_gamma(1.0),
+                step: 1000,
+                weights: vec![3.25f32; 16],
+            },
+            PowerEmaSnapshot {
+                profile: PowerEmaProfile::from_gamma(1.000_001),
+                step: 1000,
+                weights: vec![3.25f32; 16],
+            },
+        ];
+        let mut w_out = [0.0f64; 2];
+        solve_post_hoc_ema_weights(
+            &[(1.0, 1000), (1.000_001, 1000)],
+            5.0,
+            1000,
+            &mut w_out,
+        )
+        .unwrap();
+        assert!(
+            w_out[0].abs() <= 1.0 && w_out[1].abs() <= 1.0 && (w_out[0] + w_out[1] - 1.0).abs() < 1e-12,
+            "near-identical weights blew up: {w_out:?}"
+        );
+        let mut out = Vec::with_capacity(16);
+        synthesize_post_hoc_ema(&snaps, 0.10, 1000, &mut out).unwrap();
+        assert_eq!(out, vec![3.25f32; 16]);
+
+        // 2. Non-finite live weights rejected BEFORE mutating bank snapshots or step.
+        let mut bank = PowerEmaBank::default_bank(8);
+        bank.update(&[1.5f32; 8]);
+        let before_snaps = bank.snapshots().to_vec();
+        let before_step = bank.step();
+        let mut bad_live = [1.5f32; 8];
+        bad_live[3] = f32::NAN;
+        assert!(bank.try_update(&bad_live).is_err());
+        assert_eq!(bank.step(), before_step);
+        assert_eq!(bank.snapshots(), before_snaps.as_slice());
+
+        // 3. Non-finite snapshot weights rejected BEFORE mutating `out`.
+        let mut bad_snaps = before_snaps;
+        bad_snaps[1].weights[2] = f32::INFINITY;
+        let sentinel = vec![42.0f32; 8];
+        let mut out_keep = sentinel.clone();
+        assert!(synthesize_post_hoc_ema(&bad_snaps, 0.08, 1, &mut out_keep).is_err());
+        assert_eq!(out_keep, sentinel, "failed synthesis must not mutate out");
+
+        // 4. Tiny positive sigma_rel clamped cleanly (no NaN/Inf in Newton-Raphson).
+        for &tiny in &[1e-200, 1e-12, 1e-7, 1e-6, 0.0, -0.1, f64::NAN] {
+            let g = PowerEmaProfile::gamma_for_rel_width(tiny);
+            assert!(g.is_finite() && (0.0..=1e6).contains(&g), "tiny={tiny} -> g={g}");
+        }
+
+        // 5. K = 8 stack-only solver path (4..=8) preserves constants and matches affine sum=1.
+        let sigmas8 = [0.03, 0.05, 0.07, 0.09, 0.12, 0.16, 0.21, 0.26];
+        let mut bank8 = PowerEmaBank::new(&sigmas8, 12);
+        for _ in 0..20 {
+            bank8.update(&[2.75f32; 12]);
+        }
+        let mut out8 = Vec::with_capacity(12);
+        let ptr8 = out8.as_ptr();
+        bank8.synthesize_into(0.11, &mut out8).unwrap();
+        assert_eq!(out8.as_ptr(), ptr8);
+        assert_eq!(out8, vec![2.75f32; 12]);
     }
 }

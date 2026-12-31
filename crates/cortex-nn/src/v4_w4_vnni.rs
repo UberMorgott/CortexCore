@@ -222,10 +222,7 @@ impl PackedW4Group32Matrix {
         if src.iter().any(|&v| !v.is_finite()) {
             return Err("PackedW4Group32Matrix: non-finite weight (NaN or Inf)");
         }
-        if src.iter().any(|&v| {
-            let raw = v.abs() / 7.0;
-            raw > 65_504.0 || !f16_to_f32(f32_to_f16(raw)).is_finite()
-        }) {
+        if src.iter().any(|&v| crate::v4_vnni::w4_raw_scale_overflows_f16(v)) {
             return Err("PackedW4Group32Matrix: weight overflows FP16 group scale");
         }
         let d_in = self.d_in;
@@ -5582,6 +5579,7 @@ impl CpuV4W4Net {
 
     #[inline]
     pub fn with_backend(mut self, backend: VnniBackend) -> Self {
+        backend.assert_supported();
         if self.backend != backend {
             self.backend = backend;
             self.model_gen = next_model_gen();
@@ -5596,6 +5594,7 @@ impl CpuV4W4Net {
 
     #[inline]
     pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         if self.fp32_tier != tier {
             self.fp32_tier = tier;
             self.model_gen = next_model_gen();

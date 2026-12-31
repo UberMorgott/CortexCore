@@ -65,7 +65,15 @@ pub fn wgpu_moe_sparse_enabled() -> bool {
     crate::v4_wgpu_kernels::moe_sparse_switch()
 }
 
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn wgpu_moe_sparse_dispatch_count() -> u64 {
+    crate::v4_wgpu_kernels::moe_sparse_dispatch_count()
+}
+
 /// Test-only override for the WGPU adapter storage buffer binding byte limit (`0` = real adapter).
+/// Clamped to `min(override, hardware_limit)` so overrides can only restrict, never exceed hardware.
 #[cfg(feature = "gpu-wgpu")]
 #[doc(hidden)]
 #[inline]
@@ -84,11 +92,12 @@ pub fn wgpu_moe_max_storage_buffer_bytes<B: Backend>(device: &B::Device) -> Opti
     use cubecl::prelude::Runtime;
 
     let wdev = (device as &dyn Any).downcast_ref::<WgpuDevice>()?;
+    let hw_limit = WgpuRuntime::client(wdev).properties().memory.max_page_size;
     let ov = WGPU_MOE_MAX_STORAGE_BYTES_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
     if ov > 0 {
-        return Some(ov);
+        return Some(ov.min(hw_limit));
     }
-    Some(WgpuRuntime::client(wdev).properties().memory.max_page_size)
+    Some(hw_limit)
 }
 
 #[cfg(feature = "gpu-wgpu")]
@@ -197,7 +206,74 @@ fn select_top_k_mask_iterative<B: Backend>(
 
 #[inline]
 fn select_top_k_mask_device<B: Backend>(biased: Tensor<B, 2>, top_k: usize) -> Tensor<B, 2> {
-    let [_, k] = biased.dims();
+    let [_t, k] = biased.dims();
+    #[cfg(feature = "gpu-wgpu")]
+    let t = _t;
+    #[cfg(feature = "gpu-wgpu")]
+    if t > 0
+        && k > 0
+        && let Some(limit) = wgpu_moe_max_storage_buffer_bytes::<B>(&biased.device())
+    {
+        if k <= 32 {
+            // Guard pairwise `[t, k, k]` materialization (`t * k * k * 4` bytes) against WGPU
+            // storage binding limits by chunking tokens or falling back to iterative O(t * k).
+            let pair_row_bytes = (k as u64).saturating_mul(k as u64).saturating_mul(4);
+            if pair_row_bytes > 0 && (t as u64).saturating_mul(pair_row_bytes) > limit {
+                if limit >= pair_row_bytes {
+                    let chunk_t = ((limit / pair_row_bytes) as usize).max(1);
+                    let mut chunks = Vec::with_capacity(t.div_ceil(chunk_t));
+                    let mut start = 0usize;
+                    while start < t {
+                        let end = (start + chunk_t).min(t);
+                        chunks.push(select_top_k_mask_pairwise(
+                            biased.clone().slice([start..end, 0..k]),
+                            top_k,
+                        ));
+                        start = end;
+                    }
+                    return Tensor::cat(chunks, 0).set_require_grad(false);
+                }
+                let iter_row_bytes = (k as u64).saturating_mul(4);
+                if iter_row_bytes > 0
+                    && (t as u64).saturating_mul(iter_row_bytes) > limit
+                    && limit >= iter_row_bytes
+                {
+                    let chunk_t = ((limit / iter_row_bytes) as usize).max(1);
+                    let mut chunks = Vec::with_capacity(t.div_ceil(chunk_t));
+                    let mut start = 0usize;
+                    while start < t {
+                        let end = (start + chunk_t).min(t);
+                        chunks.push(select_top_k_mask_iterative(
+                            biased.clone().slice([start..end, 0..k]),
+                            top_k,
+                        ));
+                        start = end;
+                    }
+                    return Tensor::cat(chunks, 0).set_require_grad(false);
+                }
+                return select_top_k_mask_iterative(biased, top_k);
+            }
+        } else {
+            let iter_row_bytes = (k as u64).saturating_mul(4);
+            if iter_row_bytes > 0
+                && (t as u64).saturating_mul(iter_row_bytes) > limit
+                && limit >= iter_row_bytes
+            {
+                let chunk_t = ((limit / iter_row_bytes) as usize).max(1);
+                let mut chunks = Vec::with_capacity(t.div_ceil(chunk_t));
+                let mut start = 0usize;
+                while start < t {
+                    let end = (start + chunk_t).min(t);
+                    chunks.push(select_top_k_mask_iterative(
+                        biased.clone().slice([start..end, 0..k]),
+                        top_k,
+                    ));
+                    start = end;
+                }
+                return Tensor::cat(chunks, 0).set_require_grad(false);
+            }
+        }
+    }
     if k <= 32 {
         select_top_k_mask_pairwise(biased, top_k)
     } else {
@@ -835,14 +911,28 @@ impl<B: Backend> V4MoeFfn<B> {
                     }
                 }
 
-                // Keep `[chunk_t, padded_cols]` FP32 buffers within the adapter's binding limit.
+                // Keep static concatenated dense weights AND `[chunk_t, padded_cols]` FP32 buffers
+                // within the adapter's binding limit. If static concatenated weights exceed `limit`,
+                // fall back to per-expert evaluation instead of attempting an oversized concat.
                 let max_cols = if s_ff == e_ff {
                     (k + 1).saturating_mul(e_ff)
                 } else {
                     k.saturating_mul(e_ff).max(s_ff)
                 };
                 let padded_cols = max_cols.next_multiple_of(128);
+                let dense_static_cat_bytes = (d.next_multiple_of(128) as u64)
+                    .saturating_mul(padded_cols as u64)
+                    .saturating_mul(4);
                 let row_bytes = (padded_cols as u64).saturating_mul(4);
+                if dense_static_cat_bytes > limit || (row_bytes > 0 && row_bytes > limit) {
+                    return self.eval_experts_per_expert_chunked(
+                        x_in,
+                        weights,
+                        use_bf16_amp,
+                        out_bf16,
+                        limit,
+                    );
+                }
                 let total_bytes = (t as u64).saturating_mul(row_bytes);
                 if row_bytes > 0 && total_bytes > limit && limit >= row_bytes {
                     let max_rows = (limit / row_bytes) as usize;
@@ -870,6 +960,63 @@ impl<B: Backend> V4MoeFfn<B> {
             }
         }
         self.eval_experts_fused_core_chunk(x_in, weights, use_bf16_amp, out_bf16)
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    fn eval_experts_per_expert_chunked(
+        &self,
+        x_in: Tensor<B, 2>,
+        weights: Tensor<B, 2>,
+        use_bf16_amp: bool,
+        out_bf16: bool,
+        limit: u64,
+    ) -> Tensor<B, 2> {
+        let [t, d] = x_in.dims();
+        let k = self.num_routed_experts;
+        let e_ff = self.expert_d_ff;
+        let s_ff = self.shared_d_ff;
+        let single_row_bytes = (s_ff.max(e_ff).max(d).next_multiple_of(128) as u64).saturating_mul(4);
+        let chunk_t = if limit > 0 && single_row_bytes > 0 && (t as u64).saturating_mul(single_row_bytes) > limit {
+            let max_rows = (limit / single_row_bytes) as usize;
+            if max_rows >= 128 {
+                max_rows & !127
+            } else {
+                max_rows.max(1)
+            }
+        } else {
+            t.max(1)
+        };
+
+        let eval_chunk = |x_c: Tensor<B, 2>, w_c: Tensor<B, 2>| -> Tensor<B, 2> {
+            let [c_t, _] = x_c.dims();
+            let mut acc = self.shared.forward_opts(x_c.clone(), s_ff, use_bf16_amp);
+            for (ei, expert) in self.routed.iter().enumerate() {
+                let y_e = expert.forward_opts(x_c.clone(), e_ff, use_bf16_amp);
+                let w_e = w_c.clone().slice([0..c_t, ei..ei + 1]);
+                acc = acc + y_e * w_e;
+            }
+            if use_bf16_amp && out_bf16 {
+                acc.cast(FloatDType::BF16)
+            } else {
+                acc
+            }
+        };
+
+        if t <= chunk_t {
+            eval_chunk(x_in, weights)
+        } else {
+            let mut chunks = Vec::with_capacity(t.div_ceil(chunk_t));
+            let mut start = 0usize;
+            while start < t {
+                let end = (start + chunk_t).min(t);
+                chunks.push(eval_chunk(
+                    x_in.clone().slice([start..end, 0..d]),
+                    weights.clone().slice([start..end, 0..k]),
+                ));
+                start = end;
+            }
+            Tensor::cat(chunks, 0)
+        }
     }
 
     fn eval_experts_fused_core_chunk(

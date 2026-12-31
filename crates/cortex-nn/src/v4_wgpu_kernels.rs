@@ -22,7 +22,7 @@
 //! atomics.
 
 use core::any::{Any, TypeId};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU32, AtomicUsize};
 
@@ -60,6 +60,7 @@ static ENABLE_WGPU_GATHER_PAIR_ADD: AtomicBool = AtomicBool::new(true);
 static ENABLE_WGPU_POLICY_XATTN: AtomicBool = AtomicBool::new(true);
 static ENABLE_WGPU_ROW0_SMOLGEN: AtomicBool = AtomicBool::new(true);
 static ENABLE_WGPU_MOE_SPARSE: AtomicBool = AtomicBool::new(true);
+static WGPU_MOE_SPARSE_DISPATCH_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 static W38A_MAX_BINDINGS_OVERRIDE: AtomicU32 = AtomicU32::new(0);
@@ -136,6 +137,11 @@ pub(crate) fn set_moe_sparse_switch(enabled: bool) {
 #[inline]
 pub(crate) fn moe_sparse_switch() -> bool {
     ENABLE_WGPU_MOE_SPARSE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn moe_sparse_dispatch_count() -> u64 {
+    WGPU_MOE_SPARSE_DISPATCH_COUNT.load(Ordering::Relaxed)
 }
 
 #[cfg(all(test, feature = "burn-ndarray"))]
@@ -2225,6 +2231,7 @@ struct WgpuHwLimits {
     max_smem: usize,
     max_units: u32,
     max_dim_x: u32,
+    max_dim_y: u32,
     max_cnt_x: u32,
     max_cnt_y: u32,
     max_cnt_z: u32,
@@ -2267,6 +2274,7 @@ fn wgpu_hw_limits(device: &WgpuDevice) -> WgpuHwLimits {
         max_smem,
         max_units: hw.max_units_per_cube,
         max_dim_x: hw.max_cube_dim.0,
+        max_dim_y: hw.max_cube_dim.1,
         max_cnt_x: hw.max_cube_count.0,
         max_cnt_y,
         max_cnt_z: hw.max_cube_count.2,
@@ -6652,7 +6660,8 @@ const W43A_GU_SMEM_BYTES: usize = (W43A_BK * W43A_SA_STRIDE + 2 * W43A_BK * W43A
 const W43A_MIN_BINDINGS: u32 = 8; // max 7 storage buffers (with save_gu) + 1 CubeCL metadata binding
 
 #[cube(launch_unchecked)]
-fn wgpu_moe_extract_topk_from_weights_w43a_kernel(
+#[allow(clippy::eq_op)]
+fn wgpu_moe_extract_topk_from_weights_w45b_kernel(
     weights: &Array<f32>,
     top_k_idx: &mut Array<i32>,
     top_k_weights: &mut Array<f32>,
@@ -6666,15 +6675,31 @@ fn wgpu_moe_extract_topk_from_weights_w43a_kernel(
         let row_base = t_idx * k;
         let out_base = t_idx * top_k;
         let mut slot = 0usize;
+        let mut nan_val = f32::new(0.0f32);
         let mut j = 0usize;
         while j < k {
             let w = weights[row_base + j];
-            if slot < top_k && w > 0.0f32 {
+            let is_nan = w != w;
+            if is_nan {
+                nan_val = w;
+            }
+            if slot < top_k && (!(w == 0.0f32) || is_nan) {
                 top_k_idx[out_base + slot] = j as i32;
                 top_k_weights[out_base + slot] = w;
                 slot += 1usize;
             }
             j += 1usize;
+        }
+        // Propagate any NaN routing weight (even if encountered after `top_k` positive slots)
+        // identically to dense evaluation, while keeping legitimate zero/masked weights skipped.
+        if nan_val != nan_val {
+            if slot == 0usize {
+                top_k_idx[out_base] = 0i32;
+                top_k_weights[out_base] = nan_val;
+                slot = 1usize;
+            } else {
+                top_k_weights[out_base] = nan_val;
+            }
         }
         while slot < top_k {
             top_k_idx[out_base + slot] = -1i32;
@@ -7606,7 +7631,7 @@ impl Operation<WgpuRt> for WgpuSparseMoeStage0FwdOp {
             if t_len > 0 {
                 let grid_x = t_len.div_ceil(256).min(65_535) as u32;
                 unsafe {
-                    wgpu_moe_extract_topk_from_weights_w43a_kernel::launch_unchecked(
+                    wgpu_moe_extract_topk_from_weights_w45b_kernel::launch_unchecked(
                         &client,
                         CubeCount::Static(grid_x, 1, 1),
                         CubeDim::new_1d(256),
@@ -8521,7 +8546,7 @@ fn wgpu_moe_sparse_btrans_gemm_w43a_bwd_kernel(
 /// 0 `plane_*`, 0 atomics, strictly barrier-uniform).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
-fn wgpu_moe_sparse_weighted_swiglu_w43a_bwd_kernel(
+fn wgpu_moe_sparse_weighted_swiglu_w45b_bwd_kernel(
     gu_perm: &Array<Vector<f32, Const<4>>>,
     perm_w: &Array<f32>,
     dh_perm: &Array<Vector<f32, Const<4>>>,
@@ -8582,6 +8607,9 @@ fn wgpu_moe_sparse_weighted_swiglu_w43a_bwd_kernel(
             if p_idx < active_tot && tid == 0usize {
                 d_perm_w[p_idx] = total;
             }
+            // Prevent WAR race on `block_sum_64_to_lane0`'s shared memory (`smem[1]`) before
+            // lanes 1..63 advance into the next grid-stride iteration.
+            sync_cube();
         }
         p_idx += stride;
     }
@@ -8691,6 +8719,7 @@ impl Operation<WgpuRt> for WgpuMoeSparseRoutedFwdOp {
 
         let client = x.client.clone();
         let device = x.device.clone();
+        WGPU_MOE_SPARSE_DISPATCH_COUNT.fetch_add(1, Ordering::Relaxed);
 
         let out = empty_device_contiguous_dtype(
             client.clone(),
@@ -8781,7 +8810,7 @@ impl Operation<WgpuRt> for WgpuMoeSparseRoutedFwdOp {
             // 1. Extract positive-weight top-k slots + deterministic permutation + compact tile table.
             let extract_grid_x = t_len.div_ceil(256).min(65_535) as u32;
             unsafe {
-                wgpu_moe_extract_topk_from_weights_w43a_kernel::launch_unchecked(
+                wgpu_moe_extract_topk_from_weights_w45b_kernel::launch_unchecked(
                     &client,
                     CubeCount::Static(extract_grid_x, 1, 1),
                     CubeDim::new_1d(256),
@@ -9151,7 +9180,7 @@ impl Operation<WgpuRt> for WgpuMoeSparseRoutedBwdOp {
                 };
                 let sw_grid_x = m_cap.min(hw.max_cnt_x as usize).min(65_535) as u32;
                 unsafe {
-                    wgpu_moe_sparse_weighted_swiglu_w43a_bwd_kernel::launch_unchecked(
+                    wgpu_moe_sparse_weighted_swiglu_w45b_bwd_kernel::launch_unchecked(
                         &client,
                         CubeCount::Static(sw_grid_x, 1, 1),
                         CubeDim::new_1d(64),
@@ -9817,41 +9846,62 @@ pub(crate) fn wgpu_moe_sparse_max_chunk_tokens<B: Backend>(
     if hw.max_bindings < W43A_MIN_BINDINGS
         || hw.max_smem < W43A_GU_SMEM_BYTES
         || hw.max_units < 256
-        || hw.max_dim_x < 64
+        || hw.max_dim_x < 256
+        || hw.max_dim_y < 16
         || n_tiles_max > (hw.max_cnt_y as usize)
         || (is_ad && (k > (hw.max_cnt_y as usize) || dw_mn_tiles_max > (hw.max_cnt_x as usize)))
     {
         return 0;
     }
 
-    // Static weight & fixed buffer storage check (`[K, D, 2*e_ff]` f32).
+    // Static weight & fixed buffer storage check (`[K, D, 2*e_ff]` f32 and cubek 128-padded
+    // shared-expert weights `[pad128(D), pad128(s_ff)]`).
     let w_gu_bytes = (k as u64)
         .saturating_mul(d as u64)
         .saturating_mul((2 * e_ff) as u64)
         .saturating_mul(4);
-    let w_s_bytes = (d as u64)
+    let d_pad128 = d.next_multiple_of(128);
+    let s_ff_pad128 = s_ff.next_multiple_of(128);
+    let w_s_raw = (d as u64)
         .saturating_mul((2 * s_ff) as u64)
         .saturating_mul(4);
+    let w_s_padded = (d_pad128 as u64)
+        .saturating_mul(s_ff_pad128 as u64)
+        .saturating_mul(4);
+    let w_s_bytes = w_s_raw.max(w_s_padded);
     if limit_bytes > 0 && (w_gu_bytes > limit_bytes || w_s_bytes > limit_bytes) {
         return 0;
     }
 
     // Largest per-token dynamic buffer:
     // - Autodiff: `gu_perm` / `dgu_perm` = `[T * top_k, 2 * e_ff]`, `y_perm` / `dx_perm` = `[T * top_k, D]`,
-    //   shared expert `gate`/`up` = `[T, s_ff.next_multiple_of(128)]`.
-    // - Plain: `h_perm` = `[T * top_k, e_ff]`, `y_perm` = `[T * top_k, D]`, shared = `[T, s_ff.next_multiple_of(128)]`.
+    //   shared expert `gate`/`up` = `[pad128(T), pad128(max(s_ff, D))]`.
+    // - Plain: `h_perm` = `[T * top_k, e_ff]`, `y_perm` = `[T * top_k, D]`, shared = `[T, pad128(max(s_ff, D))]`.
     let per_slot_cols = if is_ad { (2 * e_ff).max(d) } else { e_ff.max(d) };
     let sparse_row_bytes = (top_k as u64)
         .saturating_mul(per_slot_cols as u64)
         .saturating_mul(4);
-    let shared_row_bytes = (s_ff.max(d).next_multiple_of(128) as u64).saturating_mul(4);
-    let row_bytes = sparse_row_bytes.max(shared_row_bytes);
-    if row_bytes == 0 {
+    let shared_row_bytes = (s_ff_pad128.max(d_pad128) as u64).saturating_mul(4);
+    if sparse_row_bytes == 0 || shared_row_bytes == 0 {
         return 0;
     }
 
     let max_t_storage = if limit_bytes > 0 {
-        (limit_bytes / row_bytes) as usize
+        let max_t_sparse = (limit_bytes / sparse_row_bytes) as usize;
+        let max_t_shared_raw = (limit_bytes / shared_row_bytes) as usize;
+        let max_t_shared = if is_ad {
+            if max_t_shared_raw >= 128 {
+                max_t_shared_raw & !127
+            } else if max_t_shared_raw >= 1 {
+                // Odd M=1 is never padded to 128 by `cubek_k_pad_dim`.
+                1
+            } else {
+                0
+            }
+        } else {
+            max_t_shared_raw
+        };
+        max_t_sparse.min(max_t_shared)
     } else {
         usize::MAX
     };
@@ -11764,7 +11814,9 @@ mod tests {
             let t = b * n;
             let x_v = rand_vec(t * d, 43_500, 0.6);
             let x_3d = Tensor::<WgpuPlain, 3>::from_data(TensorData::new(x_v, [b, n, d]), &wdev);
+            set_moe_sparse_switch(false);
             let (y_dense_3d, _) = ffn.forward_device(x_3d.clone(), None);
+            set_moe_sparse_switch(true);
             let y_dense = y_dense_3d.reshape([t, d]).into_data().to_vec::<f32>().unwrap();
 
             // Compute identical router weights & shared expert + Stage A0 sparse routed.
@@ -12083,7 +12135,9 @@ mod tests {
                 };
 
                 for _ in 0..2 {
+                    set_moe_sparse_switch(false);
                     let (yd, _) = ffn.forward_device(x_3d.clone(), None);
+                    set_moe_sparse_switch(true);
                     let ys = run_sparse_ffn_full();
                     std::hint::black_box((yd, ys));
                 }
@@ -12103,7 +12157,9 @@ mod tests {
                                 let ys = run_sparse_ffn_full();
                                 std::hint::black_box(ys);
                             } else {
+                                set_moe_sparse_switch(false);
                                 let (yd, _) = ffn.forward_device(x_3d.clone(), None);
+                                set_moe_sparse_switch(true);
                                 std::hint::black_box(yd);
                             }
                             WgpuPlain::sync(&wdev).unwrap();
@@ -12152,6 +12208,7 @@ mod tests {
         for _ in 0..3 {
             match mode.as_str() {
                 "dense" => {
+                    set_moe_sparse_switch(false);
                     let (yd, _) = ffn.forward_device(x_3d.clone(), None);
                     std::hint::black_box(yd);
                 }

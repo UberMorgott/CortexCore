@@ -90,6 +90,37 @@ impl VnniBackend {
             VnniBackend::Scalar => "Scalar W8/u7",
         }
     }
+
+    /// Returns `true` if the host CPU supports this `W8/u7` backend.
+    #[inline]
+    pub fn is_supported_on_host(self) -> bool {
+        match self {
+            VnniBackend::Avx512Vnni => has_avx512_vnni(),
+            VnniBackend::AvxVnni => has_avx_vnni(),
+            VnniBackend::Avx2 => has_avx2_u7(),
+            VnniBackend::Scalar => true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn assert_supported(self) {
+        assert!(
+            self.is_supported_on_host(),
+            "requested VnniBackend::{self:?} is not supported on this CPU"
+        );
+    }
+}
+
+/// Maximum input dimension guaranteed never to overflow `i32` in `W8/u7` VNNI dot products:
+/// `floor(i32::MAX / (127 * 127)) = 133_144`.
+pub(crate) const MAX_SAFE_W8_IN_DIM: usize = crate::simd::w8_w4_nnz::MAX_SAFE_W8_IN_DIM;
+
+/// Returns `true` if a raw FP32 weight's symmetric W4 group scale (`|v| / 7.0`) overflows IEEE-754
+/// FP16 (`> 65504.0` or rounds to non-finite `f16`). Shared by native W4 packing and `.cbin` export.
+#[inline]
+pub(crate) fn w4_raw_scale_overflows_f16(v: f32) -> bool {
+    let raw = v.abs() / 7.0;
+    !raw.is_finite() || raw > 65_504.0 || !f16_to_f32(f32_to_f16(raw)).is_finite()
 }
 
 /// Returns `true` if the current CPU supports `avx512f + avx512bw + avx512vl + avx512vnni`.
@@ -224,14 +255,64 @@ impl PackedI8Matrix {
         }
     }
 
+    /// Zero-allocation preflight validating `d_in <= MAX_SAFE_W8_IN_DIM`, exact length, finite
+    /// weights, and finite `w_sum_scaled` for every output channel before any allocation or mutation.
+    pub(crate) fn preflight_f32(
+        src: &[f32],
+        d_in: usize,
+        d_out: usize,
+    ) -> Result<(), &'static str> {
+        if d_in > MAX_SAFE_W8_IN_DIM {
+            return Err(
+                "PackedI8Matrix: in_dim exceeds MAX_SAFE_W8_IN_DIM (133144) for overflow-free i32 VNNI accumulation",
+            );
+        }
+        if d_in.checked_mul(d_out) != Some(src.len()) {
+            return Err("PackedI8Matrix: weight slice length mismatch");
+        }
+        if src.iter().any(|v| !v.is_finite()) {
+            return Err("PackedI8Matrix: non-finite weight (NaN or Inf)");
+        }
+        for o in 0..d_out {
+            let mut max_abs = 0.0f32;
+            for k in 0..d_in {
+                let a = src[k * d_out + o].abs();
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            if max_abs > 1e-12 {
+                let scale = max_abs / 127.0;
+                if !scale.is_finite() {
+                    return Err("PackedI8Matrix: non-finite scale");
+                }
+                // Fast bound: only compute exact `col_sum` when `d_in * 127 * scale` could overflow f32.
+                if !((d_in as f32) * 127.0 * scale).is_finite() {
+                    let inv_scale = 127.0 / max_abs;
+                    let mut col_sum = 0i32;
+                    for k in 0..d_in {
+                        let q = (src[k * d_out + o] * inv_scale)
+                            .round_ties_even()
+                            .clamp(-127.0, 127.0) as i8;
+                        col_sum += q as i32;
+                    }
+                    if !((col_sum as f32) * scale).is_finite() {
+                        return Err(
+                            "PackedI8Matrix: non-finite w_sum_scaled (weight magnitude overflow)",
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_from_f32(
         src: &[f32],
         d_in: usize,
         d_out: usize,
     ) -> Result<Self, &'static str> {
-        if src.len() != d_in.saturating_mul(d_out) {
-            return Err("PackedI8Matrix: weight slice length mismatch");
-        }
+        Self::preflight_f32(src, d_in, d_out)?;
         let mut mat = Self::alloc(d_in, d_out);
         mat.try_update_from_f32(src)?;
         Ok(mat)
@@ -244,14 +325,10 @@ impl PackedI8Matrix {
     }
 
     /// Re-quantizes and repacks `[d_in, d_out]` FP32 weights in-place with **0 heap allocations**,
-    /// returning `Err` without mutating `self` if any weight is `NaN` or `Inf`.
+    /// returning `Err` without mutating `self` if `d_in > MAX_SAFE_W8_IN_DIM`, any weight is
+    /// `NaN`/`Inf`, or `w_sum_scaled` overflows `f32`.
     pub(crate) fn try_update_from_f32(&mut self, src: &[f32]) -> Result<(), &'static str> {
-        if src.len() != self.d_in * self.d_out {
-            return Err("PackedI8Matrix: weight slice length mismatch");
-        }
-        if src.iter().any(|v| !v.is_finite()) {
-            return Err("PackedI8Matrix: non-finite weight (NaN or Inf)");
-        }
+        Self::preflight_f32(src, self.d_in, self.d_out)?;
         let d_in = self.d_in;
         let d_out = self.d_out;
         let k_groups = self.k_pad4 / 4;
@@ -292,13 +369,16 @@ impl PackedI8Matrix {
                 let kb = k % 4;
                 dst_w[block_base + (kg * 16 + lane) * 4 + kb] = q;
             }
-            sums_scaled[o] = (col_sum as f32) * scale;
+            let sum_scaled = (col_sum as f32) * scale;
+            debug_assert!(sum_scaled.is_finite());
+            sums_scaled[o] = sum_scaled;
         }
         Ok(())
     }
 
     /// Re-quantizes and repacks `[d_in, d_out]` FP32 weights in-place with **0 heap allocations**.
-    /// Panics with a diagnostic if any weight is `NaN` or `Inf`.
+    /// Panics with a diagnostic if any weight is `NaN`/`Inf`, `d_in > MAX_SAFE_W8_IN_DIM`, or
+    /// `w_sum_scaled` overflows `f32`.
     pub(crate) fn update_from_f32(&mut self, src: &[f32]) {
         self.try_update_from_f32(src).unwrap_or_else(|err| {
             panic!(
@@ -306,6 +386,22 @@ impl PackedI8Matrix {
                 self.d_in, self.d_out
             )
         });
+    }
+
+    pub(crate) fn try_from_concat4_f32(
+        s0: &[f32],
+        s1: &[f32],
+        s2: &[f32],
+        s3: &[f32],
+        d_in: usize,
+        d_out_part: usize,
+    ) -> Result<Self, &'static str> {
+        for src in [s0, s1, s2, s3] {
+            Self::preflight_f32(src, d_in, d_out_part)?;
+        }
+        let mut mat = Self::alloc(d_in, 4 * d_out_part);
+        mat.try_update_concat4_from_f32(s0, s1, s2, s3, d_out_part)?;
+        Ok(mat)
     }
 
     pub(crate) fn from_concat4_f32(
@@ -316,28 +412,26 @@ impl PackedI8Matrix {
         d_in: usize,
         d_out_part: usize,
     ) -> Self {
-        let mut mat = Self::alloc(d_in, 4 * d_out_part);
-        mat.update_concat4_from_f32(s0, s1, s2, s3, d_out_part);
-        mat
+        Self::try_from_concat4_f32(s0, s1, s2, s3, d_in, d_out_part).unwrap_or_else(|err| {
+            panic!(
+                "PackedI8Matrix::from_concat4_f32 (d_in={d_in}, d_out_part={d_out_part}): {err}"
+            )
+        })
     }
 
-    fn update_concat4_from_f32(
+    fn try_update_concat4_from_f32(
         &mut self,
         s0: &[f32],
         s1: &[f32],
         s2: &[f32],
         s3: &[f32],
         d_out_part: usize,
-    ) {
+    ) -> Result<(), &'static str> {
         debug_assert_eq!(d_out_part % 16, 0);
         debug_assert_eq!(self.d_out, 4 * d_out_part);
         let d_in = self.d_in;
-        for (part_idx, src) in [s0, s1, s2, s3].iter().enumerate() {
-            assert_eq!(src.len(), d_in * d_out_part);
-            assert!(
-                src.iter().all(|v| v.is_finite()),
-                "PackedI8Matrix::update_concat4_from_f32: non-finite weight (NaN or Inf) in part {part_idx} (d_in={d_in}, d_out_part={d_out_part})"
-            );
+        for src in [s0, s1, s2, s3] {
+            Self::preflight_f32(src, d_in, d_out_part)?;
         }
         let k_groups = self.k_pad4 / 4;
         let dst_w = self.weights.as_mut_slice();
@@ -348,7 +442,6 @@ impl PackedI8Matrix {
         sums_scaled.fill(0.0);
 
         for (part_idx, src) in [s0, s1, s2, s3].iter().enumerate() {
-            debug_assert_eq!(src.len(), d_in * d_out_part);
             let o_base = part_idx * d_out_part;
             for ol in 0..d_out_part {
                 let mut max_abs = 0.0f32;
@@ -378,9 +471,29 @@ impl PackedI8Matrix {
                     col_sum += q as i32;
                     dst_w[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] = q;
                 }
-                sums_scaled[o] = (col_sum as f32) * scale;
+                let sum_scaled = (col_sum as f32) * scale;
+                debug_assert!(sum_scaled.is_finite());
+                sums_scaled[o] = sum_scaled;
             }
         }
+        Ok(())
+    }
+
+    fn update_concat4_from_f32(
+        &mut self,
+        s0: &[f32],
+        s1: &[f32],
+        s2: &[f32],
+        s3: &[f32],
+        d_out_part: usize,
+    ) {
+        self.try_update_concat4_from_f32(s0, s1, s2, s3, d_out_part)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "PackedI8Matrix::update_concat4_from_f32 (d_in={}, d_out_part={d_out_part}): {err}",
+                    self.d_in
+                )
+            });
     }
 
     fn concat4(m0: &Self, m1: &Self, m2: &Self, m3: &Self) -> Self {
@@ -444,6 +557,14 @@ impl PackedI8Matrix {
 
     /// Reads `W8` (`d_out` `f32` scales + `[d_out, d_in]` `i8`) straight into packed panels.
     pub(crate) fn read_w8<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> io::Result<Self> {
+        if d_in > MAX_SAFE_W8_IN_DIM {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "W8 in_dim {d_in} exceeds MAX_SAFE_W8_IN_DIM ({MAX_SAFE_W8_IN_DIM}) for overflow-free i32 VNNI accumulation"
+                ),
+            ));
+        }
         let mut mat = Self::alloc(d_in, d_out);
         let mut raw_scales = vec![0u8; d_out * 4];
         r.read_exact(&mut raw_scales)?;
@@ -475,9 +596,43 @@ impl PackedI8Matrix {
                 let kb = k % 4;
                 dst_w[block_base + (kg * 16 + lane) * 4 + kb] = q;
             }
-            sums_scaled[o] = (col_sum as f32) * scales[o];
+            let ws_sum = (col_sum as f32) * scales[o];
+            if !ws_sum.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("non-finite W8 w_sum_scaled at channel {o}"),
+                ));
+            }
+            sums_scaled[o] = ws_sum;
         }
         Ok(mat)
+    }
+
+    /// Preflights packed `W8` columns before `File::create` for `W4Group32` export so overflowing
+    /// scales fail without truncating the destination checkpoint.
+    fn preflight_w4_cols_from_packed(&self, o_start: usize, o_len: usize) -> io::Result<()> {
+        let d_in = self.d_in;
+        let k_groups = self.k_pad4 / 4;
+        let w_bytes = self.weights.as_slice();
+        let w_scales = self.w_scale.as_slice();
+        for ol in 0..o_len {
+            let o = o_start + ol;
+            let ws = w_scales[o];
+            let block_base = (o / 16) * k_groups * 64;
+            let lane = o % 16;
+            for k in 0..d_in {
+                let v = (w_bytes[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] as f32) * ws;
+                if !v.is_finite() || w4_raw_scale_overflows_f16(v) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "write_w4_group32_cols_from_packed: weight overflows FP16 group scale at out={o}, k={k}"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Writes `W4Group32` directly from a row-major `[d_in, d_out]` FP32 slice:
@@ -495,10 +650,7 @@ impl PackedI8Matrix {
                 format!("write_w4_group32_from_f32: non-finite weight (NaN or Inf) in [{d_in}x{d_out}]"),
             ));
         }
-        if src
-            .iter()
-            .any(|&v| !f16_to_f32(f32_to_f16(v.abs() / 7.0)).is_finite())
-        {
+        if src.iter().any(|&v| w4_raw_scale_overflows_f16(v)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("write_w4_group32_from_f32: weight overflows FP16 group scale in [{d_in}x{d_out}]"),
@@ -525,7 +677,7 @@ impl PackedI8Matrix {
                 let raw_scale = if max_abs > 1e-12 { max_abs / 7.0 } else { 0.0 };
                 let sh = f32_to_f16(raw_scale);
                 let eff_scale = f16_to_f32(sh);
-                if !eff_scale.is_finite() {
+                if raw_scale > 65_504.0 || !eff_scale.is_finite() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
@@ -609,7 +761,7 @@ impl PackedI8Matrix {
                 let raw_scale = if max_abs > 1e-12 { max_abs / 7.0 } else { 0.0 };
                 let sh = f32_to_f16(raw_scale);
                 let eff_scale = f16_to_f32(sh);
-                if !eff_scale.is_finite() {
+                if raw_scale > 65_504.0 || !eff_scale.is_finite() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
@@ -648,6 +800,14 @@ impl PackedI8Matrix {
     /// Reads `W4Group32` from disk and unpacks straight into `W8/u7` packed `[O/16, K/4, 16, 4]`
     /// runtime panels (no slow W4 runtime kernels; zero intermediate full matrix).
     fn read_w4_group32<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> io::Result<Self> {
+        if d_in > MAX_SAFE_W8_IN_DIM {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "W4Group32 in_dim {d_in} exceeds MAX_SAFE_W8_IN_DIM ({MAX_SAFE_W8_IN_DIM}) for overflow-free i32 VNNI accumulation"
+                ),
+            ));
+        }
         let mut mat = Self::alloc(d_in, d_out);
         let n_groups = d_in.div_ceil(32);
         let packed_col_bytes = d_in.div_ceil(2);
@@ -720,7 +880,14 @@ impl PackedI8Matrix {
                 col_sum += q8 as i32;
                 dst_w[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] = q8;
             }
-            sums_scaled[o] = (col_sum as f32) * w8_scale;
+            let ws_sum = (col_sum as f32) * w8_scale;
+            if !ws_sum.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("non-finite W4->W8 w_sum_scaled at channel {o}"),
+                ));
+            }
+            sums_scaled[o] = ws_sum;
         }
         Ok(mat)
     }
@@ -734,11 +901,22 @@ pub(crate) struct PackedI8Linear {
 }
 
 impl PackedI8Linear {
-    pub(crate) fn from_f32(w_src: &[f32], b_src: &[f32], d_in: usize, d_out: usize) -> Self {
-        Self {
-            w: PackedI8Matrix::from_f32(w_src, d_in, d_out),
+    pub(crate) fn try_from_f32(
+        w_src: &[f32],
+        b_src: &[f32],
+        d_in: usize,
+        d_out: usize,
+    ) -> Result<Self, &'static str> {
+        Ok(Self {
+            w: PackedI8Matrix::try_from_f32(w_src, d_in, d_out)?,
             b: AlignedBuf::from_slice_padded(b_src),
-        }
+        })
+    }
+
+    pub(crate) fn from_f32(w_src: &[f32], b_src: &[f32], d_in: usize, d_out: usize) -> Self {
+        Self::try_from_f32(w_src, b_src, d_in, d_out).unwrap_or_else(|err| {
+            panic!("PackedI8Linear::from_f32 (d_in={d_in}, d_out={d_out}): {err}")
+        })
     }
 
     fn update_from_f32(&mut self, w_src: &[f32], b_src: &[f32]) {
@@ -4965,42 +5143,42 @@ impl CpuV4VnniNet {
             .map(|sl| flat[sl.off..sl.off + sl.len].to_vec());
         let baked_pair_lut = bake_pair_luts(&config, &pair_table, pair_table_dyn.as_deref());
 
-        let q_mat = |sl: crate::v4_config::MatrixSlice| {
-            PackedI8Matrix::from_f32(
+        let q_mat = |sl: crate::v4_config::MatrixSlice| -> Result<PackedI8Matrix, String> {
+            PackedI8Matrix::try_from_f32(
                 &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
                 sl.d_in,
                 sl.d_out,
             )
+            .map_err(|e| format!("v4 quantized matrix ({}x{}): {e}", sl.d_in, sl.d_out))
         };
-        let q_lin = |sl: crate::config::LinearSlice| {
-            PackedI8Linear::from_f32(
+        let q_lin = |sl: crate::config::LinearSlice| -> Result<PackedI8Linear, String> {
+            PackedI8Linear::try_from_f32(
                 &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
                 &flat[sl.b_off..sl.b_off + sl.d_out],
                 sl.d_in,
                 sl.d_out,
             )
+            .map_err(|e| format!("v4 quantized linear ({}x{}): {e}", sl.d_in, sl.d_out))
         };
         let pack_vec = |sl: crate::v4_config::VecSlice| {
             AlignedBuf::from_slice_padded(&flat[sl.off..sl.off + sl.len])
         };
 
-        let layers = layout
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(i, l)| VnniLayerV4 {
+        let mut layers = Vec::with_capacity(layout.layers.len());
+        for (i, l) in layout.layers.iter().enumerate() {
+            layers.push(VnniLayerV4 {
                 norm1: pack_vec(l.norm1),
-                qkv: q_mat(l.qkv),
-                o_proj: q_mat(l.o_proj),
+                qkv: q_mat(l.qkv)?,
+                o_proj: q_mat(l.o_proj)?,
                 norm2: pack_vec(l.norm2),
-                gate_up: q_mat(l.gate_up),
-                down: q_mat(l.down),
+                gate_up: q_mat(l.gate_up)?,
+                down: q_mat(l.down)?,
                 smolgen: layout
                     .smolgen_projs
                     .get(i)
                     .map(|&sl| PackedSmolgen::from_flat(sl, flat)),
-            })
-            .collect();
+            });
+        }
 
         let val_out = config.val_out_dim();
         let val_out_pad = val_out.div_ceil(16) * 16;
@@ -5030,16 +5208,16 @@ impl CpuV4VnniNet {
             pair_table,
             pair_table_dyn,
             baked_pair_lut,
-            enc_proj: q_mat(layout.enc_proj),
-            film_proj: layout.film_proj.map(q_lin),
+            enc_proj: q_mat(layout.enc_proj)?,
+            film_proj: layout.film_proj.map(q_lin).transpose()?,
             layers,
             final_norm: pack_vec(layout.final_norm),
-            val_fc1: q_lin(layout.val_fc1),
+            val_fc1: q_lin(layout.val_fc1)?,
             val_fc2_w_pad,
             val_fc2_b_pad,
             val_out_pad,
-            act_proj: q_lin(layout.act_proj),
-            pol_kvat: PackedI8Matrix::from_concat4_f32(
+            act_proj: q_lin(layout.act_proj)?,
+            pol_kvat: PackedI8Matrix::try_from_concat4_f32(
                 &flat[layout.pol_k.w_off..layout.pol_k.w_off + config.d_model * config.d_pol],
                 &flat[layout.pol_v.w_off..layout.pol_v.w_off + config.d_model * config.d_pol],
                 &flat[layout.actor_proj.w_off
@@ -5048,9 +5226,10 @@ impl CpuV4VnniNet {
                     ..layout.target_proj.w_off + config.d_model * config.d_pol],
                 config.d_model,
                 config.d_pol,
-            ),
-            pol_o: q_lin(layout.pol_o),
-            pol_fc1: q_lin(layout.pol_fc1),
+            )
+            .map_err(|e| format!("v4 quantized pol_kvat: {e}"))?,
+            pol_o: q_lin(layout.pol_o)?,
+            pol_fc1: q_lin(layout.pol_fc1)?,
             pol_fc2_w0,
             pol_fc2_w1,
             pol_fc2_b,
@@ -5088,6 +5267,24 @@ impl CpuV4VnniNet {
         path: impl AsRef<Path>,
         format: CbinFormat,
     ) -> io::Result<()> {
+        if format == CbinFormat::W4Group32 {
+            let d_pol = self.config.d_pol;
+            self.enc_proj.preflight_w4_cols_from_packed(0, self.enc_proj.d_out)?;
+            if let Some(ref fp) = self.film_proj {
+                fp.w.preflight_w4_cols_from_packed(0, fp.w.d_out)?;
+            }
+            for layer in &self.layers {
+                layer.qkv.preflight_w4_cols_from_packed(0, layer.qkv.d_out)?;
+                layer.o_proj.preflight_w4_cols_from_packed(0, layer.o_proj.d_out)?;
+                layer.gate_up.preflight_w4_cols_from_packed(0, layer.gate_up.d_out)?;
+                layer.down.preflight_w4_cols_from_packed(0, layer.down.d_out)?;
+            }
+            self.val_fc1.w.preflight_w4_cols_from_packed(0, self.val_fc1.w.d_out)?;
+            self.act_proj.w.preflight_w4_cols_from_packed(0, self.act_proj.w.d_out)?;
+            self.pol_kvat.preflight_w4_cols_from_packed(0, 4 * d_pol)?;
+            self.pol_o.w.preflight_w4_cols_from_packed(0, self.pol_o.w.d_out)?;
+            self.pol_fc1.w.preflight_w4_cols_from_packed(0, self.pol_fc1.w.d_out)?;
+        }
         if let Some(parent) = path.as_ref().parent()
             && !parent.as_os_str().is_empty()
         {
@@ -5224,6 +5421,29 @@ impl CpuV4VnniNet {
         if let Some(idx) = weights.iter().position(|v| !v.is_finite()) {
             return Err(format!("v4 weight at index {idx} is non-finite (NaN or Inf)"));
         }
+        // Zero-alloc preflight of every quantized matrix BEFORE mutating any field or model_gen.
+        let check_mat = |w_off: usize, d_in: usize, d_out: usize| -> Result<(), String> {
+            PackedI8Matrix::preflight_f32(&weights[w_off..w_off + d_in * d_out], d_in, d_out)
+                .map_err(|e| format!("v4 quantized matrix ({d_in}x{d_out}): {e}"))
+        };
+        check_mat(layout.enc_proj.w_off, layout.enc_proj.d_in, layout.enc_proj.d_out)?;
+        if let Some(sl) = layout.film_proj {
+            check_mat(sl.w_off, sl.d_in, sl.d_out)?;
+        }
+        for l in &layout.layers {
+            check_mat(l.qkv.w_off, l.qkv.d_in, l.qkv.d_out)?;
+            check_mat(l.o_proj.w_off, l.o_proj.d_in, l.o_proj.d_out)?;
+            check_mat(l.gate_up.w_off, l.gate_up.d_in, l.gate_up.d_out)?;
+            check_mat(l.down.w_off, l.down.d_in, l.down.d_out)?;
+        }
+        check_mat(layout.val_fc1.w_off, layout.val_fc1.d_in, layout.val_fc1.d_out)?;
+        check_mat(layout.act_proj.w_off, layout.act_proj.d_in, layout.act_proj.d_out)?;
+        check_mat(layout.pol_k.w_off, layout.pol_k.d_in, layout.pol_k.d_out)?;
+        check_mat(layout.pol_v.w_off, layout.pol_v.d_in, layout.pol_v.d_out)?;
+        check_mat(layout.actor_proj.w_off, layout.actor_proj.d_in, layout.actor_proj.d_out)?;
+        check_mat(layout.target_proj.w_off, layout.target_proj.d_in, layout.target_proj.d_out)?;
+        check_mat(layout.pol_o.w_off, layout.pol_o.d_in, layout.pol_o.d_out)?;
+        check_mat(layout.pol_fc1.w_off, layout.pol_fc1.d_in, layout.pol_fc1.d_out)?;
 
         self.pair_table.copy_from_slice(
             &weights[layout.pair_table.off..layout.pair_table.off + layout.pair_table.len],
@@ -5324,6 +5544,7 @@ impl CpuV4VnniNet {
 
     #[inline]
     pub fn with_backend(mut self, backend: VnniBackend) -> Self {
+        backend.assert_supported();
         if self.backend != backend {
             self.backend = backend;
             self.model_gen = next_model_gen();
@@ -5338,6 +5559,7 @@ impl CpuV4VnniNet {
 
     #[inline]
     pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         if self.fp32_tier != tier {
             self.fp32_tier = tier;
             self.model_gen = next_model_gen();
@@ -8165,6 +8387,45 @@ pub fn save_cbin_v5_compressed(
             format!("v5 compressed weight at index {idx} is non-finite (NaN or Inf)"),
         ));
     }
+    // Preflight every quantized matrix BEFORE creating/truncating the destination file.
+    let preflight_mat = |off: usize, d_in: usize, d_out: usize| -> io::Result<()> {
+        let src = &weights[off..off + d_in * d_out];
+        match format {
+            CbinFormat::W8 => PackedI8Matrix::preflight_f32(src, d_in, d_out)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            CbinFormat::W4Group32 => {
+                if src.iter().any(|&v| w4_raw_scale_overflows_f16(v)) {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "save_cbin_v5_compressed: weight overflows FP16 group scale in [{d_in}x{d_out}]"
+                        ),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    };
+    preflight_mat(layout.enc_proj.w_off, layout.enc_proj.d_in, layout.enc_proj.d_out)?;
+    if let Some(fp) = layout.film_proj {
+        preflight_mat(fp.w_off, fp.d_in, fp.d_out)?;
+    }
+    for l in &layout.layers {
+        preflight_mat(l.qkv.w_off, l.qkv.d_in, l.qkv.d_out)?;
+        preflight_mat(l.o_proj.w_off, l.o_proj.d_in, l.o_proj.d_out)?;
+        preflight_mat(l.gate_up.w_off, l.gate_up.d_in, l.gate_up.d_out)?;
+        preflight_mat(l.down.w_off, l.down.d_in, l.down.d_out)?;
+    }
+    preflight_mat(layout.val_fc1.w_off, layout.val_fc1.d_in, layout.val_fc1.d_out)?;
+    preflight_mat(layout.act_proj.w_off, layout.act_proj.d_in, layout.act_proj.d_out)?;
+    preflight_mat(layout.actor_proj.w_off, layout.actor_proj.d_in, layout.actor_proj.d_out)?;
+    preflight_mat(layout.target_proj.w_off, layout.target_proj.d_in, layout.target_proj.d_out)?;
+    preflight_mat(layout.pol_k.w_off, layout.pol_k.d_in, layout.pol_k.d_out)?;
+    preflight_mat(layout.pol_v.w_off, layout.pol_v.d_in, layout.pol_v.d_out)?;
+    preflight_mat(layout.pol_o.w_off, layout.pol_o.d_in, layout.pol_o.d_out)?;
+    preflight_mat(layout.pol_fc1.w_off, layout.pol_fc1.d_in, layout.pol_fc1.d_out)?;
+
     if let Some(parent) = path.as_ref().parent()
         && !parent.as_os_str().is_empty()
     {
@@ -9839,6 +10100,79 @@ mod wave32b_tests {
             .expect_err("save_cbin_v5_compressed must reject non-finite remainder");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave45b_w8_max_in_dim_finite_sum_scaled_and_w4_preflight() {
+        // 1. MAX_SAFE_W8_IN_DIM (133_144) enforcement on pack, read_w8, and read_w4_group32.
+        let over_in = MAX_SAFE_W8_IN_DIM + 1;
+        let err = PackedI8Matrix::try_from_f32(&[], over_in, 16)
+            .expect_err("in_dim=133145 must fail before allocation");
+        assert!(err.contains("MAX_SAFE_W8_IN_DIM"), "unexpected err: {err}");
+
+        let mut empty_cur = std::io::Cursor::new(&[][..]);
+        let r8_err = PackedI8Matrix::read_w8(&mut empty_cur, over_in, 16)
+            .expect_err("read_w8 must reject in_dim=133145");
+        assert_eq!(r8_err.kind(), io::ErrorKind::InvalidData);
+        let r4_err = PackedI8Matrix::read_w4_group32(&mut empty_cur, over_in, 16)
+            .expect_err("read_w4_group32 must reject in_dim=133145");
+        assert_eq!(r4_err.kind(), io::ErrorKind::InvalidData);
+
+        // 2. Finite 2e38 weights overflowing w_sum_scaled -> rejected cleanly on pack, refresh, and read_w8.
+        let huge = vec![2e38f32; 8 * 16];
+        assert!(
+            PackedI8Matrix::try_from_f32(&huge, 8, 16).is_err(),
+            "2e38 weights must fail w_sum_scaled finiteness"
+        );
+        let valid = vec![0.25f32; 8 * 16];
+        let mut mat = PackedI8Matrix::from_f32(&valid, 8, 16);
+        let orig_scales = mat.w_scale.as_slice().to_vec();
+        let orig_sums = mat.w_sum_scaled.as_slice().to_vec();
+        assert!(mat.try_update_from_f32(&huge).is_err());
+        assert_eq!(mat.w_scale.as_slice(), orig_scales.as_slice());
+        assert_eq!(mat.w_sum_scaled.as_slice(), orig_sums.as_slice());
+
+        // Craft raw W8 payload with finite scale 2e36 and 8 weights of 127 -> col_sum*scale = 1016*2e36 -> +Inf.
+        let mut raw_w8 = Vec::new();
+        raw_w8.extend_from_slice(&(2e36f32).to_le_bytes());
+        raw_w8.extend_from_slice(&[127u8; 8]);
+        let mut cur_w8 = std::io::Cursor::new(raw_w8.as_slice());
+        let w8_sum_err = PackedI8Matrix::read_w8(&mut cur_w8, 8, 1)
+            .expect_err("read_w8 must reject non-finite w_sum_scaled");
+        assert_eq!(w8_sum_err.kind(), io::ErrorKind::InvalidData);
+
+        // Transactional CpuV4VnniNet::from_weights + update_weights_inplace with 2e38 weights.
+        let cfg = V4Config::student_96x2();
+        let fp = CpuV4Net::deterministic_init(cfg, 45_001).expect("init");
+        let mut net = CpuV4VnniNet::from_weights(cfg, fp.weights()).expect("valid net");
+        let gen_before = net.model_gen();
+        let mut huge_weights = fp.weights().to_vec();
+        let enc = cfg.layout().enc_proj;
+        for v in &mut huge_weights[enc.w_off..enc.w_off + enc.d_in * enc.d_out] {
+            *v = 2e38f32;
+        }
+        assert!(CpuV4VnniNet::from_weights(cfg, &huge_weights).is_err());
+        assert!(net.update_weights_inplace(&huge_weights).is_err());
+        assert_eq!(net.model_gen(), gen_before, "failed refresh must not bump model_gen");
+
+        // 3. Direct W4 export rejects scale > 65504.0 (e.g. 65505.0 * 7.0) BEFORE truncating existing file!
+        let tmp = std::env::temp_dir().join(format!("cortex_w45b_preflight_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let sentinel_path = tmp.join("existing.cbin");
+        let sentinel = b"DO_NOT_TRUNCATE_SENTINEL";
+        std::fs::write(&sentinel_path, sentinel).expect("write sentinel");
+
+        let mut bad_w4 = fp.weights().to_vec();
+        bad_w4[enc.w_off] = 65_505.0f32 * 7.0;
+        let w4_err = save_cbin_v5_compressed(&sentinel_path, &cfg, &bad_w4, CbinFormat::W4Group32)
+            .expect_err("W4 scale > 65504.0 must fail before File::create");
+        assert_eq!(w4_err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read(&sentinel_path).expect("read sentinel"),
+            sentinel,
+            "failed W4 export must not truncate pre-existing file"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

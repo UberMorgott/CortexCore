@@ -523,8 +523,9 @@ mod bakeoff {
                 };
 
                 let mut steps_to_target = None;
-                let t0 = Instant::now();
+                let mut train_secs = 0.0f64;
                 for step in 0..total_steps {
+                    let step_t0 = Instant::now();
                     let lr = sched.lr_at(step);
                     let batch = &train_batches[step % n_train_batches];
                     let loss = compute_loss(&model, batch);
@@ -533,6 +534,7 @@ mod bakeoff {
                         OptState::Adam(o) => o.step(lr, model, grads),
                         OptState::Muon(o) => o.step(lr, model, grads),
                     };
+                    train_secs += step_t0.elapsed().as_secs_f64();
                     if steps_to_target.is_none()
                         && ((step + 1) % eval_every == 0 || step + 1 == total_steps)
                     {
@@ -542,7 +544,7 @@ mod bakeoff {
                         }
                     }
                 }
-                let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let wall_ms = train_secs * 1000.0;
                 let final_val_loss = eval_loss_scalar(&model, &val_batch);
                 assert!(
                     final_val_loss.is_finite() && final_val_loss < init_val_loss * 0.65,
