@@ -466,6 +466,28 @@ pub(crate) fn linear_forward_3d<B: Backend>(
     linear_forward_3d_impl(lin, x, qat, use_bf16, false)
 }
 
+#[cfg(feature = "gpu-cuda")]
+#[inline]
+fn linear_forward_3d_maybe_fp8<B: Backend>(
+    lin: &Linear<B>,
+    x: Tensor<B, 3>,
+    qat: bool,
+    use_bf16: bool,
+    out_bf16: bool,
+    fp8: Option<(&std::sync::Arc<crate::v4_fp8_cuda::V4Fp8PreparedMatrix>, &std::sync::Arc<std::sync::atomic::AtomicU64>)>,
+) -> Tensor<B, 3> {
+    if !qat
+        && lin.bias.is_none()
+        && let Some((packed, counter)) = fp8
+    {
+        match crate::v4_fp8_cuda::try_fp8_linear_3d(x, packed, counter) {
+            Ok(out) => return out,
+            Err(x_orig) => return linear_forward_3d_impl(lin, x_orig, qat, use_bf16, out_bf16),
+        }
+    }
+    linear_forward_3d_impl(lin, x, qat, use_bf16, out_bf16)
+}
+
 #[inline]
 pub(crate) fn linear_forward_3d_impl<B: Backend>(
     lin: &Linear<B>,
@@ -1602,6 +1624,7 @@ impl<B: Backend> V4TransformerBlock<B> {
         qat: bool,
         use_bf16: bool,
         ffn_out_bf16: bool,
+        fp8_layer: Option<(&crate::v4_fp8_cuda::V4Fp8PreparedLayer, &std::sync::Arc<std::sync::atomic::AtomicU64>)>,
     ) -> (Tensor<B, 3>, Tensor<B, 3>) {
         let use_bf16 = use_bf16 && !qat;
         let [b, n, d] = x.dims();
@@ -1610,7 +1633,14 @@ impl<B: Backend> V4TransformerBlock<B> {
         let keep_res_bf16 = can_fuse_res_out_bf16::<B>(b, n, d, use_bf16);
 
         let ctx = if crate::v4_cuda_kernels::wave35b_packed_qkv_enabled() {
-            let qkv = linear_forward_3d_impl(&self.qkv, h, qat, use_bf16, use_bf16);
+            let qkv = linear_forward_3d_maybe_fp8(
+                &self.qkv,
+                h,
+                qat,
+                use_bf16,
+                use_bf16,
+                fp8_layer.and_then(|(l, c)| l.qkv.as_ref().map(|m| (m, c))),
+            );
             crate::v4_cuda_kernels::try_fused_flash_pair_bias_attn_packed_qkv(
                 qkv,
                 pair_codes.clone(),
@@ -1641,11 +1671,25 @@ impl<B: Backend> V4TransformerBlock<B> {
                 "forward_after_norm1_fused_pair_bias prevalidated by can_fused_flash_pair_bias",
             )
         };
-        let o_out = linear_forward_3d_impl(&self.o_proj, ctx, qat, use_bf16, keep_res_bf16);
+        let o_out = linear_forward_3d_maybe_fp8(
+            &self.o_proj,
+            ctx,
+            qat,
+            use_bf16,
+            keep_res_bf16,
+            fp8_layer.and_then(|(l, c)| l.o_proj.as_ref().map(|m| (m, c))),
+        );
 
         let (x_mid, h2) = apply_res_rmsnorm_film(&self.norm2, x, o_out, film_ffn, use_bf16);
         let swiglu = if crate::v4_cuda_kernels::can_fused_swiglu_packed::<B>(use_bf16) {
-            let gu = linear_forward_3d_impl(&self.gate_up, h2, qat, use_bf16, use_bf16);
+            let gu = linear_forward_3d_maybe_fp8(
+                &self.gate_up,
+                h2,
+                qat,
+                use_bf16,
+                use_bf16,
+                fp8_layer.and_then(|(l, c)| l.gate_up.as_ref().map(|m| (m, c))),
+            );
             crate::v4_cuda_kernels::try_fused_swiglu_packed(gu, d_ff)
                 .expect("can_fused_swiglu_packed prevalidated")
         } else {
@@ -1656,12 +1700,13 @@ impl<B: Backend> V4TransformerBlock<B> {
                 Err((g, u)) => silu(g) * u,
             }
         };
-        let ffn = linear_forward_3d_impl(
+        let ffn = linear_forward_3d_maybe_fp8(
             &self.down,
             swiglu,
             qat,
             use_bf16,
             ffn_out_bf16 && keep_res_bf16,
+            fp8_layer.and_then(|(l, c)| l.down.as_ref().map(|m| (m, c))),
         );
         (x_mid, ffn)
     }
@@ -2227,6 +2272,8 @@ impl<B: Backend> V4Model<B> {
         &self,
         x: Tensor<B, 3>,
         prep: &PreparedTrunk<B>,
+        #[cfg(feature = "gpu-cuda")]
+        fp8_trunk: Option<&crate::v4_fp8_cuda::V4Fp8PreparedTrunk>,
     ) -> Tensor<B, 3> {
         match prep {
             #[cfg(feature = "gpu-cuda")]
@@ -2243,6 +2290,7 @@ impl<B: Backend> V4Model<B> {
                 pt1,
                 pt2.as_ref(),
                 all_film.as_ref(),
+                fp8_trunk,
             ),
             #[cfg(feature = "gpu-wgpu")]
             PreparedTrunk::WgpuFused {
@@ -2300,7 +2348,45 @@ impl<B: Backend> V4Model<B> {
         goal: Option<Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
         let (z, prep) = self.prepare_trunk(entities, pad_penalty_2d, pair_codes, goal);
-        self.run_prepared_trunk_blocks(z, &prep)
+        self.run_prepared_trunk_blocks(
+            z,
+            &prep,
+            #[cfg(feature = "gpu-cuda")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "gpu-cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_with_fp8_trunk(
+        &self,
+        entities: Tensor<B, 3>,
+        entity_mask: Tensor<B, 2>,
+        pair_codes: Tensor<B, 3, Int>,
+        goal: Option<Tensor<B, 2>>,
+        actions: Tensor<B, 3>,
+        actor_idx: Tensor<B, 2, Int>,
+        target_idx: Tensor<B, 2, Int>,
+        fp8_trunk: Option<&crate::v4_fp8_cuda::V4Fp8PreparedTrunk>,
+    ) -> V4Output<B> {
+        let entity_mask_b = ensure_backend_dtype(entity_mask);
+        let pad_penalty_2d = (entity_mask_b.neg() + 1.0) * (-1e9f32);
+        let (z, prep) =
+            self.prepare_trunk(entities, pad_penalty_2d.clone(), pair_codes, goal);
+        let tokens = self.run_prepared_trunk_blocks(z, &prep, fp8_trunk);
+        let value = self.forward_value(&tokens);
+        let policy_q = self.forward_policy_q_with_pad_penalty(
+            &tokens,
+            pad_penalty_2d,
+            actions,
+            actor_idx,
+            target_idx,
+        );
+        V4Output {
+            tokens,
+            value,
+            policy_q,
+        }
     }
 
     /// Wave 28 fused in-kernel PairBias block stack (`N <= 64, head_dim == 32, pb <= 64` on CUDA):
@@ -2317,6 +2403,7 @@ impl<B: Backend> V4Model<B> {
         pt1: &Tensor<B, 3>,
         pt2: Option<&Tensor<B, 3>>,
         all_film: Option<&Tensor<B, 2>>,
+        fp8_trunk: Option<&crate::v4_fp8_cuda::V4Fp8PreparedTrunk>,
     ) -> Tensor<B, 3> {
         let [b, _, _] = x.dims();
         let d = self.config.d_model;
@@ -2377,6 +2464,7 @@ impl<B: Backend> V4Model<B> {
                 }
                 _ => w1_l,
             };
+            let fp8_layer = fp8_trunk.and_then(|t| t.layers.get(l_idx).map(|l| (l, &t.dispatch_count)));
             let (x_mid, ffn_out) = layer.forward_after_norm1_fused_pair_bias(
                 x,
                 h1,
@@ -2390,6 +2478,7 @@ impl<B: Backend> V4Model<B> {
                 self.qat,
                 use_bf16,
                 true,
+                fp8_layer,
             );
             x = x_mid;
             pending_ffn = Some(ffn_out);
@@ -3018,7 +3107,12 @@ impl<B: Backend> V4Model<B> {
         let pad_penalty_2d = (entity_mask_b.neg() + 1.0) * (-1e9f32);
         let (z, prep) = self.prepare_trunk(entities, pad_penalty_2d.clone(), pair_codes, goal);
 
-        let mut h = self.run_prepared_trunk_blocks(z.clone(), &prep);
+        let mut h = self.run_prepared_trunk_blocks(
+            z.clone(),
+            &prep,
+            #[cfg(feature = "gpu-cuda")]
+            None,
+        );
         for pass in 1..=passes {
             if pass > 1 {
                 let h_prev = if detach_between_passes {
@@ -3033,7 +3127,12 @@ impl<B: Backend> V4Model<B> {
                     (z.clone().cast(FloatDType::F32) * 0.5 + h_prev.cast(FloatDType::F32) * 0.5)
                         .cast(dt)
                 };
-                h = self.run_prepared_trunk_blocks(x_in, &prep);
+                h = self.run_prepared_trunk_blocks(
+                    x_in,
+                    &prep,
+                    #[cfg(feature = "gpu-cuda")]
+                    None,
+                );
             }
             let value = self.forward_value(&h);
             let policy_q = self.forward_policy_q_with_pad_penalty(

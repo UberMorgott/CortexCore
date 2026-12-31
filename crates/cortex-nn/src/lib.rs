@@ -36,6 +36,9 @@ pub mod v4_burn;
 pub(crate) mod v4_cuda_kernels;
 
 #[cfg(feature = "gpu-cuda")]
+pub mod v4_fp8_cuda;
+
+#[cfg(feature = "gpu-cuda")]
 pub(crate) mod v4_moe_cuda;
 
 #[cfg(feature = "gpu-cuda")]
@@ -138,6 +141,9 @@ pub use v4_burn::{
     V4GpuEma, V4Model, V4Output, V4PolicyQOutput, V4RmsNorm, V4TransformerBlock, V4ValueOutput,
     masked_t2_kl_loss,
 };
+
+#[cfg(feature = "gpu-cuda")]
+pub use v4_fp8_cuda::{V4Fp8Mode, V4Fp8PreparedInfer};
 
 #[cfg(feature = "burn-backend")]
 pub use v4_moe_burn::{V4MoeExpertBurn, V4MoeFfn, V4MoeModel, V4MoeTransformerBlock};
