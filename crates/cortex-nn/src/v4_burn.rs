@@ -2107,19 +2107,23 @@ impl<B: Backend> V4Model<B> {
         self.forward_trunk_with_pad_penalty(entities, pad_penalty_2d, pair_codes, goal)
     }
 
-    fn forward_trunk_with_pad_penalty(
+    fn prepare_trunk(
         &self,
         entities: Tensor<B, 3>,
         pad_penalty_2d: Tensor<B, 2>,
         pair_codes: Tensor<B, 3, Int>,
         goal: Option<Tensor<B, 2>>,
-    ) -> Tensor<B, 3> {
+    ) -> (Tensor<B, 3>, PreparedTrunk<B>) {
         let entities = ensure_backend_dtype(entities);
         let goal = goal.map(ensure_backend_dtype);
+        let [b, n, _] = entities.dims();
+        let all_film = match (&self.film_proj, goal) {
+            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
+            _ => None,
+        };
 
         #[cfg(feature = "gpu-cuda")]
         {
-            let [b, n, _] = entities.dims();
             let head_dim = self.config.d_model / self.config.n_heads;
             let use_bf16 = self.amp_bf16_active();
             if crate::v4_cuda_kernels::can_fused_flash_pair_bias::<B>(
@@ -2130,18 +2134,24 @@ impl<B: Backend> V4Model<B> {
                 self.config.pair_buckets,
                 use_bf16,
             ) {
-                return self.forward_trunk_fused_pair_bias(
-                    entities,
-                    pad_penalty_2d,
-                    pair_codes,
-                    goal,
+                let z = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
+                let pt1 = self.pair_table.val();
+                let pt2 = self.pair_table_dyn.as_ref().map(|p| p.val());
+                return (
+                    z,
+                    PreparedTrunk::CudaFused {
+                        pair_codes,
+                        pad_penalty_2d,
+                        pt1,
+                        pt2,
+                        all_film,
+                    },
                 );
             }
         }
 
         #[cfg(feature = "gpu-wgpu")]
         {
-            let [b, n, _] = entities.dims();
             let head_dim = self.config.d_model / self.config.n_heads;
             if entities.dtype() == DType::F32
                 && pad_penalty_2d.dtype() == DType::F32
@@ -2155,46 +2165,160 @@ impl<B: Backend> V4Model<B> {
                     self.config.pair_buckets,
                 )
             {
-                return self.forward_trunk_wgpu_fused_pair_bias(
-                    entities,
-                    pad_penalty_2d,
-                    pair_codes,
-                    goal,
+                let z = linear_forward_3d(&self.enc_linear, entities, self.qat, false);
+                let pt1 = self.pair_table.val();
+                let pt2 = self.pair_table_dyn.as_ref().map(|p| p.val());
+                return (
+                    z,
+                    PreparedTrunk::WgpuFused {
+                        pair_codes,
+                        pad_penalty_2d,
+                        pt1,
+                        pt2,
+                        all_film,
+                    },
                 );
             }
         }
 
+        let use_bf16 = self.amp_bf16_active();
+        let z = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
+        let pad_penalty = pad_penalty_2d.reshape([b, 1, 1, n]);
+
         if let Some(ref pt_dyn) = self.pair_table_dyn {
-            return self.forward_trunk_smolgen_factorized(
-                entities,
-                pad_penalty_2d,
-                pair_codes,
-                pt_dyn,
-                goal,
+            let pb = self.config.pair_buckets;
+            let indicator = self
+                .build_pair_indicator(pair_codes)
+                .reshape([b, n * n, pb]);
+            let indicator = if use_bf16 {
+                indicator.cast(FloatDType::BF16)
+            } else {
+                indicator
+            };
+            let pt1 = self.pair_table.val();
+            let pt2 = pt_dyn.val();
+            return (
+                z,
+                PreparedTrunk::SmolgenFactorized {
+                    n,
+                    indicator,
+                    pt1,
+                    pt2,
+                    pad_penalty,
+                    all_film,
+                },
             );
         }
+
         let (all_pair_bias, all_pair_bias_dyn) = self.gather_pair_biases(pair_codes);
-        self.forward_trunk_with_pair_biases_pad(
-            entities,
-            pad_penalty_2d,
-            all_pair_bias,
-            all_pair_bias_dyn,
-            goal,
+        (
+            z,
+            PreparedTrunk::StaticPairBiases {
+                n,
+                all_pair_bias,
+                all_pair_bias_dyn,
+                pad_penalty,
+                all_film,
+            },
         )
     }
 
-    /// Wave 28 fused in-kernel PairBias trunk (`N <= 64, head_dim == 32, pb <= 64` on CUDA):
-    /// skips `build_pair_indicator`, `gather_pair_biases`, and `indicator @ w_eff`, keeping only
-    /// `[B, N, N]` `i32` `pair_codes` + per-layer `[1 or B, H, pb]` `w_eff` in SRAM/registers.
-    #[cfg(feature = "gpu-cuda")]
-    fn forward_trunk_fused_pair_bias(
+    fn run_prepared_trunk_blocks(
+        &self,
+        x: Tensor<B, 3>,
+        prep: &PreparedTrunk<B>,
+    ) -> Tensor<B, 3> {
+        match prep {
+            #[cfg(feature = "gpu-cuda")]
+            PreparedTrunk::CudaFused {
+                pair_codes,
+                pad_penalty_2d,
+                pt1,
+                pt2,
+                all_film,
+            } => self.run_blocks_fused_pair_bias(
+                x,
+                pad_penalty_2d,
+                pair_codes,
+                pt1,
+                pt2.as_ref(),
+                all_film.as_ref(),
+            ),
+            #[cfg(feature = "gpu-wgpu")]
+            PreparedTrunk::WgpuFused {
+                pair_codes,
+                pad_penalty_2d,
+                pt1,
+                pt2,
+                all_film,
+            } => self.run_blocks_wgpu_fused_pair_bias(
+                x,
+                pad_penalty_2d,
+                pair_codes,
+                pt1,
+                pt2.as_ref(),
+                all_film.as_ref(),
+            ),
+            PreparedTrunk::SmolgenFactorized {
+                n,
+                indicator,
+                pt1,
+                pt2,
+                pad_penalty,
+                all_film,
+            } => self.run_blocks_smolgen_factorized(
+                x,
+                *n,
+                indicator,
+                pt1,
+                pt2,
+                pad_penalty,
+                all_film.as_ref(),
+            ),
+            PreparedTrunk::StaticPairBiases {
+                n,
+                all_pair_bias,
+                all_pair_bias_dyn,
+                pad_penalty,
+                all_film,
+            } => self.run_blocks_with_pair_biases(
+                x,
+                *n,
+                all_pair_bias,
+                all_pair_bias_dyn.as_ref(),
+                pad_penalty,
+                all_film.as_ref(),
+            ),
+        }
+    }
+
+    fn forward_trunk_with_pad_penalty(
         &self,
         entities: Tensor<B, 3>,
         pad_penalty_2d: Tensor<B, 2>,
         pair_codes: Tensor<B, 3, Int>,
         goal: Option<Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
-        let [b, _, _] = entities.dims();
+        let (z, prep) = self.prepare_trunk(entities, pad_penalty_2d, pair_codes, goal);
+        self.run_prepared_trunk_blocks(z, &prep)
+    }
+
+    /// Wave 28 fused in-kernel PairBias block stack (`N <= 64, head_dim == 32, pb <= 64` on CUDA):
+    /// skips `build_pair_indicator`, `gather_pair_biases`, and `indicator @ w_eff`, keeping only
+    /// `[B, N, N]` `i32` `pair_codes` + per-layer `[1 or B, H, pb]` `w_eff` in SRAM/registers.
+    /// Smolgen `w_eff` is recomputed per layer from the current pass's global token `x[:, 0, :]`.
+    #[cfg(feature = "gpu-cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_blocks_fused_pair_bias(
+        &self,
+        mut x: Tensor<B, 3>,
+        pad_penalty_2d: &Tensor<B, 2>,
+        pair_codes: &Tensor<B, 3, Int>,
+        pt1: &Tensor<B, 3>,
+        pt2: Option<&Tensor<B, 3>>,
+        all_film: Option<&Tensor<B, 2>>,
+    ) -> Tensor<B, 3> {
+        let [b, _, _] = x.dims();
         let d = self.config.d_model;
         let n_heads = self.config.n_heads;
         let d_ff = self.config.d_ff;
@@ -2202,20 +2326,10 @@ impl<B: Backend> V4Model<B> {
         let is_tactical = pb == PAIR_BUCKETS_TACTICAL;
         let use_bf16 = self.amp_bf16_active();
 
-        let pt1 = self.pair_table.val();
-        let pt2 = self.pair_table_dyn.as_ref().map(|p| p.val());
-
-        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
-
-        let all_film = match (&self.film_proj, goal) {
-            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
-            _ => None,
-        };
-
         let mut pending_ffn: Option<Tensor<B, 3>> = None;
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            let (film_attn, film_ffn) = match &all_film {
+            let (film_attn, film_ffn) = match all_film {
                 Some(f) => {
                     let start = l_idx * 4 * d;
                     (
@@ -2235,7 +2349,7 @@ impl<B: Backend> V4Model<B> {
             };
 
             let w1_l = pt1.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
-            let w_eff = match (&layer.smolgen_proj, &pt2) {
+            let w_eff = match (&layer.smolgen_proj, pt2) {
                 (Some(sg), Some(pt2_t)) => {
                     let w2_l = pt2_t.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
                     let h0 = Self::extract_row0(&x);
@@ -2268,10 +2382,10 @@ impl<B: Backend> V4Model<B> {
                 h1,
                 n_heads,
                 d_ff,
-                &pair_codes,
+                pair_codes,
                 w_eff,
                 is_tactical,
-                &pad_penalty_2d,
+                pad_penalty_2d,
                 film_ffn,
                 self.qat,
                 use_bf16,
@@ -2287,38 +2401,31 @@ impl<B: Backend> V4Model<B> {
         }
     }
 
-    /// Wave 38A portable WGPU fused in-kernel PairBias trunk (`N <= 64, head_dim == 32, pb <= 64`):
-    /// skips `build_pair_indicator`, `gather_pair_biases`, and `indicator @ w_eff`, keeping only
-    /// `[B, N, N]` `i32` `pair_codes` + per-layer `[1 or B, H, pb]` `w_eff` in SMEM/registers.
+    /// Wave 38A portable WGPU fused in-kernel PairBias block stack (`N <= 64, head_dim == 32, pb <= 64`):
+    /// keeps `[B, N, N]` `i32` `pair_codes` + per-layer `[1 or B, H, pb]` `w_eff` in SMEM/registers,
+    /// recomputing Smolgen `w_eff` per layer from the current pass's global token `x[:, 0, :]`.
     #[cfg(feature = "gpu-wgpu")]
-    fn forward_trunk_wgpu_fused_pair_bias(
+    #[allow(clippy::too_many_arguments)]
+    fn run_blocks_wgpu_fused_pair_bias(
         &self,
-        entities: Tensor<B, 3>,
-        pad_penalty_2d: Tensor<B, 2>,
-        pair_codes: Tensor<B, 3, Int>,
-        goal: Option<Tensor<B, 2>>,
+        mut x: Tensor<B, 3>,
+        pad_penalty_2d: &Tensor<B, 2>,
+        pair_codes: &Tensor<B, 3, Int>,
+        pt1: &Tensor<B, 3>,
+        pt2: Option<&Tensor<B, 3>>,
+        all_film: Option<&Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
-        let [b, _, _] = entities.dims();
+        let [b, _, _] = x.dims();
         let d = self.config.d_model;
         let n_heads = self.config.n_heads;
         let d_ff = self.config.d_ff;
         let pb = self.config.pair_buckets;
         let is_tactical = pb == PAIR_BUCKETS_TACTICAL;
 
-        let pt1 = self.pair_table.val();
-        let pt2 = self.pair_table_dyn.as_ref().map(|p| p.val());
-
-        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat, false);
-
-        let all_film = match (&self.film_proj, goal) {
-            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
-            _ => None,
-        };
-
         let mut pending_ffn: Option<Tensor<B, 3>> = None;
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            let (film_attn, film_ffn) = match &all_film {
+            let (film_attn, film_ffn) = match all_film {
                 Some(f) => {
                     let start = l_idx * 4 * d;
                     (
@@ -2338,7 +2445,7 @@ impl<B: Backend> V4Model<B> {
             };
 
             let w1_l = pt1.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
-            let w_eff = match (&layer.smolgen_proj, &pt2) {
+            let w_eff = match (&layer.smolgen_proj, pt2) {
                 (Some(sg), Some(pt2_t)) => {
                     let w2_l = pt2_t.clone().slice([l_idx..(l_idx + 1), 0..n_heads, 0..pb]);
                     let h0 = Self::extract_row0(&x);
@@ -2366,10 +2473,10 @@ impl<B: Backend> V4Model<B> {
                 h1,
                 n_heads,
                 d_ff,
-                &pair_codes,
+                pair_codes,
                 w_eff,
                 is_tactical,
-                &pad_penalty_2d,
+                pad_penalty_2d,
                 film_ffn,
                 self.qat,
             );
@@ -2383,48 +2490,30 @@ impl<B: Backend> V4Model<B> {
         }
     }
 
-    /// Factorized Smolgen trunk: computes untracked `[B, N*N, pb]` indicator once, then per layer
-    /// blends `[1, H, pb]` basis weights with `[B, H, 1]` gates in bucket space before one batched
-    /// matmul `[B, N*N, pb] @ [B, pb, H]`.
-    fn forward_trunk_smolgen_factorized(
+    /// Factorized Smolgen block stack: reuses precomputed untracked `[B, N*N, pb]` indicator,
+    /// blending `[1, H, pb]` basis weights with `[B, H, 1]` gates recomputed from each pass's `h0`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_blocks_smolgen_factorized(
         &self,
-        entities: Tensor<B, 3>,
-        pad_penalty_2d: Tensor<B, 2>,
-        pair_codes: Tensor<B, 3, Int>,
-        pair_table_dyn: &Param<Tensor<B, 3>>,
-        goal: Option<Tensor<B, 2>>,
+        mut x: Tensor<B, 3>,
+        n: usize,
+        indicator: &Tensor<B, 3>,
+        pt1: &Tensor<B, 3>,
+        pt2: &Tensor<B, 3>,
+        pad_penalty: &Tensor<B, 4>,
+        all_film: Option<&Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
-        let [b, n, _] = entities.dims();
+        let [b, _, _] = x.dims();
         let d = self.config.d_model;
         let n_heads = self.config.n_heads;
         let d_ff = self.config.d_ff;
         let pb = self.config.pair_buckets;
-
         let use_bf16 = self.amp_bf16_active();
-
-        let indicator = self
-            .build_pair_indicator(pair_codes)
-            .reshape([b, n * n, pb]);
-        let indicator = if use_bf16 {
-            indicator.cast(FloatDType::BF16)
-        } else {
-            indicator
-        };
-        let pt1 = self.pair_table.val();
-        let pt2 = pair_table_dyn.val();
-
-        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
-        let pad_penalty = pad_penalty_2d.reshape([b, 1, 1, n]);
-
-        let all_film = match (&self.film_proj, goal) {
-            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
-            _ => None,
-        };
 
         let mut pending_ffn: Option<Tensor<B, 3>> = None;
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            let (film_attn, film_ffn) = match &all_film {
+            let (film_attn, film_ffn) = match all_film {
                 Some(f) => {
                     let start = l_idx * 4 * d;
                     (
@@ -2450,7 +2539,7 @@ impl<B: Backend> V4Model<B> {
                 h0,
                 n,
                 n_heads,
-                &indicator,
+                indicator,
                 w1_l,
                 w2_l,
                 use_bf16 && !self.qat,
@@ -2487,41 +2576,44 @@ impl<B: Backend> V4Model<B> {
         goal: Option<Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
         let pad_penalty_2d = (ensure_backend_dtype(entity_mask).neg() + 1.0) * (-1e9f32);
-        self.forward_trunk_with_pair_biases_pad(
-            entities,
-            pad_penalty_2d,
-            all_pair_bias,
-            all_pair_bias_dyn,
-            goal,
+        let [b, n, _] = entities.dims();
+        let use_bf16 = self.amp_bf16_active();
+        let z = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
+        let pad_penalty = pad_penalty_2d.reshape([b, 1, 1, n]);
+        let all_film = match (&self.film_proj, goal) {
+            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
+            _ => None,
+        };
+        self.run_blocks_with_pair_biases(
+            z,
+            n,
+            &all_pair_bias,
+            all_pair_bias_dyn.as_ref(),
+            &pad_penalty,
+            all_film.as_ref(),
         )
     }
 
-    fn forward_trunk_with_pair_biases_pad(
+    #[allow(clippy::too_many_arguments)]
+    fn run_blocks_with_pair_biases(
         &self,
-        entities: Tensor<B, 3>,
-        pad_penalty_2d: Tensor<B, 2>,
-        all_pair_bias: Tensor<B, 5>,
-        all_pair_bias_dyn: Option<Tensor<B, 5>>,
-        goal: Option<Tensor<B, 2>>,
+        mut x: Tensor<B, 3>,
+        n: usize,
+        all_pair_bias: &Tensor<B, 5>,
+        all_pair_bias_dyn: Option<&Tensor<B, 5>>,
+        pad_penalty: &Tensor<B, 4>,
+        all_film: Option<&Tensor<B, 2>>,
     ) -> Tensor<B, 3> {
-        let [b, n, _] = entities.dims();
+        let [b, _, _] = x.dims();
         let d = self.config.d_model;
         let n_heads = self.config.n_heads;
         let d_ff = self.config.d_ff;
         let use_bf16 = self.amp_bf16_active();
 
-        let mut x = linear_forward_3d(&self.enc_linear, entities, self.qat, use_bf16);
-        let pad_penalty = pad_penalty_2d.reshape([b, 1, 1, n]);
-
-        let all_film = match (&self.film_proj, goal) {
-            (Some(fp), Some(g)) => Some(linear_forward_2d(fp, g, self.qat, false)),
-            _ => None,
-        };
-
         let mut pending_ffn: Option<Tensor<B, 3>> = None;
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            let (film_attn, film_ffn) = match &all_film {
+            let (film_attn, film_ffn) = match all_film {
                 Some(f) => {
                     let start = l_idx * 4 * d;
                     (
@@ -2544,7 +2636,7 @@ impl<B: Backend> V4Model<B> {
                 .clone()
                 .slice([l_idx..(l_idx + 1), 0..b, 0..n_heads, 0..n, 0..n])
                 .reshape([b, n_heads, n, n]);
-            let pb_dyn_l = all_pair_bias_dyn.as_ref().map(|pbd| {
+            let pb_dyn_l = all_pair_bias_dyn.map(|pbd| {
                 pbd.clone()
                     .slice([l_idx..(l_idx + 1), 0..b, 0..n_heads, 0..n, 0..n])
                     .reshape([b, n_heads, n, n])
@@ -2878,6 +2970,80 @@ impl<B: Backend> V4Model<B> {
             value,
             policy_q,
         }
+    }
+
+    /// Parameter-free weight-tied recursive refinement (`TRM`-style unroll) returning
+    /// `(value, policy_q)` for every pass `1..=passes` (`passes in 1..=4`).
+    ///
+    /// - `passes == 1`: delegates directly to `self.forward(...)`.
+    /// - `passes > 1`: computes `z = enc_linear(entities)`, Goal-FiLM, and static pair prep once;
+    ///   executes `h_1 = F(z)` and `h_t = F(0.5 * z + 0.5 * h_{t-1})` in FP32 recurrent state,
+    ///   recomputing per-layer Smolgen biases and value/policy/Q heads on every pass.
+    /// - When `detach_between_passes == true`, detaches `h_{t-1}` while keeping `z` differentiable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_recursive_passes(
+        &self,
+        entities: Tensor<B, 3>,
+        entity_mask: Tensor<B, 2>,
+        pair_codes: Tensor<B, 3, Int>,
+        goal: Option<Tensor<B, 2>>,
+        actions: Tensor<B, 3>,
+        actor_indices: Tensor<B, 2, Int>,
+        target_indices: Tensor<B, 2, Int>,
+        passes: u8,
+        detach_between_passes: bool,
+    ) -> Vec<(V4ValueOutput<B>, V4PolicyQOutput<B>)> {
+        assert!(
+            (1..=4).contains(&passes),
+            "forward_recursive_passes: passes {passes} must be in 1..=4"
+        );
+        let mut out = Vec::with_capacity(passes as usize);
+        if passes == 1 {
+            let single = self.forward(
+                entities,
+                entity_mask,
+                pair_codes,
+                goal,
+                actions,
+                actor_indices,
+                target_indices,
+            );
+            out.push((single.value, single.policy_q));
+            return out;
+        }
+
+        let entity_mask_b = ensure_backend_dtype(entity_mask);
+        let pad_penalty_2d = (entity_mask_b.neg() + 1.0) * (-1e9f32);
+        let (z, prep) = self.prepare_trunk(entities, pad_penalty_2d.clone(), pair_codes, goal);
+
+        let mut h = self.run_prepared_trunk_blocks(z.clone(), &prep);
+        for pass in 1..=passes {
+            if pass > 1 {
+                let h_prev = if detach_between_passes {
+                    h.detach()
+                } else {
+                    h
+                };
+                let x_in = if z.dtype() == DType::F32 {
+                    z.clone() * 0.5 + h_prev * 0.5
+                } else {
+                    let dt = dtype_to_float_dtype(z.dtype());
+                    (z.clone().cast(FloatDType::F32) * 0.5 + h_prev.cast(FloatDType::F32) * 0.5)
+                        .cast(dt)
+                };
+                h = self.run_prepared_trunk_blocks(x_in, &prep);
+            }
+            let value = self.forward_value(&h);
+            let policy_q = self.forward_policy_q_with_pad_penalty(
+                &h,
+                pad_penalty_2d.clone(),
+                actions.clone(),
+                actor_indices.clone(),
+                target_indices.clone(),
+            );
+            out.push((value, policy_q));
+        }
+        out
     }
 
     /// Pre-Wave-17 3D packed-activation reference forward (keeps Wave 15B factorized Smolgen
@@ -3412,6 +3578,56 @@ fn ema_v4_block<B: Backend>(
     if let (Some(esg), Some(lsg)) = (ema.smolgen_proj.as_mut(), online.smolgen_proj.as_ref()) {
         ema_linear(esg, lsg, decay, one_minus);
     }
+}
+
+// --- recursive refinement helpers ---
+
+enum PreparedTrunk<B: Backend> {
+    #[cfg(feature = "gpu-cuda")]
+    CudaFused {
+        pair_codes: Tensor<B, 3, Int>,
+        pad_penalty_2d: Tensor<B, 2>,
+        pt1: Tensor<B, 3>,
+        pt2: Option<Tensor<B, 3>>,
+        all_film: Option<Tensor<B, 2>>,
+    },
+    #[cfg(feature = "gpu-wgpu")]
+    WgpuFused {
+        pair_codes: Tensor<B, 3, Int>,
+        pad_penalty_2d: Tensor<B, 2>,
+        pt1: Tensor<B, 3>,
+        pt2: Option<Tensor<B, 3>>,
+        all_film: Option<Tensor<B, 2>>,
+    },
+    SmolgenFactorized {
+        n: usize,
+        indicator: Tensor<B, 3>,
+        pt1: Tensor<B, 3>,
+        pt2: Tensor<B, 3>,
+        pad_penalty: Tensor<B, 4>,
+        all_film: Option<Tensor<B, 2>>,
+    },
+    StaticPairBiases {
+        n: usize,
+        all_pair_bias: Tensor<B, 5>,
+        all_pair_bias_dyn: Option<Tensor<B, 5>>,
+        pad_penalty: Tensor<B, 4>,
+        all_film: Option<Tensor<B, 2>>,
+    },
+}
+
+/// Linearly increasing deep-supervision loss weights `w_t = 2 * t / (k * (k + 1))` for `t = 1..=k`,
+/// summing to `1.0` (`k == 0` returns empty).
+pub fn recursive_deep_supervision_weights(k: usize) -> Vec<f32> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let denom = (k as f64) * ((k + 1) as f64);
+    let mut out = Vec::with_capacity(k);
+    for t in 1..=k {
+        out.push(((2 * t) as f64 / denom) as f32);
+    }
+    out
 }
 
 // --- distillation helpers ---
