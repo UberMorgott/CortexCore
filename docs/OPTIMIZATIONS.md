@@ -1906,3 +1906,32 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | `MuonHybrid` (NS-5, QKV/GU split) | `0.0930 ± 0.0175` | `24.7 ± 4.1` (3/5) | `325.6 ± 18.5` | `+0.0015 ± 0.0108` (`+46%` wall — kept in harness only) |
 
 - **Verification**: `v4_optim_ndarray_cautious_and_cwd_parity` (`< 1e-5` across all 4 combos × `[3..5003]` × clip/EMA/edge cases), live RTX 5070 Ti CUDA & WGPU parity tests, `nextgen_optim_bakeoff` debug+release, and all 5 Clippy `-D warnings` feature-matrix gates PASS.
+
+
+---
+
+## 70. Wave 43A — Portable WGPU / Vulkan SPIR-V Sparse Grouped Expert MoE FFN (Forward + Autodiff Backward) (`v4_wgpu_kernels.rs`, `v4_moe_burn.rs`, `wgpu_moe_parity.rs`)
+
+- **Goal**: Replace WGPU dense `[T, K+1, ...]` expert evaluation (wasting ~67% compute & ~2–3 GiB VRAM at `K=8, top_k=2`) with a 100% wave-agnostic (`0 plane_*`, `0` float atomics, `0` host readbacks, `<=12.6 KiB` SMEM `<= 16 KiB` WebGPU floor) portable sparse grouped MoE FFN with full differentiable Burn autodiff backward.
+- **Changes**:
+  - **Stage A0 + A1 (`v4_wgpu_kernels.rs`)**: 3-pass 64-thread device scan/prefix/tile-table/scatter + `BM=64, BN=64, BK=16` (`16×16` WG, `vec4` loads, `SA_STRIDE=66`) grouped Gate+Up with fused epilogue `silu(gate)*up*perm_w` + grouped Down + ascending-slot unpermute+add + deterministic bounded Split-K `dW` / `dX` / `dWeight` backward (zero empty-expert grads, frozen-expert preservation, per-intermediate storage-binding guards with automatic chunking/dense fallback).
+  - **Integration (`v4_moe_burn.rs`)**: Dispatched before dense chunking in BOTH `gpu-wgpu`-only and combined `gpu-cuda,gpu-wgpu` builds (CUDA path 100% untouched; canonical per-expert `Param`s & `.cbin` untouched).
+- **Adapter note**: Validated on `NVIDIA GeForce RTX 5070 Ti` (`Vulkan`, driver `617.14`, `max_storage=3998.8 MiB`) only — never implies AMD ROCm or CUDA compatibility; portable SPIR-V source awaits AMD RX 9070 XT validation.
+- **Stage A0 Isolated `V4MoeFfn` (`T=32768, D=192, F=128, K=8, top_k=2`)**: **`97.1%–100.1%` of dense cubek FP32 GF/s**, **`3.88–4.00×` routed** (`4.55 → 1.13 ms`, up to `8,618 GF/s`), **`2.39–2.56×` full `V4MoeFfn`**, VRAM `1,327.7 → 328.0 MiB` (**`-75.3% / 4.05×` lower**).
+- **Parity (`Wgpu<u32>` & `Vulkan<u8>`)**: 10 FFN configs `fwd<=3.73e-8, dx<=2.05e-8, drw<=2.05e-8, dr<=1.56e-7`, Central FD `6.82e-6`, 5 frozen-expert modes + `512 KiB`/`16 KiB`/`64 B` storage guards PASS, 5-step `V4FusedAdamW` `w5_mae<=1.16e-8` with exact `counts`/`routing_bias`; all Wave 39B/42A regressions PASS.
+- **2-Run Synced Interleaved Full `V4MoeModel` (`192×3 K=8 top_k=2 128/128`, Flash+Policy+Outside ON, identical `m0.clone()`)**:
+
+| Mode & Shape `(B×N×A)` | Train Dense → **Sparse** (`med R1; R2`) | **Train Speedup** | Infer Dense → **Sparse** (`med R1 / R2`) | **Infer Speedup** |
+|---|---:|---:|---:|---:|
+| `static 256×64×16` | `63.14→48.98` ; `62.94→49.13 ms` | **`1.289× / 1.281×`** | `15.34→8.80` / `15.36→8.65 ms` | **`1.744× / 1.775×`** |
+| `static 512×16×16` | `35.12→29.34` ; `35.04→28.77 ms` | **`1.197× / 1.218×`** | `9.19→5.94` / `8.63→5.53 ms` | **`1.546× / 1.561×`** |
+| `static 512×32×16` | `62.86→48.66` ; `62.62→48.78 ms` | **`1.292× / 1.284×`** | `15.03→8.40` / `15.22→8.54 ms` | **`1.790× / 1.783×`** |
+| `static 512×64×16` | `123.15→98.39` ; `122.83→97.41 ms` | **`1.252× / 1.261×`** | `27.71→15.49` / `27.81→15.53 ms` | **`1.789× / 1.791×`** |
+| `smolgen 256×64×16` | `63.96→50.44` ; `64.17→49.86 ms` | **`1.268× / 1.287×`** | `15.71→9.45` / `16.12→9.04 ms` | **`1.662× / 1.784×`** |
+| `smolgen 512×16×16` | `35.63→29.04` ; `35.93→29.51 ms` | **`1.227× / 1.217×`** | `9.51→5.77` / `9.55→6.30 ms` | **`1.648× / 1.516×`** |
+| `smolgen 512×32×16` | `63.39→49.30` ; `63.06→49.92* ms` | **`1.286× / 1.263×*`** | `15.93→8.95` / `15.72→9.04 ms` | **`1.780× / 1.738×`** |
+| `smolgen 512×64×16` | `129.51→97.54*` ; `123.04→97.59* ms` | **`1.328×* / 1.261×*`** | `28.29→15.65` / `28.32→16.00 ms` | **`1.807× / 1.770×`** |
+
+- **Separate-Process Full `V4MoeModel` CubeCL Reserved VRAM (`B=512, N=64, A=16`)**:
+  - `static`: `5,428.7 MiB → 2,628.2 MiB` (**`-2,800.5 MiB / -2.73 GiB / -51.6% / 2.07×` lower**; cumulative vs pre-39B: `12,864.4 → 2,628.2 MiB` = **`4.89×` lower, `-10.0 GiB` saved!**).
+  - `smolgen`: `5,428.8 MiB → 2,628.3 MiB` (**`-2,800.5 MiB / -2.73 GiB / -51.6% / 2.07×` lower**).
