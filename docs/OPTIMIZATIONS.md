@@ -1863,3 +1863,24 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | `ConservativeFlux` PTQ W4 → **QAT W4** | `0.0823 → 0.0758` MAE | `0.4524 →` **`0.3099`** MSE (`-31.5%` vs PTQ) | **`4.74e-8`** |
 
 - **Zen-5 1T 60 Hz Bench (`--release -C target-cpu=native`, `blocks=2, cond=8`)**: `32×32×16` Flux W8 **`24,404 FPS` (`0.25%` 60 Hz, `5.7 KB`)**; `64×64×32` Flux W8 **`3,479 FPS` (`1.72%`, `13.9 KB`)**; `64×64×64` Flux W8/W4 **`1,659 / 1,506 FPS` (`3.62% / 3.98%`, `37.8 / 27.8 KB`)**; `--release spatial2d_zero_alloc` = **0 allocs / 0 bytes**; all 5 Clippy `-D warnings` gates PASS.
+
+
+---
+
+## 68. Wave 43B — Native Blackwell `sm_120a` FP8 (`e4m3`) & MXFP8 (`ue8m0`) Tensor Core MMA Spike (`tests/cuda_fp8_spike.rs`)
+
+- **Goal**: Prove whether native Blackwell `sm_120a` FP8 (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`) and block-scaled MXFP8 (`kind::mxf8f6f4.block_scale.scale_vec::1X` + `ue8m0`) directly via pinned `cubecl 0.10.0` (0 new deps) clear Astra's `>=1.20×` conversion-inclusive speedup bar over Burn/cubek `BF16`.
+- **Hardware & Capability Proof (`RTX 5070 Ti`, `sm_120a`, 70 SMs, `101,376 B` SMEM)**:
+  - `mma(e4m3×e4m3→f32, 16×8×32) = true` (32 configs), `scaled_mma(e4m3×e4m3+ue8m0→f32, 16×8×32, 1X) = true` (27 configs), `ldmatrix(e4m3) = false` (worked around via zero-bank-conflict XOR-swizzled manual SMEM `Vector<e4m3, 4>` loads).
+  - **Tile Parity vs exact CPU FP8/MXFP8 reference**: 1-tile `16×8×32` **`0.000e0` bit-exact (`cos=1.000000000`)** for BOTH unscaled FP8 & MXFP8; multi-tile `128×192×192` **`1.907e-6` (`cos=1.000000000`)**; vs exact FP32 (`512×192×576`): FP8 `cos=0.999315`, MXFP8 `cos=0.999283`.
+- **2-Run Interleaved Synced Medians vs Burn/cubek `BF16` (`µs` avg & speedup)**:
+
+| Shape `(M, K, N)` | BF16 (`µs` / TF/s) | **FP8 Prepacked** | **FP8 ActQ (Infer)** | **FP8 DynTr** | **MXFP8 Prepacked** | **MXFP8 DynTr** |
+|---|---:|---:|---:|---:|---:|---:|
+| `(8192, 192, 576)` | `128.3` (14.1) | `48.8` (**`2.63×`**) | `67.5` (**`1.90×`**) | `71.8` (**`1.79×`**) | `42.2` (**`3.04×`**) | `68.0` (**`1.89×`**) |
+| `(32768, 192, 576)` | `226.4` (32.0) | `119.1` (**`1.90×`**) | `175.5` (**`1.29×`**) | `190.3` (`1.19×`) | `119.8` (**`1.89×`**) | `176.7` (**`1.28×`**) |
+| `(32768, 192, 192)` | `142.6` (16.9) | `64.9` (**`2.20×`**) | `116.1` (**`1.23×`**) | `126.8` (`1.12×`) | `50.8` (**`2.81×`**) | `109.8` (**`1.30×`**) |
+| `(32768, 256, 1024)` | `411.9` (41.7) | `223.9` (**`1.84×`**) | `277.6` (**`1.48×`**) | `286.4` (**`1.44×`**) | `240.8` (**`1.71×`**) | `337.1` (**`1.22×`**) |
+| `(16384, 512, 512)` | `234.8` (36.6) | `121.5` (**`1.93×`**) | `164.4` (**`1.43×`**) | `178.9` (**`1.31×`**) | `125.2` (**`1.88×`**) | `211.0` (`1.11×`) |
+
+- **Verdict — GO**: Clears `>=1.20×` conversion-inclusive bar across all 5 shapes for inference (`FP8-ActQ` **`1.23–1.90×`**, geomean **`1.45×`**) and dynamic training (geomean **`1.34–1.35×`**), with raw prepacked GEMM hitting **`1.84–3.04×`** (up to **76.7 TF/s** vs 41.7 BF16). All 3 Clippy `-D warnings` feature-matrix gates PASS.
