@@ -2003,5 +2003,20 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 - **3-CPU Verified Silicon Summary (`d309d93`, `158/158` rows `>=1.0s` & `>=5` ABBA rounds, `120/120` CortexCore rows `0` allocs, `FP32 max_err <= 2.73e-5`, `W8 cos >= 0.999801`, `W4 cos >= 0.991563`)**:
   - **Intel Core i5-12600K (`Avx2`+`F16C`, uncontended)**: Dense `B=1` **`38.7–67.8×`**, `B=64` **`3.0–5.1×`**; Wide `768→1344→32` `B=1` **`17.1–48.6×`**, sparse W8-NNZ **`1.49–1.74×`** over W8-Dense; `Spatial2d` **`4.65–12.99×`**; `V4 192×3` **`3.44–4.72×`** (`N=16`, W4 `679.85 µs`) & **`2.15–2.76×`** (`N=64`, W4 `2,942.30 µs`).
   - **2× Intel Xeon Silver 4110 (mixed `Avx512` FP32 + `Avx2` VNNI, uncontended)**: Dense `B=1` **`63.3–86.0×`**, `B=64` **`4.35–8.62×`**; Wide `768→1344→32` `B=1` **`17.8–96.9×`**; `Spatial2d` **`8.27–25.41×`**; `V4 192×3` **`8.90–11.81×`** (`N=16`, W8 `913.70 µs`) & **`4.76–6.38×`** (`N=64`, W8 `3,750.50 µs`).
-  - **AMD Ryzen 7 9800X3D (`Avx512` + `Avx512Vnni`, `-C target-cpu=native`)**: CortexCore 1T latencies reach **`0.83 µs`** (`SimBaFilm` W4/W8-NNZ `B=1`), **`6.60 µs`** (`768→1344→32` W4 `B=1`), **`0.13 µs`** (`192→512` 95% clustered W8-NNZ, `5.33×` over dense), **`72.87 µs`** (`V4 192×3 N=16` W8), and **`380.37 µs`** (`V4 192×3 N=64` W8). (Concurrent local training contended multi-threaded Burn Rayon pools on Zen-5; uncontended Burn ratios are anchored on i5-12600K and Xeon Silver 4110.)
+  - **AMD Ryzen 7 9800X3D (`Avx512` + `Avx512Vnni`, `-C target-cpu=native`, clean re-capture `2b2dfae` / `0` training jobs)**: Dense `B=1` up to **`223.0×`** (`SimBaFilm ReluSq W8-NNZ 0.53 µs`, `SimBaFilm GELU W4 0.47 µs / 217.9×`, `W8 0.48 µs / 212.8×`, `SimBaV2 GELU W4 0.71 µs / 190.2×`), `B=64` W8 **`11.9–19.3×`**, `Spatial2d 256×256×16 Flux` **`2.41 ms` (`27.7×`)**, `V4 192×3 N=16` **`66.2 µs` W8 (`29.0×`)** & `N=64` **`291.6 µs` W8 (`14.6×`)**, **`0`** calling-thread allocs (`FP32 max_err <= 1.97e-6`, `W8 cos >= 0.999801`, `W4 cos >= 0.991563`).
+
+
+---
+
+## 77. Wave 45A + Wave 45A-Fix — Production Blackwell `sm_120a` FP8/MXFP8 V4 Prepared Inference (`64ddd2b`, `ef53fc6`, `2bf1bd3`)
+
+- **Goal**: Promote Wave 43B's Blackwell `sm_120a` FP8 (`e4m3`) & MXFP8 (`ue8m0`) MMA spike into an immutable, zero-new-dep prepared inference API (`V4Fp8PreparedInfer`) with strict capability/config/finiteness guards and transparent BF16 fallback.
+- **Changes (`crates/cortex-nn/src/v4_fp8_cuda.rs`, `v4_burn.rs`, `lib.rs`, `tests/v4_fp8_cuda.rs`)**:
+  - **Wave 45A (`64ddd2b`)**: Added `V4Fp8PreparedInfer` (`V4Model<CudaBf16>::prepare_fp8_inference` / `V4Model<CudaF32>::prepare_fp8_inference`) accelerating all 4 `V4` trunk projections (`QKV 192→576`, `O 192→192`, `GU 192→1024`, `Down 512→192`) in `Rowwise` FP8 and `MxBlock32` MXFP8 modes. Enforces exact CC 12.0 (`sm_120`), CubeCL MMA feature checks, non-finite weight rejection, bit-level IEEE-754 activation finiteness propagation, and unchecked-launch shape whitelists (`M % 128 == 0`, `K % 64 == 0`, `O % 64 == 0`).
+  - **Wave 45A-Fix (`ef53fc6` / `2bf1bd3`)**: Resolved all 4 review findings (1 P1 + 3 P2): `PreparedTrunk::CudaFused` eligibility guard (`head_dim == 32`, `1 <= pair_buckets <= 64`, `1 <= n_heads <= 65_535`) before allocating FP8 weight packs, `CudaF32` QAT fallback preserving `active_mode() == None` with zero FP8 VRAM allocated, runtime fallback documentation for `N > 64`, and deterministic zero-init of all 4 `ue8m0` scale lanes in `mxfp8_tiled_gemm_w45a2_kernel`.
+- **Verified Live `NVIDIA GeForce RTX 5070 Ti` (`sm_120a`) Results**:
+  - **4 Trunk Projections**: All win (**`1.04–1.63×`**, `cos = 0.9993`).
+  - **6-Case 2-Run Interleaved E2E `V4Model 192×3` (`B=512, A=16`)**: **Rowwise `1.194×` geomean**, **MxBlock32 `1.251×` geomean** (up to **`1.29×`** at `N=64`, **0 losing cases**, `+1.3 MB` live VRAM, `1.5–2.2 ms` warm prepare, exact `408` FP8 dispatches/case).
+  - **10,240-State Quality Gate**: **3/3 GPU tests PASS** (exact `240` dispatches, full finiteness checks; `Top-1 >= 98%`, `gap>=0.2 100%`, `KL ~0.0003`, `Val MAE ~0.0015–0.0017`; real-replay PTQ validation advised before switching non-QAT checkpoints).
+  - **Live Optimizer Parity**: `v4_optim_wgpu_cautious_and_cwd_parity` & `v4_optim_cuda_cautious_and_cwd_parity` BOTH PASS (AMD RDNA4 peer WGPU evidence remains pending external peer run).
 
