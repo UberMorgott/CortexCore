@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "wave": "46C",
+  "title": "Clean-Room Competitive Benchmark Harness (CortexCore vs Stock Burn 0.21 + Canonical Fixtures)",
+  "cortexcore": {
+    "repository": "UberMorgott/CortexCore",
+    "base_commit": "7b2f81d9f51b27e560257ac6f1a5c3f9ff0b9961",
+    "crate_version": "0.2.0"
+  },
+  "in_process_baselines": {
+    "burn": {
+      "version": "0.21.0",
+      "backend": "burn-ndarray",
+      "status": "active_in_harness",
+      "implementation": "independent_stock_burn_fp32",
+      "notes": "Dense baselines use raw burn_nn::Linear::forward + burn_nn::LayerNorm::forward + stock Burn activations (never dense_burn.rs linear_forward_2d); Spatial2d uses Spatial2dBurn<NdArray>; V4 uses V4Model<NdArray>; all loaded from the exact same canonical SplitMix64 FP32 flat weights."
+    },
+    "cubecl": {
+      "version": "0.10.0",
+      "status": "pinned_workspace_dep"
+    },
+    "cubek": {
+      "version": "0.2.0",
+      "status": "pinned_workspace_dep"
+    }
+  },
+  "external_references": {
+    "ncnn": {
+      "tag": "20261020",
+      "status": "external_unavailable",
+      "linkage": "none_out_of_process_only",
+      "notes": "Never linked into CortexCore. Run out-of-process against fixtures exported by --export-fixtures."
+    },
+    "executorch": {
+      "tag": "v1.7.0",
+      "status": "external_unavailable",
+      "linkage": "none_out_of_process_only",
+      "notes": "Never linked into CortexCore. Run out-of-process against fixtures exported by --export-fixtures."
+    },
+    "tiny_cuda_nn": {
+      "tag": "v2.0",
+      "status": "external_unavailable",
+      "linkage": "none_out_of_process_only",
+      "notes": "Never linked into CortexCore. Run out-of-process against fixtures exported by --export-fixtures."
+    },
+    "burn_upstream": {
+      "tag": "v0.21.0",
+      "status": "active_in_harness_via_burn_ndarray",
+      "linkage": "optional_feature_burn_ndarray"
+    }
+  },
+  "protocol": {
+    "cold_metrics": [
+      "cold_init_pack_ns",
+      "cold_first_eval_ns"
+    ],
+    "warmups_fast": 100,
+    "warmups_slow_min": 5,
+    "samples_fast": 1000,
+    "min_seconds_slow": 1.0,
+    "abba_rounds": 5,
+    "percentiles": [
+      "p50_ns",
+      "p95_ns"
+    ],
+    "throughput_metrics": [
+      "ns_per_state",
+      "states_per_s"
+    ],
+    "memory_metrics": [
+      "steady_allocs",
+      "steady_alloc_bytes",
+      "model_ram_bytes",
+      "scratch_ram_bytes"
+    ],
+    "parity_gate_before_timing": true,
+    "fp32_max_abs_diff_limit": 1e-4,
+    "w8_min_cosine_sim": 0.95,
+    "w4_min_cosine_sim": 0.90
+  },
+  "fixture_seeds": {
+    "codedungeon_simba_film_weights": 460101,
+    "codedungeon_simba_film_inputs": 460102,
+    "codedungeon_simba_v2_weights": 460111,
+    "codedungeon_simba_v2_inputs": 460112,
+    "itemforge_dense_weights": 460201,
+    "itemforge_dense_inputs": 460202,
+    "nnz_sweep_weights": 460301,
+    "nnz_sweep_inputs": 460302,
+    "spatial2d_weights_base": 460400,
+    "spatial2d_inputs_base": 460450,
+    "v4_192x3_weights": 460501,
+    "v4_192x3_inputs_base": 460550
+  }
+}
