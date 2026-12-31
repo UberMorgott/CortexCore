@@ -9074,6 +9074,3527 @@ pub(crate) mod scalar {
     }
 }
 
+// ===========================================================================
+// Wave 44B: ReLU², Hyperspherical L2-Norm / LERP, Low-Rank Modulation,
+// and Stockfish-NNUE NNZ Activation-Sparse W8/W4 VNNI Kernels
+// ===========================================================================
+
+/// Exact in-place `ReLU²(x) = max(x, 0)^2` on arbitrary-length slices.
+/// 0-ULP bit-exact across `Avx512 == Avx2 == Scalar` (including `-0.0` and `NaN`).
+#[inline]
+pub(crate) fn relu_sq_inplace(tier: SimdTier, buf: &mut [f32]) {
+    if buf.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { wave44b_fp32::relu_sq_avx512(buf) },
+        SimdTier::Avx2 => unsafe { wave44b_fp32::relu_sq_avx2(buf) },
+        SimdTier::Scalar => wave44b_fp32::relu_sq_scalar(buf),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        wave44b_fp32::relu_sq_scalar(buf);
+    }
+}
+
+/// In-place L2 normalization onto unit hypersphere: `row /= sqrt(||row||_2^2 + eps)`.
+#[inline]
+pub(crate) fn l2_norm_row_inplace(tier: SimdTier, row: &mut [f32], eps: f32) {
+    if row.is_empty() {
+        return;
+    }
+    let sum_sq = dot_f32(tier, row, row);
+    let inv = 1.0f32 / (sum_sq + eps).sqrt();
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { wave44b_fp32::scale_inplace_avx512(row, inv) },
+        SimdTier::Avx2 => unsafe { wave44b_fp32::scale_inplace_avx2(row, inv) },
+        SimdTier::Scalar => wave44b_fp32::scale_inplace_scalar(row, inv),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        wave44b_fp32::scale_inplace_scalar(row, inv);
+    }
+}
+
+/// Hyperspherical input shift + L2 normalization:
+/// `denom = sqrt(||src||_2^2 + c_shift^2 + eps)`, `dst = src / denom`, returns `c_shift / denom`.
+#[inline]
+pub(crate) fn l2_shift_row_into(
+    tier: SimdTier,
+    src: &[f32],
+    c_shift: f32,
+    eps: f32,
+    dst: &mut [f32],
+) -> f32 {
+    debug_assert_eq!(src.len(), dst.len());
+    let sum_sq = dot_f32(tier, src, src);
+    let inv = 1.0f32 / (sum_sq + c_shift * c_shift + eps).sqrt();
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { wave44b_fp32::scale_into_avx512(src, inv, dst) },
+        SimdTier::Avx2 => unsafe { wave44b_fp32::scale_into_avx2(src, inv, dst) },
+        SimdTier::Scalar => wave44b_fp32::scale_into_scalar(src, inv, dst),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        wave44b_fp32::scale_into_scalar(src, inv, dst);
+    }
+    c_shift * inv
+}
+
+/// Fused SimBaV2 LERP residual + unit hypersphere projection:
+/// `x = normalize((1 - alpha) * x + alpha * h)`.
+#[inline]
+pub(crate) fn lerp_l2_norm_inplace(
+    tier: SimdTier,
+    x: &mut [f32],
+    h: &[f32],
+    alpha: f32,
+    eps: f32,
+) {
+    debug_assert_eq!(x.len(), h.len());
+    if x.is_empty() {
+        return;
+    }
+    let one_m_a = 1.0f32 - alpha;
+    #[cfg(target_arch = "x86_64")]
+    let sum_sq = match tier {
+        SimdTier::Avx512 => unsafe { wave44b_fp32::lerp_sum_sq_avx512(x, h, one_m_a, alpha) },
+        SimdTier::Avx2 => unsafe { wave44b_fp32::lerp_sum_sq_avx2(x, h, one_m_a, alpha) },
+        SimdTier::Scalar => wave44b_fp32::lerp_sum_sq_scalar(x, h, one_m_a, alpha),
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let sum_sq = wave44b_fp32::lerp_sum_sq_scalar(x, h, one_m_a, alpha);
+
+    let inv = 1.0f32 / (sum_sq + eps).sqrt();
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { wave44b_fp32::scale_inplace_avx512(x, inv) },
+        SimdTier::Avx2 => unsafe { wave44b_fp32::scale_inplace_avx2(x, inv) },
+        SimdTier::Scalar => wave44b_fp32::scale_inplace_scalar(x, inv),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        wave44b_fp32::scale_inplace_scalar(x, inv);
+    }
+}
+
+/// Vector AXPY: `dst[i] += scale * src[i]` on arbitrary-length slices.
+#[inline]
+pub(crate) fn axpy_f32_slice(tier: SimdTier, scale: f32, src: &[f32], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { wave44b_fp32::axpy_avx512(scale, src, dst) },
+        SimdTier::Avx2 => unsafe { wave44b_fp32::axpy_avx2(scale, src, dst) },
+        SimdTier::Scalar => wave44b_fp32::axpy_scalar(scale, src, dst),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        wave44b_fp32::axpy_scalar(scale, src, dst);
+    }
+}
+
+/// Adds `U (gate ⊙ (V x))` into `out[..out_dim]` with zero heap allocations.
+/// `v` is `[rank, in_dim]`, `u_t` is `[rank, out_dim]` (transposed `U`), `gate` is `[rank]`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn low_rank_modulate_row(
+    tier: SimdTier,
+    x: &[f32],
+    v: &[f32],
+    u_t: &[f32],
+    gate: &[f32],
+    rank: usize,
+    in_dim: usize,
+    out_dim: usize,
+    out: &mut [f32],
+) {
+    debug_assert_eq!(x.len(), in_dim);
+    debug_assert_eq!(v.len(), rank * in_dim);
+    debug_assert_eq!(u_t.len(), rank * out_dim);
+    debug_assert_eq!(gate.len(), rank);
+    debug_assert_eq!(out.len(), out_dim);
+
+    let mut k = 0usize;
+    while k + 8 <= rank {
+        let (d0, d1, d2, d3) = dot4_f32(
+            tier,
+            x,
+            &v[k * in_dim..(k + 1) * in_dim],
+            &v[(k + 1) * in_dim..(k + 2) * in_dim],
+            &v[(k + 2) * in_dim..(k + 3) * in_dim],
+            &v[(k + 3) * in_dim..(k + 4) * in_dim],
+        );
+        let (d4, d5, d6, d7) = dot4_f32(
+            tier,
+            x,
+            &v[(k + 4) * in_dim..(k + 5) * in_dim],
+            &v[(k + 5) * in_dim..(k + 6) * in_dim],
+            &v[(k + 6) * in_dim..(k + 7) * in_dim],
+            &v[(k + 7) * in_dim..(k + 8) * in_dim],
+        );
+        let s = [
+            gate[k] * d0,
+            gate[k + 1] * d1,
+            gate[k + 2] * d2,
+            gate[k + 3] * d3,
+            gate[k + 4] * d4,
+            gate[k + 5] * d5,
+            gate[k + 6] * d6,
+            gate[k + 7] * d7,
+        ];
+        let u_slice = &u_t[k * out_dim..(k + 8) * out_dim];
+        #[cfg(target_arch = "x86_64")]
+        match tier {
+            SimdTier::Avx512 => unsafe { wave44b_fp32::axpy8_avx512(&s, u_slice, out_dim, out) },
+            SimdTier::Avx2 => unsafe { wave44b_fp32::axpy8_avx2(&s, u_slice, out_dim, out) },
+            SimdTier::Scalar => wave44b_fp32::axpy8_scalar(&s, u_slice, out_dim, out),
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            wave44b_fp32::axpy8_scalar(&s, u_slice, out_dim, out);
+        }
+        k += 8;
+    }
+    while k + 4 <= rank {
+        let (d0, d1, d2, d3) = dot4_f32(
+            tier,
+            x,
+            &v[k * in_dim..(k + 1) * in_dim],
+            &v[(k + 1) * in_dim..(k + 2) * in_dim],
+            &v[(k + 2) * in_dim..(k + 3) * in_dim],
+            &v[(k + 3) * in_dim..(k + 4) * in_dim],
+        );
+        let s0 = gate[k] * d0;
+        let s1 = gate[k + 1] * d1;
+        let s2 = gate[k + 2] * d2;
+        let s3 = gate[k + 3] * d3;
+        let u0 = &u_t[k * out_dim..(k + 1) * out_dim];
+        let u1 = &u_t[(k + 1) * out_dim..(k + 2) * out_dim];
+        let u2 = &u_t[(k + 2) * out_dim..(k + 3) * out_dim];
+        let u3 = &u_t[(k + 3) * out_dim..(k + 4) * out_dim];
+        #[cfg(target_arch = "x86_64")]
+        match tier {
+            SimdTier::Avx512 => unsafe {
+                wave44b_fp32::axpy4_avx512(s0, u0, s1, u1, s2, u2, s3, u3, out)
+            },
+            SimdTier::Avx2 => unsafe {
+                wave44b_fp32::axpy4_avx2(s0, u0, s1, u1, s2, u2, s3, u3, out)
+            },
+            SimdTier::Scalar => wave44b_fp32::axpy4_scalar(s0, u0, s1, u1, s2, u2, s3, u3, out),
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            wave44b_fp32::axpy4_scalar(s0, u0, s1, u1, s2, u2, s3, u3, out);
+        }
+        k += 4;
+    }
+    while k < rank {
+        let sk = gate[k] * dot_f32(tier, x, &v[k * in_dim..(k + 1) * in_dim]);
+        axpy_f32_slice(tier, sk, &u_t[k * out_dim..(k + 1) * out_dim], out);
+        k += 1;
+    }
+}
+
+#[inline]
+fn dot4_f32(
+    tier: SimdTier,
+    x: &[f32],
+    w0: &[f32],
+    w1: &[f32],
+    w2: &[f32],
+    w3: &[f32],
+) -> (f32, f32, f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        SimdTier::Avx512 => unsafe { wave44b_fp32::dot4_avx512(x, w0, w1, w2, w3) },
+        SimdTier::Avx2 => unsafe { wave44b_fp32::dot4_avx2(x, w0, w1, w2, w3) },
+        SimdTier::Scalar => wave44b_fp32::dot4_scalar(x, w0, w1, w2, w3),
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = tier;
+        wave44b_fp32::dot4_scalar(x, w0, w1, w2, w3)
+    }
+}
+
+mod wave44b_fp32 {
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    #[inline]
+    pub(super) fn relu_sq_scalar(buf: &mut [f32]) {
+        for v in buf.iter_mut() {
+            let r = if *v > 0.0 { *v } else { 0.0 };
+            *v = r * r;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(super) unsafe fn relu_sq_avx512(buf: &mut [f32]) {
+        let n = buf.len();
+        let p = buf.as_mut_ptr();
+        let zero = _mm512_setzero_ps();
+        let mut i = 0usize;
+        unsafe {
+            while i + 64 <= n {
+                let r0 = _mm512_max_ps(_mm512_loadu_ps(p.add(i)), zero);
+                let r1 = _mm512_max_ps(_mm512_loadu_ps(p.add(i + 16)), zero);
+                let r2 = _mm512_max_ps(_mm512_loadu_ps(p.add(i + 32)), zero);
+                let r3 = _mm512_max_ps(_mm512_loadu_ps(p.add(i + 48)), zero);
+                _mm512_storeu_ps(p.add(i), _mm512_mul_ps(r0, r0));
+                _mm512_storeu_ps(p.add(i + 16), _mm512_mul_ps(r1, r1));
+                _mm512_storeu_ps(p.add(i + 32), _mm512_mul_ps(r2, r2));
+                _mm512_storeu_ps(p.add(i + 48), _mm512_mul_ps(r3, r3));
+                i += 64;
+            }
+            while i + 16 <= n {
+                let r = _mm512_max_ps(_mm512_loadu_ps(p.add(i)), zero);
+                _mm512_storeu_ps(p.add(i), _mm512_mul_ps(r, r));
+                i += 16;
+            }
+        }
+        relu_sq_scalar(&mut buf[i..]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn relu_sq_avx2(buf: &mut [f32]) {
+        let n = buf.len();
+        let p = buf.as_mut_ptr();
+        let zero = _mm256_setzero_ps();
+        let mut i = 0usize;
+        unsafe {
+            while i + 32 <= n {
+                let r0 = _mm256_max_ps(_mm256_loadu_ps(p.add(i)), zero);
+                let r1 = _mm256_max_ps(_mm256_loadu_ps(p.add(i + 8)), zero);
+                let r2 = _mm256_max_ps(_mm256_loadu_ps(p.add(i + 16)), zero);
+                let r3 = _mm256_max_ps(_mm256_loadu_ps(p.add(i + 24)), zero);
+                _mm256_storeu_ps(p.add(i), _mm256_mul_ps(r0, r0));
+                _mm256_storeu_ps(p.add(i + 8), _mm256_mul_ps(r1, r1));
+                _mm256_storeu_ps(p.add(i + 16), _mm256_mul_ps(r2, r2));
+                _mm256_storeu_ps(p.add(i + 24), _mm256_mul_ps(r3, r3));
+                i += 32;
+            }
+            while i + 8 <= n {
+                let r = _mm256_max_ps(_mm256_loadu_ps(p.add(i)), zero);
+                _mm256_storeu_ps(p.add(i), _mm256_mul_ps(r, r));
+                i += 8;
+            }
+        }
+        relu_sq_scalar(&mut buf[i..]);
+    }
+
+    #[inline]
+    pub(super) fn scale_inplace_scalar(buf: &mut [f32], s: f32) {
+        for v in buf.iter_mut() {
+            *v *= s;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(super) unsafe fn scale_inplace_avx512(buf: &mut [f32], s: f32) {
+        let n = buf.len();
+        let p = buf.as_mut_ptr();
+        let vs = _mm512_set1_ps(s);
+        let mut i = 0usize;
+        unsafe {
+            while i + 16 <= n {
+                let v = _mm512_loadu_ps(p.add(i));
+                _mm512_storeu_ps(p.add(i), _mm512_mul_ps(v, vs));
+                i += 16;
+            }
+        }
+        scale_inplace_scalar(&mut buf[i..], s);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn scale_inplace_avx2(buf: &mut [f32], s: f32) {
+        let n = buf.len();
+        let p = buf.as_mut_ptr();
+        let vs = _mm256_set1_ps(s);
+        let mut i = 0usize;
+        unsafe {
+            while i + 8 <= n {
+                let v = _mm256_loadu_ps(p.add(i));
+                _mm256_storeu_ps(p.add(i), _mm256_mul_ps(v, vs));
+                i += 8;
+            }
+        }
+        scale_inplace_scalar(&mut buf[i..], s);
+    }
+
+    #[inline]
+    pub(super) fn scale_into_scalar(src: &[f32], s: f32, dst: &mut [f32]) {
+        for (d, &v) in dst.iter_mut().zip(src.iter()) {
+            *d = v * s;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(super) unsafe fn scale_into_avx512(src: &[f32], s: f32, dst: &mut [f32]) {
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let vs = _mm512_set1_ps(s);
+        let mut i = 0usize;
+        unsafe {
+            while i + 16 <= n {
+                let v = _mm512_loadu_ps(sp.add(i));
+                _mm512_storeu_ps(dp.add(i), _mm512_mul_ps(v, vs));
+                i += 16;
+            }
+        }
+        scale_into_scalar(&src[i..], s, &mut dst[i..]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn scale_into_avx2(src: &[f32], s: f32, dst: &mut [f32]) {
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let vs = _mm256_set1_ps(s);
+        let mut i = 0usize;
+        unsafe {
+            while i + 8 <= n {
+                let v = _mm256_loadu_ps(sp.add(i));
+                _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(v, vs));
+                i += 8;
+            }
+        }
+        scale_into_scalar(&src[i..], s, &mut dst[i..]);
+    }
+
+    #[inline]
+    pub(super) fn lerp_sum_sq_scalar(x: &mut [f32], h: &[f32], one_m_a: f32, alpha: f32) -> f32 {
+        let mut acc = 0.0f32;
+        for (xv, &hv) in x.iter_mut().zip(h.iter()) {
+            let v = alpha.mul_add(hv, one_m_a * (*xv));
+            *xv = v;
+            acc = v.mul_add(v, acc);
+        }
+        acc
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(super) unsafe fn lerp_sum_sq_avx512(
+        x: &mut [f32],
+        h: &[f32],
+        one_m_a: f32,
+        alpha: f32,
+    ) -> f32 {
+        let n = x.len();
+        let xp = x.as_mut_ptr();
+        let hp = h.as_ptr();
+        let vo = _mm512_set1_ps(one_m_a);
+        let va = _mm512_set1_ps(alpha);
+        let mut vsum = _mm512_setzero_ps();
+        let mut i = 0usize;
+        unsafe {
+            while i + 16 <= n {
+                let vx = _mm512_loadu_ps(xp.add(i));
+                let vh = _mm512_loadu_ps(hp.add(i));
+                let v = _mm512_fmadd_ps(va, vh, _mm512_mul_ps(vo, vx));
+                _mm512_storeu_ps(xp.add(i), v);
+                vsum = _mm512_fmadd_ps(v, v, vsum);
+                i += 16;
+            }
+        }
+        let mut sum = _mm512_reduce_add_ps(vsum);
+        sum += lerp_sum_sq_scalar(&mut x[i..], &h[i..], one_m_a, alpha);
+        sum
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn lerp_sum_sq_avx2(
+        x: &mut [f32],
+        h: &[f32],
+        one_m_a: f32,
+        alpha: f32,
+    ) -> f32 {
+        let n = x.len();
+        let xp = x.as_mut_ptr();
+        let hp = h.as_ptr();
+        let vo = _mm256_set1_ps(one_m_a);
+        let va = _mm256_set1_ps(alpha);
+        let mut vsum = _mm256_setzero_ps();
+        let mut i = 0usize;
+        unsafe {
+            while i + 8 <= n {
+                let vx = _mm256_loadu_ps(xp.add(i));
+                let vh = _mm256_loadu_ps(hp.add(i));
+                let v = _mm256_fmadd_ps(va, vh, _mm256_mul_ps(vo, vx));
+                _mm256_storeu_ps(xp.add(i), v);
+                vsum = _mm256_fmadd_ps(v, v, vsum);
+                i += 8;
+            }
+        }
+        let lo = _mm256_castps256_ps128(vsum);
+        let hi = _mm256_extractf128_ps(vsum, 1);
+        let s4 = _mm_add_ps(lo, hi);
+        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+        let mut sum = _mm_cvtss_f32(s1);
+        sum += lerp_sum_sq_scalar(&mut x[i..], &h[i..], one_m_a, alpha);
+        sum
+    }
+
+    #[inline]
+    pub(super) fn axpy_scalar(scale: f32, src: &[f32], dst: &mut [f32]) {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d = scale.mul_add(s, *d);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(super) unsafe fn axpy_avx512(scale: f32, src: &[f32], dst: &mut [f32]) {
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let vs = _mm512_set1_ps(scale);
+        let mut i = 0usize;
+        unsafe {
+            while i + 16 <= n {
+                let d = _mm512_loadu_ps(dp.add(i));
+                let s = _mm512_loadu_ps(sp.add(i));
+                _mm512_storeu_ps(dp.add(i), _mm512_fmadd_ps(vs, s, d));
+                i += 16;
+            }
+        }
+        axpy_scalar(scale, &src[i..], &mut dst[i..]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn axpy_avx2(scale: f32, src: &[f32], dst: &mut [f32]) {
+        let n = src.len();
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let vs = _mm256_set1_ps(scale);
+        let mut i = 0usize;
+        unsafe {
+            while i + 8 <= n {
+                let d = _mm256_loadu_ps(dp.add(i));
+                let s = _mm256_loadu_ps(sp.add(i));
+                _mm256_storeu_ps(dp.add(i), _mm256_fmadd_ps(vs, s, d));
+                i += 8;
+            }
+        }
+        axpy_scalar(scale, &src[i..], &mut dst[i..]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn axpy4_scalar(
+        s0: f32,
+        u0: &[f32],
+        s1: f32,
+        u1: &[f32],
+        s2: f32,
+        u2: &[f32],
+        s3: f32,
+        u3: &[f32],
+        dst: &mut [f32],
+    ) {
+        for i in 0..dst.len() {
+            let mut d = dst[i];
+            d = s0.mul_add(u0[i], d);
+            d = s1.mul_add(u1[i], d);
+            d = s2.mul_add(u2[i], d);
+            d = s3.mul_add(u3[i], d);
+            dst[i] = d;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(super) unsafe fn axpy4_avx512(
+        s0: f32,
+        u0: &[f32],
+        s1: f32,
+        u1: &[f32],
+        s2: f32,
+        u2: &[f32],
+        s3: f32,
+        u3: &[f32],
+        dst: &mut [f32],
+    ) {
+        let n = dst.len();
+        let dp = dst.as_mut_ptr();
+        let p0 = u0.as_ptr();
+        let p1 = u1.as_ptr();
+        let p2 = u2.as_ptr();
+        let p3 = u3.as_ptr();
+        let v0 = _mm512_set1_ps(s0);
+        let v1 = _mm512_set1_ps(s1);
+        let v2 = _mm512_set1_ps(s2);
+        let v3 = _mm512_set1_ps(s3);
+        let mut i = 0usize;
+        unsafe {
+            while i + 16 <= n {
+                let mut d = _mm512_loadu_ps(dp.add(i));
+                d = _mm512_fmadd_ps(v0, _mm512_loadu_ps(p0.add(i)), d);
+                d = _mm512_fmadd_ps(v1, _mm512_loadu_ps(p1.add(i)), d);
+                d = _mm512_fmadd_ps(v2, _mm512_loadu_ps(p2.add(i)), d);
+                d = _mm512_fmadd_ps(v3, _mm512_loadu_ps(p3.add(i)), d);
+                _mm512_storeu_ps(dp.add(i), d);
+                i += 16;
+            }
+        }
+        axpy4_scalar(s0, &u0[i..], s1, &u1[i..], s2, &u2[i..], s3, &u3[i..], &mut dst[i..]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn axpy4_avx2(
+        s0: f32,
+        u0: &[f32],
+        s1: f32,
+        u1: &[f32],
+        s2: f32,
+        u2: &[f32],
+        s3: f32,
+        u3: &[f32],
+        dst: &mut [f32],
+    ) {
+        let n = dst.len();
+        let dp = dst.as_mut_ptr();
+        let p0 = u0.as_ptr();
+        let p1 = u1.as_ptr();
+        let p2 = u2.as_ptr();
+        let p3 = u3.as_ptr();
+        let v0 = _mm256_set1_ps(s0);
+        let v1 = _mm256_set1_ps(s1);
+        let v2 = _mm256_set1_ps(s2);
+        let v3 = _mm256_set1_ps(s3);
+        let mut i = 0usize;
+        unsafe {
+            while i + 8 <= n {
+                let mut d = _mm256_loadu_ps(dp.add(i));
+                d = _mm256_fmadd_ps(v0, _mm256_loadu_ps(p0.add(i)), d);
+                d = _mm256_fmadd_ps(v1, _mm256_loadu_ps(p1.add(i)), d);
+                d = _mm256_fmadd_ps(v2, _mm256_loadu_ps(p2.add(i)), d);
+                d = _mm256_fmadd_ps(v3, _mm256_loadu_ps(p3.add(i)), d);
+                _mm256_storeu_ps(dp.add(i), d);
+                i += 8;
+            }
+        }
+        axpy4_scalar(s0, &u0[i..], s1, &u1[i..], s2, &u2[i..], s3, &u3[i..], &mut dst[i..]);
+    }
+
+    #[inline]
+    pub(super) fn dot4_scalar(
+        x: &[f32],
+        w0: &[f32],
+        w1: &[f32],
+        w2: &[f32],
+        w3: &[f32],
+    ) -> (f32, f32, f32, f32) {
+        let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for i in 0..x.len() {
+            let xv = x[i];
+            a0 = xv.mul_add(w0[i], a0);
+            a1 = xv.mul_add(w1[i], a1);
+            a2 = xv.mul_add(w2[i], a2);
+            a3 = xv.mul_add(w3[i], a3);
+        }
+        (a0, a1, a2, a3)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(super) unsafe fn dot4_avx512(
+        x: &[f32],
+        w0: &[f32],
+        w1: &[f32],
+        w2: &[f32],
+        w3: &[f32],
+    ) -> (f32, f32, f32, f32) {
+        let n = x.len();
+        let xp = x.as_ptr();
+        let p0 = w0.as_ptr();
+        let p1 = w1.as_ptr();
+        let p2 = w2.as_ptr();
+        let p3 = w3.as_ptr();
+        let z = _mm512_setzero_ps();
+        let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
+        let mut i = 0usize;
+        unsafe {
+            while i + 16 <= n {
+                let vx = _mm512_loadu_ps(xp.add(i));
+                a0 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(p0.add(i)), a0);
+                a1 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(p1.add(i)), a1);
+                a2 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(p2.add(i)), a2);
+                a3 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(p3.add(i)), a3);
+                i += 16;
+            }
+        }
+        let (t0, t1, t2, t3) = dot4_scalar(&x[i..], &w0[i..], &w1[i..], &w2[i..], &w3[i..]);
+        (
+            _mm512_reduce_add_ps(a0) + t0,
+            _mm512_reduce_add_ps(a1) + t1,
+            _mm512_reduce_add_ps(a2) + t2,
+            _mm512_reduce_add_ps(a3) + t3,
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn dot4_avx2(
+        x: &[f32],
+        w0: &[f32],
+        w1: &[f32],
+        w2: &[f32],
+        w3: &[f32],
+    ) -> (f32, f32, f32, f32) {
+        #[inline(always)]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn hsum8(v: __m256) -> f32 {
+            let lo = _mm256_castps256_ps128(v);
+            let hi = _mm256_extractf128_ps(v, 1);
+            let s4 = _mm_add_ps(lo, hi);
+            let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+            _mm_cvtss_f32(s1)
+        }
+        let n = x.len();
+        let xp = x.as_ptr();
+        let p0 = w0.as_ptr();
+        let p1 = w1.as_ptr();
+        let p2 = w2.as_ptr();
+        let p3 = w3.as_ptr();
+        let z = _mm256_setzero_ps();
+        let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
+        let mut i = 0usize;
+        unsafe {
+            while i + 8 <= n {
+                let vx = _mm256_loadu_ps(xp.add(i));
+                a0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(p0.add(i)), a0);
+                a1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(p1.add(i)), a1);
+                a2 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(p2.add(i)), a2);
+                a3 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(p3.add(i)), a3);
+                i += 8;
+            }
+            let (t0, t1, t2, t3) = dot4_scalar(&x[i..], &w0[i..], &w1[i..], &w2[i..], &w3[i..]);
+            (hsum8(a0) + t0, hsum8(a1) + t1, hsum8(a2) + t2, hsum8(a3) + t3)
+        }
+    }
+
+    #[inline]
+    pub(super) fn axpy8_scalar(s: &[f32; 8], u: &[f32], stride: usize, dst: &mut [f32]) {
+        for (i, d_slot) in dst.iter_mut().enumerate() {
+            let mut d = *d_slot;
+            for (k, &sk) in s.iter().enumerate() {
+                d = sk.mul_add(u[k * stride + i], d);
+            }
+            *d_slot = d;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,fma")]
+    pub(super) unsafe fn axpy8_avx512(s: &[f32; 8], u: &[f32], stride: usize, dst: &mut [f32]) {
+        let n = dst.len();
+        let dp = dst.as_mut_ptr();
+        let up = u.as_ptr();
+        let v0 = _mm512_set1_ps(s[0]);
+        let v1 = _mm512_set1_ps(s[1]);
+        let v2 = _mm512_set1_ps(s[2]);
+        let v3 = _mm512_set1_ps(s[3]);
+        let v4 = _mm512_set1_ps(s[4]);
+        let v5 = _mm512_set1_ps(s[5]);
+        let v6 = _mm512_set1_ps(s[6]);
+        let v7 = _mm512_set1_ps(s[7]);
+        let mut i = 0usize;
+        unsafe {
+            while i + 16 <= n {
+                let mut d = _mm512_loadu_ps(dp.add(i));
+                d = _mm512_fmadd_ps(v0, _mm512_loadu_ps(up.add(i)), d);
+                d = _mm512_fmadd_ps(v1, _mm512_loadu_ps(up.add(stride + i)), d);
+                d = _mm512_fmadd_ps(v2, _mm512_loadu_ps(up.add(2 * stride + i)), d);
+                d = _mm512_fmadd_ps(v3, _mm512_loadu_ps(up.add(3 * stride + i)), d);
+                d = _mm512_fmadd_ps(v4, _mm512_loadu_ps(up.add(4 * stride + i)), d);
+                d = _mm512_fmadd_ps(v5, _mm512_loadu_ps(up.add(5 * stride + i)), d);
+                d = _mm512_fmadd_ps(v6, _mm512_loadu_ps(up.add(6 * stride + i)), d);
+                d = _mm512_fmadd_ps(v7, _mm512_loadu_ps(up.add(7 * stride + i)), d);
+                _mm512_storeu_ps(dp.add(i), d);
+                i += 16;
+            }
+        }
+        if i < n {
+            for (j, d_slot) in dst[i..].iter_mut().enumerate() {
+                let idx = i + j;
+                let mut d = *d_slot;
+                for (k, &sk) in s.iter().enumerate() {
+                    d = sk.mul_add(u[k * stride + idx], d);
+                }
+                *d_slot = d;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn axpy8_avx2(s: &[f32; 8], u: &[f32], stride: usize, dst: &mut [f32]) {
+        let n = dst.len();
+        let dp = dst.as_mut_ptr();
+        let up = u.as_ptr();
+        let v0 = _mm256_set1_ps(s[0]);
+        let v1 = _mm256_set1_ps(s[1]);
+        let v2 = _mm256_set1_ps(s[2]);
+        let v3 = _mm256_set1_ps(s[3]);
+        let v4 = _mm256_set1_ps(s[4]);
+        let v5 = _mm256_set1_ps(s[5]);
+        let v6 = _mm256_set1_ps(s[6]);
+        let v7 = _mm256_set1_ps(s[7]);
+        let mut i = 0usize;
+        unsafe {
+            while i + 8 <= n {
+                let mut d = _mm256_loadu_ps(dp.add(i));
+                d = _mm256_fmadd_ps(v0, _mm256_loadu_ps(up.add(i)), d);
+                d = _mm256_fmadd_ps(v1, _mm256_loadu_ps(up.add(stride + i)), d);
+                d = _mm256_fmadd_ps(v2, _mm256_loadu_ps(up.add(2 * stride + i)), d);
+                d = _mm256_fmadd_ps(v3, _mm256_loadu_ps(up.add(3 * stride + i)), d);
+                d = _mm256_fmadd_ps(v4, _mm256_loadu_ps(up.add(4 * stride + i)), d);
+                d = _mm256_fmadd_ps(v5, _mm256_loadu_ps(up.add(5 * stride + i)), d);
+                d = _mm256_fmadd_ps(v6, _mm256_loadu_ps(up.add(6 * stride + i)), d);
+                d = _mm256_fmadd_ps(v7, _mm256_loadu_ps(up.add(7 * stride + i)), d);
+                _mm256_storeu_ps(dp.add(i), d);
+                i += 8;
+            }
+        }
+        if i < n {
+            for (j, d_slot) in dst[i..].iter_mut().enumerate() {
+                let idx = i + j;
+                let mut d = *d_slot;
+                for (k, &sk) in s.iter().enumerate() {
+                    d = sk.mul_add(u[k * stride + idx], d);
+                }
+                *d_slot = d;
+            }
+        }
+    }
+}
+
+/// Stockfish-NNUE NNZ Activation-Sparse `W8/u7` and `W4Group32/u7` VNNI kernels.
+///
+/// All four `VnniBackend`s (`Avx512Vnni`, `AvxVnni`, `Avx2`, `Scalar`) produce **0-ULP bit-exact**
+/// identical outputs to the dense kernels across all sparsity levels (`0%..100%`) and arbitrary dims.
+pub(crate) mod w8_w4_nnz {
+    use super::AlignedBuf;
+    use crate::v4_config::f16_to_f32;
+    use crate::v4_vnni::VnniBackend;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    use std::io::{self, Read, Write};
+
+    #[repr(C, align(64))]
+    #[derive(Debug, Clone, Copy)]
+    struct Align64I8([i8; 64]);
+
+    #[derive(Debug, Clone)]
+    struct AlignedI8Buf {
+        blocks: Vec<Align64I8>,
+    }
+
+    impl AlignedI8Buf {
+        fn zeros(len: usize) -> Self {
+            let n_blocks = len.div_ceil(64);
+            Self {
+                blocks: vec![Align64I8([0; 64]); n_blocks],
+            }
+        }
+
+        #[inline]
+        fn as_slice(&self) -> &[i8] {
+            unsafe {
+                core::slice::from_raw_parts(
+                    self.blocks.as_ptr().cast::<i8>(),
+                    self.blocks.len() * 64,
+                )
+            }
+        }
+
+        #[inline]
+        fn as_mut_slice(&mut self) -> &mut [i8] {
+            unsafe {
+                core::slice::from_raw_parts_mut(
+                    self.blocks.as_mut_ptr().cast::<i8>(),
+                    self.blocks.len() * 64,
+                )
+            }
+        }
+    }
+
+    /// Packed `[O/16, K/4, 16, 4]` symmetric `i8` matrix backing `QuantLinearW8` for both
+    /// dense and Stockfish-NNUE NNZ-sparse execution with zero duplicate RAM.
+    #[derive(Debug, Clone)]
+    pub(crate) struct PackedW8NnzMatrix {
+        pub(crate) d_in: usize,
+        pub(crate) d_out: usize,
+        pub(crate) k_pad4: usize,
+        pub(crate) o_pad16: usize,
+        weights: AlignedI8Buf,
+        w_scale: AlignedBuf,
+        w_sum_scaled: AlignedBuf,
+    }
+
+    impl PackedW8NnzMatrix {
+        fn alloc(d_in: usize, d_out: usize) -> Self {
+            let k_pad4 = d_in.div_ceil(4) * 4;
+            let o_pad16 = d_out.div_ceil(16) * 16;
+            Self {
+                d_in,
+                d_out,
+                k_pad4,
+                o_pad16,
+                weights: AlignedI8Buf::zeros(o_pad16 * k_pad4),
+                w_scale: AlignedBuf::zeros(o_pad16),
+                w_sum_scaled: AlignedBuf::zeros(o_pad16),
+            }
+        }
+
+        pub(crate) fn try_from_f32(
+            src: &[f32],
+            d_in: usize,
+            d_out: usize,
+        ) -> Result<Self, &'static str> {
+            if src.len() != d_in.saturating_mul(d_out) {
+                return Err("PackedW8NnzMatrix: weight slice length mismatch");
+            }
+            if src.iter().any(|v| !v.is_finite()) {
+                return Err("PackedW8NnzMatrix: non-finite weight (NaN or Inf)");
+            }
+            let mut mat = Self::alloc(d_in, d_out);
+            let k_groups = mat.k_pad4 / 4;
+            let dst_w = mat.weights.as_mut_slice();
+            let scales = mat.w_scale.as_mut_slice();
+            let sums_scaled = mat.w_sum_scaled.as_mut_slice();
+
+            for o in 0..d_out {
+                let mut max_abs = 0.0f32;
+                for k in 0..d_in {
+                    let a = src[k * d_out + o].abs();
+                    if a > max_abs {
+                        max_abs = a;
+                    }
+                }
+                let (scale, inv_scale) = if max_abs > 1e-12 {
+                    (max_abs / 127.0, 127.0 / max_abs)
+                } else {
+                    (0.0, 0.0)
+                };
+                scales[o] = scale;
+
+                let ob = o / 16;
+                let lane = o % 16;
+                let block_base = ob * k_groups * 64;
+                let mut col_sum = 0i32;
+                for k in 0..d_in {
+                    let q = (src[k * d_out + o] * inv_scale)
+                        .round_ties_even()
+                        .clamp(-127.0, 127.0) as i8;
+                    col_sum += q as i32;
+                    dst_w[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] = q;
+                }
+                sums_scaled[o] = (col_sum as f32) * scale;
+            }
+            Ok(mat)
+        }
+
+        #[inline]
+        pub(crate) fn resident_bytes(&self) -> usize {
+            self.weights.as_slice().len()
+                + (self.w_scale.as_slice().len() + self.w_sum_scaled.as_slice().len()) * 4
+        }
+
+        #[inline]
+        pub(crate) fn w_scale_slice(&self) -> &[f32] {
+            &self.w_scale.as_slice()[..self.d_out]
+        }
+
+        pub(crate) fn write_w8<W: Write>(&self, w: &mut W) -> io::Result<()> {
+            let scales = self.w_scale.as_slice();
+            for &s in &scales[..self.d_out] {
+                w.write_all(&s.to_le_bytes())?;
+            }
+            let k_groups = self.k_pad4 / 4;
+            let w_bytes = self.weights.as_slice();
+            let mut col = vec![0u8; self.d_in];
+            for o in 0..self.d_out {
+                let block_base = (o / 16) * k_groups * 64;
+                let lane = o % 16;
+                for (k, dst) in col.iter_mut().enumerate() {
+                    *dst = w_bytes[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] as u8;
+                }
+                w.write_all(&col)?;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn read_w8<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> io::Result<Self> {
+            let mut mat = Self::alloc(d_in, d_out);
+            let mut raw_scales = vec![0u8; d_out * 4];
+            r.read_exact(&mut raw_scales)?;
+            let scales = mat.w_scale.as_mut_slice();
+            for (o, &chunk) in raw_scales.as_chunks::<4>().0.iter().enumerate() {
+                let s = f32::from_le_bytes(chunk);
+                if !s.is_finite() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("non-finite W8 scale at channel {o}"),
+                    ));
+                }
+                scales[o] = s;
+            }
+            let k_groups = mat.k_pad4 / 4;
+            let dst_w = mat.weights.as_mut_slice();
+            let sums_scaled = mat.w_sum_scaled.as_mut_slice();
+            let mut col = vec![0u8; d_in];
+            for o in 0..d_out {
+                r.read_exact(&mut col)?;
+                let block_base = (o / 16) * k_groups * 64;
+                let lane = o % 16;
+                let mut col_sum = 0i32;
+                for (k, &b) in col.iter().enumerate() {
+                    let q = (b as i8).clamp(-127, 127);
+                    col_sum += q as i32;
+                    dst_w[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] = q;
+                }
+                sums_scaled[o] = (col_sum as f32) * scales[o];
+            }
+            Ok(mat)
+        }
+    }
+
+    /// Stockfish-NNUE branchless 8-bit bitmask -> packed `u16` offset LUT (4 KB, L1-resident).
+    const fn build_nnz_lut() -> [[u16; 8]; 256] {
+        let mut lut = [[0u16; 8]; 256];
+        let mut mask = 0usize;
+        while mask < 256 {
+            let mut c = 0usize;
+            let mut bit = 0u16;
+            while bit < 8 {
+                if ((mask >> bit) & 1) != 0 {
+                    lut[mask][c] = bit;
+                    c += 1;
+                }
+                bit += 1;
+            }
+            mask += 1;
+        }
+        lut
+    }
+
+    #[repr(C, align(64))]
+    struct AlignedNnzLut([[u16; 8]; 256]);
+
+    static NNZ_LUT: AlignedNnzLut = AlignedNnzLut(build_nnz_lut());
+
+    /// Extracts indices of non-zero 4-byte (`u32`) chunks from `x_u7[rows, k_stride]` into
+    /// `nnz_idx[rows, nnz_row_stride]` (`nnz_row_stride >= k_groups + 8`) and `nnz_counts[rows]`.
+    /// Produces the exact same sorted `u16` indices across all `VnniBackend`s.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn find_nnz_u32_chunks(
+        backend: VnniBackend,
+        x_u7: &[u8],
+        rows: usize,
+        k_stride: usize,
+        k_groups: usize,
+        nnz_idx: &mut [u16],
+        nnz_counts: &mut [usize],
+        nnz_row_stride: usize,
+    ) {
+        debug_assert!(k_groups <= u16::MAX as usize);
+        debug_assert!(k_stride >= k_groups * 4);
+        debug_assert!(nnz_row_stride >= k_groups + 8);
+        debug_assert!(x_u7.len() >= rows * k_stride);
+        debug_assert!(nnz_idx.len() >= rows * nnz_row_stride);
+        debug_assert!(nnz_counts.len() >= rows);
+        if rows == 0 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        match backend {
+            VnniBackend::Avx512Vnni => unsafe {
+                find_nnz_avx512(x_u7, rows, k_stride, k_groups, nnz_idx, nnz_counts, nnz_row_stride)
+            },
+            VnniBackend::AvxVnni | VnniBackend::Avx2 => unsafe {
+                find_nnz_avx2(x_u7, rows, k_stride, k_groups, nnz_idx, nnz_counts, nnz_row_stride)
+            },
+            VnniBackend::Scalar => {
+                find_nnz_scalar(x_u7, rows, k_stride, k_groups, nnz_idx, nnz_counts, nnz_row_stride)
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = backend;
+            find_nnz_scalar(x_u7, rows, k_stride, k_groups, nnz_idx, nnz_counts, nnz_row_stride);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_nnz_scalar(
+        x_u7: &[u8],
+        rows: usize,
+        k_stride: usize,
+        k_groups: usize,
+        nnz_idx: &mut [u16],
+        nnz_counts: &mut [usize],
+        nnz_row_stride: usize,
+    ) {
+        for (r, count_slot) in nnz_counts.iter_mut().enumerate().take(rows) {
+            let row = &x_u7[r * k_stride..r * k_stride + k_groups * 4];
+            let dst = &mut nnz_idx[r * nnz_row_stride..];
+            let mut count = 0usize;
+            for (kg, &chunk) in row.as_chunks::<4>().0.iter().enumerate() {
+                if u32::from_ne_bytes(chunk) != 0 {
+                    dst[count] = kg as u16;
+                    count += 1;
+                }
+            }
+            *count_slot = count;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    unsafe fn find_nnz_avx512(
+        x_u7: &[u8],
+        rows: usize,
+        k_stride: usize,
+        k_groups: usize,
+        nnz_idx: &mut [u16],
+        nnz_counts: &mut [usize],
+        nnz_row_stride: usize,
+    ) {
+        let lut_base = NNZ_LUT.0.as_ptr();
+        let x_base = x_u7.as_ptr();
+        let out_base = nnz_idx.as_mut_ptr();
+        unsafe {
+            for (r, count_slot) in nnz_counts.iter_mut().enumerate().take(rows) {
+                let xp = x_base.add(r * k_stride);
+                let dp = out_base.add(r * nnz_row_stride);
+                let mut count = 0usize;
+                let mut kg = 0usize;
+                while kg + 16 <= k_groups {
+                    let v = _mm512_loadu_si512(xp.add(kg * 4).cast::<__m512i>());
+                    let mask = _mm512_test_epi32_mask(v, v) as u32;
+                    if mask != 0 {
+                        let lo = (mask & 0xFF) as usize;
+                        if lo != 0 {
+                            let base_lo = _mm_set1_epi16(kg as i16);
+                            let idx_lo = _mm_add_epi16(
+                                _mm_load_si128(lut_base.add(lo).cast::<__m128i>()),
+                                base_lo,
+                            );
+                            _mm_storeu_si128(dp.add(count).cast::<__m128i>(), idx_lo);
+                            count += lo.count_ones() as usize;
+                        }
+                        let hi = (mask >> 8) as usize;
+                        if hi != 0 {
+                            let base_hi = _mm_set1_epi16((kg + 8) as i16);
+                            let idx_hi = _mm_add_epi16(
+                                _mm_load_si128(lut_base.add(hi).cast::<__m128i>()),
+                                base_hi,
+                            );
+                            _mm_storeu_si128(dp.add(count).cast::<__m128i>(), idx_hi);
+                            count += hi.count_ones() as usize;
+                        }
+                    }
+                    kg += 16;
+                }
+                while kg < k_groups {
+                    let w = core::ptr::read_unaligned(xp.add(kg * 4).cast::<u32>());
+                    if w != 0 {
+                        *dp.add(count) = kg as u16;
+                        count += 1;
+                    }
+                    kg += 1;
+                }
+                *count_slot = count;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn find_nnz_avx2(
+        x_u7: &[u8],
+        rows: usize,
+        k_stride: usize,
+        k_groups: usize,
+        nnz_idx: &mut [u16],
+        nnz_counts: &mut [usize],
+        nnz_row_stride: usize,
+    ) {
+        let lut_base = NNZ_LUT.0.as_ptr();
+        let x_base = x_u7.as_ptr();
+        let out_base = nnz_idx.as_mut_ptr();
+        let zero = _mm256_setzero_si256();
+        unsafe {
+            for (r, count_slot) in nnz_counts.iter_mut().enumerate().take(rows) {
+                let xp = x_base.add(r * k_stride);
+                let dp = out_base.add(r * nnz_row_stride);
+                let mut count = 0usize;
+                let mut kg = 0usize;
+                while kg + 8 <= k_groups {
+                    let v = _mm256_loadu_si256(xp.add(kg * 4).cast::<__m256i>());
+                    let eq = _mm256_cmpeq_epi32(v, zero);
+                    let mask = ((!_mm256_movemask_ps(_mm256_castsi256_ps(eq))) & 0xFF) as usize;
+                    if mask != 0 {
+                        let base_v = _mm_set1_epi16(kg as i16);
+                        let idx_v = _mm_add_epi16(
+                            _mm_load_si128(lut_base.add(mask).cast::<__m128i>()),
+                            base_v,
+                        );
+                        _mm_storeu_si128(dp.add(count).cast::<__m128i>(), idx_v);
+                        count += mask.count_ones() as usize;
+                    }
+                    kg += 8;
+                }
+                while kg < k_groups {
+                    let w = core::ptr::read_unaligned(xp.add(kg * 4).cast::<u32>());
+                    if w != 0 {
+                        *dp.add(count) = kg as u16;
+                        count += 1;
+                    }
+                    kg += 1;
+                }
+                *count_slot = count;
+            }
+        }
+    }
+
+    /// Packs sorted per-row `nnz_idx` (`u16` 4-byte chunk indices) into active 32-element
+    /// W4Group32 group descriptors `(g << 8) | mask8` with 0 heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn build_w4_active_groups(
+        nnz_idx: &[u16],
+        nnz_counts: &[usize],
+        rows: usize,
+        nnz_row_stride: usize,
+        active_groups: &mut [u32],
+        group_counts: &mut [usize],
+        group_row_stride: usize,
+    ) {
+        for r in 0..rows {
+            let count = nnz_counts[r];
+            let src = &nnz_idx[r * nnz_row_stride..r * nnz_row_stride + count];
+            let dst = &mut active_groups[r * group_row_stride..];
+            let mut ng = 0usize;
+            let mut t = 0usize;
+            while t < count {
+                let kg = src[t] as usize;
+                let g = kg >> 3;
+                let mut mask8 = 1u32 << (kg & 7);
+                t += 1;
+                while t < count {
+                    let next_kg = src[t] as usize;
+                    if (next_kg >> 3) != g {
+                        break;
+                    }
+                    mask8 |= 1u32 << (next_kg & 7);
+                    t += 1;
+                }
+                dst[ng] = ((g as u32) << 8) | mask8;
+                ng += 1;
+            }
+            group_counts[r] = ng;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // W8 Dense + NNZ GEMV/GEMM dispatch
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn gemm_w8u7_dense<const ADD_RESIDUAL: bool>(
+        backend: VnniBackend,
+        n: usize,
+        w_q: &PackedW8NnzMatrix,
+        x_u7: &[u8],
+        x_scales: &[f32],
+        x_mins: &[f32],
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+    ) {
+        if n == 0 || w_q.d_out == 0 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        match backend {
+            VnniBackend::Avx512Vnni => unsafe {
+                w8_avx512::gemm_dense::<ADD_RESIDUAL>(n, w_q, x_u7, x_scales, x_mins, bias, out)
+            },
+            VnniBackend::AvxVnni => unsafe {
+                w8_avx_vnni::gemm_dense::<ADD_RESIDUAL>(n, w_q, x_u7, x_scales, x_mins, bias, out)
+            },
+            VnniBackend::Avx2 => unsafe {
+                w8_avx2::gemm_dense::<ADD_RESIDUAL>(n, w_q, x_u7, x_scales, x_mins, bias, out)
+            },
+            VnniBackend::Scalar => {
+                w8_scalar::gemm_dense::<ADD_RESIDUAL>(n, w_q, x_u7, x_scales, x_mins, bias, out)
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = backend;
+            w8_scalar::gemm_dense::<ADD_RESIDUAL>(n, w_q, x_u7, x_scales, x_mins, bias, out);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn gemm_w8u7_nnz<const ADD_RESIDUAL: bool>(
+        backend: VnniBackend,
+        n: usize,
+        w_q: &PackedW8NnzMatrix,
+        x_u7: &[u8],
+        x_scales: &[f32],
+        x_mins: &[f32],
+        nnz_idx: &[u16],
+        nnz_counts: &[usize],
+        nnz_row_stride: usize,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+    ) {
+        if n == 0 || w_q.d_out == 0 {
+            return;
+        }
+        let k_groups = w_q.k_pad4 / 4;
+        // Adaptive 0-ULP dense fallback:
+        // - B>=2: 4x64/6x64 multi-row weight reuse wins whenever >38% of 4B chunks are active.
+        // - B==1: sequential dense avoids indexed addressing when >92% of 4B chunks are active.
+        if k_groups > 0 {
+            let total_nnz: usize = nnz_counts.iter().take(n).sum();
+            let pct_thresh = if n == 1 { 92 } else { 38 };
+            if total_nnz * 100 > n * k_groups * pct_thresh {
+                gemm_w8u7_dense::<ADD_RESIDUAL>(backend, n, w_q, x_u7, x_scales, x_mins, bias, out);
+                return;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        match backend {
+            VnniBackend::Avx512Vnni => unsafe {
+                w8_avx512::gemm_nnz::<ADD_RESIDUAL>(
+                    n,
+                    w_q,
+                    x_u7,
+                    x_scales,
+                    x_mins,
+                    nnz_idx,
+                    nnz_counts,
+                    nnz_row_stride,
+                    bias,
+                    out,
+                )
+            },
+            VnniBackend::AvxVnni => unsafe {
+                w8_avx_vnni::gemm_nnz::<ADD_RESIDUAL>(
+                    n,
+                    w_q,
+                    x_u7,
+                    x_scales,
+                    x_mins,
+                    nnz_idx,
+                    nnz_counts,
+                    nnz_row_stride,
+                    bias,
+                    out,
+                )
+            },
+            VnniBackend::Avx2 => unsafe {
+                w8_avx2::gemm_nnz::<ADD_RESIDUAL>(
+                    n,
+                    w_q,
+                    x_u7,
+                    x_scales,
+                    x_mins,
+                    nnz_idx,
+                    nnz_counts,
+                    nnz_row_stride,
+                    bias,
+                    out,
+                )
+            },
+            VnniBackend::Scalar => w8_scalar::gemm_nnz::<ADD_RESIDUAL>(
+                n,
+                w_q,
+                x_u7,
+                x_scales,
+                x_mins,
+                nnz_idx,
+                nnz_counts,
+                nnz_row_stride,
+                bias,
+                out,
+            ),
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = backend;
+            w8_scalar::gemm_nnz::<ADD_RESIDUAL>(
+                n,
+                w_q,
+                x_u7,
+                x_scales,
+                x_mins,
+                nnz_idx,
+                nnz_counts,
+                nnz_row_stride,
+                bias,
+                out,
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // W4Group32 NNZ GEMV/GEMM dispatch
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn gemm_w4u7_nnz<const ADD_RESIDUAL: bool>(
+        backend: VnniBackend,
+        n: usize,
+        d_out: usize,
+        k_pad32: usize,
+        o_pad16: usize,
+        n_groups: usize,
+        nibbles: &[u8],
+        group_scales_f16: &[u16],
+        w_sum_scaled: &[f32],
+        x_u7: &[u8],
+        x_scales: &[f32],
+        x_mins: &[f32],
+        neg_gsum_x8: &[i32],
+        active_groups: &[u32],
+        group_counts: &[usize],
+        group_row_stride: usize,
+        bias: Option<&[f32]>,
+        out: &mut [f32],
+    ) {
+        if n == 0 || d_out == 0 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        match backend {
+            VnniBackend::Avx512Vnni => unsafe {
+                w4_avx512::gemm_nnz::<ADD_RESIDUAL>(
+                    n,
+                    d_out,
+                    k_pad32,
+                    o_pad16,
+                    n_groups,
+                    nibbles,
+                    group_scales_f16,
+                    w_sum_scaled,
+                    x_u7,
+                    x_scales,
+                    x_mins,
+                    neg_gsum_x8,
+                    active_groups,
+                    group_counts,
+                    group_row_stride,
+                    bias,
+                    out,
+                )
+            },
+            VnniBackend::AvxVnni => unsafe {
+                w4_avx_vnni::gemm_nnz::<ADD_RESIDUAL>(
+                    n,
+                    d_out,
+                    k_pad32,
+                    o_pad16,
+                    n_groups,
+                    nibbles,
+                    group_scales_f16,
+                    w_sum_scaled,
+                    x_u7,
+                    x_scales,
+                    x_mins,
+                    neg_gsum_x8,
+                    active_groups,
+                    group_counts,
+                    group_row_stride,
+                    bias,
+                    out,
+                )
+            },
+            VnniBackend::Avx2 => unsafe {
+                w4_avx2::gemm_nnz::<ADD_RESIDUAL>(
+                    n,
+                    d_out,
+                    k_pad32,
+                    o_pad16,
+                    n_groups,
+                    nibbles,
+                    group_scales_f16,
+                    w_sum_scaled,
+                    x_u7,
+                    x_scales,
+                    x_mins,
+                    neg_gsum_x8,
+                    active_groups,
+                    group_counts,
+                    group_row_stride,
+                    bias,
+                    out,
+                )
+            },
+            VnniBackend::Scalar => w4_scalar::gemm_nnz::<ADD_RESIDUAL>(
+                n,
+                d_out,
+                k_pad32,
+                o_pad16,
+                n_groups,
+                nibbles,
+                group_scales_f16,
+                w_sum_scaled,
+                x_u7,
+                x_scales,
+                x_mins,
+                neg_gsum_x8,
+                active_groups,
+                group_counts,
+                group_row_stride,
+                bias,
+                out,
+            ),
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = backend;
+            w4_scalar::gemm_nnz::<ADD_RESIDUAL>(
+                n,
+                d_out,
+                k_pad32,
+                o_pad16,
+                n_groups,
+                nibbles,
+                group_scales_f16,
+                w_sum_scaled,
+                x_u7,
+                x_scales,
+                x_mins,
+                neg_gsum_x8,
+                active_groups,
+                group_counts,
+                group_row_stride,
+                bias,
+                out,
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // W8 AVX-512 VNNI dense + NNZ kernels
+    // -----------------------------------------------------------------------
+
+    #[cfg(target_arch = "x86_64")]
+    mod w8_avx512 {
+        use super::*;
+
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+        unsafe fn store_dequant_16<const ADD_RESIDUAL: bool>(
+            acc: __m512i,
+            xs: __m512,
+            xm: __m512,
+            ws: __m512,
+            wc: __m512,
+            bias_ptr: *const f32,
+            dst: *mut f32,
+            valid: usize,
+        ) {
+            let f = _mm512_cvtepi32_ps(acc);
+            let mut y = _mm512_fmadd_ps(f, _mm512_mul_ps(xs, ws), _mm512_mul_ps(xm, wc));
+            unsafe {
+                if valid >= 16 {
+                    if !bias_ptr.is_null() {
+                        y = _mm512_add_ps(y, _mm512_loadu_ps(bias_ptr));
+                    }
+                    if ADD_RESIDUAL {
+                        y = _mm512_add_ps(_mm512_loadu_ps(dst), y);
+                    }
+                    _mm512_storeu_ps(dst, y);
+                } else {
+                    let mut tmp = [0.0f32; 16];
+                    _mm512_storeu_ps(tmp.as_mut_ptr(), y);
+                    if !bias_ptr.is_null() {
+                        for (i, slot) in tmp.iter_mut().enumerate().take(valid) {
+                            *slot += *bias_ptr.add(i);
+                        }
+                    }
+                    if ADD_RESIDUAL {
+                        for (i, &val) in tmp.iter().enumerate().take(valid) {
+                            *dst.add(i) += val;
+                        }
+                    } else {
+                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+        pub(super) unsafe fn gemm_dense<const ADD_RESIDUAL: bool>(
+            n: usize,
+            w_q: &PackedW8NnzMatrix,
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let d_out = w_q.d_out;
+            let k_pad4 = w_q.k_pad4;
+            let k_groups = k_pad4 / 4;
+            let o_blocks = w_q.o_pad16 / 16;
+            let block_bytes = k_groups * 64;
+            let w_base = w_q.weights.as_slice().as_ptr();
+            let ws_base = w_q.w_scale.as_slice().as_ptr();
+            let wc_base = w_q.w_sum_scaled.as_slice().as_ptr();
+            let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+            let x_base = x_u7.as_ptr();
+            let out_f32 = out.as_mut_ptr();
+
+            unsafe {
+                let mut ob = 0usize;
+                // B=1 fast path: 1x128 (8 ZMM accs, 2x fewer X reads).
+                if n == 1 {
+                    let xs = _mm512_set1_ps(x_scales[0]);
+                    let xm = _mm512_set1_ps(x_mins[0]);
+                    let xp = x_base;
+                    while ob + 8 <= o_blocks && (ob + 8) * 16 <= d_out {
+                        let col = ob * 16;
+                        let mut wp0 = w_base.add(ob * block_bytes);
+                        let mut wp1 = wp0.add(block_bytes);
+                        let mut wp2 = wp1.add(block_bytes);
+                        let mut wp3 = wp2.add(block_bytes);
+                        let mut wp4 = wp3.add(block_bytes);
+                        let mut wp5 = wp4.add(block_bytes);
+                        let mut wp6 = wp5.add(block_bytes);
+                        let mut wp7 = wp6.add(block_bytes);
+                        let z = _mm512_setzero_si512();
+                        let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
+                        let (mut a4, mut a5, mut a6, mut a7) = (z, z, z, z);
+                        for kg in 0..k_groups {
+                            let xv = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                xp.add(kg * 4).cast::<i32>(),
+                            ));
+                            a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_load_si512(wp0.cast()));
+                            a1 = _mm512_dpbusd_epi32(a1, xv, _mm512_load_si512(wp1.cast()));
+                            a2 = _mm512_dpbusd_epi32(a2, xv, _mm512_load_si512(wp2.cast()));
+                            a3 = _mm512_dpbusd_epi32(a3, xv, _mm512_load_si512(wp3.cast()));
+                            a4 = _mm512_dpbusd_epi32(a4, xv, _mm512_load_si512(wp4.cast()));
+                            a5 = _mm512_dpbusd_epi32(a5, xv, _mm512_load_si512(wp5.cast()));
+                            a6 = _mm512_dpbusd_epi32(a6, xv, _mm512_load_si512(wp6.cast()));
+                            a7 = _mm512_dpbusd_epi32(a7, xv, _mm512_load_si512(wp7.cast()));
+                            wp0 = wp0.add(64);
+                            wp1 = wp1.add(64);
+                            wp2 = wp2.add(64);
+                            wp3 = wp3.add(64);
+                            wp4 = wp4.add(64);
+                            wp5 = wp5.add(64);
+                            wp6 = wp6.add(64);
+                            wp7 = wp7.add(64);
+                        }
+                        let accs = [a0, a1, a2, a3, a4, a5, a6, a7];
+                        for (j, acc) in accs.into_iter().enumerate() {
+                            let c = col + j * 16;
+                            let bp = if b_base.is_null() { core::ptr::null() } else { b_base.add(c) };
+                            store_dequant_16::<ADD_RESIDUAL>(
+                                acc,
+                                xs,
+                                xm,
+                                _mm512_loadu_ps(ws_base.add(c)),
+                                _mm512_loadu_ps(wc_base.add(c)),
+                                bp,
+                                out_f32.add(c),
+                                16,
+                            );
+                        }
+                        ob += 8;
+                    }
+                }
+
+                // 4-block (64-col) tiles: 6x64 / 4x64 / 1x64.
+                while ob + 4 <= o_blocks && (ob + 4) * 16 <= d_out {
+                    let col = ob * 16;
+                    let wb0 = w_base.add(ob * block_bytes);
+                    let wb1 = wb0.add(block_bytes);
+                    let wb2 = wb1.add(block_bytes);
+                    let wb3 = wb2.add(block_bytes);
+                    let ws0 = _mm512_loadu_ps(ws_base.add(col));
+                    let ws1 = _mm512_loadu_ps(ws_base.add(col + 16));
+                    let ws2 = _mm512_loadu_ps(ws_base.add(col + 32));
+                    let ws3 = _mm512_loadu_ps(ws_base.add(col + 48));
+                    let wc0 = _mm512_loadu_ps(wc_base.add(col));
+                    let wc1 = _mm512_loadu_ps(wc_base.add(col + 16));
+                    let wc2 = _mm512_loadu_ps(wc_base.add(col + 32));
+                    let wc3 = _mm512_loadu_ps(wc_base.add(col + 48));
+                    let bp0 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    let bp1 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 16) };
+                    let bp2 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 32) };
+                    let bp3 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 48) };
+
+                    let mut row = 0usize;
+                    while row + 4 <= n {
+                        let z = _mm512_setzero_si512();
+                        let (mut a00, mut a01, mut a02, mut a03) = (z, z, z, z);
+                        let (mut a10, mut a11, mut a12, mut a13) = (z, z, z, z);
+                        let (mut a20, mut a21, mut a22, mut a23) = (z, z, z, z);
+                        let (mut a30, mut a31, mut a32, mut a33) = (z, z, z, z);
+                        let xp0 = x_base.add(row * k_pad4);
+                        let xp1 = x_base.add((row + 1) * k_pad4);
+                        let xp2 = x_base.add((row + 2) * k_pad4);
+                        let xp3 = x_base.add((row + 3) * k_pad4);
+                        let (mut wp0, mut wp1, mut wp2, mut wp3) = (wb0, wb1, wb2, wb3);
+                        for kg in 0..k_groups {
+                            let w0 = _mm512_load_si512(wp0.cast());
+                            let w1 = _mm512_load_si512(wp1.cast());
+                            let w2 = _mm512_load_si512(wp2.cast());
+                            let w3 = _mm512_load_si512(wp3.cast());
+                            let off = kg * 4;
+                            let x0 = _mm512_set1_epi32(core::ptr::read_unaligned(xp0.add(off).cast::<i32>()));
+                            a00 = _mm512_dpbusd_epi32(a00, x0, w0);
+                            a01 = _mm512_dpbusd_epi32(a01, x0, w1);
+                            a02 = _mm512_dpbusd_epi32(a02, x0, w2);
+                            a03 = _mm512_dpbusd_epi32(a03, x0, w3);
+                            let x1 = _mm512_set1_epi32(core::ptr::read_unaligned(xp1.add(off).cast::<i32>()));
+                            a10 = _mm512_dpbusd_epi32(a10, x1, w0);
+                            a11 = _mm512_dpbusd_epi32(a11, x1, w1);
+                            a12 = _mm512_dpbusd_epi32(a12, x1, w2);
+                            a13 = _mm512_dpbusd_epi32(a13, x1, w3);
+                            let x2 = _mm512_set1_epi32(core::ptr::read_unaligned(xp2.add(off).cast::<i32>()));
+                            a20 = _mm512_dpbusd_epi32(a20, x2, w0);
+                            a21 = _mm512_dpbusd_epi32(a21, x2, w1);
+                            a22 = _mm512_dpbusd_epi32(a22, x2, w2);
+                            a23 = _mm512_dpbusd_epi32(a23, x2, w3);
+                            let x3 = _mm512_set1_epi32(core::ptr::read_unaligned(xp3.add(off).cast::<i32>()));
+                            a30 = _mm512_dpbusd_epi32(a30, x3, w0);
+                            a31 = _mm512_dpbusd_epi32(a31, x3, w1);
+                            a32 = _mm512_dpbusd_epi32(a32, x3, w2);
+                            a33 = _mm512_dpbusd_epi32(a33, x3, w3);
+                            wp0 = wp0.add(64);
+                            wp1 = wp1.add(64);
+                            wp2 = wp2.add(64);
+                            wp3 = wp3.add(64);
+                        }
+                        for (r, r0, r1, r2, r3) in [
+                            (row, a00, a01, a02, a03),
+                            (row + 1, a10, a11, a12, a13),
+                            (row + 2, a20, a21, a22, a23),
+                            (row + 3, a30, a31, a32, a33),
+                        ] {
+                            let xs = _mm512_set1_ps(x_scales[r]);
+                            let xm = _mm512_set1_ps(x_mins[r]);
+                            let op = out_f32.add(r * d_out + col);
+                            store_dequant_16::<ADD_RESIDUAL>(r0, xs, xm, ws0, wc0, bp0, op, 16);
+                            store_dequant_16::<ADD_RESIDUAL>(r1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                            store_dequant_16::<ADD_RESIDUAL>(r2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
+                            store_dequant_16::<ADD_RESIDUAL>(r3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
+                        }
+                        row += 4;
+                    }
+                    while row < n {
+                        let z = _mm512_setzero_si512();
+                        let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
+                        let xp = x_base.add(row * k_pad4);
+                        let (mut wp0, mut wp1, mut wp2, mut wp3) = (wb0, wb1, wb2, wb3);
+                        for kg in 0..k_groups {
+                            let xv = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                xp.add(kg * 4).cast::<i32>(),
+                            ));
+                            a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_load_si512(wp0.cast()));
+                            a1 = _mm512_dpbusd_epi32(a1, xv, _mm512_load_si512(wp1.cast()));
+                            a2 = _mm512_dpbusd_epi32(a2, xv, _mm512_load_si512(wp2.cast()));
+                            a3 = _mm512_dpbusd_epi32(a3, xv, _mm512_load_si512(wp3.cast()));
+                            wp0 = wp0.add(64);
+                            wp1 = wp1.add(64);
+                            wp2 = wp2.add(64);
+                            wp3 = wp3.add(64);
+                        }
+                        let xs = _mm512_set1_ps(x_scales[row]);
+                        let xm = _mm512_set1_ps(x_mins[row]);
+                        let op = out_f32.add(row * d_out + col);
+                        store_dequant_16::<ADD_RESIDUAL>(a0, xs, xm, ws0, wc0, bp0, op, 16);
+                        store_dequant_16::<ADD_RESIDUAL>(a1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                        store_dequant_16::<ADD_RESIDUAL>(a2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
+                        store_dequant_16::<ADD_RESIDUAL>(a3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
+                        row += 1;
+                    }
+                    ob += 4;
+                }
+
+                // Remaining 1-block (16-col) tails.
+                while ob < o_blocks {
+                    let col = ob * 16;
+                    let valid = (d_out - col).min(16);
+                    let wb = w_base.add(ob * block_bytes);
+                    let ws = _mm512_loadu_ps(ws_base.add(col));
+                    let wc = _mm512_loadu_ps(wc_base.add(col));
+                    let bp = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    for row in 0..n {
+                        let mut acc = _mm512_setzero_si512();
+                        let xp = x_base.add(row * k_pad4);
+                        let mut wp = wb;
+                        for kg in 0..k_groups {
+                            let xv = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                xp.add(kg * 4).cast::<i32>(),
+                            ));
+                            acc = _mm512_dpbusd_epi32(acc, xv, _mm512_load_si512(wp.cast()));
+                            wp = wp.add(64);
+                        }
+                        store_dequant_16::<ADD_RESIDUAL>(
+                            acc,
+                            _mm512_set1_ps(x_scales[row]),
+                            _mm512_set1_ps(x_mins[row]),
+                            ws,
+                            wc,
+                            bp,
+                            out_f32.add(row * d_out + col),
+                            valid,
+                        );
+                    }
+                    ob += 1;
+                }
+            }
+        }
+
+        /// Stockfish-NNUE NNZ-skipping AVX-512 VNNI W8/u7 kernel:
+        /// Outer loop over 128-col / 64-col / 16-col weight tiles keeps touched cache lines hot
+        /// in L1d/L2 across batch rows, while inner 2x-unrolled `vpdpbusd` visits ONLY non-zero
+        /// 4-byte activation chunks.
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+        pub(super) unsafe fn gemm_nnz<const ADD_RESIDUAL: bool>(
+            n: usize,
+            w_q: &PackedW8NnzMatrix,
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            nnz_idx: &[u16],
+            nnz_counts: &[usize],
+            nnz_row_stride: usize,
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let d_out = w_q.d_out;
+            let k_pad4 = w_q.k_pad4;
+            let k_groups = k_pad4 / 4;
+            let o_blocks = w_q.o_pad16 / 16;
+            let block_bytes = k_groups * 64;
+            let w_base = w_q.weights.as_slice().as_ptr();
+            let ws_base = w_q.w_scale.as_slice().as_ptr();
+            let wc_base = w_q.w_sum_scaled.as_slice().as_ptr();
+            let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+            let x_base = x_u7.as_ptr();
+            let nnz_base = nnz_idx.as_ptr();
+            let out_f32 = out.as_mut_ptr();
+
+            unsafe {
+                let mut ob = 0usize;
+                // 8-block (128-col) tiles: 8 ZMM accs + 2x K-unroll hides indexed load latency.
+                while ob + 8 <= o_blocks && (ob + 8) * 16 <= d_out {
+                    let col = ob * 16;
+                    let wb0 = w_base.add(ob * block_bytes);
+                    let wb1 = wb0.add(block_bytes);
+                    let wb2 = wb1.add(block_bytes);
+                    let wb3 = wb2.add(block_bytes);
+                    let wb4 = wb3.add(block_bytes);
+                    let wb5 = wb4.add(block_bytes);
+                    let wb6 = wb5.add(block_bytes);
+                    let wb7 = wb6.add(block_bytes);
+
+                    for r in 0..n {
+                        let count = *nnz_counts.get_unchecked(r);
+                        let z = _mm512_setzero_si512();
+                        let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
+                        let (mut a4, mut a5, mut a6, mut a7) = (z, z, z, z);
+
+                        if count > 0 {
+                            let xp = x_base.add(r * k_pad4);
+                            let np = nnz_base.add(r * nnz_row_stride);
+                            let mut t = 0usize;
+                            while t + 2 <= count {
+                                let kg0 = *np.add(t) as usize;
+                                let kg1 = *np.add(t + 1) as usize;
+                                let xv0 = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                    xp.add(kg0 * 4).cast::<i32>(),
+                                ));
+                                let xv1 = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                    xp.add(kg1 * 4).cast::<i32>(),
+                                ));
+                                let off0 = kg0 << 6;
+                                let off1 = kg1 << 6;
+                                a0 = _mm512_dpbusd_epi32(a0, xv0, _mm512_load_si512(wb0.add(off0).cast()));
+                                a1 = _mm512_dpbusd_epi32(a1, xv0, _mm512_load_si512(wb1.add(off0).cast()));
+                                a2 = _mm512_dpbusd_epi32(a2, xv0, _mm512_load_si512(wb2.add(off0).cast()));
+                                a3 = _mm512_dpbusd_epi32(a3, xv0, _mm512_load_si512(wb3.add(off0).cast()));
+                                a4 = _mm512_dpbusd_epi32(a4, xv0, _mm512_load_si512(wb4.add(off0).cast()));
+                                a5 = _mm512_dpbusd_epi32(a5, xv0, _mm512_load_si512(wb5.add(off0).cast()));
+                                a6 = _mm512_dpbusd_epi32(a6, xv0, _mm512_load_si512(wb6.add(off0).cast()));
+                                a7 = _mm512_dpbusd_epi32(a7, xv0, _mm512_load_si512(wb7.add(off0).cast()));
+
+                                a0 = _mm512_dpbusd_epi32(a0, xv1, _mm512_load_si512(wb0.add(off1).cast()));
+                                a1 = _mm512_dpbusd_epi32(a1, xv1, _mm512_load_si512(wb1.add(off1).cast()));
+                                a2 = _mm512_dpbusd_epi32(a2, xv1, _mm512_load_si512(wb2.add(off1).cast()));
+                                a3 = _mm512_dpbusd_epi32(a3, xv1, _mm512_load_si512(wb3.add(off1).cast()));
+                                a4 = _mm512_dpbusd_epi32(a4, xv1, _mm512_load_si512(wb4.add(off1).cast()));
+                                a5 = _mm512_dpbusd_epi32(a5, xv1, _mm512_load_si512(wb5.add(off1).cast()));
+                                a6 = _mm512_dpbusd_epi32(a6, xv1, _mm512_load_si512(wb6.add(off1).cast()));
+                                a7 = _mm512_dpbusd_epi32(a7, xv1, _mm512_load_si512(wb7.add(off1).cast()));
+                                t += 2;
+                            }
+                            if t < count {
+                                let kg = *np.add(t) as usize;
+                                let xv = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                    xp.add(kg * 4).cast::<i32>(),
+                                ));
+                                let off = kg << 6;
+                                a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_load_si512(wb0.add(off).cast()));
+                                a1 = _mm512_dpbusd_epi32(a1, xv, _mm512_load_si512(wb1.add(off).cast()));
+                                a2 = _mm512_dpbusd_epi32(a2, xv, _mm512_load_si512(wb2.add(off).cast()));
+                                a3 = _mm512_dpbusd_epi32(a3, xv, _mm512_load_si512(wb3.add(off).cast()));
+                                a4 = _mm512_dpbusd_epi32(a4, xv, _mm512_load_si512(wb4.add(off).cast()));
+                                a5 = _mm512_dpbusd_epi32(a5, xv, _mm512_load_si512(wb5.add(off).cast()));
+                                a6 = _mm512_dpbusd_epi32(a6, xv, _mm512_load_si512(wb6.add(off).cast()));
+                                a7 = _mm512_dpbusd_epi32(a7, xv, _mm512_load_si512(wb7.add(off).cast()));
+                            }
+                        }
+
+                        let xs = _mm512_set1_ps(x_scales[r]);
+                        let xm = _mm512_set1_ps(x_mins[r]);
+                        let op = out_f32.add(r * d_out + col);
+                        let accs = [a0, a1, a2, a3, a4, a5, a6, a7];
+                        for (j, acc) in accs.into_iter().enumerate() {
+                            let c = col + j * 16;
+                            let bp = if b_base.is_null() { core::ptr::null() } else { b_base.add(c) };
+                            store_dequant_16::<ADD_RESIDUAL>(
+                                acc,
+                                xs,
+                                xm,
+                                _mm512_loadu_ps(ws_base.add(c)),
+                                _mm512_loadu_ps(wc_base.add(c)),
+                                bp,
+                                op.add(j * 16),
+                                16,
+                            );
+                        }
+                    }
+                    ob += 8;
+                }
+
+                // 4-block (64-col) tile.
+                while ob + 4 <= o_blocks && (ob + 4) * 16 <= d_out {
+                    let col = ob * 16;
+                    let wb0 = w_base.add(ob * block_bytes);
+                    let wb1 = wb0.add(block_bytes);
+                    let wb2 = wb1.add(block_bytes);
+                    let wb3 = wb2.add(block_bytes);
+                    let ws0 = _mm512_loadu_ps(ws_base.add(col));
+                    let ws1 = _mm512_loadu_ps(ws_base.add(col + 16));
+                    let ws2 = _mm512_loadu_ps(ws_base.add(col + 32));
+                    let ws3 = _mm512_loadu_ps(ws_base.add(col + 48));
+                    let wc0 = _mm512_loadu_ps(wc_base.add(col));
+                    let wc1 = _mm512_loadu_ps(wc_base.add(col + 16));
+                    let wc2 = _mm512_loadu_ps(wc_base.add(col + 32));
+                    let wc3 = _mm512_loadu_ps(wc_base.add(col + 48));
+                    let bp0 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    let bp1 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 16) };
+                    let bp2 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 32) };
+                    let bp3 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 48) };
+
+                    for r in 0..n {
+                        let count = *nnz_counts.get_unchecked(r);
+                        let z = _mm512_setzero_si512();
+                        let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
+                        if count > 0 {
+                            let xp = x_base.add(r * k_pad4);
+                            let np = nnz_base.add(r * nnz_row_stride);
+                            for t in 0..count {
+                                let kg = *np.add(t) as usize;
+                                let xv = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                    xp.add(kg * 4).cast::<i32>(),
+                                ));
+                                let off = kg << 6;
+                                a0 = _mm512_dpbusd_epi32(a0, xv, _mm512_load_si512(wb0.add(off).cast()));
+                                a1 = _mm512_dpbusd_epi32(a1, xv, _mm512_load_si512(wb1.add(off).cast()));
+                                a2 = _mm512_dpbusd_epi32(a2, xv, _mm512_load_si512(wb2.add(off).cast()));
+                                a3 = _mm512_dpbusd_epi32(a3, xv, _mm512_load_si512(wb3.add(off).cast()));
+                            }
+                        }
+                        let xs = _mm512_set1_ps(x_scales[r]);
+                        let xm = _mm512_set1_ps(x_mins[r]);
+                        let op = out_f32.add(r * d_out + col);
+                        store_dequant_16::<ADD_RESIDUAL>(a0, xs, xm, ws0, wc0, bp0, op, 16);
+                        store_dequant_16::<ADD_RESIDUAL>(a1, xs, xm, ws1, wc1, bp1, op.add(16), 16);
+                        store_dequant_16::<ADD_RESIDUAL>(a2, xs, xm, ws2, wc2, bp2, op.add(32), 16);
+                        store_dequant_16::<ADD_RESIDUAL>(a3, xs, xm, ws3, wc3, bp3, op.add(48), 16);
+                    }
+                    ob += 4;
+                }
+
+                // Remaining 1-block (16-col) tails.
+                while ob < o_blocks {
+                    let col = ob * 16;
+                    let valid = (d_out - col).min(16);
+                    let wb = w_base.add(ob * block_bytes);
+                    let ws = _mm512_loadu_ps(ws_base.add(col));
+                    let wc = _mm512_loadu_ps(wc_base.add(col));
+                    let bp = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    for r in 0..n {
+                        let count = *nnz_counts.get_unchecked(r);
+                        let mut acc = _mm512_setzero_si512();
+                        if count > 0 {
+                            let xp = x_base.add(r * k_pad4);
+                            let np = nnz_base.add(r * nnz_row_stride);
+                            for t in 0..count {
+                                let kg = *np.add(t) as usize;
+                                let xv = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                    xp.add(kg * 4).cast::<i32>(),
+                                ));
+                                acc = _mm512_dpbusd_epi32(acc, xv, _mm512_load_si512(wb.add(kg << 6).cast()));
+                            }
+                        }
+                        store_dequant_16::<ADD_RESIDUAL>(
+                            acc,
+                            _mm512_set1_ps(x_scales[r]),
+                            _mm512_set1_ps(x_mins[r]),
+                            ws,
+                            wc,
+                            bp,
+                            out_f32.add(r * d_out + col),
+                            valid,
+                        );
+                    }
+                    ob += 1;
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // W8 AVX-VNNI (256-bit VEX) dense + NNZ kernels
+    // -----------------------------------------------------------------------
+
+    #[cfg(target_arch = "x86_64")]
+    mod w8_avx_vnni {
+        use super::*;
+
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        #[target_feature(enable = "avx2,fma,avxvnni")]
+        unsafe fn store_dequant_8<const ADD_RESIDUAL: bool>(
+            acc: __m256i,
+            xs: __m256,
+            xm: __m256,
+            ws: __m256,
+            wc: __m256,
+            bias_ptr: *const f32,
+            dst: *mut f32,
+            valid: usize,
+        ) {
+            let f = _mm256_cvtepi32_ps(acc);
+            let mut y = _mm256_fmadd_ps(f, _mm256_mul_ps(xs, ws), _mm256_mul_ps(xm, wc));
+            unsafe {
+                if valid >= 8 {
+                    if !bias_ptr.is_null() {
+                        y = _mm256_add_ps(y, _mm256_loadu_ps(bias_ptr));
+                    }
+                    if ADD_RESIDUAL {
+                        y = _mm256_add_ps(_mm256_loadu_ps(dst), y);
+                    }
+                    _mm256_storeu_ps(dst, y);
+                } else {
+                    let mut tmp = [0.0f32; 8];
+                    _mm256_storeu_ps(tmp.as_mut_ptr(), y);
+                    if !bias_ptr.is_null() {
+                        for (i, slot) in tmp.iter_mut().enumerate().take(valid) {
+                            *slot += *bias_ptr.add(i);
+                        }
+                    }
+                    if ADD_RESIDUAL {
+                        for (i, &val) in tmp.iter().enumerate().take(valid) {
+                            *dst.add(i) += val;
+                        }
+                    } else {
+                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = "avx2,fma,avxvnni")]
+        pub(super) unsafe fn gemm_dense<const ADD_RESIDUAL: bool>(
+            n: usize,
+            w_q: &PackedW8NnzMatrix,
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let d_out = w_q.d_out;
+            let k_pad4 = w_q.k_pad4;
+            let k_groups = k_pad4 / 4;
+            let o_blocks = w_q.o_pad16 / 16;
+            let block_bytes = k_groups * 64;
+            let w_base = w_q.weights.as_slice().as_ptr();
+            let ws_base = w_q.w_scale.as_slice().as_ptr();
+            let wc_base = w_q.w_sum_scaled.as_slice().as_ptr();
+            let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+            let x_base = x_u7.as_ptr();
+            let out_f32 = out.as_mut_ptr();
+
+            unsafe {
+                for ob in 0..o_blocks {
+                    let col = ob * 16;
+                    let valid = (d_out - col).min(16);
+                    let v_lo = valid.min(8);
+                    let v_hi = valid.saturating_sub(8);
+                    let wb = w_base.add(ob * block_bytes);
+                    let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                    let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                    let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    let bp_hi = if b_base.is_null() || v_hi == 0 {
+                        core::ptr::null()
+                    } else {
+                        b_base.add(col + 8)
+                    };
+                    for r in 0..n {
+                        let mut alo = _mm256_setzero_si256();
+                        let mut ahi = _mm256_setzero_si256();
+                        let xp = x_base.add(r * k_pad4);
+                        let mut wp = wb;
+                        for kg in 0..k_groups {
+                            let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp.add(kg * 4).cast::<i32>(),
+                            ));
+                            alo = _mm256_dpbusd_epi32(alo, xv, _mm256_loadu_si256(wp.cast()));
+                            ahi = _mm256_dpbusd_epi32(ahi, xv, _mm256_loadu_si256(wp.add(32).cast()));
+                            wp = wp.add(64);
+                        }
+                        let xs = _mm256_set1_ps(x_scales[r]);
+                        let xm = _mm256_set1_ps(x_mins[r]);
+                        let op = out_f32.add(r * d_out + col);
+                        store_dequant_8::<ADD_RESIDUAL>(alo, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        if v_hi > 0 {
+                            store_dequant_8::<ADD_RESIDUAL>(
+                                ahi,
+                                xs,
+                                xm,
+                                ws_hi,
+                                wc_hi,
+                                bp_hi,
+                                op.add(8),
+                                v_hi,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = "avx2,fma,avxvnni")]
+        pub(super) unsafe fn gemm_nnz<const ADD_RESIDUAL: bool>(
+            n: usize,
+            w_q: &PackedW8NnzMatrix,
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            nnz_idx: &[u16],
+            nnz_counts: &[usize],
+            nnz_row_stride: usize,
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let d_out = w_q.d_out;
+            let k_pad4 = w_q.k_pad4;
+            let k_groups = k_pad4 / 4;
+            let o_blocks = w_q.o_pad16 / 16;
+            let block_bytes = k_groups * 64;
+            let w_base = w_q.weights.as_slice().as_ptr();
+            let ws_base = w_q.w_scale.as_slice().as_ptr();
+            let wc_base = w_q.w_sum_scaled.as_slice().as_ptr();
+            let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+            let x_base = x_u7.as_ptr();
+            let nnz_base = nnz_idx.as_ptr();
+            let out_f32 = out.as_mut_ptr();
+
+            unsafe {
+                for ob in 0..o_blocks {
+                    let col = ob * 16;
+                    let valid = (d_out - col).min(16);
+                    let v_lo = valid.min(8);
+                    let v_hi = valid.saturating_sub(8);
+                    let wb = w_base.add(ob * block_bytes);
+                    let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                    let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                    let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    let bp_hi = if b_base.is_null() || v_hi == 0 {
+                        core::ptr::null()
+                    } else {
+                        b_base.add(col + 8)
+                    };
+                    for r in 0..n {
+                        let count = *nnz_counts.get_unchecked(r);
+                        let mut alo = _mm256_setzero_si256();
+                        let mut ahi = _mm256_setzero_si256();
+                        if count > 0 {
+                            let xp = x_base.add(r * k_pad4);
+                            let np = nnz_base.add(r * nnz_row_stride);
+                            for t in 0..count {
+                                let kg = *np.add(t) as usize;
+                                let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                    xp.add(kg * 4).cast::<i32>(),
+                                ));
+                                let wp = wb.add(kg << 6);
+                                alo = _mm256_dpbusd_epi32(alo, xv, _mm256_loadu_si256(wp.cast()));
+                                ahi = _mm256_dpbusd_epi32(ahi, xv, _mm256_loadu_si256(wp.add(32).cast()));
+                            }
+                        }
+                        let xs = _mm256_set1_ps(x_scales[r]);
+                        let xm = _mm256_set1_ps(x_mins[r]);
+                        let op = out_f32.add(r * d_out + col);
+                        store_dequant_8::<ADD_RESIDUAL>(alo, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        if v_hi > 0 {
+                            store_dequant_8::<ADD_RESIDUAL>(
+                                ahi,
+                                xs,
+                                xm,
+                                ws_hi,
+                                wc_hi,
+                                bp_hi,
+                                op.add(8),
+                                v_hi,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // W8 AVX2 (zero-saturation u7) dense + NNZ kernels
+    // -----------------------------------------------------------------------
+
+    #[cfg(target_arch = "x86_64")]
+    mod w8_avx2 {
+        use super::*;
+
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn store_dequant_8<const ADD_RESIDUAL: bool>(
+            acc: __m256i,
+            xs: __m256,
+            xm: __m256,
+            ws: __m256,
+            wc: __m256,
+            bias_ptr: *const f32,
+            dst: *mut f32,
+            valid: usize,
+        ) {
+            let f = _mm256_cvtepi32_ps(acc);
+            let mut y = _mm256_fmadd_ps(f, _mm256_mul_ps(xs, ws), _mm256_mul_ps(xm, wc));
+            unsafe {
+                if valid >= 8 {
+                    if !bias_ptr.is_null() {
+                        y = _mm256_add_ps(y, _mm256_loadu_ps(bias_ptr));
+                    }
+                    if ADD_RESIDUAL {
+                        y = _mm256_add_ps(_mm256_loadu_ps(dst), y);
+                    }
+                    _mm256_storeu_ps(dst, y);
+                } else {
+                    let mut tmp = [0.0f32; 8];
+                    _mm256_storeu_ps(tmp.as_mut_ptr(), y);
+                    if !bias_ptr.is_null() {
+                        for (i, slot) in tmp.iter_mut().enumerate().take(valid) {
+                            *slot += *bias_ptr.add(i);
+                        }
+                    }
+                    if ADD_RESIDUAL {
+                        for (i, &val) in tmp.iter().enumerate().take(valid) {
+                            *dst.add(i) += val;
+                        }
+                    } else {
+                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn gemm_dense<const ADD_RESIDUAL: bool>(
+            n: usize,
+            w_q: &PackedW8NnzMatrix,
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let d_out = w_q.d_out;
+            let k_pad4 = w_q.k_pad4;
+            let k_groups = k_pad4 / 4;
+            let o_blocks = w_q.o_pad16 / 16;
+            let block_bytes = k_groups * 64;
+            let w_base = w_q.weights.as_slice().as_ptr();
+            let ws_base = w_q.w_scale.as_slice().as_ptr();
+            let wc_base = w_q.w_sum_scaled.as_slice().as_ptr();
+            let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+            let x_base = x_u7.as_ptr();
+            let out_f32 = out.as_mut_ptr();
+            let ones16 = _mm256_set1_epi16(1);
+
+            unsafe {
+                for ob in 0..o_blocks {
+                    let col = ob * 16;
+                    let valid = (d_out - col).min(16);
+                    let v_lo = valid.min(8);
+                    let v_hi = valid.saturating_sub(8);
+                    let wb = w_base.add(ob * block_bytes);
+                    let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                    let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                    let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    let bp_hi = if b_base.is_null() || v_hi == 0 {
+                        core::ptr::null()
+                    } else {
+                        b_base.add(col + 8)
+                    };
+                    for r in 0..n {
+                        let mut alo = _mm256_setzero_si256();
+                        let mut ahi = _mm256_setzero_si256();
+                        let xp = x_base.add(r * k_pad4);
+                        let mut wp = wb;
+                        for kg in 0..k_groups {
+                            let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                xp.add(kg * 4).cast::<i32>(),
+                            ));
+                            let plo = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp.cast()));
+                            let phi = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp.add(32).cast()));
+                            alo = _mm256_add_epi32(alo, _mm256_madd_epi16(plo, ones16));
+                            ahi = _mm256_add_epi32(ahi, _mm256_madd_epi16(phi, ones16));
+                            wp = wp.add(64);
+                        }
+                        let xs = _mm256_set1_ps(x_scales[r]);
+                        let xm = _mm256_set1_ps(x_mins[r]);
+                        let op = out_f32.add(r * d_out + col);
+                        store_dequant_8::<ADD_RESIDUAL>(alo, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        if v_hi > 0 {
+                            store_dequant_8::<ADD_RESIDUAL>(
+                                ahi,
+                                xs,
+                                xm,
+                                ws_hi,
+                                wc_hi,
+                                bp_hi,
+                                op.add(8),
+                                v_hi,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn gemm_nnz<const ADD_RESIDUAL: bool>(
+            n: usize,
+            w_q: &PackedW8NnzMatrix,
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            nnz_idx: &[u16],
+            nnz_counts: &[usize],
+            nnz_row_stride: usize,
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let d_out = w_q.d_out;
+            let k_pad4 = w_q.k_pad4;
+            let k_groups = k_pad4 / 4;
+            let o_blocks = w_q.o_pad16 / 16;
+            let block_bytes = k_groups * 64;
+            let w_base = w_q.weights.as_slice().as_ptr();
+            let ws_base = w_q.w_scale.as_slice().as_ptr();
+            let wc_base = w_q.w_sum_scaled.as_slice().as_ptr();
+            let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+            let x_base = x_u7.as_ptr();
+            let nnz_base = nnz_idx.as_ptr();
+            let out_f32 = out.as_mut_ptr();
+            let ones16 = _mm256_set1_epi16(1);
+
+            unsafe {
+                for ob in 0..o_blocks {
+                    let col = ob * 16;
+                    let valid = (d_out - col).min(16);
+                    let v_lo = valid.min(8);
+                    let v_hi = valid.saturating_sub(8);
+                    let wb = w_base.add(ob * block_bytes);
+                    let ws_lo = _mm256_loadu_ps(ws_base.add(col));
+                    let ws_hi = _mm256_loadu_ps(ws_base.add(col + 8));
+                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                    let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    let bp_hi = if b_base.is_null() || v_hi == 0 {
+                        core::ptr::null()
+                    } else {
+                        b_base.add(col + 8)
+                    };
+                    for r in 0..n {
+                        let count = *nnz_counts.get_unchecked(r);
+                        let mut alo = _mm256_setzero_si256();
+                        let mut ahi = _mm256_setzero_si256();
+                        if count > 0 {
+                            let xp = x_base.add(r * k_pad4);
+                            let np = nnz_base.add(r * nnz_row_stride);
+                            for t in 0..count {
+                                let kg = *np.add(t) as usize;
+                                let xv = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                    xp.add(kg * 4).cast::<i32>(),
+                                ));
+                                let wp = wb.add(kg << 6);
+                                let plo = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp.cast()));
+                                let phi = _mm256_maddubs_epi16(xv, _mm256_loadu_si256(wp.add(32).cast()));
+                                alo = _mm256_add_epi32(alo, _mm256_madd_epi16(plo, ones16));
+                                ahi = _mm256_add_epi32(ahi, _mm256_madd_epi16(phi, ones16));
+                            }
+                        }
+                        let xs = _mm256_set1_ps(x_scales[r]);
+                        let xm = _mm256_set1_ps(x_mins[r]);
+                        let op = out_f32.add(r * d_out + col);
+                        store_dequant_8::<ADD_RESIDUAL>(alo, xs, xm, ws_lo, wc_lo, bp_lo, op, v_lo);
+                        if v_hi > 0 {
+                            store_dequant_8::<ADD_RESIDUAL>(
+                                ahi,
+                                xs,
+                                xm,
+                                ws_hi,
+                                wc_hi,
+                                bp_hi,
+                                op.add(8),
+                                v_hi,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // W8 Scalar dense + NNZ kernels
+    // -----------------------------------------------------------------------
+
+    mod w8_scalar {
+        use super::*;
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn gemm_dense<const ADD_RESIDUAL: bool>(
+            n: usize,
+            w_q: &PackedW8NnzMatrix,
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let d_out = w_q.d_out;
+            let k_pad4 = w_q.k_pad4;
+            let k_groups = k_pad4 / 4;
+            let o_blocks = w_q.o_pad16 / 16;
+            let w_bytes = w_q.weights.as_slice();
+            let ws = w_q.w_scale.as_slice();
+            let wc = w_q.w_sum_scaled.as_slice();
+
+            for ob in 0..o_blocks {
+                let col = ob * 16;
+                let valid = (d_out - col).min(16);
+                let block_base = ob * k_groups * 64;
+                for r in 0..n {
+                    let xr = &x_u7[r * k_pad4..(r + 1) * k_pad4];
+                    let mut acc = [0i32; 16];
+                    for kg in 0..k_groups {
+                        let x0 = xr[kg * 4] as i32;
+                        let x1 = xr[kg * 4 + 1] as i32;
+                        let x2 = xr[kg * 4 + 2] as i32;
+                        let x3 = xr[kg * 4 + 3] as i32;
+                        let wb = block_base + kg * 64;
+                        for (lane, slot) in acc.iter_mut().enumerate().take(valid) {
+                            let lb = wb + lane * 4;
+                            *slot += x0 * (w_bytes[lb] as i32)
+                                + x1 * (w_bytes[lb + 1] as i32)
+                                + x2 * (w_bytes[lb + 2] as i32)
+                                + x3 * (w_bytes[lb + 3] as i32);
+                        }
+                    }
+                    let xs = x_scales[r];
+                    let xm = x_mins[r];
+                    let dst = &mut out[r * d_out + col..r * d_out + col + valid];
+                    for lane in 0..valid {
+                        let o = col + lane;
+                        let mut y = (acc[lane] as f32).mul_add(xs * ws[o], xm * wc[o]);
+                        if let Some(b) = bias {
+                            y += b[o];
+                        }
+                        if ADD_RESIDUAL {
+                            dst[lane] += y;
+                        } else {
+                            dst[lane] = y;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn gemm_nnz<const ADD_RESIDUAL: bool>(
+            n: usize,
+            w_q: &PackedW8NnzMatrix,
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            nnz_idx: &[u16],
+            nnz_counts: &[usize],
+            nnz_row_stride: usize,
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let d_out = w_q.d_out;
+            let k_pad4 = w_q.k_pad4;
+            let k_groups = k_pad4 / 4;
+            let o_blocks = w_q.o_pad16 / 16;
+            let w_bytes = w_q.weights.as_slice();
+            let ws = w_q.w_scale.as_slice();
+            let wc = w_q.w_sum_scaled.as_slice();
+
+            for ob in 0..o_blocks {
+                let col = ob * 16;
+                let valid = (d_out - col).min(16);
+                let block_base = ob * k_groups * 64;
+                for r in 0..n {
+                    let xr = &x_u7[r * k_pad4..(r + 1) * k_pad4];
+                    let count = nnz_counts[r];
+                    let nnz = &nnz_idx[r * nnz_row_stride..r * nnz_row_stride + count];
+                    let mut acc = [0i32; 16];
+                    for &kg_u16 in nnz {
+                        let kg = kg_u16 as usize;
+                        let x0 = xr[kg * 4] as i32;
+                        let x1 = xr[kg * 4 + 1] as i32;
+                        let x2 = xr[kg * 4 + 2] as i32;
+                        let x3 = xr[kg * 4 + 3] as i32;
+                        let wb = block_base + kg * 64;
+                        for (lane, slot) in acc.iter_mut().enumerate().take(valid) {
+                            let lb = wb + lane * 4;
+                            *slot += x0 * (w_bytes[lb] as i32)
+                                + x1 * (w_bytes[lb + 1] as i32)
+                                + x2 * (w_bytes[lb + 2] as i32)
+                                + x3 * (w_bytes[lb + 3] as i32);
+                        }
+                    }
+                    let xs = x_scales[r];
+                    let xm = x_mins[r];
+                    let dst = &mut out[r * d_out + col..r * d_out + col + valid];
+                    for lane in 0..valid {
+                        let o = col + lane;
+                        let mut y = (acc[lane] as f32).mul_add(xs * ws[o], xm * wc[o]);
+                        if let Some(b) = bias {
+                            y += b[o];
+                        }
+                        if ADD_RESIDUAL {
+                            dst[lane] += y;
+                        } else {
+                            dst[lane] = y;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // W4Group32 NNZ kernels (AVX-512 VNNI, AVX-VNNI, AVX2, Scalar)
+    // -----------------------------------------------------------------------
+
+    #[cfg(target_arch = "x86_64")]
+    mod w4_avx512 {
+        use super::*;
+
+        #[inline(always)]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+        unsafe fn load_group_scales_16(sp: *const u16) -> __m512 {
+            unsafe { _mm512_cvtph_ps(_mm256_load_si256(sp.cast::<__m256i>())) }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+        unsafe fn store_dequant_16<const ADD_RESIDUAL: bool>(
+            f_acc: __m512,
+            xs: __m512,
+            xm: __m512,
+            wc: __m512,
+            bias_ptr: *const f32,
+            dst: *mut f32,
+            valid: usize,
+        ) {
+            let mut y = _mm512_fmadd_ps(f_acc, xs, _mm512_mul_ps(xm, wc));
+            unsafe {
+                if valid >= 16 {
+                    if !bias_ptr.is_null() {
+                        y = _mm512_add_ps(y, _mm512_loadu_ps(bias_ptr));
+                    }
+                    if ADD_RESIDUAL {
+                        y = _mm512_add_ps(_mm512_loadu_ps(dst), y);
+                    }
+                    _mm512_storeu_ps(dst, y);
+                } else {
+                    let mut tmp = [0.0f32; 16];
+                    _mm512_storeu_ps(tmp.as_mut_ptr(), y);
+                    if !bias_ptr.is_null() {
+                        for (i, slot) in tmp.iter_mut().enumerate().take(valid) {
+                            *slot += *bias_ptr.add(i);
+                        }
+                    }
+                    if ADD_RESIDUAL {
+                        for (i, &val) in tmp.iter().enumerate().take(valid) {
+                            *dst.add(i) += val;
+                        }
+                    } else {
+                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+        pub(super) unsafe fn gemm_nnz<const ADD_RESIDUAL: bool>(
+            n: usize,
+            d_out: usize,
+            k_pad32: usize,
+            o_pad16: usize,
+            n_groups: usize,
+            nibbles: &[u8],
+            group_scales_f16: &[u16],
+            w_sum_scaled: &[f32],
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            neg_gsum_x8: &[i32],
+            active_groups: &[u32],
+            group_counts: &[usize],
+            group_row_stride: usize,
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let o_blocks = o_pad16 / 16;
+            let block_nib_bytes = n_groups * 256;
+            let block_sc_elems = n_groups * 16;
+            let w_base = nibbles.as_ptr();
+            let sc_base = group_scales_f16.as_ptr();
+            let wc_base = w_sum_scaled.as_ptr();
+            let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+            let x_base = x_u7.as_ptr();
+            let ng_base = neg_gsum_x8.as_ptr();
+            let ag_base = active_groups.as_ptr();
+            let out_f32 = out.as_mut_ptr();
+            let mask_0f = _mm512_set1_epi8(0x0F);
+
+            unsafe {
+                let mut ob = 0usize;
+                // 8-block (128-col) tile: halves branch & X-load overhead per output column
+                // (16 ZMM accs + mask + x + raw = 20 ZMMs, zero spills; 48 KB fits L1d/L2).
+                while ob + 8 <= o_blocks && (ob + 8) * 16 <= d_out {
+                    let col = ob * 16;
+                    let wb0 = w_base.add(ob * block_nib_bytes);
+                    let wb1 = wb0.add(block_nib_bytes);
+                    let wb2 = wb1.add(block_nib_bytes);
+                    let wb3 = wb2.add(block_nib_bytes);
+                    let wb4 = wb3.add(block_nib_bytes);
+                    let wb5 = wb4.add(block_nib_bytes);
+                    let wb6 = wb5.add(block_nib_bytes);
+                    let wb7 = wb6.add(block_nib_bytes);
+                    let sb0 = sc_base.add(ob * block_sc_elems);
+                    let sb1 = sb0.add(block_sc_elems);
+                    let sb2 = sb1.add(block_sc_elems);
+                    let sb3 = sb2.add(block_sc_elems);
+                    let sb4 = sb3.add(block_sc_elems);
+                    let sb5 = sb4.add(block_sc_elems);
+                    let sb6 = sb5.add(block_sc_elems);
+                    let sb7 = sb6.add(block_sc_elems);
+
+                    for r in 0..n {
+                        let ng_cnt = *group_counts.get_unchecked(r);
+                        let zf = _mm512_setzero_ps();
+                        let (mut f0, mut f1, mut f2, mut f3) = (zf, zf, zf, zf);
+                        let (mut f4, mut f5, mut f6, mut f7) = (zf, zf, zf, zf);
+
+                        if ng_cnt > 0 {
+                            let xp = x_base.add(r * k_pad32);
+                            let ngp = ng_base.add(r * n_groups);
+                            let agp = ag_base.add(r * group_row_stride);
+
+                            for gi in 0..ng_cnt {
+                                let desc = *agp.add(gi);
+                                let g = (desc >> 8) as usize;
+                                let mask8 = desc & 0xFF;
+                                let init = _mm512_set1_epi32(*ngp.add(g));
+                                let (mut a0, mut a1, mut a2, mut a3) = (init, init, init, init);
+                                let (mut a4, mut a5, mut a6, mut a7) = (init, init, init, init);
+                                let xpg = xp.add(g * 32);
+                                let g_off = g << 8;
+
+                                for p in 0..4usize {
+                                    let pb = (mask8 >> (2 * p)) & 3;
+                                    if pb == 0 {
+                                        continue;
+                                    }
+                                    let p_off = g_off + (p << 6);
+                                    if pb == 3 {
+                                        let xa = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8).cast::<i32>(),
+                                        ));
+                                        let xb = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8 + 4).cast::<i32>(),
+                                        ));
+                                        macro_rules! step_both {
+                                            ($a:ident, $wb:ident) => {
+                                                let raw = _mm512_load_si512($wb.add(p_off).cast());
+                                                $a = _mm512_dpbusd_epi32($a, _mm512_and_si512(raw, mask_0f), xa);
+                                                $a = _mm512_dpbusd_epi32(
+                                                    $a,
+                                                    _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask_0f),
+                                                    xb,
+                                                );
+                                            };
+                                        }
+                                        step_both!(a0, wb0);
+                                        step_both!(a1, wb1);
+                                        step_both!(a2, wb2);
+                                        step_both!(a3, wb3);
+                                        step_both!(a4, wb4);
+                                        step_both!(a5, wb5);
+                                        step_both!(a6, wb6);
+                                        step_both!(a7, wb7);
+                                    } else if pb == 1 {
+                                        let xa = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8).cast::<i32>(),
+                                        ));
+                                        macro_rules! step_lo {
+                                            ($a:ident, $wb:ident) => {
+                                                let raw = _mm512_load_si512($wb.add(p_off).cast());
+                                                $a = _mm512_dpbusd_epi32($a, _mm512_and_si512(raw, mask_0f), xa);
+                                            };
+                                        }
+                                        step_lo!(a0, wb0);
+                                        step_lo!(a1, wb1);
+                                        step_lo!(a2, wb2);
+                                        step_lo!(a3, wb3);
+                                        step_lo!(a4, wb4);
+                                        step_lo!(a5, wb5);
+                                        step_lo!(a6, wb6);
+                                        step_lo!(a7, wb7);
+                                    } else {
+                                        let xb = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8 + 4).cast::<i32>(),
+                                        ));
+                                        macro_rules! step_hi {
+                                            ($a:ident, $wb:ident) => {
+                                                let raw = _mm512_load_si512($wb.add(p_off).cast());
+                                                $a = _mm512_dpbusd_epi32(
+                                                    $a,
+                                                    _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask_0f),
+                                                    xb,
+                                                );
+                                            };
+                                        }
+                                        step_hi!(a0, wb0);
+                                        step_hi!(a1, wb1);
+                                        step_hi!(a2, wb2);
+                                        step_hi!(a3, wb3);
+                                        step_hi!(a4, wb4);
+                                        step_hi!(a5, wb5);
+                                        step_hi!(a6, wb6);
+                                        step_hi!(a7, wb7);
+                                    }
+                                }
+
+                                let sc_off = g * 16;
+                                f0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a0), load_group_scales_16(sb0.add(sc_off)), f0);
+                                f1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a1), load_group_scales_16(sb1.add(sc_off)), f1);
+                                f2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a2), load_group_scales_16(sb2.add(sc_off)), f2);
+                                f3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a3), load_group_scales_16(sb3.add(sc_off)), f3);
+                                f4 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a4), load_group_scales_16(sb4.add(sc_off)), f4);
+                                f5 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a5), load_group_scales_16(sb5.add(sc_off)), f5);
+                                f6 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a6), load_group_scales_16(sb6.add(sc_off)), f6);
+                                f7 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a7), load_group_scales_16(sb7.add(sc_off)), f7);
+                            }
+                        }
+
+                        let xs = _mm512_set1_ps(x_scales[r]);
+                        let xm = _mm512_set1_ps(x_mins[r]);
+                        let op = out_f32.add(r * d_out + col);
+                        let fs = [f0, f1, f2, f3, f4, f5, f6, f7];
+                        for (j, fv) in fs.into_iter().enumerate() {
+                            let c = col + j * 16;
+                            let bp = if b_base.is_null() { core::ptr::null() } else { b_base.add(c) };
+                            store_dequant_16::<ADD_RESIDUAL>(
+                                fv,
+                                xs,
+                                xm,
+                                _mm512_loadu_ps(wc_base.add(c)),
+                                bp,
+                                op.add(j * 16),
+                                16,
+                            );
+                        }
+                    }
+                    ob += 8;
+                }
+
+                // 4-block (64-col) tile: 24 KB of W4 nibbles stays 100% L1d-resident across rows!
+                while ob + 4 <= o_blocks && (ob + 4) * 16 <= d_out {
+                    let col = ob * 16;
+                    let wb0 = w_base.add(ob * block_nib_bytes);
+                    let wb1 = wb0.add(block_nib_bytes);
+                    let wb2 = wb1.add(block_nib_bytes);
+                    let wb3 = wb2.add(block_nib_bytes);
+                    let sb0 = sc_base.add(ob * block_sc_elems);
+                    let sb1 = sb0.add(block_sc_elems);
+                    let sb2 = sb1.add(block_sc_elems);
+                    let sb3 = sb2.add(block_sc_elems);
+                    let wc0 = _mm512_loadu_ps(wc_base.add(col));
+                    let wc1 = _mm512_loadu_ps(wc_base.add(col + 16));
+                    let wc2 = _mm512_loadu_ps(wc_base.add(col + 32));
+                    let wc3 = _mm512_loadu_ps(wc_base.add(col + 48));
+                    let bp0 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    let bp1 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 16) };
+                    let bp2 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 32) };
+                    let bp3 = if b_base.is_null() { core::ptr::null() } else { b_base.add(col + 48) };
+
+                    for r in 0..n {
+                        let ng_cnt = *group_counts.get_unchecked(r);
+                        let zf = _mm512_setzero_ps();
+                        let (mut f0, mut f1, mut f2, mut f3) = (zf, zf, zf, zf);
+
+                        if ng_cnt > 0 {
+                            let xp = x_base.add(r * k_pad32);
+                            let ngp = ng_base.add(r * n_groups);
+                            let agp = ag_base.add(r * group_row_stride);
+
+                            for gi in 0..ng_cnt {
+                                let desc = *agp.add(gi);
+                                let g = (desc >> 8) as usize;
+                                let mask8 = desc & 0xFF;
+                                let init = _mm512_set1_epi32(*ngp.add(g));
+                                let (mut a0, mut a1, mut a2, mut a3) = (init, init, init, init);
+                                let xpg = xp.add(g * 32);
+                                let g_off = g << 8;
+
+                                for p in 0..4usize {
+                                    let pb = (mask8 >> (2 * p)) & 3;
+                                    if pb == 0 {
+                                        continue;
+                                    }
+                                    let p_off = g_off + (p << 6);
+                                    if pb == 3 {
+                                        let xa = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8).cast::<i32>(),
+                                        ));
+                                        let xb = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8 + 4).cast::<i32>(),
+                                        ));
+                                        let r0 = _mm512_load_si512(wb0.add(p_off).cast());
+                                        a0 = _mm512_dpbusd_epi32(a0, _mm512_and_si512(r0, mask_0f), xa);
+                                        a0 = _mm512_dpbusd_epi32(
+                                            a0,
+                                            _mm512_and_si512(_mm512_srli_epi16(r0, 4), mask_0f),
+                                            xb,
+                                        );
+                                        let r1 = _mm512_load_si512(wb1.add(p_off).cast());
+                                        a1 = _mm512_dpbusd_epi32(a1, _mm512_and_si512(r1, mask_0f), xa);
+                                        a1 = _mm512_dpbusd_epi32(
+                                            a1,
+                                            _mm512_and_si512(_mm512_srli_epi16(r1, 4), mask_0f),
+                                            xb,
+                                        );
+                                        let r2 = _mm512_load_si512(wb2.add(p_off).cast());
+                                        a2 = _mm512_dpbusd_epi32(a2, _mm512_and_si512(r2, mask_0f), xa);
+                                        a2 = _mm512_dpbusd_epi32(
+                                            a2,
+                                            _mm512_and_si512(_mm512_srli_epi16(r2, 4), mask_0f),
+                                            xb,
+                                        );
+                                        let r3 = _mm512_load_si512(wb3.add(p_off).cast());
+                                        a3 = _mm512_dpbusd_epi32(a3, _mm512_and_si512(r3, mask_0f), xa);
+                                        a3 = _mm512_dpbusd_epi32(
+                                            a3,
+                                            _mm512_and_si512(_mm512_srli_epi16(r3, 4), mask_0f),
+                                            xb,
+                                        );
+                                    } else if pb == 1 {
+                                        let xa = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8).cast::<i32>(),
+                                        ));
+                                        a0 = _mm512_dpbusd_epi32(
+                                            a0,
+                                            _mm512_and_si512(_mm512_load_si512(wb0.add(p_off).cast()), mask_0f),
+                                            xa,
+                                        );
+                                        a1 = _mm512_dpbusd_epi32(
+                                            a1,
+                                            _mm512_and_si512(_mm512_load_si512(wb1.add(p_off).cast()), mask_0f),
+                                            xa,
+                                        );
+                                        a2 = _mm512_dpbusd_epi32(
+                                            a2,
+                                            _mm512_and_si512(_mm512_load_si512(wb2.add(p_off).cast()), mask_0f),
+                                            xa,
+                                        );
+                                        a3 = _mm512_dpbusd_epi32(
+                                            a3,
+                                            _mm512_and_si512(_mm512_load_si512(wb3.add(p_off).cast()), mask_0f),
+                                            xa,
+                                        );
+                                    } else {
+                                        let xb = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8 + 4).cast::<i32>(),
+                                        ));
+                                        a0 = _mm512_dpbusd_epi32(
+                                            a0,
+                                            _mm512_and_si512(_mm512_srli_epi16(_mm512_load_si512(wb0.add(p_off).cast()), 4), mask_0f),
+                                            xb,
+                                        );
+                                        a1 = _mm512_dpbusd_epi32(
+                                            a1,
+                                            _mm512_and_si512(_mm512_srli_epi16(_mm512_load_si512(wb1.add(p_off).cast()), 4), mask_0f),
+                                            xb,
+                                        );
+                                        a2 = _mm512_dpbusd_epi32(
+                                            a2,
+                                            _mm512_and_si512(_mm512_srli_epi16(_mm512_load_si512(wb2.add(p_off).cast()), 4), mask_0f),
+                                            xb,
+                                        );
+                                        a3 = _mm512_dpbusd_epi32(
+                                            a3,
+                                            _mm512_and_si512(_mm512_srli_epi16(_mm512_load_si512(wb3.add(p_off).cast()), 4), mask_0f),
+                                            xb,
+                                        );
+                                    }
+                                }
+
+                                let sc_off = g * 16;
+                                f0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a0), load_group_scales_16(sb0.add(sc_off)), f0);
+                                f1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a1), load_group_scales_16(sb1.add(sc_off)), f1);
+                                f2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a2), load_group_scales_16(sb2.add(sc_off)), f2);
+                                f3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a3), load_group_scales_16(sb3.add(sc_off)), f3);
+                            }
+                        }
+
+                        let xs = _mm512_set1_ps(x_scales[r]);
+                        let xm = _mm512_set1_ps(x_mins[r]);
+                        let op = out_f32.add(r * d_out + col);
+                        store_dequant_16::<ADD_RESIDUAL>(f0, xs, xm, wc0, bp0, op, 16);
+                        store_dequant_16::<ADD_RESIDUAL>(f1, xs, xm, wc1, bp1, op.add(16), 16);
+                        store_dequant_16::<ADD_RESIDUAL>(f2, xs, xm, wc2, bp2, op.add(32), 16);
+                        store_dequant_16::<ADD_RESIDUAL>(f3, xs, xm, wc3, bp3, op.add(48), 16);
+                    }
+                    ob += 4;
+                }
+
+                // Remaining 1-block (16-col) tails.
+                while ob < o_blocks {
+                    let col = ob * 16;
+                    let valid = (d_out - col).min(16);
+                    let wb = w_base.add(ob * block_nib_bytes);
+                    let sb = sc_base.add(ob * block_sc_elems);
+                    let wc = _mm512_loadu_ps(wc_base.add(col));
+                    let bp = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+
+                    for r in 0..n {
+                        let ng_cnt = *group_counts.get_unchecked(r);
+                        let mut f_acc = _mm512_setzero_ps();
+                        if ng_cnt > 0 {
+                            let xp = x_base.add(r * k_pad32);
+                            let ngp = ng_base.add(r * n_groups);
+                            let agp = ag_base.add(r * group_row_stride);
+                            for gi in 0..ng_cnt {
+                                let desc = *agp.add(gi);
+                                let g = (desc >> 8) as usize;
+                                let mask8 = desc & 0xFF;
+                                let mut a = _mm512_set1_epi32(*ngp.add(g));
+                                let xpg = xp.add(g * 32);
+                                let g_off = g << 8;
+                                for p in 0..4usize {
+                                    let pb = (mask8 >> (2 * p)) & 3;
+                                    if pb == 0 {
+                                        continue;
+                                    }
+                                    let raw = _mm512_load_si512(wb.add(g_off + (p << 6)).cast());
+                                    if (pb & 1) != 0 {
+                                        let xa = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8).cast::<i32>(),
+                                        ));
+                                        a = _mm512_dpbusd_epi32(a, _mm512_and_si512(raw, mask_0f), xa);
+                                    }
+                                    if (pb & 2) != 0 {
+                                        let xb = _mm512_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8 + 4).cast::<i32>(),
+                                        ));
+                                        a = _mm512_dpbusd_epi32(
+                                            a,
+                                            _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask_0f),
+                                            xb,
+                                        );
+                                    }
+                                }
+                                f_acc = _mm512_fmadd_ps(
+                                    _mm512_cvtepi32_ps(a),
+                                    load_group_scales_16(sb.add(g * 16)),
+                                    f_acc,
+                                );
+                            }
+                        }
+                        store_dequant_16::<ADD_RESIDUAL>(
+                            f_acc,
+                            _mm512_set1_ps(x_scales[r]),
+                            _mm512_set1_ps(x_mins[r]),
+                            wc,
+                            bp,
+                            out_f32.add(r * d_out + col),
+                            valid,
+                        );
+                    }
+                    ob += 1;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod w4_avx_vnni {
+        use super::*;
+
+        #[inline(always)]
+        #[target_feature(enable = "avx2,fma,avxvnni")]
+        unsafe fn load_scales_16_soft(sp: *const u16) -> (__m256, __m256) {
+            let mut buf = [0.0f32; 16];
+            unsafe {
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = f16_to_f32(*sp.add(i));
+                }
+                (
+                    _mm256_loadu_ps(buf.as_ptr()),
+                    _mm256_loadu_ps(buf.as_ptr().add(8)),
+                )
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        #[target_feature(enable = "avx2,fma,avxvnni")]
+        unsafe fn store_dequant_8<const ADD_RESIDUAL: bool>(
+            f_acc: __m256,
+            xs: __m256,
+            xm: __m256,
+            wc: __m256,
+            bias_ptr: *const f32,
+            dst: *mut f32,
+            valid: usize,
+        ) {
+            let mut y = _mm256_fmadd_ps(f_acc, xs, _mm256_mul_ps(xm, wc));
+            unsafe {
+                if valid >= 8 {
+                    if !bias_ptr.is_null() {
+                        y = _mm256_add_ps(y, _mm256_loadu_ps(bias_ptr));
+                    }
+                    if ADD_RESIDUAL {
+                        y = _mm256_add_ps(_mm256_loadu_ps(dst), y);
+                    }
+                    _mm256_storeu_ps(dst, y);
+                } else {
+                    let mut tmp = [0.0f32; 8];
+                    _mm256_storeu_ps(tmp.as_mut_ptr(), y);
+                    if !bias_ptr.is_null() {
+                        for (i, slot) in tmp.iter_mut().enumerate().take(valid) {
+                            *slot += *bias_ptr.add(i);
+                        }
+                    }
+                    if ADD_RESIDUAL {
+                        for (i, &val) in tmp.iter().enumerate().take(valid) {
+                            *dst.add(i) += val;
+                        }
+                    } else {
+                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = "avx2,fma,avxvnni")]
+        pub(super) unsafe fn gemm_nnz<const ADD_RESIDUAL: bool>(
+            n: usize,
+            d_out: usize,
+            k_pad32: usize,
+            o_pad16: usize,
+            n_groups: usize,
+            nibbles: &[u8],
+            group_scales_f16: &[u16],
+            w_sum_scaled: &[f32],
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            neg_gsum_x8: &[i32],
+            active_groups: &[u32],
+            group_counts: &[usize],
+            group_row_stride: usize,
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let o_blocks = o_pad16 / 16;
+            let block_nib_bytes = n_groups * 256;
+            let block_sc_elems = n_groups * 16;
+            let w_base = nibbles.as_ptr();
+            let sc_base = group_scales_f16.as_ptr();
+            let wc_base = w_sum_scaled.as_ptr();
+            let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+            let x_base = x_u7.as_ptr();
+            let ng_base = neg_gsum_x8.as_ptr();
+            let ag_base = active_groups.as_ptr();
+            let out_f32 = out.as_mut_ptr();
+            let mask_0f = _mm256_set1_epi8(0x0F);
+
+            unsafe {
+                for ob in 0..o_blocks {
+                    let col = ob * 16;
+                    let valid = (d_out - col).min(16);
+                    let v_lo = valid.min(8);
+                    let v_hi = valid.saturating_sub(8);
+                    let wb = w_base.add(ob * block_nib_bytes);
+                    let sb = sc_base.add(ob * block_sc_elems);
+                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                    let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    let bp_hi = if b_base.is_null() || v_hi == 0 {
+                        core::ptr::null()
+                    } else {
+                        b_base.add(col + 8)
+                    };
+
+                    for r in 0..n {
+                        let ng_cnt = *group_counts.get_unchecked(r);
+                        let mut flo = _mm256_setzero_ps();
+                        let mut fhi = _mm256_setzero_ps();
+                        if ng_cnt > 0 {
+                            let xp = x_base.add(r * k_pad32);
+                            let ngp = ng_base.add(r * n_groups);
+                            let agp = ag_base.add(r * group_row_stride);
+                            for gi in 0..ng_cnt {
+                                let desc = *agp.add(gi);
+                                let g = (desc >> 8) as usize;
+                                let mask8 = desc & 0xFF;
+                                let init = _mm256_set1_epi32(*ngp.add(g));
+                                let mut alo = init;
+                                let mut ahi = init;
+                                let xpg = xp.add(g * 32);
+                                let g_off = g << 8;
+                                for p in 0..4usize {
+                                    let pb = (mask8 >> (2 * p)) & 3;
+                                    if pb == 0 {
+                                        continue;
+                                    }
+                                    let wp = wb.add(g_off + (p << 6));
+                                    let r_lo = _mm256_loadu_si256(wp.cast());
+                                    let r_hi = _mm256_loadu_si256(wp.add(32).cast());
+                                    if (pb & 1) != 0 {
+                                        let xa = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8).cast::<i32>(),
+                                        ));
+                                        alo = _mm256_dpbusd_epi32(alo, _mm256_and_si256(r_lo, mask_0f), xa);
+                                        ahi = _mm256_dpbusd_epi32(ahi, _mm256_and_si256(r_hi, mask_0f), xa);
+                                    }
+                                    if (pb & 2) != 0 {
+                                        let xb = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8 + 4).cast::<i32>(),
+                                        ));
+                                        alo = _mm256_dpbusd_epi32(
+                                            alo,
+                                            _mm256_and_si256(_mm256_srli_epi16(r_lo, 4), mask_0f),
+                                            xb,
+                                        );
+                                        ahi = _mm256_dpbusd_epi32(
+                                            ahi,
+                                            _mm256_and_si256(_mm256_srli_epi16(r_hi, 4), mask_0f),
+                                            xb,
+                                        );
+                                    }
+                                }
+                                let (sc_lo, sc_hi) = load_scales_16_soft(sb.add(g * 16));
+                                flo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(alo), sc_lo, flo);
+                                fhi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ahi), sc_hi, fhi);
+                            }
+                        }
+                        let xs = _mm256_set1_ps(x_scales[r]);
+                        let xm = _mm256_set1_ps(x_mins[r]);
+                        let op = out_f32.add(r * d_out + col);
+                        store_dequant_8::<ADD_RESIDUAL>(flo, xs, xm, wc_lo, bp_lo, op, v_lo);
+                        if v_hi > 0 {
+                            store_dequant_8::<ADD_RESIDUAL>(
+                                fhi,
+                                xs,
+                                xm,
+                                wc_hi,
+                                bp_hi,
+                                op.add(8),
+                                v_hi,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    mod w4_avx2 {
+        use super::*;
+
+        #[inline(always)]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn load_scales_16_soft(sp: *const u16) -> (__m256, __m256) {
+            let mut buf = [0.0f32; 16];
+            unsafe {
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = f16_to_f32(*sp.add(i));
+                }
+                (
+                    _mm256_loadu_ps(buf.as_ptr()),
+                    _mm256_loadu_ps(buf.as_ptr().add(8)),
+                )
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn store_dequant_8<const ADD_RESIDUAL: bool>(
+            f_acc: __m256,
+            xs: __m256,
+            xm: __m256,
+            wc: __m256,
+            bias_ptr: *const f32,
+            dst: *mut f32,
+            valid: usize,
+        ) {
+            let mut y = _mm256_fmadd_ps(f_acc, xs, _mm256_mul_ps(xm, wc));
+            unsafe {
+                if valid >= 8 {
+                    if !bias_ptr.is_null() {
+                        y = _mm256_add_ps(y, _mm256_loadu_ps(bias_ptr));
+                    }
+                    if ADD_RESIDUAL {
+                        y = _mm256_add_ps(_mm256_loadu_ps(dst), y);
+                    }
+                    _mm256_storeu_ps(dst, y);
+                } else {
+                    let mut tmp = [0.0f32; 8];
+                    _mm256_storeu_ps(tmp.as_mut_ptr(), y);
+                    if !bias_ptr.is_null() {
+                        for (i, slot) in tmp.iter_mut().enumerate().take(valid) {
+                            *slot += *bias_ptr.add(i);
+                        }
+                    }
+                    if ADD_RESIDUAL {
+                        for (i, &val) in tmp.iter().enumerate().take(valid) {
+                            *dst.add(i) += val;
+                        }
+                    } else {
+                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, valid);
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn gemm_nnz<const ADD_RESIDUAL: bool>(
+            n: usize,
+            d_out: usize,
+            k_pad32: usize,
+            o_pad16: usize,
+            n_groups: usize,
+            nibbles: &[u8],
+            group_scales_f16: &[u16],
+            w_sum_scaled: &[f32],
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            neg_gsum_x8: &[i32],
+            active_groups: &[u32],
+            group_counts: &[usize],
+            group_row_stride: usize,
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let o_blocks = o_pad16 / 16;
+            let block_nib_bytes = n_groups * 256;
+            let block_sc_elems = n_groups * 16;
+            let w_base = nibbles.as_ptr();
+            let sc_base = group_scales_f16.as_ptr();
+            let wc_base = w_sum_scaled.as_ptr();
+            let b_base = bias.map_or(core::ptr::null(), |b| b.as_ptr());
+            let x_base = x_u7.as_ptr();
+            let ng_base = neg_gsum_x8.as_ptr();
+            let ag_base = active_groups.as_ptr();
+            let out_f32 = out.as_mut_ptr();
+            let mask_0f = _mm256_set1_epi8(0x0F);
+            let ones16 = _mm256_set1_epi16(1);
+
+            unsafe {
+                for ob in 0..o_blocks {
+                    let col = ob * 16;
+                    let valid = (d_out - col).min(16);
+                    let v_lo = valid.min(8);
+                    let v_hi = valid.saturating_sub(8);
+                    let wb = w_base.add(ob * block_nib_bytes);
+                    let sb = sc_base.add(ob * block_sc_elems);
+                    let wc_lo = _mm256_loadu_ps(wc_base.add(col));
+                    let wc_hi = _mm256_loadu_ps(wc_base.add(col + 8));
+                    let bp_lo = if b_base.is_null() { core::ptr::null() } else { b_base.add(col) };
+                    let bp_hi = if b_base.is_null() || v_hi == 0 {
+                        core::ptr::null()
+                    } else {
+                        b_base.add(col + 8)
+                    };
+
+                    for r in 0..n {
+                        let ng_cnt = *group_counts.get_unchecked(r);
+                        let mut flo = _mm256_setzero_ps();
+                        let mut fhi = _mm256_setzero_ps();
+                        if ng_cnt > 0 {
+                            let xp = x_base.add(r * k_pad32);
+                            let ngp = ng_base.add(r * n_groups);
+                            let agp = ag_base.add(r * group_row_stride);
+                            for gi in 0..ng_cnt {
+                                let desc = *agp.add(gi);
+                                let g = (desc >> 8) as usize;
+                                let mask8 = desc & 0xFF;
+                                let mut slo = _mm256_setzero_si256();
+                                let mut shi = _mm256_setzero_si256();
+                                let xpg = xp.add(g * 32);
+                                let g_off = g << 8;
+                                for p in 0..4usize {
+                                    let pb = (mask8 >> (2 * p)) & 3;
+                                    if pb == 0 {
+                                        continue;
+                                    }
+                                    let wp = wb.add(g_off + (p << 6));
+                                    let r_lo = _mm256_loadu_si256(wp.cast());
+                                    let r_hi = _mm256_loadu_si256(wp.add(32).cast());
+                                    if (pb & 1) != 0 {
+                                        let xa = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8).cast::<i32>(),
+                                        ));
+                                        slo = _mm256_add_epi16(
+                                            slo,
+                                            _mm256_maddubs_epi16(_mm256_and_si256(r_lo, mask_0f), xa),
+                                        );
+                                        shi = _mm256_add_epi16(
+                                            shi,
+                                            _mm256_maddubs_epi16(_mm256_and_si256(r_hi, mask_0f), xa),
+                                        );
+                                    }
+                                    if (pb & 2) != 0 {
+                                        let xb = _mm256_set1_epi32(core::ptr::read_unaligned(
+                                            xpg.add(p * 8 + 4).cast::<i32>(),
+                                        ));
+                                        slo = _mm256_add_epi16(
+                                            slo,
+                                            _mm256_maddubs_epi16(
+                                                _mm256_and_si256(_mm256_srli_epi16(r_lo, 4), mask_0f),
+                                                xb,
+                                            ),
+                                        );
+                                        shi = _mm256_add_epi16(
+                                            shi,
+                                            _mm256_maddubs_epi16(
+                                                _mm256_and_si256(_mm256_srli_epi16(r_hi, 4), mask_0f),
+                                                xb,
+                                            ),
+                                        );
+                                    }
+                                }
+                                let init = _mm256_set1_epi32(*ngp.add(g));
+                                let alo = _mm256_add_epi32(_mm256_madd_epi16(slo, ones16), init);
+                                let ahi = _mm256_add_epi32(_mm256_madd_epi16(shi, ones16), init);
+                                let (sc_lo, sc_hi) = load_scales_16_soft(sb.add(g * 16));
+                                flo = _mm256_fmadd_ps(_mm256_cvtepi32_ps(alo), sc_lo, flo);
+                                fhi = _mm256_fmadd_ps(_mm256_cvtepi32_ps(ahi), sc_hi, fhi);
+                            }
+                        }
+                        let xs = _mm256_set1_ps(x_scales[r]);
+                        let xm = _mm256_set1_ps(x_mins[r]);
+                        let op = out_f32.add(r * d_out + col);
+                        store_dequant_8::<ADD_RESIDUAL>(flo, xs, xm, wc_lo, bp_lo, op, v_lo);
+                        if v_hi > 0 {
+                            store_dequant_8::<ADD_RESIDUAL>(
+                                fhi,
+                                xs,
+                                xm,
+                                wc_hi,
+                                bp_hi,
+                                op.add(8),
+                                v_hi,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod w4_scalar {
+        use super::*;
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn gemm_nnz<const ADD_RESIDUAL: bool>(
+            n: usize,
+            d_out: usize,
+            k_pad32: usize,
+            o_pad16: usize,
+            n_groups: usize,
+            nibbles: &[u8],
+            group_scales_f16: &[u16],
+            w_sum_scaled: &[f32],
+            x_u7: &[u8],
+            x_scales: &[f32],
+            x_mins: &[f32],
+            neg_gsum_x8: &[i32],
+            active_groups: &[u32],
+            group_counts: &[usize],
+            group_row_stride: usize,
+            bias: Option<&[f32]>,
+            out: &mut [f32],
+        ) {
+            let o_blocks = o_pad16 / 16;
+            for ob in 0..o_blocks {
+                let col = ob * 16;
+                let valid = (d_out - col).min(16);
+                for r in 0..n {
+                    let xr = &x_u7[r * k_pad32..(r + 1) * k_pad32];
+                    let ng_cnt = group_counts[r];
+                    let ags = &active_groups[r * group_row_stride..r * group_row_stride + ng_cnt];
+                    let mut f_acc = [0.0f32; 16];
+                    for &desc in ags {
+                        let g = (desc >> 8) as usize;
+                        let mask8 = desc & 0xFF;
+                        let ob_g = ob * n_groups + g;
+                        let base = ob_g * 256;
+                        let sc_base = ob_g * 16;
+                        let init = neg_gsum_x8[r * n_groups + g];
+                        let mut g_acc = [init; 16];
+                        for p in 0..4usize {
+                            let pb = (mask8 >> (2 * p)) & 3;
+                            if pb == 0 {
+                                continue;
+                            }
+                            let p_base = base + p * 64;
+                            let k_a = g * 32 + p * 8;
+                            let k_b = k_a + 4;
+                            if (pb & 1) != 0 {
+                                let xa0 = xr[k_a] as i32;
+                                let xa1 = xr[k_a + 1] as i32;
+                                let xa2 = xr[k_a + 2] as i32;
+                                let xa3 = xr[k_a + 3] as i32;
+                                for (lane, acc_slot) in g_acc.iter_mut().enumerate().take(valid) {
+                                    let lb = p_base + lane * 4;
+                                    *acc_slot += xa0 * ((nibbles[lb] & 0x0F) as i32)
+                                        + xa1 * ((nibbles[lb + 1] & 0x0F) as i32)
+                                        + xa2 * ((nibbles[lb + 2] & 0x0F) as i32)
+                                        + xa3 * ((nibbles[lb + 3] & 0x0F) as i32);
+                                }
+                            }
+                            if (pb & 2) != 0 {
+                                let xb0 = xr[k_b] as i32;
+                                let xb1 = xr[k_b + 1] as i32;
+                                let xb2 = xr[k_b + 2] as i32;
+                                let xb3 = xr[k_b + 3] as i32;
+                                for (lane, acc_slot) in g_acc.iter_mut().enumerate().take(valid) {
+                                    let lb = p_base + lane * 4;
+                                    *acc_slot += xb0 * ((nibbles[lb] >> 4) as i32)
+                                        + xb1 * ((nibbles[lb + 1] >> 4) as i32)
+                                        + xb2 * ((nibbles[lb + 2] >> 4) as i32)
+                                        + xb3 * ((nibbles[lb + 3] >> 4) as i32);
+                                }
+                            }
+                        }
+                        for lane in 0..valid {
+                            let s = f16_to_f32(group_scales_f16[sc_base + lane]);
+                            f_acc[lane] = (g_acc[lane] as f32).mul_add(s, f_acc[lane]);
+                        }
+                    }
+                    let xs = x_scales[r];
+                    let xm = x_mins[r];
+                    let row_out = &mut out[r * d_out + col..r * d_out + col + valid];
+                    for lane in 0..valid {
+                        let o = col + lane;
+                        let mut y = f_acc[lane].mul_add(xs, xm * w_sum_scaled[o]);
+                        if let Some(b) = bias {
+                            y += b[o];
+                        }
+                        if ADD_RESIDUAL {
+                            row_out[lane] += y;
+                        } else {
+                            row_out[lane] = y;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod wave32b_simd_tests {
     use super::*;

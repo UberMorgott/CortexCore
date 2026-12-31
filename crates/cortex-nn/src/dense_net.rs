@@ -23,17 +23,60 @@ use crate::v4_vnni::{
 pub const CBIN_DENSE_MAGIC: [u8; 4] = *b"CDNS";
 pub const CBIN_DENSE_VERSION: u32 = 1;
 pub const CBIN_DENSE_HEADER_BYTES: usize = 48;
+/// Header flag bit (bit 1 = `0x0002`) selecting [`DenseActivation::ReluSq`] in `.cbin` (`CDNS`).
+/// Bit 0 (`0x0001`) remains reserved/rejected for v1 compatibility.
+pub const CBIN_DENSE_FLAG_ACT_RELU_SQ: u16 = 0x0002;
+/// Numerical epsilon for `SimBaV2` hyperspherical L2 normalization.
+pub const SIMBAV2_NORM_EPS: f32 = 1e-6;
+/// Default `SimBaV2` hyperspherical shift anchor (`c_shift`) preserving input magnitude.
+pub const SIMBAV2_DEFAULT_C_SHIFT: f32 = 3.0;
+
+/// Supported hidden activation functions for compact dense models (`CpuDenseNet`, `DenseMlp`,
+/// `SimBaFilmNet`, `SimBaV2Net`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum DenseActivation {
+    #[default]
+    Gelu = 0,
+    /// Squared ReLU (`max(x, 0)^2`): induces 70–90% activation sparsity, enabling 0-ULP
+    /// Stockfish-NNUE NNZ chunk-skipping VNNI inference on `W8` and `W4Group32` layers.
+    ReluSq = 1,
+}
+
+impl DenseActivation {
+    #[inline]
+    pub const fn to_flag_bits(self) -> u16 {
+        match self {
+            Self::Gelu => 0,
+            Self::ReluSq => CBIN_DENSE_FLAG_ACT_RELU_SQ,
+        }
+    }
+
+    #[inline]
+    pub const fn from_flag_bits(flags: u16) -> Self {
+        if (flags & CBIN_DENSE_FLAG_ACT_RELU_SQ) != 0 {
+            Self::ReluSq
+        } else {
+            Self::Gelu
+        }
+    }
+}
 
 /// Supported standalone compact dense model families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum DenseArch {
-    /// Stacked `Linear -> GELU` hidden blocks (`blocks >= 1`) followed by an FP32 `Linear` head.
+    /// Stacked `Linear -> act` hidden blocks (`blocks >= 1`) followed by an FP32 `Linear` head.
     MlpGelu = 0,
     /// Input `Linear` -> optional FP32 FiLM(`cond_dim`) -> `blocks` × `SimBaResBlock`
-    /// (`LayerNorm -> Linear(H -> 2H) -> GELU -> Linear(2H -> H) + residual`) -> final `LayerNorm`
+    /// (`LayerNorm -> Linear(H -> 2H) -> act -> Linear(2H -> H) + residual`) -> final `LayerNorm`
     /// -> FP32 `Linear` head (mirroring `burn_model::SimBaResBlock` & `cpu_net`).
     SimBaFilm = 1,
+    /// Hyperspherical SimBaV2 (ICML 2025, `arXiv:2502.15280`):
+    /// shifted L2-normalized input encoder (`c_shift` scalar anchor preserving physical magnitude)
+    /// -> optional FP32 FiLM + L2-norm -> `blocks` × hyperspherical LERP residual blocks
+    /// (`h = norm(W2(act(W1(x))))`, `x = norm((1 - alpha) * x + alpha * h)`) -> FP32 `Linear` head.
+    SimBaV2 = 2,
 }
 
 impl DenseArch {
@@ -46,6 +89,7 @@ impl DenseArch {
         match v {
             0 => Ok(Self::MlpGelu),
             1 => Ok(Self::SimBaFilm),
+            2 => Ok(Self::SimBaV2),
             _ => Err(format!("unsupported dense architecture code {v}")),
         }
     }
@@ -119,7 +163,7 @@ impl DenseConfig {
                 return Err(format!("{name} ({v}) exceeds u32::MAX"));
             }
         }
-        if self.arch == DenseArch::SimBaFilm {
+        if matches!(self.arch, DenseArch::SimBaFilm | DenseArch::SimBaV2) {
             self.hidden_dim
                 .checked_mul(2)
                 .ok_or_else(|| "hidden_dim * 2 overflow".to_string())?;
@@ -182,6 +226,29 @@ impl DenseConfig {
                     .ok_or_else(|| "SimBaResBlock stack overflow".to_string())?;
                 add(all_blks)?;
                 add(wide)?; // final_norm gamma + beta
+                add(lin(h, self.output_dim)?)?;
+            }
+            DenseArch::SimBaV2 => {
+                let h = self.hidden_dim;
+                let wide = h
+                    .checked_mul(2)
+                    .ok_or_else(|| "hidden_dim * 2 overflow".to_string())?;
+                add(1)?; // c_shift scalar anchor
+                add(h)?; // c_anchor_proj [H]
+                add(lin(self.input_dim, h)?)?;
+                if self.cond_dim > 0 {
+                    add(lin(self.cond_dim, wide)?)?;
+                }
+                let fc1_p = lin(h, wide)?;
+                let fc2_p = lin(wide, h)?;
+                let blk_params = fc1_p
+                    .checked_add(fc2_p)
+                    .and_then(|v| v.checked_add(1)) // alpha_logit scalar
+                    .ok_or_else(|| "SimBaV2 block parameter overflow".to_string())?;
+                let all_blks = blk_params
+                    .checked_mul(self.blocks)
+                    .ok_or_else(|| "SimBaV2 block stack overflow".to_string())?;
+                add(all_blks)?;
                 add(lin(h, self.output_dim)?)?;
             }
         }
@@ -286,6 +353,29 @@ impl DenseConfig {
                 add(f32_bytes(wide)?)?; // final_norm gamma + beta
                 add(fp32_lin_bytes(h, self.output_dim)?)?;
             }
+            DenseArch::SimBaV2 => {
+                let h = self.hidden_dim;
+                let wide = h
+                    .checked_mul(2)
+                    .ok_or_else(|| "hidden_dim * 2 overflow".to_string())?;
+                add(f32_bytes(1)?)?; // c_shift
+                add(f32_bytes(h)?)?; // c_anchor_proj
+                add(body_lin_bytes(self.input_dim, h)?)?;
+                if self.cond_dim > 0 {
+                    add(fp32_lin_bytes(self.cond_dim, wide)?)?;
+                }
+                let fc1_b = body_lin_bytes(h, wide)?;
+                let fc2_b = body_lin_bytes(wide, h)?;
+                let blk_bytes = fc1_b
+                    .checked_add(fc2_b)
+                    .and_then(|v| v.checked_add(4)) // alpha_logit f32
+                    .ok_or_else(|| "SimBaV2 block payload overflow".to_string())?;
+                let all_blks = blk_bytes
+                    .checked_mul(self.blocks as u64)
+                    .ok_or_else(|| "SimBaV2 block stack payload overflow".to_string())?;
+                add(all_blks)?;
+                add(fp32_lin_bytes(h, self.output_dim)?)?;
+            }
         }
         Ok(total)
     }
@@ -300,7 +390,7 @@ impl DenseConfig {
                     self.input_dim
                 }
             }
-            DenseArch::SimBaFilm => self.input_dim.max(self.hidden_dim * 2),
+            DenseArch::SimBaFilm | DenseArch::SimBaV2 => self.input_dim.max(self.hidden_dim * 2),
         }
     }
 }
@@ -313,6 +403,13 @@ pub struct DenseCbinHeader {
     pub flags: u16,
     pub config: DenseConfig,
     pub payload_len: u64,
+}
+
+impl DenseCbinHeader {
+    #[inline]
+    pub const fn activation(&self) -> DenseActivation {
+        DenseActivation::from_flag_bits(self.flags)
+    }
 }
 
 /// Parses and validates a 48-byte `.cbin` (`CDNS` v1) header from a byte slice.
@@ -335,7 +432,7 @@ pub fn parse_dense_cbin_header(bytes: &[u8]) -> Result<DenseCbinHeader, String> 
     let arch = DenseArch::from_u8(bytes[8])?;
     let quant_mode = DenseQuantMode::from_u8(bytes[9])?;
     let flags = u16::from_le_bytes([bytes[10], bytes[11]]);
-    if flags != 0 {
+    if (flags & !CBIN_DENSE_FLAG_ACT_RELU_SQ) != 0 {
         return Err(format!(
             "unsupported non-zero dense .cbin flags: 0x{flags:04x}"
         ));
@@ -440,6 +537,19 @@ fn gelu_inplace_any(tier: SimdTier, buf: &mut [f32]) {
     for v in &mut buf[n16..] {
         *v = gelu_f32(*v);
     }
+}
+
+#[inline]
+fn activation_inplace_any(tier: SimdTier, act: DenseActivation, buf: &mut [f32]) {
+    match act {
+        DenseActivation::Gelu => gelu_inplace_any(tier, buf),
+        DenseActivation::ReluSq => simd::relu_sq_inplace(tier, buf),
+    }
+}
+
+#[inline]
+fn sigmoid_exact(x: f32) -> f32 {
+    1.0f32 / (1.0f32 + (-x).exp())
 }
 
 #[inline]
@@ -699,6 +809,71 @@ impl BodyLinear {
     }
 
     #[inline]
+    fn forward_nnz(
+        &self,
+        tier: SimdTier,
+        backend: VnniBackend,
+        x: &[f32],
+        rows: usize,
+        q_sc: &mut QuantLinearScratch,
+        out: &mut [f32],
+    ) {
+        match self {
+            Self::Fp32(l) => l.forward(tier, x, rows, out),
+            Self::W8(l) => {
+                if backend == l.backend() {
+                    l.forward_nnz(x, rows, q_sc, out);
+                } else {
+                    l.forward_nnz_with_backend(x, rows, q_sc, out, backend);
+                }
+            }
+            Self::W4(l) => {
+                if backend == l.backend() {
+                    l.forward_nnz(x, rows, q_sc, out);
+                } else {
+                    l.forward_nnz_with_backend(x, rows, q_sc, out, backend);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn forward_nnz_add_residual(
+        &self,
+        tier: SimdTier,
+        backend: VnniBackend,
+        x: &[f32],
+        rows: usize,
+        q_sc: &mut QuantLinearScratch,
+        tmp: &mut [f32],
+        out: &mut [f32],
+    ) {
+        match self {
+            Self::Fp32(l) => {
+                l.forward(tier, x, rows, tmp);
+                for (dst, &delta) in out.iter_mut().zip(tmp.iter()) {
+                    *dst += delta;
+                }
+            }
+            Self::W8(l) => {
+                if backend == l.backend() {
+                    l.forward_nnz_add_residual(x, rows, q_sc, out);
+                } else {
+                    l.forward_nnz_add_residual_with_backend(x, rows, q_sc, out, backend);
+                }
+            }
+            Self::W4(l) => {
+                if backend == l.backend() {
+                    l.forward_nnz_add_residual(x, rows, q_sc, out);
+                } else {
+                    l.forward_nnz_add_residual_with_backend(x, rows, q_sc, out, backend);
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn forward_prequant(
         &self,
         backend: VnniBackend,
@@ -830,9 +1005,26 @@ struct SimBaFilmBody {
 }
 
 #[derive(Debug, Clone)]
+struct CpuSimBaV2Block {
+    fc1: BodyLinear,
+    fc2: BodyLinear,
+    alpha_logit: f32,
+}
+
+#[derive(Debug, Clone)]
+struct SimBaV2Body {
+    c_shift: f32,
+    c_anchor_proj: Box<[f32]>,
+    in_proj: BodyLinear,
+    film_linear: Option<PackedFp32Linear>,
+    blocks: Vec<CpuSimBaV2Block>,
+}
+
+#[derive(Debug, Clone)]
 enum CpuDenseBody {
     MlpGelu { layers: Vec<BodyLinear> },
     SimBaFilm(Box<SimBaFilmBody>),
+    SimBaV2(Box<SimBaV2Body>),
 }
 
 // ---------------------------------------------------------------------------
@@ -843,9 +1035,12 @@ enum CpuDenseBody {
 #[derive(Debug, Clone)]
 pub struct CpuDenseScratch {
     max_rows: usize,
+    input_dim: usize,
     hidden_dim: usize,
     wide_dim: usize,
     max_quant_in_dim: usize,
+    in_buf: Vec<f32>,
+    c_hats: Vec<f32>,
     buf_a: Vec<f32>,
     buf_b: Vec<f32>,
     wide: Vec<f32>,
@@ -861,13 +1056,23 @@ impl CpuDenseScratch {
             .expect("CpuDenseScratch: max_rows * hidden_dim overflow");
         let wide_dim = match config.arch {
             DenseArch::MlpGelu => 0,
-            DenseArch::SimBaFilm => h
+            DenseArch::SimBaFilm | DenseArch::SimBaV2 => h
                 .checked_mul(2)
                 .expect("CpuDenseScratch: hidden_dim * 2 overflow"),
         };
         let need_wide = max_rows
             .checked_mul(wide_dim)
             .expect("CpuDenseScratch: max_rows * wide_dim overflow");
+        let (in_dim_need, c_hat_need) = if config.arch == DenseArch::SimBaV2 {
+            (
+                max_rows
+                    .checked_mul(config.input_dim)
+                    .expect("CpuDenseScratch: max_rows * input_dim overflow"),
+                max_rows,
+            )
+        } else {
+            (0, 0)
+        };
         let max_quant_in_dim = if quant_mode == DenseQuantMode::Fp32 {
             0
         } else {
@@ -880,9 +1085,16 @@ impl CpuDenseScratch {
         };
         Self {
             max_rows,
+            input_dim: if config.arch == DenseArch::SimBaV2 {
+                config.input_dim
+            } else {
+                0
+            },
             hidden_dim: h,
             wide_dim,
             max_quant_in_dim,
+            in_buf: vec![0.0f32; in_dim_need],
+            c_hats: vec![0.0f32; c_hat_need],
             buf_a: vec![0.0f32; need_h],
             buf_b: vec![0.0f32; need_h],
             wide: vec![0.0f32; need_wide],
@@ -897,17 +1109,23 @@ impl CpuDenseScratch {
 
     #[inline]
     pub fn ram_bytes(&self) -> usize {
-        (self.buf_a.capacity() + self.buf_b.capacity() + self.wide.capacity())
+        (self.in_buf.capacity()
+            + self.c_hats.capacity()
+            + self.buf_a.capacity()
+            + self.buf_b.capacity()
+            + self.wide.capacity())
             * core::mem::size_of::<f32>()
             + self.quant.ram_bytes()
     }
 }
 
-/// Zero-`unsafe`, zero-allocation CPU runtime for `DenseArch::MlpGelu` and `DenseArch::SimBaFilm`.
+/// Zero-`unsafe`, zero-allocation CPU runtime for `DenseArch::MlpGelu`, `DenseArch::SimBaFilm`,
+/// and `DenseArch::SimBaV2`.
 #[derive(Debug, Clone)]
 pub struct CpuDenseNet {
     config: DenseConfig,
     quant_mode: DenseQuantMode,
+    activation: DenseActivation,
     body: CpuDenseBody,
     head: PackedFp32Linear,
     fp32_tier: SimdTier,
@@ -996,6 +1214,53 @@ impl CpuDenseNet {
                     final_norm,
                 }))
             }
+            DenseArch::SimBaV2 => {
+                let h = config.hidden_dim;
+                let wide = h * 2;
+                let c_shift = take(1)[0];
+                let c_anchor_proj = Box::<[f32]>::from(take(h));
+                let in_w = take(config.input_dim * h);
+                let in_b = take(h);
+                let in_proj =
+                    BodyLinear::from_row_major(quant_mode, in_w, in_b, config.input_dim, h)?;
+
+                let film_linear = if config.cond_dim > 0 {
+                    let fw = take(config.cond_dim * wide);
+                    let fb = take(wide);
+                    Some(PackedFp32Linear::from_row_major(
+                        fw,
+                        fb,
+                        config.cond_dim,
+                        wide,
+                    ))
+                } else {
+                    None
+                };
+
+                let mut blocks = Vec::with_capacity(config.blocks);
+                for _ in 0..config.blocks {
+                    let fc1_w = take(h * wide);
+                    let fc1_b = take(wide);
+                    let fc1 = BodyLinear::from_row_major(quant_mode, fc1_w, fc1_b, h, wide)?;
+                    let fc2_w = take(wide * h);
+                    let fc2_b = take(h);
+                    let fc2 = BodyLinear::from_row_major(quant_mode, fc2_w, fc2_b, wide, h)?;
+                    let alpha_logit = take(1)[0];
+                    blocks.push(CpuSimBaV2Block {
+                        fc1,
+                        fc2,
+                        alpha_logit,
+                    });
+                }
+
+                CpuDenseBody::SimBaV2(Box::new(SimBaV2Body {
+                    c_shift,
+                    c_anchor_proj,
+                    in_proj,
+                    film_linear,
+                    blocks,
+                }))
+            }
         };
 
         let head_w = take(config.hidden_dim * config.output_dim);
@@ -1006,6 +1271,7 @@ impl CpuDenseNet {
         Ok(Self {
             config,
             quant_mode,
+            activation: DenseActivation::Gelu,
             body,
             head,
             fp32_tier: active_tier(),
@@ -1059,6 +1325,67 @@ impl CpuDenseNet {
                 flat.extend(core::iter::repeat_n(1.0f32, h));
                 flat.extend(core::iter::repeat_n(0.0f32, h));
             }
+            DenseArch::SimBaV2 => {
+                let h = config.hidden_dim;
+                let wide = h * 2;
+                let push_unit_lin =
+                    |flat: &mut Vec<f32>, rng: &mut SplitMix64, d_in: usize, d_out: usize| {
+                        let start = flat.len();
+                        for _ in 0..d_in * d_out {
+                            flat.push(rng.next_f32() * 2.0 - 1.0);
+                        }
+                        // Normalize each output column to unit L2 norm onto the hypersphere.
+                        for o in 0..d_out {
+                            let mut sq = 0.0f32;
+                            for k in 0..d_in {
+                                let v = flat[start + k * d_out + o];
+                                sq += v * v;
+                            }
+                            let inv = 1.0 / (sq + SIMBAV2_NORM_EPS).sqrt();
+                            for k in 0..d_in {
+                                flat[start + k * d_out + o] *= inv;
+                            }
+                        }
+                        for _ in 0..d_out {
+                            flat.push((rng.next_f32() * 2.0 - 1.0) * 0.02);
+                        }
+                    };
+                flat.push(SIMBAV2_DEFAULT_C_SHIFT);
+                let anchor_start = flat.len();
+                for _ in 0..h {
+                    flat.push(rng.next_f32() * 2.0 - 1.0);
+                }
+                let in_start = flat.len();
+                for _ in 0..config.input_dim * h {
+                    flat.push(rng.next_f32() * 2.0 - 1.0);
+                }
+                // Jointly normalize each output column of [in_proj; c_anchor_proj].
+                for o in 0..h {
+                    let mut sq = flat[anchor_start + o] * flat[anchor_start + o];
+                    for k in 0..config.input_dim {
+                        let v = flat[in_start + k * h + o];
+                        sq += v * v;
+                    }
+                    let inv = 1.0 / (sq + SIMBAV2_NORM_EPS).sqrt();
+                    flat[anchor_start + o] *= inv;
+                    for k in 0..config.input_dim {
+                        flat[in_start + k * h + o] *= inv;
+                    }
+                }
+                for _ in 0..h {
+                    flat.push((rng.next_f32() * 2.0 - 1.0) * 0.02);
+                }
+                if config.cond_dim > 0 {
+                    push_lin(&mut flat, &mut rng, config.cond_dim, wide);
+                }
+                let p = 1.0f32 / (config.blocks as f32 + 1.0);
+                let alpha_logit = (p / (1.0 - p)).ln();
+                for _ in 0..config.blocks {
+                    push_unit_lin(&mut flat, &mut rng, h, wide);
+                    push_unit_lin(&mut flat, &mut rng, wide, h);
+                    flat.push(alpha_logit);
+                }
+            }
         }
         push_lin(&mut flat, &mut rng, config.hidden_dim, config.output_dim);
         Self::from_fp32_weights(config, quant_mode, &flat)
@@ -1072,6 +1399,17 @@ impl CpuDenseNet {
     #[inline]
     pub const fn quant_mode(&self) -> DenseQuantMode {
         self.quant_mode
+    }
+
+    #[inline]
+    pub const fn activation(&self) -> DenseActivation {
+        self.activation
+    }
+
+    #[inline]
+    pub fn with_activation(mut self, activation: DenseActivation) -> Self {
+        self.activation = activation;
+        self
     }
 
     #[inline]
@@ -1111,6 +1449,17 @@ impl CpuDenseNet {
                 }
                 total + sb.final_norm.ram_bytes()
             }
+            CpuDenseBody::SimBaV2(sb) => {
+                let mut total =
+                    (1 + sb.c_anchor_proj.len()) * core::mem::size_of::<f32>() + sb.in_proj.ram_bytes();
+                if let Some(f) = &sb.film_linear {
+                    total += f.ram_bytes();
+                }
+                for blk in &sb.blocks {
+                    total += blk.fc1.ram_bytes() + blk.fc2.ram_bytes() + core::mem::size_of::<f32>();
+                }
+                total
+            }
         };
         body_bytes + self.head.ram_bytes()
     }
@@ -1142,6 +1491,19 @@ impl CpuDenseNet {
                 }
                 flat.extend_from_slice(&sb.final_norm.gamma);
                 flat.extend_from_slice(&sb.final_norm.beta);
+            }
+            CpuDenseBody::SimBaV2(sb) => {
+                flat.push(sb.c_shift);
+                flat.extend_from_slice(&sb.c_anchor_proj);
+                sb.in_proj.unpack_fp32_into(&mut flat)?;
+                if let Some(f) = &sb.film_linear {
+                    f.unpack_into(&mut flat);
+                }
+                for blk in &sb.blocks {
+                    blk.fc1.unpack_fp32_into(&mut flat)?;
+                    blk.fc2.unpack_fp32_into(&mut flat)?;
+                    flat.push(blk.alpha_logit);
+                }
             }
         }
         self.head.unpack_into(&mut flat);
@@ -1182,11 +1544,19 @@ impl CpuDenseNet {
                 sc.hidden_dim, cfg.hidden_dim
             ));
         }
-        if cfg.arch == DenseArch::SimBaFilm && sc.wide_dim < cfg.hidden_dim * 2 {
+        if matches!(cfg.arch, DenseArch::SimBaFilm | DenseArch::SimBaV2)
+            && sc.wide_dim < cfg.hidden_dim * 2
+        {
             return Err(format!(
                 "scratch wide_dim ({}) < required 2*hidden_dim ({})",
                 sc.wide_dim,
                 cfg.hidden_dim * 2
+            ));
+        }
+        if cfg.arch == DenseArch::SimBaV2 && sc.input_dim < cfg.input_dim {
+            return Err(format!(
+                "scratch input_dim ({}) < required input_dim ({})",
+                sc.input_dim, cfg.input_dim
             ));
         }
         if self.quant_mode != DenseQuantMode::Fp32
@@ -1234,6 +1604,8 @@ impl CpuDenseNet {
 
         let tier = self.fp32_tier;
         let backend = self.backend;
+        let act = self.activation;
+        let use_nnz = act == DenseActivation::ReluSq && self.quant_mode != DenseQuantMode::Fp32;
         let h = cfg.hidden_dim;
         let rh = rows * h;
 
@@ -1247,17 +1619,28 @@ impl CpuDenseNet {
                     &mut sc.quant,
                     &mut sc.buf_a[..rh],
                 );
-                gelu_inplace_any(tier, &mut sc.buf_a[..rh]);
+                activation_inplace_any(tier, act, &mut sc.buf_a[..rh]);
                 for layer in &layers[1..] {
-                    layer.forward(
-                        tier,
-                        backend,
-                        &sc.buf_a[..rh],
-                        rows,
-                        &mut sc.quant,
-                        &mut sc.buf_b[..rh],
-                    );
-                    gelu_inplace_any(tier, &mut sc.buf_b[..rh]);
+                    if use_nnz {
+                        layer.forward_nnz(
+                            tier,
+                            backend,
+                            &sc.buf_a[..rh],
+                            rows,
+                            &mut sc.quant,
+                            &mut sc.buf_b[..rh],
+                        );
+                    } else {
+                        layer.forward(
+                            tier,
+                            backend,
+                            &sc.buf_a[..rh],
+                            rows,
+                            &mut sc.quant,
+                            &mut sc.buf_b[..rh],
+                        );
+                    }
+                    activation_inplace_any(tier, act, &mut sc.buf_b[..rh]);
                     core::mem::swap(&mut sc.buf_a, &mut sc.buf_b);
                 }
                 self.head
@@ -1346,16 +1729,28 @@ impl CpuDenseNet {
                             );
                         }
                     }
-                    gelu_inplace_any(tier, &mut sc.wide[..rwide]);
-                    blk.fc2.forward_add_residual(
-                        tier,
-                        backend,
-                        &sc.wide[..rwide],
-                        rows,
-                        &mut sc.quant,
-                        &mut sc.buf_b[..rh],
-                        &mut sc.buf_a[..rh],
-                    );
+                    activation_inplace_any(tier, act, &mut sc.wide[..rwide]);
+                    if use_nnz {
+                        blk.fc2.forward_nnz_add_residual(
+                            tier,
+                            backend,
+                            &sc.wide[..rwide],
+                            rows,
+                            &mut sc.quant,
+                            &mut sc.buf_b[..rh],
+                            &mut sc.buf_a[..rh],
+                        );
+                    } else {
+                        blk.fc2.forward_add_residual(
+                            tier,
+                            backend,
+                            &sc.wide[..rwide],
+                            rows,
+                            &mut sc.quant,
+                            &mut sc.buf_b[..rh],
+                            &mut sc.buf_a[..rh],
+                        );
+                    }
                 }
 
                 for r in 0..rows {
@@ -1366,6 +1761,95 @@ impl CpuDenseNet {
                         &sb.final_norm.beta,
                     );
                 }
+                self.head
+                    .forward(tier, &sc.buf_a[..rh], rows, &mut out[..need_out]);
+            }
+            CpuDenseBody::SimBaV2(sb) => {
+                let wide = h * 2;
+                let rwide = rows * wide;
+                let d_in = cfg.input_dim;
+
+                // 1. Hyperspherical input shift + L2-normalized embedding onto unit sphere.
+                for r in 0..rows {
+                    let c_hat = simd::l2_shift_row_into(
+                        tier,
+                        &x[r * d_in..(r + 1) * d_in],
+                        sb.c_shift,
+                        SIMBAV2_NORM_EPS,
+                        &mut sc.in_buf[r * d_in..(r + 1) * d_in],
+                    );
+                    sc.c_hats[r] = c_hat;
+                }
+                sb.in_proj.forward(
+                    tier,
+                    backend,
+                    &sc.in_buf[..need_x],
+                    rows,
+                    &mut sc.quant,
+                    &mut sc.buf_a[..rh],
+                );
+                for r in 0..rows {
+                    let row = &mut sc.buf_a[r * h..(r + 1) * h];
+                    simd::axpy_f32_slice(tier, sc.c_hats[r], &sb.c_anchor_proj, row);
+                    simd::l2_norm_row_inplace(tier, row, SIMBAV2_NORM_EPS);
+                }
+
+                // 2. Optional FiLM conditioning followed by unit-sphere re-projection.
+                if let (Some(film_lin), Some(c)) = (&sb.film_linear, cond) {
+                    let need_c = rows * cfg.cond_dim;
+                    film_lin.forward(tier, &c[..need_c], rows, &mut sc.wide[..rwide]);
+                    for r in 0..rows {
+                        let row = &mut sc.buf_a[r * h..(r + 1) * h];
+                        film_apply_row(tier, row, &sc.wide[r * wide..(r + 1) * wide]);
+                        simd::l2_norm_row_inplace(tier, row, SIMBAV2_NORM_EPS);
+                    }
+                }
+
+                // 3. SimBaV2 hyperspherical LERP residual blocks.
+                for blk in &sb.blocks {
+                    blk.fc1.forward(
+                        tier,
+                        backend,
+                        &sc.buf_a[..rh],
+                        rows,
+                        &mut sc.quant,
+                        &mut sc.wide[..rwide],
+                    );
+                    activation_inplace_any(tier, act, &mut sc.wide[..rwide]);
+                    if use_nnz {
+                        blk.fc2.forward_nnz(
+                            tier,
+                            backend,
+                            &sc.wide[..rwide],
+                            rows,
+                            &mut sc.quant,
+                            &mut sc.buf_b[..rh],
+                        );
+                    } else {
+                        blk.fc2.forward(
+                            tier,
+                            backend,
+                            &sc.wide[..rwide],
+                            rows,
+                            &mut sc.quant,
+                            &mut sc.buf_b[..rh],
+                        );
+                    }
+                    let alpha = sigmoid_exact(blk.alpha_logit);
+                    for r in 0..rows {
+                        let h_row = &mut sc.buf_b[r * h..(r + 1) * h];
+                        simd::l2_norm_row_inplace(tier, h_row, SIMBAV2_NORM_EPS);
+                        simd::lerp_l2_norm_inplace(
+                            tier,
+                            &mut sc.buf_a[r * h..(r + 1) * h],
+                            h_row,
+                            alpha,
+                            SIMBAV2_NORM_EPS,
+                        );
+                    }
+                }
+
+                // 4. FP32 linear head.
                 self.head
                     .forward(tier, &sc.buf_a[..rh], rows, &mut out[..need_out]);
             }
@@ -1389,7 +1873,7 @@ impl CpuDenseNet {
         dst.extend_from_slice(&CBIN_DENSE_VERSION.to_le_bytes());
         dst.push(cfg.arch.to_u8());
         dst.push(self.quant_mode.to_u8());
-        dst.extend_from_slice(&0u16.to_le_bytes()); // flags = 0
+        dst.extend_from_slice(&self.activation.to_flag_bits().to_le_bytes());
         dst.extend_from_slice(&(cfg.input_dim as u32).to_le_bytes());
         dst.extend_from_slice(&(cfg.hidden_dim as u32).to_le_bytes());
         dst.extend_from_slice(&(cfg.output_dim as u32).to_le_bytes());
@@ -1417,6 +1901,19 @@ impl CpuDenseNet {
                         blk.fc2.write_cbin(w)?;
                     }
                     sb.final_norm.write_cbin(w)?;
+                }
+                CpuDenseBody::SimBaV2(sb) => {
+                    write_f32_slice(w, &[sb.c_shift])?;
+                    write_f32_slice(w, &sb.c_anchor_proj)?;
+                    sb.in_proj.write_cbin(w)?;
+                    if let Some(film) = &sb.film_linear {
+                        film.write_cbin(w)?;
+                    }
+                    for blk in &sb.blocks {
+                        blk.fc1.write_cbin(w)?;
+                        blk.fc2.write_cbin(w)?;
+                        write_f32_slice(w, &[blk.alpha_logit])?;
+                    }
                 }
             }
             self.head.write_cbin(w)
@@ -1508,6 +2005,36 @@ impl CpuDenseNet {
                     final_norm,
                 }))
             }
+            DenseArch::SimBaV2 => {
+                let h = cfg.hidden_dim;
+                let wide = h * 2;
+                let c_shift = read_finite_f32_vec(&mut cursor, 1)?[0];
+                let c_anchor_proj = read_finite_f32_vec(&mut cursor, h)?.into_boxed_slice();
+                let in_proj = BodyLinear::read_cbin(&mut cursor, q, cfg.input_dim, h)?;
+                let film_linear = if cfg.cond_dim > 0 {
+                    Some(PackedFp32Linear::read_cbin(&mut cursor, cfg.cond_dim, wide)?)
+                } else {
+                    None
+                };
+                let mut blocks = Vec::with_capacity(cfg.blocks);
+                for _ in 0..cfg.blocks {
+                    let fc1 = BodyLinear::read_cbin(&mut cursor, q, h, wide)?;
+                    let fc2 = BodyLinear::read_cbin(&mut cursor, q, wide, h)?;
+                    let alpha_logit = read_finite_f32_vec(&mut cursor, 1)?[0];
+                    blocks.push(CpuSimBaV2Block {
+                        fc1,
+                        fc2,
+                        alpha_logit,
+                    });
+                }
+                CpuDenseBody::SimBaV2(Box::new(SimBaV2Body {
+                    c_shift,
+                    c_anchor_proj,
+                    in_proj,
+                    film_linear,
+                    blocks,
+                }))
+            }
         };
 
         let head = PackedFp32Linear::read_cbin(&mut cursor, cfg.hidden_dim, cfg.output_dim)?;
@@ -1522,6 +2049,7 @@ impl CpuDenseNet {
         Ok(Self {
             config: cfg,
             quant_mode: q,
+            activation: hdr.activation(),
             body,
             head,
             fp32_tier: active_tier(),
@@ -2234,6 +2762,9 @@ mod tests {
                 }
                 net.head
                     .forward(tier, &sc.buf_a[..rh], rows, &mut out[..need_out]);
+            }
+            CpuDenseBody::SimBaV2(_) => {
+                net.forward_into(x, cond, rows, sc, out).unwrap();
             }
         }
     }

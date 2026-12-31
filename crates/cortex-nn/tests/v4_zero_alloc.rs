@@ -1984,3 +1984,197 @@ fn wave40a_warmed_weight_refresh_and_inference_zero_heap_allocations() {
         "expected 0 heap allocations in warmed refresh + inference hot path, observed {allocs}"
     );
 }
+
+#[test]
+fn wave44b_nnz_simbav2_modulator_zero_alloc() {
+    use cortex_nn::dense_net::DenseActivation;
+    use cortex_nn::dense_quant::FactorizedModulator;
+    use std::hint::black_box;
+
+    let mut rng = SplitMix64::new(44_8001);
+
+    // 1. QuantLinearW8 & QuantLinearW4 NNZ sparse hot paths (B=1 & B=4, 192->512 & 768->1344).
+    for &(rows, in_dim, out_dim) in &[(1usize, 192, 512), (4, 512, 192), (1, 768, 1344)] {
+        let w: Vec<f32> = (0..in_dim * out_dim)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.05)
+            .collect();
+        let b: Vec<f32> = (0..out_dim)
+            .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.1)
+            .collect();
+        let x: Vec<f32> = (0..rows * in_dim)
+            .map(|_| {
+                let v = rng.next_f32();
+                if v > 0.85 { (v - 0.85) * 4.0 } else { 0.0 }
+            })
+            .collect();
+
+        let l_w8 = QuantLinearW8::from_f32_row_major(&w, Some(&b), in_dim, out_dim);
+        let l_w4 = QuantLinearW4::from_f32_row_major(&w, Some(&b), in_dim, out_dim);
+        let mut sc = QuantLinearScratch::for_dims(rows, in_dim);
+        let mut out_w8 = vec![0.0f32; rows * out_dim];
+        let mut out_w4 = vec![0.0f32; rows * out_dim];
+
+        // Warmup
+        l_w8.forward_nnz(&x, rows, &mut sc, &mut out_w8);
+        l_w8.forward_nnz_add_residual(&x, rows, &mut sc, &mut out_w8);
+        sc.quantize_w8_nnz(&x, rows, in_dim);
+        l_w8.forward_prequant_nnz(rows, &sc, &mut out_w8);
+        l_w8.forward_prequant_nnz_add_residual(rows, &sc, &mut out_w8);
+        l_w4.forward_nnz(&x, rows, &mut sc, &mut out_w4);
+        l_w4.forward_nnz_add_residual(&x, rows, &mut sc, &mut out_w4);
+        sc.quantize_w4_nnz(&x, rows, in_dim);
+        l_w4.forward_prequant_nnz(rows, &sc, &mut out_w4);
+        l_w4.forward_prequant_nnz_add_residual(rows, &sc, &mut out_w4);
+
+        ALLOC_COUNT.with(|count| count.set(Some(0)));
+        let mut sink = 0.0f32;
+        for _ in 0..8 {
+            l_w8.forward_nnz(black_box(&x), rows, &mut sc, black_box(&mut out_w8));
+            l_w8.forward_nnz_add_residual(black_box(&x), rows, &mut sc, black_box(&mut out_w8));
+            sc.quantize_w8_nnz(black_box(&x), rows, in_dim);
+            l_w8.forward_prequant_nnz(rows, &sc, black_box(&mut out_w8));
+            l_w8.forward_prequant_nnz_add_residual(rows, &sc, black_box(&mut out_w8));
+            l_w4.forward_nnz(black_box(&x), rows, &mut sc, black_box(&mut out_w4));
+            l_w4.forward_nnz_add_residual(black_box(&x), rows, &mut sc, black_box(&mut out_w4));
+            sc.quantize_w4_nnz(black_box(&x), rows, in_dim);
+            l_w4.forward_prequant_nnz(rows, &sc, black_box(&mut out_w4));
+            l_w4.forward_prequant_nnz_add_residual(rows, &sc, black_box(&mut out_w4));
+            sink += black_box(out_w8[0]) + black_box(out_w4[out_dim - 1]);
+        }
+        let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+        assert!(sink.is_finite());
+        assert_eq!(
+            allocs, 0,
+            "expected 0 heap allocations in NNZ W8/W4 ({rows}x{in_dim}->{out_dim}), got {allocs}"
+        );
+    }
+
+    // 2. SimBaV2 CpuDenseNet (Fp32, W8, W4Group32) × (Gelu, ReluSq) zero-alloc.
+    let sv2_cfg = DenseConfig {
+        arch: DenseArch::SimBaV2,
+        input_dim: 96,
+        hidden_dim: 128,
+        output_dim: 48,
+        cond_dim: 16,
+        blocks: 3,
+        schema_hash: DenseConfig::compute_schema_hash("wave44b_simbav2_zero_alloc", 1),
+    };
+    let x16: Vec<f32> = (0..16 * sv2_cfg.input_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let c16: Vec<f32> = (0..16 * sv2_cfg.cond_dim)
+        .map(|_| rng.next_f32() * 2.0 - 1.0)
+        .collect();
+    let mut out16 = vec![0.0f32; 16 * sv2_cfg.output_dim];
+    for quant in [
+        DenseQuantMode::Fp32,
+        DenseQuantMode::W8,
+        DenseQuantMode::W4Group32,
+    ] {
+        for act in [DenseActivation::Gelu, DenseActivation::ReluSq] {
+            let net = CpuDenseNet::deterministic_init(sv2_cfg, quant, 44_8002)
+                .expect("init simbav2")
+                .with_activation(act);
+            let mut sc = net.scratch(16);
+            net.forward_into(&x16, Some(&c16), 1, &mut sc, &mut out16)
+                .expect("warmup b1");
+            net.forward_into(&x16, Some(&c16), 16, &mut sc, &mut out16)
+                .expect("warmup b16");
+
+            ALLOC_COUNT.with(|count| count.set(Some(0)));
+            let mut sink = 0.0f32;
+            for _ in 0..8 {
+                net.forward_into(
+                    black_box(&x16),
+                    Some(black_box(&c16)),
+                    1,
+                    &mut sc,
+                    black_box(&mut out16),
+                )
+                .expect("b1");
+                sink += black_box(out16[0]);
+                net.forward_into(
+                    black_box(&x16),
+                    Some(black_box(&c16)),
+                    16,
+                    &mut sc,
+                    black_box(&mut out16),
+                )
+                .expect("b16");
+                sink += black_box(out16[16 * sv2_cfg.output_dim - 1]);
+            }
+            let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+            assert!(sink.is_finite());
+            assert_eq!(
+                allocs, 0,
+                "expected 0 heap allocations in SimBaV2 ({quant:?}, {act:?}), got {allocs}"
+            );
+        }
+    }
+
+    // 3. FactorizedModulator zero-alloc (eval_gate_into + dense & NNZ modulated forward).
+    let (in_dim, out_dim, rank, cond_dim, rows) = (192usize, 512, 8, 16, 4);
+    let w: Vec<f32> = (0..in_dim * out_dim)
+        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.05)
+        .collect();
+    let b: Vec<f32> = (0..out_dim)
+        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.1)
+        .collect();
+    let v: Vec<f32> = (0..rank * in_dim)
+        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.08)
+        .collect();
+    let u: Vec<f32> = (0..out_dim * rank)
+        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.08)
+        .collect();
+    let gw: Vec<f32> = (0..cond_dim * rank)
+        .map(|_| (rng.next_f32() * 2.0 - 1.0) * 0.2)
+        .collect();
+    let gb: Vec<f32> = (0..rank).map(|_| rng.next_f32() - 0.5).collect();
+    let base = QuantLinearW8::from_f32_row_major(&w, Some(&b), in_dim, out_dim);
+    let fm = FactorizedModulator::from_f32(base, &v, &u, rank)
+        .with_context_gate(&gw, &gb, cond_dim)
+        .expect("context gate");
+    let x_mod: Vec<f32> = (0..rows * in_dim)
+        .map(|_| {
+            let r = rng.next_f32();
+            if r > 0.85 { r } else { 0.0 }
+        })
+        .collect();
+    let cond_v: Vec<f32> = (0..cond_dim).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+    let mut gate_buf = vec![0.0f32; rank];
+    let mut sc = QuantLinearScratch::for_dims(rows, in_dim);
+    let mut out_mod = vec![0.0f32; rows * out_dim];
+
+    fm.eval_gate_into(&cond_v, &mut gate_buf).expect("gate");
+    fm.forward_modulated_into(&x_mod, &gate_buf, rows, &mut sc, &mut out_mod);
+    fm.forward_modulated_nnz_into(&x_mod, &gate_buf, rows, &mut sc, &mut out_mod);
+
+    ALLOC_COUNT.with(|count| count.set(Some(0)));
+    let mut sink = 0.0f32;
+    for _ in 0..16 {
+        fm.eval_gate_into(black_box(&cond_v), black_box(&mut gate_buf))
+            .expect("gate");
+        fm.forward_modulated_into(
+            black_box(&x_mod),
+            black_box(&gate_buf),
+            rows,
+            &mut sc,
+            black_box(&mut out_mod),
+        );
+        sink += black_box(out_mod[0]);
+        fm.forward_modulated_nnz_into(
+            black_box(&x_mod),
+            black_box(&gate_buf),
+            rows,
+            &mut sc,
+            black_box(&mut out_mod),
+        );
+        sink += black_box(out_mod[out_dim - 1]);
+    }
+    let allocs = ALLOC_COUNT.with(|count| count.replace(None).unwrap());
+    assert!(sink.is_finite());
+    assert_eq!(
+        allocs, 0,
+        "expected 0 heap allocations in FactorizedModulator hot path, observed {allocs}"
+    );
+}
