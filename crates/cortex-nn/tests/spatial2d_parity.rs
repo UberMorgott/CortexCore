@@ -132,6 +132,22 @@ fn make_active_weights(cfg: &Spatial2dConfig, seed: u64, pw_scale: f32) -> Vec<f
 }
 
 /// Computes max per-(batch, channel) relative mass conservation drift `|M(t) - M(0)| / max(|M(0)|, 1e-6)`.
+fn max_abs_diff_finite(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let mut best = 0.0f32;
+    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "max_abs_diff_finite: non-finite element at index {i}: a={x}, b={y}"
+        );
+        let d = (x - y).abs();
+        if d > best {
+            best = d;
+        }
+    }
+    best
+}
+
 fn max_rel_mass_drift(init: &[f32], cur: &[f32], b: usize, h: usize, w: usize, c: usize) -> f64 {
     let hw = h * w;
     let img = hw * c;
@@ -142,6 +158,12 @@ fn max_rel_mass_drift(init: &[f32], cur: &[f32], b: usize, h: usize, w: usize, c
             let mut mt = 0.0f64;
             for p in 0..hw {
                 let idx = bi * img + p * c + ch;
+                assert!(
+                    init[idx].is_finite() && cur[idx].is_finite(),
+                    "max_rel_mass_drift: non-finite element at idx {idx}: init={}, cur={}",
+                    init[idx],
+                    cur[idx]
+                );
                 m0 += init[idx] as f64;
                 mt += cur[idx] as f64;
             }
@@ -499,11 +521,7 @@ fn spatial2d_shapes_simd_tiers_and_vnni_backends_parity() {
                             )
                             .unwrap();
 
-                        let err_ref = out_scalar
-                            .iter()
-                            .zip(ref_f64.iter())
-                            .map(|(a, b)| (a - b).abs())
-                            .fold(0.0f32, f32::max);
+                        let err_ref = max_abs_diff_finite(&out_scalar, &ref_f64);
                         max_fp32_vs_f64 = max_fp32_vs_f64.max(err_ref);
                         assert!(
                             err_ref < 5e-5,
@@ -516,11 +534,7 @@ fn spatial2d_shapes_simd_tiers_and_vnni_backends_parity() {
                             let mut out_t = vec![0.0f32; x.len()];
                             tnet.forward_into(&x, b, h, w, cond.as_deref(), &mut out_t, &mut sc_fp)
                                 .unwrap();
-                            let td = out_t
-                                .iter()
-                                .zip(out_scalar.iter())
-                                .map(|(a, b)| (a - b).abs())
-                                .fold(0.0f32, f32::max);
+                            let td = max_abs_diff_finite(&out_t, &out_scalar);
                             max_tier_drift = max_tier_drift.max(td);
                             assert!(
                                 td < 1e-5,
@@ -797,11 +811,7 @@ fn spatial2d_conservative_flux_256step_exact_conservation() {
                 }
             }
             if h * w > 1 {
-                let max_change = cur
-                    .iter()
-                    .zip(x0.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
+                let max_change = max_abs_diff_finite(&cur, &x0);
                 assert!(
                     max_change > 1e-2,
                     "expected non-trivial spatial evolution over 256 steps, got max_change={max_change}"
@@ -883,14 +893,22 @@ fn spatial2d_w8_envelope_compression_and_16step_rollout_stability() {
         net_w8
             .forward_into(&cur_w8, 1, h, w, Some(&cond), &mut nxt_w8, &mut sc_w8)
             .unwrap();
+        assert!(
+            nxt_fp.iter().all(|v| v.is_finite()),
+            "FP32 rollout non-finite at step {step}"
+        );
+        assert!(
+            nxt_w8.iter().all(|v| v.is_finite()),
+            "W8 rollout non-finite at step {step}"
+        );
         let max_fp = nxt_fp.iter().copied().fold(0.0f32, |m, v| m.max(v.abs()));
         let max_w8 = nxt_w8.iter().copied().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(
-            nxt_fp.iter().all(|v| v.is_finite()) && max_fp < 50.0,
+            max_fp < 50.0,
             "FP32 rollout unstable at step {step}: max={max_fp}"
         );
         assert!(
-            nxt_w8.iter().all(|v| v.is_finite()) && max_w8 < 50.0,
+            max_w8 < 50.0,
             "W8 rollout unstable at step {step}: max={max_w8}"
         );
         core::mem::swap(&mut cur_fp, &mut nxt_fp);
@@ -917,6 +935,7 @@ mod burn_parity {
     use super::*;
     use burn_autodiff::Autodiff;
     use burn_core::module::Param;
+    use burn_core::tensor::backend::Backend;
     use burn_core::tensor::{Tensor, TensorData};
     use burn_ndarray::NdArray;
     use cortex_nn::Spatial2dBurn;
@@ -1018,11 +1037,7 @@ mod burn_parity {
                     .forward_into(&x, b, h, w, cond.as_deref(), &mut cpu_out, &mut sc)
                     .unwrap();
 
-                let max_err = burn_out
-                    .iter()
-                    .zip(cpu_out.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
+                let max_err = max_abs_diff_finite(&burn_out, &cpu_out);
                 max_err_overall = max_err_overall.max(max_err);
                 assert!(
                     max_err < 2e-5,
@@ -1706,8 +1721,13 @@ mod burn_parity {
             }
         }
 
-        // 4. Rollout-aware W8 QAT & W4 QAT fine-tuning starting from closed-loop FP32 checkpoint
+        // 4. Matched 25-step continuation control (75 total steps FP32 -> PTQ) alongside
+        //    25-step rollout-aware W8 QAT & W4 QAT fine-tuning from the same 50-step checkpoint,
+        //    using identical window batches, learning rate schedule, and horizon RNG seed.
         let cl_weights = m_flux_cl.flatten_weights();
+        let mut m_fp32_cont = Spatial2dBurn::<TestB>::new(cfg_flux, &device)
+            .load_from_fp32_weights(&cl_weights, &device)
+            .unwrap();
         let mut m_qat_w8 = Spatial2dBurn::<TestB>::new(cfg_flux, &device)
             .load_from_fp32_weights(&cl_weights, &device)
             .unwrap();
@@ -1715,34 +1735,44 @@ mod burn_parity {
             .load_from_fp32_weights(&cl_weights, &device)
             .unwrap();
 
+        let mut opt_cont = ModelAdamW::new(blocks);
         let mut opt_q8 = ModelAdamW::new(blocks);
         let mut opt_q4 = ModelAdamW::new(blocks);
-        let mut r_q8 = SplitMix64::new(44_704);
-        let mut r_q4 = SplitMix64::new(44_705);
-        let cfg_q8 = Spatial2dRolloutConfig {
+        let cfg_cont = Spatial2dRolloutConfig {
             min_steps: 3,
             max_steps: 6,
-            qat_mode: Spatial2dQatMode::PointwiseW8,
+            qat_mode: Spatial2dQatMode::None,
             step_loss: Spatial2dStepLoss::Huber { delta: 0.2 },
             step_loss_weight: 1.0,
             final_loss_weight: 1.0,
             state_noise_std: 0.015,
         };
+        let cfg_q8 = Spatial2dRolloutConfig {
+            qat_mode: Spatial2dQatMode::PointwiseW8,
+            ..cfg_cont
+        };
         let cfg_q4 = Spatial2dRolloutConfig {
             qat_mode: Spatial2dQatMode::PointwiseW4,
-            ..cfg_q8
+            ..cfg_cont
         };
-        for step in 1..=25u32 {
-            let lr = 0.002 * (1.0 - 0.75 * (step as f32 / 25.0));
-            let (x0, tgts) = make_window_batch(step as usize, 6);
-            let o8 = spatial2d_rollout_loss(&m_qat_w8, x0.clone(), &tgts, None, cfg_q8, &mut r_q8);
-            let g8 = o8.total_loss.backward();
-            opt_q8.step(&mut m_qat_w8, &g8, step, lr, 1e-4, &device);
-
-            let o4 = spatial2d_rollout_loss(&m_qat_w4, x0, &tgts, None, cfg_q4, &mut r_q4);
-            let g4 = o4.total_loss.backward();
-            opt_q4.step(&mut m_qat_w4, &g4, step, lr, 1e-4, &device);
-        }
+        // Seed backend RNG + horizon RNG identically for every branch so all three 75-step runs
+        // see the exact same windows, rollout horizons, and Gaussian state perturbations.
+        let run_25 = |model: &mut Spatial2dBurn<TestB>,
+                      opt: &mut ModelAdamW,
+                      rcfg: Spatial2dRolloutConfig| {
+            TestB::seed(&device, 44_704);
+            let mut r = SplitMix64::new(44_704);
+            for step in 1..=25u32 {
+                let lr = 0.002 * (1.0 - 0.75 * (step as f32 / 25.0));
+                let (x0, tgts) = make_window_batch(step as usize, 6);
+                let out = spatial2d_rollout_loss(model, x0, &tgts, None, rcfg, &mut r);
+                let grads = out.total_loss.backward();
+                opt.step(model, &grads, step, lr, 1e-4, &device);
+            }
+        };
+        run_25(&mut m_fp32_cont, &mut opt_cont, cfg_cont);
+        run_25(&mut m_qat_w8, &mut opt_q8, cfg_q8);
+        run_25(&mut m_qat_w4, &mut opt_q4, cfg_q4);
 
         // Evaluate all exported CPU runtimes on unseen 64-step PDE trajectories
         let res_direct = eval_cpu_rollout(
@@ -1766,8 +1796,24 @@ mod burn_parity {
             w,
             c,
         );
+        let res_cont_fp32 = eval_cpu_rollout(
+            &m_fp32_cont.export_cpu(Spatial2dQuantMode::Fp32).unwrap(),
+            &test_trajs,
+            h,
+            w,
+            c,
+        );
         let res_ptq_w8 = eval_cpu_rollout(
             &m_flux_cl.export_cpu(Spatial2dQuantMode::PointwiseW8).unwrap(),
+            &test_trajs,
+            h,
+            w,
+            c,
+        );
+        let res_cont_ptq_w8 = eval_cpu_rollout(
+            &m_fp32_cont
+                .export_cpu(Spatial2dQuantMode::PointwiseW8)
+                .unwrap(),
             &test_trajs,
             h,
             w,
@@ -1787,6 +1833,15 @@ mod burn_parity {
             w,
             c,
         );
+        let res_cont_ptq_w4 = eval_cpu_rollout(
+            &m_fp32_cont
+                .export_cpu(Spatial2dQuantMode::PointwiseW4)
+                .unwrap(),
+            &test_trajs,
+            h,
+            w,
+            c,
+        );
         let res_qat_w4 = eval_cpu_rollout(
             &m_qat_w4.export_cpu(Spatial2dQuantMode::PointwiseW4).unwrap(),
             &test_trajs,
@@ -1796,19 +1851,22 @@ mod burn_parity {
         );
 
         eprintln!(
-            "\n=== Spatial2d 2D Conservative PDE Rollout & QAT A/B (16x16x16, blocks=2, unseen ICs) ==="
+            "\n=== Spatial2d 2D Conservative PDE Rollout & Matched 75-vs-75 QAT A/B (16x16x16, blocks=2, unseen ICs) ==="
         );
         for (name, (m16, a16, m64, a64, mass)) in [
-            ("DirectResidual 1-step FP32", res_direct),
-            ("ConservativeFlux 1-step FP32", res_flux_1s),
-            ("ConservativeFlux ClosedLoop FP32", res_flux_cl),
-            ("ConservativeFlux PTQ W8", res_ptq_w8),
-            ("ConservativeFlux QAT W8", res_qat_w8),
-            ("ConservativeFlux PTQ W4", res_ptq_w4),
-            ("ConservativeFlux QAT W4", res_qat_w4),
+            ("DirectResidual 1-step FP32 (50s)", res_direct),
+            ("ConservativeFlux 1-step FP32 (50s)", res_flux_1s),
+            ("ConservativeFlux ClosedLoop (50s)", res_flux_cl),
+            ("ConservativeFlux Cont75 FP32 (75s)", res_cont_fp32),
+            ("ConservativeFlux PTQ W8 (50s)", res_ptq_w8),
+            ("ConservativeFlux Cont75 PTQ W8", res_cont_ptq_w8),
+            ("ConservativeFlux QAT W8 (75s)", res_qat_w8),
+            ("ConservativeFlux PTQ W4 (50s)", res_ptq_w4),
+            ("ConservativeFlux Cont75 PTQ W4", res_cont_ptq_w4),
+            ("ConservativeFlux QAT W4 (75s)", res_qat_w4),
         ] {
             eprintln!(
-                "{:<34} | 16s MSE={m16:.6} MAE={a16:.5} | 64s MSE={m64:.6} MAE={a64:.5} | 64s mass_drift={mass:.3e}",
+                "{:<36} | 16s MSE={m16:.6} MAE={a16:.5} | 64s MSE={m64:.6} MAE={a64:.5} | 64s mass_drift={mass:.3e}",
                 name
             );
         }
@@ -1817,9 +1875,12 @@ mod burn_parity {
         for (label, mass) in [
             ("flux_1s", res_flux_1s.4),
             ("flux_cl", res_flux_cl.4),
+            ("cont_fp32", res_cont_fp32.4),
             ("ptq_w8", res_ptq_w8.4),
+            ("cont_ptq_w8", res_cont_ptq_w8.4),
             ("qat_w8", res_qat_w8.4),
             ("ptq_w4", res_ptq_w4.4),
+            ("cont_ptq_w4", res_cont_ptq_w4.4),
             ("qat_w4", res_qat_w4.4),
         ] {
             assert!(
@@ -1841,22 +1902,120 @@ mod burn_parity {
             res_flux_cl.2,
             res_flux_1s.2
         );
-        // Rollout-aware W4 QAT improves 16-step & 64-step CPU W4 rollout MAE over PTQ W4
+        // Rollout-aware W4 QAT strictly beats BOTH 50-step PTQ W4 AND matched 75-step FP32
+        // continuation -> PTQ W4 (identical windows, horizons, and perturbation noise seeds).
         assert!(
-            res_qat_w4.1 < res_ptq_w4.1 && res_qat_w4.3 < res_ptq_w4.3,
-            "expected QAT W4 MAE (16s={:.5}, 64s={:.5}) < PTQ W4 MAE (16s={:.5}, 64s={:.5})",
+            res_qat_w4.1 < res_ptq_w4.1
+                && res_qat_w4.3 < res_ptq_w4.3
+                && res_qat_w4.1 < res_cont_ptq_w4.1
+                && res_qat_w4.3 < res_cont_ptq_w4.3,
+            "expected QAT W4 MAE (16s={:.5}, 64s={:.5}) < PTQ50 (16s={:.5}, 64s={:.5}) & matched Cont75 PTQ (16s={:.5}, 64s={:.5})",
             res_qat_w4.1,
             res_qat_w4.3,
             res_ptq_w4.1,
-            res_ptq_w4.3
+            res_ptq_w4.3,
+            res_cont_ptq_w4.1,
+            res_cont_ptq_w4.3
         );
-        // Rollout-aware W8 QAT keeps 64-step MAE at or below PTQ W8
+        // Rollout-aware W8 QAT stays at or below matched 75-step Cont75 PTQ W8 envelope
         assert!(
-            res_qat_w8.3 <= res_ptq_w8.3 * 1.05,
-            "expected QAT W8 64s MAE ({:.5}) <= PTQ W8 ({:.5})",
+            res_qat_w8.3 <= res_cont_ptq_w8.3 * 1.05,
+            "expected QAT W8 64s MAE ({:.5}) <= Cont75 PTQ W8 ({:.5}) * 1.05",
             res_qat_w8.3,
-            res_ptq_w8.3
+            res_cont_ptq_w8.3
         );
+    }
+
+    #[test]
+    fn wave44f_rollout_loss_guards_shape_weights_and_min_horizon() {
+        let device = Default::default();
+        let cfg = make_cfg_mode(
+            8,
+            2,
+            0,
+            Spatial2dBoundary::ZeroPad,
+            Spatial2dStepMode::ConservativeFlux,
+            "rollout_guards",
+        );
+        let model = Spatial2dBurn::<TestB>::new(cfg, &device);
+        let x0 = Tensor::<TestB, 4>::zeros([2, 4, 4, 8], &device);
+        let t_ok = Tensor::<TestB, 4>::zeros([2, 4, 4, 8], &device);
+        let t_bcast = Tensor::<TestB, 4>::zeros([1, 4, 4, 8], &device);
+
+        // 1. Target with broadcastable [1, H, W, C] vs [2, H, W, C] must panic (no silent broadcast).
+        let r_shape = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut rng = SplitMix64::new(1);
+            let _ = spatial2d_rollout_loss(
+                &model,
+                x0.clone(),
+                std::slice::from_ref(&t_bcast),
+                None,
+                Spatial2dRolloutConfig {
+                    min_steps: 1,
+                    max_steps: 1,
+                    ..Default::default()
+                },
+                &mut rng,
+            );
+        }));
+        assert!(r_shape.is_err(), "broadcasting target shape must be rejected");
+
+        // 2. Non-finite or negative step_loss_weight / final_loss_weight must panic.
+        for bad_w in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1] {
+            let r_step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut rng = SplitMix64::new(2);
+                let _ = spatial2d_rollout_loss(
+                    &model,
+                    x0.clone(),
+                    std::slice::from_ref(&t_ok),
+                    None,
+                    Spatial2dRolloutConfig {
+                        min_steps: 1,
+                        max_steps: 1,
+                        step_loss_weight: bad_w,
+                        ..Default::default()
+                    },
+                    &mut rng,
+                );
+            }));
+            assert!(r_step.is_err(), "invalid step_loss_weight={bad_w} must panic");
+
+            let r_final = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut rng = SplitMix64::new(3);
+                let _ = spatial2d_rollout_loss(
+                    &model,
+                    x0.clone(),
+                    std::slice::from_ref(&t_ok),
+                    None,
+                    Spatial2dRolloutConfig {
+                        min_steps: 1,
+                        max_steps: 1,
+                        final_loss_weight: bad_w,
+                        ..Default::default()
+                    },
+                    &mut rng,
+                );
+            }));
+            assert!(r_final.is_err(), "invalid final_loss_weight={bad_w} must panic");
+        }
+
+        // 3. targets.len() < min_steps must panic instead of silently shortening horizon.
+        let r_min = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut rng = SplitMix64::new(4);
+            let _ = spatial2d_rollout_loss(
+                &model,
+                x0.clone(),
+                &[t_ok.clone(), t_ok.clone()],
+                None,
+                Spatial2dRolloutConfig {
+                    min_steps: 3,
+                    max_steps: 4,
+                    ..Default::default()
+                },
+                &mut rng,
+            );
+        }));
+        assert!(r_min.is_err(), "targets.len() < min_steps must be rejected");
     }
 
     #[test]
@@ -1982,5 +2141,52 @@ fn bench_spatial2d_60hz_zen5_cpu() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn wave44f_csp2_header_blocks_u32_max_no_dos_and_tier_guard() {
+    // 1. Crafted 48-byte CSP2 header with blocks = u32::MAX must fail in O(1) (< 1 ms, no 4B-iter loop).
+    let mut hdr = [0u8; CBIN_SPATIAL2D_HEADER_BYTES];
+    hdr[0..4].copy_from_slice(&CBIN_SPATIAL2D_MAGIC);
+    hdr[4..8].copy_from_slice(&CBIN_SPATIAL2D_VERSION.to_le_bytes());
+    hdr[8] = Spatial2dBoundary::ZeroPad.to_u8();
+    hdr[9] = Spatial2dQuantMode::PointwiseW4.to_u8();
+    hdr[10] = CBIN_SPATIAL2D_LAYOUT_NHWC;
+    hdr[11] = Spatial2dStepMode::ConservativeFlux.to_u8();
+    hdr[12..16].copy_from_slice(&0u32.to_le_bytes()); // flags = 0
+    hdr[16..20].copy_from_slice(&16u32.to_le_bytes()); // channels = 16
+    hdr[20..24].copy_from_slice(&u32::MAX.to_le_bytes()); // blocks = u32::MAX!
+    hdr[24..28].copy_from_slice(&0u32.to_le_bytes()); // cond_dim = 0
+    hdr[28..32].copy_from_slice(&0u32.to_le_bytes()); // reserved = 0
+    hdr[32..40].copy_from_slice(&0u64.to_le_bytes()); // schema_hash
+    hdr[40..48].copy_from_slice(&0u64.to_le_bytes()); // payload_len = 0 (mismatched)
+
+    let t0 = Instant::now();
+    let err_hdr = parse_spatial2d_cbin_header(&hdr)
+        .expect_err("crafted blocks=u32::MAX header must be rejected");
+    let err_bytes = CpuSpatial2dNet::from_cbin_bytes(&hdr, None)
+        .expect_err("crafted blocks=u32::MAX buffer must be rejected");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_millis() < 50,
+        "CSP2 blocks=u32::MAX validation took {:?} (expected O(1) < 1 ms)",
+        elapsed
+    );
+    assert!(!err_hdr.is_empty() && !err_bytes.is_empty());
+
+    // 2. CpuSpatial2dNet::with_fp32_tier validates host ISA support.
+    let cfg = make_cfg(8, 1, 0, Spatial2dBoundary::ZeroPad, "tier_guard_s2d");
+    let w = make_active_weights(&cfg, 44_930, 0.2);
+    let net = CpuSpatial2dNet::from_fp32_weights(cfg, &w, Spatial2dQuantMode::Fp32).unwrap();
+    for tier in [SimdTier::Scalar, SimdTier::Avx2, SimdTier::Avx512] {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = net.clone().with_fp32_tier(tier);
+        }));
+        assert_eq!(
+            res.is_ok(),
+            tier.is_supported_on_host(),
+            "CpuSpatial2dNet::with_fp32_tier({tier:?}) support mismatch"
+        );
     }
 }

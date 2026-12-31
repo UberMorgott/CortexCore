@@ -536,11 +536,32 @@ impl V4Refinement {
     }
 }
 
-/// Output from `forward_adaptive_into`: final pass value and total passes executed (`1..=4`).
+/// Output from `forward_adaptive_into`: final pass value, total passes executed (`1..=4`),
+/// and whether all emitted outputs (policy logits, sibling-Q, HL logits, value, and aux) are finite.
 #[derive(Debug, Clone, Copy)]
 pub struct V4AdaptiveOutput {
     pub value: CpuV4Value,
     pub passes: u8,
+    pub all_finite: bool,
+}
+
+#[inline]
+pub(crate) fn adaptive_outputs_all_finite(
+    value: &CpuV4Value,
+    policy_logits: &[f32],
+    sibling_q: &[f32],
+    hl_logits: &[f32],
+) -> bool {
+    value.value_unit.is_finite()
+        && value.aux_probs[..value.aux_probs_len as usize]
+            .iter()
+            .all(|v| v.is_finite())
+        && value.aux_scalars[..value.aux_scalars_len as usize]
+            .iter()
+            .all(|v| v.is_finite())
+        && hl_logits.iter().all(|v| v.is_finite())
+        && policy_logits.iter().all(|v| v.is_finite())
+        && sibling_q.iter().all(|v| v.is_finite())
 }
 
 /// Single linear scan for top-2 raw policy logit margin (`max1 - max2`).
@@ -1958,6 +1979,7 @@ impl CpuV4Net {
         out_q: &mut [f32],
     ) -> V4AdaptiveOutput {
         if cfg.max_passes() == 1 {
+            let n_act = actors.len();
             self.forward_trunk(
                 state.entities_flat,
                 state.entity_mask,
@@ -1967,9 +1989,19 @@ impl CpuV4Net {
             );
             let value = self.forward_value(scratch);
             self.forward_policy_q_into(actions, actors, targets, scratch, out_policy, out_q);
+            let all_finite = adaptive_outputs_all_finite(
+                &value,
+                &out_policy[..n_act],
+                &out_q[..n_act],
+                scratch.hl_logits(),
+            );
             scratch.slots[0].kv_valid = false;
             scratch.slots[0].kv_model_gen = 0;
-            return V4AdaptiveOutput { value, passes: 1 };
+            return V4AdaptiveOutput {
+                value,
+                passes: 1,
+                all_finite,
+            };
         }
 
         let n = state.entity_mask.len();
@@ -2062,13 +2094,20 @@ impl CpuV4Net {
 
             let value = self.forward_value(scratch);
             self.forward_policy_q_into(actions, actors, targets, scratch, out_policy, out_q);
+            let all_finite = adaptive_outputs_all_finite(
+                &value,
+                &out_policy[..n_act],
+                &out_q[..n_act],
+                scratch.hl_logits(),
+            );
 
-            if !cfg.should_continue(pass, &out_policy[..n_act], scratch.hl_logits()) {
+            if !all_finite || !cfg.should_continue(pass, &out_policy[..n_act], scratch.hl_logits()) {
                 scratch.slots[0].kv_valid = false;
                 scratch.slots[0].kv_model_gen = 0;
                 return V4AdaptiveOutput {
                     value,
                     passes: pass,
+                    all_finite,
                 };
             }
         }

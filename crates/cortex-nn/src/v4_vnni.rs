@@ -27,8 +27,8 @@ use crate::v4_config::{
 };
 use crate::v4_cpu::{
     CpuV4Net, CpuV4Scratch, CpuV4Value, PackedSmolgen, PackedV4Weights, V4AdaptiveOutput,
-    V4Refinement, V4StateRef, blend_half_inplace, decode_v4_value, next_batch_chunk_end,
-    next_model_gen,
+    V4Refinement, V4StateRef, adaptive_outputs_all_finite, blend_half_inplace, decode_v4_value,
+    next_batch_chunk_end, next_model_gen,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -5834,6 +5834,7 @@ impl CpuV4VnniNet {
         out_q: &mut [f32],
     ) -> V4AdaptiveOutput {
         if cfg.max_passes() == 1 {
+            let n_act = actors.len();
             self.forward_trunk(
                 state.entities_flat,
                 state.entity_mask,
@@ -5843,9 +5844,19 @@ impl CpuV4VnniNet {
             );
             let value = self.forward_value(scratch);
             self.forward_policy_q_into(actions, actors, targets, scratch, out_policy, out_q);
+            let all_finite = adaptive_outputs_all_finite(
+                &value,
+                &out_policy[..n_act],
+                &out_q[..n_act],
+                scratch.hl_logits(),
+            );
             scratch.v4.slots[0].kv_valid = false;
             scratch.v4.slots[0].kv_model_gen = 0;
-            return V4AdaptiveOutput { value, passes: 1 };
+            return V4AdaptiveOutput {
+                value,
+                passes: 1,
+                all_finite,
+            };
         }
 
         let mcfg = &self.config;
@@ -5964,13 +5975,20 @@ impl CpuV4VnniNet {
 
             let value = self.forward_value(scratch);
             self.forward_policy_q_into(actions, actors, targets, scratch, out_policy, out_q);
+            let all_finite = adaptive_outputs_all_finite(
+                &value,
+                &out_policy[..n_act],
+                &out_q[..n_act],
+                scratch.hl_logits(),
+            );
 
-            if !cfg.should_continue(pass, &out_policy[..n_act], scratch.hl_logits()) {
+            if !all_finite || !cfg.should_continue(pass, &out_policy[..n_act], scratch.hl_logits()) {
                 scratch.v4.slots[0].kv_valid = false;
                 scratch.v4.slots[0].kv_model_gen = 0;
                 return V4AdaptiveOutput {
                     value,
                     passes: pass,
+                    all_finite,
                 };
             }
         }

@@ -36,11 +36,13 @@ fn apply_activation<B: Backend>(act: DenseActivation, x: Tensor<B, 2>) -> Tensor
 
 #[inline]
 fn l2_normalize_rows<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
-    let norm = (x.clone() * x.clone())
-        .sum_dim(1)
-        .add_scalar(SIMBAV2_NORM_EPS)
-        .sqrt();
-    x / norm
+    // Scale by detached per-row max-abs (>= 1.0) so large vectors (e.g. 1e20) never overflow x^2.
+    let scale = x.clone().detach().abs().max_dim(1).clamp_min(1.0f32);
+    let x_scaled = x / scale.clone();
+    let inv_scale = scale.recip();
+    let eps_scaled = inv_scale.clone() * inv_scale * SIMBAV2_NORM_EPS;
+    let norm_scaled = ((x_scaled.clone() * x_scaled.clone()).sum_dim(1) + eps_scaled).sqrt();
+    x_scaled / norm_scaled
 }
 
 /// Stacked `Linear -> act` hidden MLP followed by an FP32 `Linear` head.
@@ -473,10 +475,21 @@ impl<B: Backend> SimBaV2Net<B> {
             let a_val = self.c_anchor_proj.val();
             let a_req = a_val.is_require_grad();
             let a_row = a_val.clone().unsqueeze_dim::<2>(0); // [1, H]
-            let sq = (w_val.clone() * w_val.clone()).sum_dim(0) + (a_row.clone() * a_row);
-            let norm = sq.add_scalar(SIMBAV2_NORM_EPS).sqrt(); // [1, H]
-            let w_normed = (w_val / norm.clone()).detach().set_require_grad(w_req);
-            let a_normed = (a_val / norm.squeeze_dim::<1>(0))
+            let scale = Tensor::cat(
+                vec![w_val.clone().abs().max_dim(0), a_row.clone().abs()],
+                0,
+            )
+            .max_dim(0)
+            .clamp_min(1.0f32); // [1, H]
+            let w_s = w_val / scale.clone();
+            let a_s = a_row / scale.clone();
+            let inv_s = scale.recip();
+            let eps_s = inv_s.clone() * inv_s * SIMBAV2_NORM_EPS;
+            let sq = (w_s.clone() * w_s.clone()).sum_dim(0) + (a_s.clone() * a_s.clone()) + eps_s;
+            let norm = sq.sqrt(); // [1, H]
+            let w_normed = (w_s / norm.clone()).detach().set_require_grad(w_req);
+            let a_normed = (a_s / norm)
+                .squeeze_dim::<1>(0)
                 .detach()
                 .set_require_grad(a_req);
             self.in_proj.weight = Param::initialized(self.in_proj.weight.id, w_normed);
@@ -492,14 +505,21 @@ impl<B: Backend> SimBaV2Net<B> {
         let [b, _] = x.dims();
         let h_dim = self.config.hidden_dim;
 
-        // 1. Hyperspherical input shift + L2-normalized embedding.
+        // 1. Hyperspherical input shift + overflow-safe max-abs-scaled L2 normalization.
         let c_shift = self.c_shift.val().unsqueeze::<2>(); // [1, 1]
-        let x_sq = (x.clone() * x.clone()).sum_dim(1); // [B, 1]
-        let denom = (x_sq + c_shift.clone() * c_shift.clone())
-            .add_scalar(SIMBAV2_NORM_EPS)
+        let x_max = x.clone().detach().abs().max_dim(1); // [B, 1]
+        let c_max = c_shift.clone().detach().abs().expand([b, 1]); // [B, 1]
+        let scale = Tensor::cat(vec![x_max, c_max], 1)
+            .max_dim(1)
+            .clamp_min(1.0f32); // [B, 1]
+        let x_s = x / scale.clone(); // [B, D_in]
+        let c_s = c_shift / scale.clone(); // [B, 1]
+        let inv_s = scale.recip();
+        let eps_s = inv_s.clone() * inv_s * SIMBAV2_NORM_EPS;
+        let denom = ((x_s.clone() * x_s.clone()).sum_dim(1) + c_s.clone() * c_s.clone() + eps_s)
             .sqrt(); // [B, 1]
-        let x_shifted = x / denom.clone(); // [B, D_in]
-        let c_hat = c_shift / denom; // [B, 1]
+        let x_shifted = x_s / denom.clone(); // [B, D_in]
+        let c_hat = c_s / denom; // [B, 1]
         let anchor_row = self.c_anchor_proj.val().unsqueeze_dim::<2>(0); // [1, H]
         let mut h = l2_normalize_rows(
             linear_forward_2d(&self.in_proj, x_shifted, false, false) + c_hat * anchor_row,
@@ -641,11 +661,12 @@ impl<B: Backend> SimBaV2Net<B> {
 fn project_linear_cols_unit_sphere<B: Backend>(lin: &mut Linear<B>) {
     let w_val = lin.weight.val();
     let req_grad = w_val.is_require_grad();
-    let norm = (w_val.clone() * w_val.clone())
-        .sum_dim(0)
-        .add_scalar(SIMBAV2_NORM_EPS)
-        .sqrt();
-    let normed = (w_val / norm).detach().set_require_grad(req_grad);
+    let scale = w_val.clone().abs().max_dim(0).clamp_min(1.0f32);
+    let w_s = w_val / scale.clone();
+    let inv_s = scale.recip();
+    let eps_s = inv_s.clone() * inv_s * SIMBAV2_NORM_EPS;
+    let norm = ((w_s.clone() * w_s.clone()).sum_dim(0) + eps_s).sqrt();
+    let normed = (w_s / norm).detach().set_require_grad(req_grad);
     lin.weight = Param::initialized(lin.weight.id, normed);
 }
 

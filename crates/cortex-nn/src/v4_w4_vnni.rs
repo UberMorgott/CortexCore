@@ -29,8 +29,8 @@ use crate::v4_config::{
 };
 use crate::v4_cpu::{
     CpuV4Net, CpuV4Scratch, CpuV4Value, PackedSmolgen, PackedV4Weights, V4AdaptiveOutput,
-    V4Refinement, V4StateRef, blend_half_inplace, decode_v4_value, next_batch_chunk_end,
-    next_model_gen,
+    V4Refinement, V4StateRef, adaptive_outputs_all_finite, blend_half_inplace, decode_v4_value,
+    next_batch_chunk_end, next_model_gen,
 };
 use crate::v4_vnni::{VnniBackend, active_vnni_backend, read_finite_f32_vec};
 #[cfg(test)]
@@ -222,10 +222,10 @@ impl PackedW4Group32Matrix {
         if src.iter().any(|&v| !v.is_finite()) {
             return Err("PackedW4Group32Matrix: non-finite weight (NaN or Inf)");
         }
-        if src
-            .iter()
-            .any(|&v| !f16_to_f32(f32_to_f16(v.abs() / 7.0)).is_finite())
-        {
+        if src.iter().any(|&v| {
+            let raw = v.abs() / 7.0;
+            raw > 65_504.0 || !f16_to_f32(f32_to_f16(raw)).is_finite()
+        }) {
             return Err("PackedW4Group32Matrix: weight overflows FP16 group scale");
         }
         let d_in = self.d_in;
@@ -288,6 +288,9 @@ impl PackedW4Group32Matrix {
                     }
                 }
                 total_sum += (g_qsum as f32) * eff_scale;
+            }
+            if !total_sum.is_finite() {
+                return Err("PackedW4Group32Matrix: non-finite total_w_sum_scaled");
             }
             dst_sum[o] = total_sum;
         }
@@ -422,6 +425,12 @@ impl PackedW4Group32Matrix {
                     }
                 }
                 total_sum += (g_qsum as f32) * eff_scale;
+            }
+            if !total_sum.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PackedW4Group32Matrix: non-finite total_w_sum_scaled",
+                ));
             }
             dst_sum[o] = total_sum;
         }
@@ -6114,6 +6123,7 @@ impl CpuV4W4Net {
         out_q: &mut [f32],
     ) -> V4AdaptiveOutput {
         if cfg.max_passes() == 1 {
+            let n_act = actors.len();
             self.forward_trunk(
                 state.entities_flat,
                 state.entity_mask,
@@ -6123,9 +6133,19 @@ impl CpuV4W4Net {
             );
             let value = self.forward_value(scratch);
             self.forward_policy_q_into(actions, actors, targets, scratch, out_policy, out_q);
+            let all_finite = adaptive_outputs_all_finite(
+                &value,
+                &out_policy[..n_act],
+                &out_q[..n_act],
+                scratch.hl_logits(),
+            );
             scratch.v4.slots[0].kv_valid = false;
             scratch.v4.slots[0].kv_model_gen = 0;
-            return V4AdaptiveOutput { value, passes: 1 };
+            return V4AdaptiveOutput {
+                value,
+                passes: 1,
+                all_finite,
+            };
         }
 
         let mcfg = &self.config;
@@ -6249,13 +6269,20 @@ impl CpuV4W4Net {
 
             let value = self.forward_value(scratch);
             self.forward_policy_q_into(actions, actors, targets, scratch, out_policy, out_q);
+            let all_finite = adaptive_outputs_all_finite(
+                &value,
+                &out_policy[..n_act],
+                &out_q[..n_act],
+                scratch.hl_logits(),
+            );
 
-            if !cfg.should_continue(pass, &out_policy[..n_act], scratch.hl_logits()) {
+            if !all_finite || !cfg.should_continue(pass, &out_policy[..n_act], scratch.hl_logits()) {
                 scratch.v4.slots[0].kv_valid = false;
                 scratch.v4.slots[0].kv_model_gen = 0;
                 return V4AdaptiveOutput {
                     value,
                     passes: pass,
+                    all_finite,
                 };
             }
         }

@@ -10,7 +10,7 @@ use cortex_env::SplitMix64;
 use cortex_nn::dense_net::{
     CBIN_DENSE_FLAG_ACT_RELU_SQ, CBIN_DENSE_HEADER_BYTES, CBIN_DENSE_VERSION, DenseActivation,
 };
-use cortex_nn::dense_quant::FactorizedModulator;
+use cortex_nn::dense_quant::{FactorizedModulator, MAX_SAFE_W8_IN_DIM};
 use cortex_nn::{
     CpuDenseNet, DenseArch, DenseConfig, DenseQuantMode, QuantLinearScratch, QuantLinearW4,
     QuantLinearW8, SimdTier, VnniBackend, active_tier, active_vnni_backend, has_avx2_u7,
@@ -42,6 +42,22 @@ fn supported_tiers() -> Vec<SimdTier> {
         SimdTier::Scalar => {}
     }
     out
+}
+
+fn max_abs_diff_finite(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let mut best = 0.0f32;
+    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "max_abs_diff_finite: non-finite element at index {i}: a={x}, b={y}"
+        );
+        let d = (x - y).abs();
+        if d > best {
+            best = d;
+        }
+    }
+    best
 }
 
 fn gen_vec(rng: &mut SplitMix64, len: usize, scale: f32) -> Vec<f32> {
@@ -294,11 +310,7 @@ fn wave44b_simbav2_cpu_parity_cbin_roundtrip_and_magnitude_anchor() {
                     .with_fp32_tier(tier)
                     .forward_into(&x, cond, rows, &mut sc_fp, &mut got)
                     .expect("fp32 tier");
-                let max_err = got
-                    .iter()
-                    .zip(ref_fp.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
+                let max_err = max_abs_diff_finite(&got, &ref_fp);
                 assert!(
                     max_err < 1e-5,
                     "SimBaV2 FP32 tier drift {max_err} (cfg[{ci}] {act:?} {tier:?})"
@@ -379,11 +391,7 @@ fn wave44b_simbav2_cpu_parity_cbin_roundtrip_and_magnitude_anchor() {
                 .unwrap();
             fp32.forward_into(&x10, c1.as_deref(), 1, &mut sc_fp, &mut o10)
                 .unwrap();
-            let max_diff = o1
-                .iter()
-                .zip(o10.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+            let max_diff = max_abs_diff_finite(&o1, &o10);
             assert!(
                 max_diff > 1e-3,
                 "c_shift must preserve magnitude distinction between x and 10*x (got diff={max_diff})"
@@ -492,11 +500,7 @@ mod burn_tests {
             cpu_fp
                 .forward_into(&x, cond_v.as_deref(), rows, &mut sc, &mut cpu_out)
                 .expect("cpu fp32");
-            let max_err = burn_out
-                .iter()
-                .zip(cpu_out.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+            let max_err = max_abs_diff_finite(&burn_out, &cpu_out);
             assert!(
                 max_err < 1e-5,
                 "SimBaV2 Burn vs CpuDenseNet(Fp32) drift {max_err} (cond={cond_dim}, {act:?})"
@@ -508,11 +512,7 @@ mod burn_tests {
             cpu_w8
                 .forward_into(&x, cond_v.as_deref(), rows, &mut sc_w8, &mut w8_out)
                 .expect("cpu w8");
-            let w8_err = burn_out
-                .iter()
-                .zip(w8_out.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+            let w8_err = max_abs_diff_finite(&burn_out, &w8_out);
             assert!(w8_err < 0.08, "SimBaV2 W8 drift too large: {w8_err}");
 
             // Verify project_weights_unit_sphere() restores exact unit column norms & preserves ParamIds.
@@ -913,11 +913,7 @@ fn wave44b_factorized_modulator_parity_and_validation() {
                 &mut dense_scalar,
                 VnniBackend::Scalar,
             );
-            let max_err = dense_scalar
-                .iter()
-                .zip(ref_out.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
+            let max_err = max_abs_diff_finite(&dense_scalar, &ref_out);
             assert!(
                 max_err < 1e-4,
                 "FactorizedModulator drift {max_err} (shape={rows}x{in_dim}->{out_dim} r={rank} tier={tier:?})"
@@ -1141,5 +1137,227 @@ fn bench_wave44b_nnz_and_simbav2() {
                 tg / tr
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 44F Hardening Regression Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wave44f_w8_rejects_in_dim_above_max_safe_and_w_sum_scaled_overflow() {
+    assert_eq!(MAX_SAFE_W8_IN_DIM, 133_144);
+
+    // 1. K = 133_145 > MAX_SAFE_W8_IN_DIM must be rejected cleanly with Err (no i32 overflow/panic).
+    let oversized_w = vec![1.0f32; MAX_SAFE_W8_IN_DIM + 1];
+    let err = QuantLinearW8::try_from_f32_row_major(&oversized_w, None, MAX_SAFE_W8_IN_DIM + 1, 1)
+        .expect_err("in_dim=133_145 must be rejected");
+    assert!(
+        err.contains("MAX_SAFE_W8_IN_DIM"),
+        "unexpected error for oversized in_dim: {err}"
+    );
+
+    // 2. Finite weights [2e38, 2e38, 0.0, 0.0] produce infinite w_sum_scaled -> must return Err.
+    let huge_w = [2e38f32, 2e38f32, 0.0, 0.0];
+    let err2 = QuantLinearW8::try_from_f32_row_major(&huge_w, None, 4, 1)
+        .expect_err("[2e38, 2e38, 0, 0] must be rejected due to non-finite w_sum_scaled");
+    assert!(
+        err2.contains("w_sum_scaled") || err2.contains("non-finite"),
+        "unexpected error for w_sum_scaled overflow: {err2}"
+    );
+}
+
+#[test]
+fn wave44f_factorized_modulator_rejects_poisoned_cond_overflow_and_gate() {
+    let base = QuantLinearW8::try_from_f32_row_major(&[0.25f32; 16], None, 4, 4).unwrap();
+    let fm = FactorizedModulator::try_from_f32(base, &[0.1f32; 8], &[0.1f32; 8], 2)
+        .unwrap()
+        .with_context_gate(&[1e20f32, 0.5, 1e20f32, 0.5], &[0.0, 0.0], 2)
+        .unwrap();
+
+    // 1. Non-finite conditioning rejected without modifying cached gate.
+    let mut gate = [0.25f32, -0.5f32];
+    assert!(fm.eval_gate_into(&[f32::NAN, 1.0], &mut gate).is_err());
+    assert_eq!(gate, [0.25f32, -0.5f32]);
+    assert!(fm.eval_gate_into(&[f32::INFINITY, 0.0], &mut gate).is_err());
+    assert_eq!(gate, [0.25f32, -0.5f32]);
+
+    // 2. Finite conditioning + finite weights overflowing FMA -> Err, never publishing NaN/Inf!
+    assert!(
+        fm.eval_gate_into(&[1e20f32, 1e20f32], &mut gate).is_err(),
+        "overflowing FMA in eval_gate_into must return Err"
+    );
+    assert!(
+        gate.iter().all(|v| v.is_finite()),
+        "eval_gate_into must never publish NaN/Inf on overflow: {gate:?}"
+    );
+    assert_eq!(gate, [0.25f32, -0.5f32]);
+
+    // 3. Poisoned runtime cached gate rejected by forward_modulated_into & forward_modulated_nnz_into.
+    for bad_gate in [[f32::NAN, 1.0f32], [0.0f32, f32::INFINITY]] {
+        let mut sc = QuantLinearScratch::for_dims(2, 4);
+        let mut out = [0.0f32; 4];
+        let r1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fm.forward_modulated_into(&[1.0f32; 4], &bad_gate, 1, &mut sc, &mut out);
+        }));
+        assert!(r1.is_err(), "poisoned gate {bad_gate:?} must be rejected");
+        let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fm.forward_modulated_nnz_into(&[1.0f32; 4], &bad_gate, 1, &mut sc, &mut out);
+        }));
+        assert!(r2.is_err(), "poisoned gate {bad_gate:?} must be rejected in NNZ path");
+    }
+}
+
+#[test]
+fn wave44f_with_fp32_tier_host_support_guard() {
+    assert!(SimdTier::Scalar.is_supported_on_host());
+    assert!(active_tier().is_supported_on_host());
+
+    let cfg = DenseConfig {
+        arch: DenseArch::SimBaV2,
+        input_dim: 8,
+        hidden_dim: 16,
+        output_dim: 4,
+        cond_dim: 0,
+        blocks: 1,
+        schema_hash: DenseConfig::compute_schema_hash("tier_guard", 1),
+    };
+    let net = CpuDenseNet::deterministic_init(cfg, DenseQuantMode::Fp32, 44_910).unwrap();
+    let base = QuantLinearW8::try_from_f32_row_major(&[0.25f32; 16], None, 4, 4).unwrap();
+    let fm = FactorizedModulator::try_from_f32(base, &[0.1f32; 8], &[0.1f32; 8], 2).unwrap();
+
+    for tier in [SimdTier::Scalar, SimdTier::Avx2, SimdTier::Avx512] {
+        let res_net = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = net.clone().with_fp32_tier(tier);
+        }));
+        let res_fm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = fm.clone().with_fp32_tier(tier);
+        }));
+        assert_eq!(
+            res_net.is_ok(),
+            tier.is_supported_on_host(),
+            "CpuDenseNet::with_fp32_tier({tier:?}) support mismatch"
+        );
+        assert_eq!(
+            res_fm.is_ok(),
+            tier.is_supported_on_host(),
+            "FactorizedModulator::with_fp32_tier({tier:?}) support mismatch"
+        );
+    }
+}
+
+#[test]
+fn wave44f_hyperspherical_norm_1e20_no_overflow_cpu() {
+    let cfg = DenseConfig {
+        arch: DenseArch::SimBaV2,
+        input_dim: 16,
+        hidden_dim: 32,
+        output_dim: 8,
+        cond_dim: 0,
+        blocks: 2,
+        schema_hash: DenseConfig::compute_schema_hash("norm_1e20_cpu", 1),
+    };
+    let net = CpuDenseNet::deterministic_init(cfg, DenseQuantMode::Fp32, 44_920)
+        .unwrap()
+        .with_activation(DenseActivation::ReluSq);
+
+    // Direction vector at 1e20f32 (x^2 = 1e40 -> Inf without max-abs scaling!) vs 1e4f32.
+    let mut x_huge = vec![0.0f32; 2 * cfg.input_dim];
+    let mut x_ref = vec![0.0f32; 2 * cfg.input_dim];
+    for i in 0..x_huge.len() {
+        let dir = if i % 2 == 0 { 1.0f32 } else { -0.5f32 };
+        x_huge[i] = dir * 1e20f32;
+        x_ref[i] = dir * 1e4f32;
+    }
+
+    for &tier in &supported_tiers() {
+        let tnet = net.clone().with_fp32_tier(tier);
+        let mut sc = tnet.scratch(2);
+        let mut out_huge = vec![0.0f32; 2 * cfg.output_dim];
+        let mut out_ref = vec![0.0f32; 2 * cfg.output_dim];
+        tnet.forward_into(&x_huge, None, 2, &mut sc, &mut out_huge)
+            .unwrap();
+        tnet.forward_into(&x_ref, None, 2, &mut sc, &mut out_ref)
+            .unwrap();
+        assert!(
+            out_huge.iter().all(|v| v.is_finite()),
+            "SimBaV2 CPU 1e20 input produced non-finite output on {tier:?}: {out_huge:?}"
+        );
+        // At 1e4 and 1e20, c_shift/||x|| ~ 0 so both normalize to the same unit direction!
+        let err = max_abs_diff_finite(&out_huge, &out_ref);
+        assert!(
+            err < 1e-3,
+            "SimBaV2 CPU 1e20 direction drifted from 1e4 reference (err={err}, tier={tier:?})"
+        );
+    }
+}
+
+#[cfg(feature = "burn-ndarray")]
+#[test]
+fn wave44f_hyperspherical_norm_1e20_no_overflow_burn() {
+    use burn_core::tensor::{Tensor, TensorData};
+    use burn_ndarray::NdArray;
+    use cortex_nn::dense_burn::SimBaV2Net;
+
+    type CpuB = NdArray<f32>;
+    let device = Default::default();
+    let cfg = DenseConfig {
+        arch: DenseArch::SimBaV2,
+        input_dim: 16,
+        hidden_dim: 32,
+        output_dim: 8,
+        cond_dim: 0,
+        blocks: 2,
+        schema_hash: DenseConfig::compute_schema_hash("norm_1e20_burn", 1),
+    };
+    let mut model = SimBaV2Net::<CpuB>::new(&cfg, &device);
+    let cpu = model.export_cpu_dense(DenseQuantMode::Fp32).unwrap();
+
+    // 1. Forward on 1e20f32 inputs: must match CPU and never collapse to 0 or NaN.
+    let mut x_huge = vec![0.0f32; 2 * cfg.input_dim];
+    for (i, dst) in x_huge.iter_mut().enumerate() {
+        *dst = if i % 3 == 0 { -1.0f32 } else { 1.0f32 } * 1e20f32;
+    }
+    let x_t = Tensor::<CpuB, 2>::from_data(TensorData::new(x_huge.clone(), [2, cfg.input_dim]), &device);
+    let burn_out = model.forward(x_t, None).into_data().to_vec::<f32>().unwrap();
+    let mut sc = cpu.scratch(2);
+    let mut cpu_out = vec![0.0f32; 2 * cfg.output_dim];
+    cpu.forward_into(&x_huge, None, 2, &mut sc, &mut cpu_out).unwrap();
+
+    let diff = max_abs_diff_finite(&burn_out, &cpu_out);
+    assert!(
+        diff < 1e-4,
+        "Burn vs CPU SimBaV2 1e20 forward drift={diff}: burn={burn_out:?}, cpu={cpu_out:?}"
+    );
+
+    // 2. project_weights_unit_sphere() on 1e20f32 weights: must restore unit column norms cleanly!
+    let huge_flat: Vec<f32> = model
+        .flatten_weights()
+        .into_iter()
+        .enumerate()
+        .map(|(i, _)| if i % 2 == 0 { 1e20f32 } else { -1e20f32 })
+        .collect();
+    model = model.load_from_fp32_weights(&huge_flat, &device).unwrap();
+    model.project_weights_unit_sphere();
+
+    let w_fc1 = model.blocks[0]
+        .fc1
+        .weight
+        .val()
+        .into_data()
+        .to_vec::<f32>()
+        .unwrap();
+    assert!(w_fc1.iter().all(|v| v.is_finite()), "projected 1e20 weights must be finite");
+    for o in 0..cfg.hidden_dim {
+        let mut sq = 0.0f32;
+        for k in 0..cfg.hidden_dim {
+            let v = w_fc1[k * cfg.hidden_dim + o];
+            sq += v * v;
+        }
+        let norm = sq.sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-4,
+            "projected 1e20 column {o} norm {norm} != 1.0"
+        );
     }
 }
