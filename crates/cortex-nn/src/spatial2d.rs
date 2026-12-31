@@ -1,0 +1,1404 @@
+//! Universal compact 2D spatial stencil network (`DW3x3 -> optional FiLM -> SiLU -> PW1x1 + residual`)
+//! and schema-versioned `.cbin` (`CSP2` v1) binary checkpoints.
+//!
+//! Always compiled under `default = []` with **zero Burn/CubeCL dependencies**, **zero `unsafe`**,
+//! **0 steady-state heap allocations**, contiguous NHWC `[B, H, W, C]` runtime layout, and
+//! optional `PointwiseW8` (`W8/u7`) quantization reusing [`QuantLinearW8`].
+
+use std::fs::File;
+use std::io::{self, BufWriter, Cursor, Read, Write};
+use std::path::Path;
+
+use cortex_env::{SplitMix64, fnv1a_schema_hash};
+use serde::{Deserialize, Serialize};
+
+use crate::dense_net::{
+    PackedFp32Linear, assert_vnni_backend_supported, read_finite_f32_vec, write_f32_slice,
+};
+use crate::dense_quant::{QuantLinearScratch, QuantLinearW8};
+use crate::simd::{self, SimdTier, active_tier};
+use crate::v4_vnni::{VnniBackend, active_vnni_backend};
+
+pub const CBIN_SPATIAL2D_MAGIC: [u8; 4] = *b"CSP2";
+pub const CBIN_SPATIAL2D_VERSION: u32 = 1;
+pub const CBIN_SPATIAL2D_LAYOUT_NHWC: u8 = 0;
+pub const CBIN_SPATIAL2D_HEADER_BYTES: usize = 48;
+
+/// Boundary condition for the 3×3 depthwise spatial stencil.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Spatial2dBoundary {
+    /// Out-of-bounds neighbors evaluate to `0.0`.
+    #[default]
+    ZeroPad = 0,
+    /// Out-of-bounds neighbor coordinates clamp to `[0, H-1]` / `[0, W-1]`.
+    ClampEdge = 1,
+}
+
+impl Spatial2dBoundary {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0 => Ok(Self::ZeroPad),
+            1 => Ok(Self::ClampEdge),
+            _ => Err(format!("unsupported spatial2d boundary code {v}")),
+        }
+    }
+}
+
+/// Weight storage / compute precision for pointwise 1×1 layers.
+///
+/// Depthwise 3×3 weights/biases, FiLM projections, and pointwise biases always stay FP32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Spatial2dQuantMode {
+    #[default]
+    Fp32 = 0,
+    PointwiseW8 = 1,
+}
+
+impl Spatial2dQuantMode {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0 => Ok(Self::Fp32),
+            1 => Ok(Self::PointwiseW8),
+            _ => Err(format!("unsupported spatial2d quant_mode code {v}")),
+        }
+    }
+}
+
+/// Configuration for a resolution-agnostic 2D residual stencil network (`C -> C`, stride 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spatial2dConfig {
+    pub channels: usize,
+    pub blocks: usize,
+    pub cond_dim: usize,
+    pub boundary: Spatial2dBoundary,
+    pub schema_hash: u64,
+}
+
+impl Spatial2dConfig {
+    /// Deterministic 64-bit FNV-1a schema hash binding a domain tag and this structural contract.
+    #[inline]
+    pub const fn compute_schema_hash(&self, tag: &str) -> u64 {
+        let h = fnv1a_schema_hash(tag, self.channels, self.blocks, self.cond_dim);
+        (h ^ (self.boundary.to_u8() as u64)).wrapping_mul(0x0000_0100_0000_01B3)
+    }
+
+    /// Validates dimensions and overflow safety across all supported quantization codecs.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.channels == 0 {
+            return Err("channels must be > 0".into());
+        }
+        if self.blocks == 0 {
+            return Err("blocks must be > 0".into());
+        }
+        for (name, v) in [
+            ("channels", self.channels),
+            ("blocks", self.blocks),
+            ("cond_dim", self.cond_dim),
+        ] {
+            if v > u32::MAX as usize {
+                return Err(format!("{name} ({v}) exceeds u32::MAX"));
+            }
+        }
+        let _ = self.checked_param_count()?;
+        for q in [Spatial2dQuantMode::Fp32, Spatial2dQuantMode::PointwiseW8] {
+            let _ = self.expected_payload_len(q)?;
+        }
+        Ok(())
+    }
+
+    /// Output dimension of the global FiLM projection (`blocks * 2 * channels`), or `0` if unconditioned.
+    #[inline]
+    pub(crate) fn checked_film_out_dim(&self) -> Result<usize, String> {
+        if self.cond_dim == 0 {
+            return Ok(0);
+        }
+        self.blocks
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(self.channels))
+            .ok_or_else(|| "FiLM output dimension overflow".to_string())
+    }
+
+    /// Total canonical FP32 parameter count with overflow checking.
+    ///
+    /// Canonical flat layout:
+    /// 1. Optional global FiLM linear (`cond_dim > 0`): `weight[cond_dim, blocks*2*C]`, `bias[blocks*2*C]`
+    /// 2. For each block `0..blocks`:
+    ///    - `dw_w[9, C]` (cross-correlation offsets `(-1,-1)..(+1,+1)`, row-major `[ky*3+kx, c]`)
+    ///    - `dw_b[C]`
+    ///    - `pw_w[C, C]` (row-major `[in_c, out_c]`)
+    ///    - `pw_b[C]`
+    pub fn checked_param_count(&self) -> Result<usize, String> {
+        let c = self.channels;
+        let film_params = if self.cond_dim > 0 {
+            let film_out = self.checked_film_out_dim()?;
+            self.cond_dim
+                .checked_mul(film_out)
+                .and_then(|w| w.checked_add(film_out))
+                .ok_or_else(|| "FiLM parameter count overflow".to_string())?
+        } else {
+            0
+        };
+        let dw_params = 10usize
+            .checked_mul(c)
+            .ok_or_else(|| "DW3x3 parameter count overflow".to_string())?;
+        let pw_params = c
+            .checked_mul(c)
+            .and_then(|w| w.checked_add(c))
+            .ok_or_else(|| "PW1x1 parameter count overflow".to_string())?;
+        let blk_params = dw_params
+            .checked_add(pw_params)
+            .ok_or_else(|| "block parameter count overflow".to_string())?;
+        let all_blks = blk_params
+            .checked_mul(self.blocks)
+            .ok_or_else(|| "blocks parameter count overflow".to_string())?;
+        film_params
+            .checked_add(all_blks)
+            .ok_or_else(|| "total parameter count overflow".to_string())
+    }
+
+    /// Total canonical FP32 parameter count. Panics if configuration overflows `usize`.
+    pub fn param_count(&self) -> usize {
+        self.checked_param_count()
+            .expect("valid non-overflowing Spatial2dConfig")
+    }
+
+    /// Exact byte length of the serialized `.cbin` (`CSP2` v1) payload for `quant_mode`.
+    pub fn expected_payload_len(&self, quant_mode: Spatial2dQuantMode) -> Result<u64, String> {
+        let c = self.channels as u64;
+        let film_bytes = if self.cond_dim > 0 {
+            let film_out = self.checked_film_out_dim()? as u64;
+            (self.cond_dim as u64)
+                .checked_mul(film_out)
+                .and_then(|w| w.checked_add(film_out))
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "FiLM payload byte length overflow".to_string())?
+        } else {
+            0
+        };
+        let dw_bytes = c
+            .checked_mul(10)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "DW3x3 payload byte length overflow".to_string())?;
+        let pw_w_bytes = match quant_mode {
+            Spatial2dQuantMode::Fp32 => c
+                .checked_mul(c)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "PW1x1 FP32 payload byte length overflow".to_string())?,
+            Spatial2dQuantMode::PointwiseW8 => {
+                let scales = c.checked_mul(4);
+                let weights = c.checked_mul(c);
+                scales
+                    .zip(weights)
+                    .and_then(|(s, w)| s.checked_add(w))
+                    .ok_or_else(|| "PW1x1 W8 payload byte length overflow".to_string())?
+            }
+        };
+        let pw_b_bytes = c
+            .checked_mul(4)
+            .ok_or_else(|| "PW1x1 bias payload byte length overflow".to_string())?;
+        let blk_bytes = dw_bytes
+            .checked_add(pw_w_bytes)
+            .and_then(|v| v.checked_add(pw_b_bytes))
+            .ok_or_else(|| "block payload byte length overflow".to_string())?;
+        let all_blks = blk_bytes
+            .checked_mul(self.blocks as u64)
+            .ok_or_else(|| "blocks payload byte length overflow".to_string())?;
+        film_bytes
+            .checked_add(all_blks)
+            .ok_or_else(|| "total payload byte length overflow".to_string())
+    }
+}
+
+/// Parsed `.cbin` (`CSP2` v1) 2D spatial stencil checkpoint header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spatial2dCbinHeader {
+    pub version: u32,
+    pub quant_mode: Spatial2dQuantMode,
+    pub layout: u8,
+    pub flags: u32,
+    pub config: Spatial2dConfig,
+    pub payload_len: u64,
+}
+
+/// Parses and validates a 48-byte `.cbin` (`CSP2` v1) header from a byte slice.
+pub fn parse_spatial2d_cbin_header(bytes: &[u8]) -> Result<Spatial2dCbinHeader, String> {
+    if bytes.len() < CBIN_SPATIAL2D_HEADER_BYTES {
+        return Err(format!(
+            "spatial2d .cbin too short for header: {} < {CBIN_SPATIAL2D_HEADER_BYTES}",
+            bytes.len()
+        ));
+    }
+    if bytes[0..4] != CBIN_SPATIAL2D_MAGIC {
+        return Err(format!("invalid spatial2d .cbin magic: {:?}", &bytes[0..4]));
+    }
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != CBIN_SPATIAL2D_VERSION {
+        return Err(format!(
+            "unsupported spatial2d .cbin version {version} (expected {CBIN_SPATIAL2D_VERSION})"
+        ));
+    }
+    let boundary = Spatial2dBoundary::from_u8(bytes[8])?;
+    let quant_mode = Spatial2dQuantMode::from_u8(bytes[9])?;
+    let layout = bytes[10];
+    if layout != CBIN_SPATIAL2D_LAYOUT_NHWC {
+        return Err(format!(
+            "unsupported spatial2d .cbin layout code {layout} (expected {CBIN_SPATIAL2D_LAYOUT_NHWC} NHWC)"
+        ));
+    }
+    if bytes[11] != 0 {
+        return Err(format!(
+            "unsupported non-zero spatial2d .cbin reserved byte: 0x{:02x}",
+            bytes[11]
+        ));
+    }
+    let flags = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    if flags != 0 {
+        return Err(format!(
+            "unsupported non-zero spatial2d .cbin flags: 0x{flags:08x}"
+        ));
+    }
+    let channels = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    let blocks = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+    let cond_dim = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize;
+    let reserved_u32 = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+    if reserved_u32 != 0 {
+        return Err(format!(
+            "unsupported non-zero spatial2d .cbin reserved_u32: 0x{reserved_u32:08x}"
+        ));
+    }
+    let schema_hash = u64::from_le_bytes([
+        bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
+    ]);
+    let payload_len = u64::from_le_bytes([
+        bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46], bytes[47],
+    ]);
+
+    let config = Spatial2dConfig {
+        channels,
+        blocks,
+        cond_dim,
+        boundary,
+        schema_hash,
+    };
+    config.validate()?;
+    let expected = config.expected_payload_len(quant_mode)?;
+    if payload_len != expected {
+        return Err(format!(
+            "spatial2d .cbin header payload_len mismatch: header={payload_len}, expected={expected}"
+        ));
+    }
+
+    Ok(Spatial2dCbinHeader {
+        version,
+        quant_mode,
+        layout,
+        flags,
+        config,
+        payload_len,
+    })
+}
+
+/// Reads and validates only the 48-byte header of a `.cbin` (`CSP2` v1) file.
+pub fn read_spatial2d_cbin_header(path: impl AsRef<Path>) -> Result<Spatial2dCbinHeader, String> {
+    let mut f = File::open(path).map_err(|e| format!("failed to open spatial2d .cbin: {e}"))?;
+    let mut buf = [0u8; CBIN_SPATIAL2D_HEADER_BYTES];
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("failed to read spatial2d .cbin header: {e}"))?;
+    parse_spatial2d_cbin_header(&buf)
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (zero unsafe)
+// ---------------------------------------------------------------------------
+
+/// Branchless auto-vectorizable IEEE-754 finiteness check (exponent bits != `0xFF`).
+#[inline]
+fn all_finite(xs: &[f32]) -> bool {
+    const EXP_MASK: u32 = 0x7F80_0000;
+    let mut bad = [0u32; 16];
+    let (chunks, rem) = xs.as_chunks::<16>();
+    for c in chunks {
+        for i in 0..16 {
+            bad[i] |= u32::from((c[i].to_bits() & EXP_MASK) == EXP_MASK);
+        }
+    }
+    let mut any_bad = 0u32;
+    for v in bad {
+        any_bad |= v;
+    }
+    for &v in rem {
+        any_bad |= u32::from((v.to_bits() & EXP_MASK) == EXP_MASK);
+    }
+    any_bad == 0
+}
+
+#[derive(Debug, Clone)]
+enum PointwiseLinear {
+    Fp32(PackedFp32Linear),
+    W8(QuantLinearW8),
+}
+
+impl PointwiseLinear {
+    fn from_row_major(
+        quant: Spatial2dQuantMode,
+        w: &[f32],
+        b: &[f32],
+        c: usize,
+    ) -> Result<Self, String> {
+        match quant {
+            Spatial2dQuantMode::Fp32 => Ok(Self::Fp32(PackedFp32Linear::from_row_major(w, b, c, c))),
+            Spatial2dQuantMode::PointwiseW8 => {
+                let lin = QuantLinearW8::try_from_f32_row_major(w, Some(b), c, c)
+                    .map_err(str::to_string)?;
+                if !lin.has_all_finite_scales() {
+                    return Err("non-finite W8 scale produced during PW1x1 quantization".into());
+                }
+                Ok(Self::W8(lin))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn forward_add_residual(
+        &self,
+        tier: SimdTier,
+        backend: VnniBackend,
+        z: &[f32],
+        pixels: usize,
+        q_sc: &mut QuantLinearScratch,
+        tmp: &mut [f32],
+        out: &mut [f32],
+    ) {
+        match self {
+            Self::Fp32(l) => {
+                l.forward(tier, z, pixels, tmp);
+                simd::add_inplace(tier, out, tmp);
+            }
+            Self::W8(l) => {
+                if backend == l.backend() {
+                    l.forward_add_residual(z, pixels, q_sc, out);
+                } else {
+                    l.forward_add_residual_with_backend(z, pixels, q_sc, out, backend);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn ram_bytes(&self) -> usize {
+        match self {
+            Self::Fp32(l) => l.ram_bytes(),
+            Self::W8(l) => l.ram_bytes(),
+        }
+    }
+
+    fn unpack_fp32_into(&self, dst: &mut Vec<f32>) -> Result<(), String> {
+        match self {
+            Self::Fp32(l) => {
+                l.unpack_into(dst);
+                Ok(())
+            }
+            Self::W8(_) => {
+                Err("to_fp32_weights is only supported for Spatial2dQuantMode::Fp32 models".into())
+            }
+        }
+    }
+
+    fn write_cbin<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        match self {
+            Self::Fp32(l) => l.write_cbin(w),
+            Self::W8(l) => {
+                l.write_w8_weights(w)?;
+                write_f32_slice(w, l.bias().expect("spatial2d PW1x1 linear has bias"))
+            }
+        }
+    }
+
+    fn read_cbin<R: Read>(
+        r: &mut R,
+        quant: Spatial2dQuantMode,
+        c: usize,
+    ) -> Result<Self, String> {
+        match quant {
+            Spatial2dQuantMode::Fp32 => Ok(Self::Fp32(PackedFp32Linear::read_cbin(r, c, c)?)),
+            Spatial2dQuantMode::PointwiseW8 => {
+                let lin = QuantLinearW8::read_w8(r, c, c, None)
+                    .map_err(|e| format!("failed to read PW1x1 W8 weights: {e}"))?;
+                let bias = read_finite_f32_vec(r, c)?.into_boxed_slice();
+                Ok(Self::W8(lin.with_bias(bias)))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Spatial2dBlock {
+    /// `[9, C]` row-major FP32 depthwise 3×3 weights for offsets `(-1,-1)..(+1,+1)`.
+    dw_w: Box<[f32]>,
+    /// `[C]` FP32 depthwise bias.
+    dw_b: Box<[f32]>,
+    /// `[C, C]` + `[C]` pointwise 1×1 projection (FP32 or `W8/u7`).
+    pw: PointwiseLinear,
+}
+
+impl Spatial2dBlock {
+    #[inline]
+    fn ram_bytes(&self) -> usize {
+        (self.dw_w.len() + self.dw_b.len()) * core::mem::size_of::<f32>() + self.pw.ram_bytes()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct NHWC Depthwise 3x3 Cross-Correlation + Fused Optional FiLM (0 unsafe)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn apply_film_slice(dst: &mut [f32], gamma: &[f32], beta: &[f32]) {
+    let c = dst.len();
+    let dst = &mut dst[..c];
+    let gamma = &gamma[..c];
+    let beta = &beta[..c];
+    let (d16, d_rem) = dst.as_chunks_mut::<16>();
+    let (g16, g_rem) = gamma.as_chunks::<16>();
+    let (b16, b_rem) = beta.as_chunks::<16>();
+    for ((dv, gv), bv) in d16.iter_mut().zip(g16.iter()).zip(b16.iter()) {
+        for i in 0..16 {
+            dv[i] = (1.0 + gv[i]) * dv[i] + bv[i];
+        }
+    }
+    for ((dv, &gv), &bv) in d_rem.iter_mut().zip(g_rem.iter()).zip(b_rem.iter()) {
+        *dv = (1.0 + gv) * (*dv) + bv;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn dw3x3_border_pixel(
+    img: &[f32],
+    h: usize,
+    w: usize,
+    c: usize,
+    y: usize,
+    x: usize,
+    boundary: Spatial2dBoundary,
+    dw_w: &[f32],
+    dw_b: &[f32],
+    film: Option<(&[f32], &[f32])>,
+    dst: &mut [f32],
+) {
+    let dst = &mut dst[..c];
+    dst.copy_from_slice(&dw_b[..c]);
+    let row_stride = w * c;
+    let yi = y as isize;
+    let xi = x as isize;
+    let hi = h as isize;
+    let wi = w as isize;
+
+    for ky in 0..3usize {
+        let ny = yi + ky as isize - 1;
+        let sy = match boundary {
+            Spatial2dBoundary::ZeroPad => {
+                if ny < 0 || ny >= hi {
+                    continue;
+                }
+                ny as usize
+            }
+            Spatial2dBoundary::ClampEdge => ny.clamp(0, hi - 1) as usize,
+        };
+        let row_off = sy * row_stride;
+        for kx in 0..3usize {
+            let nx = xi + kx as isize - 1;
+            let sx = match boundary {
+                Spatial2dBoundary::ZeroPad => {
+                    if nx < 0 || nx >= wi {
+                        continue;
+                    }
+                    nx as usize
+                }
+                Spatial2dBoundary::ClampEdge => nx.clamp(0, wi - 1) as usize,
+            };
+            let src = &img[row_off + sx * c..row_off + (sx + 1) * c];
+            let k_off = (ky * 3 + kx) * c;
+            let wk = &dw_w[k_off..k_off + c];
+            let (d8, d_rem) = dst.as_chunks_mut::<8>();
+            let (s8, s_rem) = src.as_chunks::<8>();
+            let (w8, w_rem) = wk.as_chunks::<8>();
+            for ((dv, sv), wv) in d8.iter_mut().zip(s8.iter()).zip(w8.iter()) {
+                for i in 0..8 {
+                    dv[i] += sv[i] * wv[i];
+                }
+            }
+            for ((dv, &sv), &wv) in d_rem.iter_mut().zip(s_rem.iter()).zip(w_rem.iter()) {
+                *dv += sv * wv;
+            }
+        }
+    }
+
+    if let Some((gamma, beta)) = film {
+        apply_film_slice(dst, gamma, beta);
+    }
+}
+
+/// Branch-free interior row `(1..w-1)` specialized for `C % 16 == 0` with hoisted weights and
+/// 3-pixel horizontal register reuse (3 loads/pixel instead of 9, 0 bounds checks).
+#[allow(clippy::too_many_arguments)]
+fn dw3x3_interior_row_c16<const HAS_FILM: bool>(
+    top_row: &[f32],
+    mid_row: &[f32],
+    bot_row: &[f32],
+    out_row: &mut [f32],
+    w: usize,
+    n16: usize,
+    dw_w: &[f32],
+    dw_b: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+) {
+    let c = n16 * 16;
+    let row_chunks = w * n16;
+    let top_c = &top_row.as_chunks::<16>().0[..row_chunks];
+    let mid_c = &mid_row.as_chunks::<16>().0[..row_chunks];
+    let bot_c = &bot_row.as_chunks::<16>().0[..row_chunks];
+    let out_c = &mut out_row.as_chunks_mut::<16>().0[..row_chunks];
+
+    let w0_c = &dw_w[0..c].as_chunks::<16>().0[..n16];
+    let w1_c = &dw_w[c..2 * c].as_chunks::<16>().0[..n16];
+    let w2_c = &dw_w[2 * c..3 * c].as_chunks::<16>().0[..n16];
+    let w3_c = &dw_w[3 * c..4 * c].as_chunks::<16>().0[..n16];
+    let w4_c = &dw_w[4 * c..5 * c].as_chunks::<16>().0[..n16];
+    let w5_c = &dw_w[5 * c..6 * c].as_chunks::<16>().0[..n16];
+    let w6_c = &dw_w[6 * c..7 * c].as_chunks::<16>().0[..n16];
+    let w7_c = &dw_w[7 * c..8 * c].as_chunks::<16>().0[..n16];
+    let w8_c = &dw_w[8 * c..9 * c].as_chunks::<16>().0[..n16];
+    let bias_c = &dw_b[..c].as_chunks::<16>().0[..n16];
+
+    let gamma_c = if HAS_FILM {
+        &gamma[..c].as_chunks::<16>().0[..n16]
+    } else {
+        &[][..]
+    };
+    let beta_c = if HAS_FILM {
+        &beta[..c].as_chunks::<16>().0[..n16]
+    } else {
+        &[][..]
+    };
+
+    let out_end = (w - 1) * n16;
+    for g in 0..n16 {
+        let w0 = w0_c[g];
+        let w1 = w1_c[g];
+        let w2 = w2_c[g];
+        let w3 = w3_c[g];
+        let w4 = w4_c[g];
+        let w5 = w5_c[g];
+        let w6 = w6_c[g];
+        let w7 = w7_c[g];
+        let w8 = w8_c[g];
+        let bv = bias_c[g];
+        let (sv, fb) = if HAS_FILM {
+            let mut s = [0.0f32; 16];
+            let gg = gamma_c[g];
+            for i in 0..16 {
+                s[i] = 1.0 + gg[i];
+            }
+            (s, beta_c[g])
+        } else {
+            ([1.0f32; 16], [0.0f32; 16])
+        };
+
+        let mut t0 = top_c[g];
+        let mut t1 = top_c[n16 + g];
+        let mut m0 = mid_c[g];
+        let mut m1 = mid_c[n16 + g];
+        let mut b0 = bot_c[g];
+        let mut b1 = bot_c[n16 + g];
+
+        let top_iter = top_c[2 * n16 + g..].iter().step_by(n16);
+        let mid_iter = mid_c[2 * n16 + g..].iter().step_by(n16);
+        let bot_iter = bot_c[2 * n16 + g..].iter().step_by(n16);
+        let out_iter = out_c[n16 + g..out_end].iter_mut().step_by(n16);
+
+        for (((t2, m2), b2), dst) in top_iter.zip(mid_iter).zip(bot_iter).zip(out_iter) {
+            let mut acc = bv;
+            for i in 0..16 {
+                acc[i] = acc[i]
+                    + t0[i] * w0[i]
+                    + t1[i] * w1[i]
+                    + t2[i] * w2[i]
+                    + m0[i] * w3[i]
+                    + m1[i] * w4[i]
+                    + m2[i] * w5[i]
+                    + b0[i] * w6[i]
+                    + b1[i] * w7[i]
+                    + b2[i] * w8[i];
+            }
+            if HAS_FILM {
+                for i in 0..16 {
+                    acc[i] = sv[i] * acc[i] + fb[i];
+                }
+            }
+            *dst = acc;
+            t0 = t1;
+            t1 = *t2;
+            m0 = m1;
+            m1 = *m2;
+            b0 = b1;
+            b1 = *b2;
+        }
+    }
+}
+
+/// Branch-free interior row `(1..w-1)` for arbitrary channel count `C` (handles odd/small `C` tails).
+#[allow(clippy::too_many_arguments)]
+fn dw3x3_interior_row_generic<const HAS_FILM: bool>(
+    top_row: &[f32],
+    mid_row: &[f32],
+    bot_row: &[f32],
+    out_row: &mut [f32],
+    w: usize,
+    c: usize,
+    dw_w: &[f32],
+    dw_b: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+) {
+    let w0 = &dw_w[0..c];
+    let w1 = &dw_w[c..2 * c];
+    let w2 = &dw_w[2 * c..3 * c];
+    let w3 = &dw_w[3 * c..4 * c];
+    let w4 = &dw_w[4 * c..5 * c];
+    let w5 = &dw_w[5 * c..6 * c];
+    let w6 = &dw_w[6 * c..7 * c];
+    let w7 = &dw_w[7 * c..8 * c];
+    let w8 = &dw_w[8 * c..9 * c];
+    let bias = &dw_b[..c];
+
+    for x in 1..(w - 1) {
+        let p0 = (x - 1) * c;
+        let p1 = x * c;
+        let p2 = (x + 1) * c;
+        let t0 = &top_row[p0..p1];
+        let t1 = &top_row[p1..p2];
+        let t2 = &top_row[p2..p2 + c];
+        let m0 = &mid_row[p0..p1];
+        let m1 = &mid_row[p1..p2];
+        let m2 = &mid_row[p2..p2 + c];
+        let b0 = &bot_row[p0..p1];
+        let b1 = &bot_row[p1..p2];
+        let b2 = &bot_row[p2..p2 + c];
+        let dst = &mut out_row[p1..p2];
+
+        for ch in 0..c {
+            let mut v = bias[ch]
+                + t0[ch] * w0[ch]
+                + t1[ch] * w1[ch]
+                + t2[ch] * w2[ch]
+                + m0[ch] * w3[ch]
+                + m1[ch] * w4[ch]
+                + m2[ch] * w5[ch]
+                + b0[ch] * w6[ch]
+                + b1[ch] * w7[ch]
+                + b2[ch] * w8[ch];
+            if HAS_FILM {
+                v = (1.0 + gamma[ch]) * v + beta[ch];
+            }
+            dst[ch] = v;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dw3x3_image<const HAS_FILM: bool>(
+    img: &[f32],
+    z_img: &mut [f32],
+    h: usize,
+    w: usize,
+    c: usize,
+    boundary: Spatial2dBoundary,
+    dw_w: &[f32],
+    dw_b: &[f32],
+    gamma: &[f32],
+    beta: &[f32],
+) {
+    let row_stride = w * c;
+    let film_opt = if HAS_FILM { Some((gamma, beta)) } else { None };
+
+    // Top row (y = 0)
+    for x in 0..w {
+        let off = x * c;
+        dw3x3_border_pixel(
+            img,
+            h,
+            w,
+            c,
+            0,
+            x,
+            boundary,
+            dw_w,
+            dw_b,
+            film_opt,
+            &mut z_img[off..off + c],
+        );
+    }
+
+    // Middle rows (y = 1..h-1)
+    if h >= 3 {
+        let use_c16 = c.is_multiple_of(16);
+        let n16 = c / 16;
+        for y in 1..(h - 1) {
+            let row_off = y * row_stride;
+            // Left border pixel (x = 0)
+            dw3x3_border_pixel(
+                img,
+                h,
+                w,
+                c,
+                y,
+                0,
+                boundary,
+                dw_w,
+                dw_b,
+                film_opt,
+                &mut z_img[row_off..row_off + c],
+            );
+
+            // Branch-free interior columns (x = 1..w-1)
+            if w >= 3 {
+                let top_row = &img[(y - 1) * row_stride..y * row_stride];
+                let mid_row = &img[row_off..row_off + row_stride];
+                let bot_row = &img[(y + 1) * row_stride..(y + 2) * row_stride];
+                let out_row = &mut z_img[row_off..row_off + row_stride];
+                if use_c16 {
+                    dw3x3_interior_row_c16::<HAS_FILM>(
+                        top_row, mid_row, bot_row, out_row, w, n16, dw_w, dw_b, gamma, beta,
+                    );
+                } else {
+                    dw3x3_interior_row_generic::<HAS_FILM>(
+                        top_row, mid_row, bot_row, out_row, w, c, dw_w, dw_b, gamma, beta,
+                    );
+                }
+            }
+
+            // Right border pixel (x = w - 1)
+            if w >= 2 {
+                let right_off = row_off + (w - 1) * c;
+                dw3x3_border_pixel(
+                    img,
+                    h,
+                    w,
+                    c,
+                    y,
+                    w - 1,
+                    boundary,
+                    dw_w,
+                    dw_b,
+                    film_opt,
+                    &mut z_img[right_off..right_off + c],
+                );
+            }
+        }
+    }
+
+    // Bottom row (y = h - 1, when h >= 2)
+    if h >= 2 {
+        let y = h - 1;
+        let row_off = y * row_stride;
+        for x in 0..w {
+            let off = row_off + x * c;
+            dw3x3_border_pixel(
+                img,
+                h,
+                w,
+                c,
+                y,
+                x,
+                boundary,
+                dw_w,
+                dw_b,
+                film_opt,
+                &mut z_img[off..off + c],
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Zero-Alloc Scratch & CPU Runtime
+// ---------------------------------------------------------------------------
+
+/// Caller-owned reusable scratch buffer for zero-allocation [`CpuSpatial2dNet::forward_into`].
+#[derive(Debug, Clone, Default)]
+pub struct Spatial2dScratch {
+    z: Vec<f32>,
+    pw_tmp: Vec<f32>,
+    film: Vec<f32>,
+    quant: QuantLinearScratch,
+}
+
+impl Spatial2dScratch {
+    /// Creates an empty scratch buffer that sizes itself once on first call / warmup.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-allocates scratch buffers sufficient for `(max_b, max_h, max_w)` on `cfg` + `quant_mode`.
+    pub fn for_shape(
+        cfg: &Spatial2dConfig,
+        quant_mode: Spatial2dQuantMode,
+        max_b: usize,
+        max_h: usize,
+        max_w: usize,
+    ) -> Self {
+        let mut sc = Self::new();
+        let pixels = max_b
+            .checked_mul(max_h)
+            .and_then(|v| v.checked_mul(max_w))
+            .expect("Spatial2dScratch::for_shape: max_b * max_h * max_w overflow");
+        let n_elems = pixels
+            .checked_mul(cfg.channels)
+            .expect("Spatial2dScratch::for_shape: pixels * channels overflow");
+        let film_elems = if cfg.cond_dim > 0 {
+            let film_out = cfg
+                .checked_film_out_dim()
+                .expect("Spatial2dScratch::for_shape: film_out overflow");
+            max_b
+                .checked_mul(film_out)
+                .expect("Spatial2dScratch::for_shape: max_b * film_out overflow")
+        } else {
+            0
+        };
+        sc.ensure_capacity(n_elems, pixels, cfg.channels, film_elems, quant_mode);
+        sc
+    }
+
+    #[inline]
+    fn ensure_capacity(
+        &mut self,
+        n_elems: usize,
+        pixels: usize,
+        channels: usize,
+        film_elems: usize,
+        quant_mode: Spatial2dQuantMode,
+    ) {
+        let need_pw_tmp = if quant_mode == Spatial2dQuantMode::Fp32 {
+            n_elems
+        } else {
+            0
+        };
+        if self.z.len() < n_elems || self.pw_tmp.len() < need_pw_tmp || self.film.len() < film_elems
+        {
+            self.grow_cold(n_elems, need_pw_tmp, film_elems);
+        }
+        if quant_mode == Spatial2dQuantMode::PointwiseW8 {
+            self.quant.ensure_capacity(pixels, channels);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_cold(&mut self, need_z: usize, need_pw_tmp: usize, need_film: usize) {
+        if self.z.len() < need_z {
+            self.z.resize(need_z, 0.0);
+        }
+        if self.pw_tmp.len() < need_pw_tmp {
+            self.pw_tmp.resize(need_pw_tmp, 0.0);
+        }
+        if self.film.len() < need_film {
+            self.film.resize(need_film, 0.0);
+        }
+    }
+
+    /// Resident heap bytes currently held by this scratch buffer.
+    #[inline]
+    pub fn ram_bytes(&self) -> usize {
+        (self.z.capacity() + self.pw_tmp.capacity() + self.film.capacity())
+            * core::mem::size_of::<f32>()
+            + self.quant.ram_bytes()
+    }
+}
+
+/// Zero-`unsafe`, zero-allocation CPU runtime for 2D residual stencil networks (`DW3x3 + FiLM + SiLU + PW1x1`).
+#[derive(Debug, Clone)]
+pub struct CpuSpatial2dNet {
+    config: Spatial2dConfig,
+    quant_mode: Spatial2dQuantMode,
+    film_linear: Option<PackedFp32Linear>,
+    blocks: Vec<Spatial2dBlock>,
+    fp32_tier: SimdTier,
+    backend: VnniBackend,
+}
+
+impl CpuSpatial2dNet {
+    /// Builds a [`CpuSpatial2dNet`] from canonical flat FP32 weights, validating finiteness and
+    /// quantizing PW1x1 matrices according to `quant_mode` (DW3x3 & FiLM always stay FP32).
+    pub fn from_fp32_weights(
+        cfg: Spatial2dConfig,
+        weights: &[f32],
+        quant_mode: Spatial2dQuantMode,
+    ) -> Result<Self, String> {
+        cfg.validate()?;
+        let expected = cfg.checked_param_count()?;
+        if weights.len() != expected {
+            return Err(format!(
+                "spatial2d weight length mismatch: got {}, expected {expected}",
+                weights.len()
+            ));
+        }
+        if !all_finite(weights) {
+            return Err("non-finite FP32 value in spatial2d weights".into());
+        }
+
+        let c = cfg.channels;
+        let mut cursor = 0usize;
+        let mut take = |n: usize| -> &[f32] {
+            let sl = &weights[cursor..cursor + n];
+            cursor += n;
+            sl
+        };
+
+        let film_linear = if cfg.cond_dim > 0 {
+            let film_out = cfg.checked_film_out_dim()?;
+            let fw = take(cfg.cond_dim * film_out);
+            let fb = take(film_out);
+            Some(PackedFp32Linear::from_row_major(
+                fw,
+                fb,
+                cfg.cond_dim,
+                film_out,
+            ))
+        } else {
+            None
+        };
+
+        let mut blocks = Vec::with_capacity(cfg.blocks);
+        for _ in 0..cfg.blocks {
+            let dw_w = Box::<[f32]>::from(take(9 * c));
+            let dw_b = Box::<[f32]>::from(take(c));
+            let pw_w = take(c * c);
+            let pw_b = take(c);
+            let pw = PointwiseLinear::from_row_major(quant_mode, pw_w, pw_b, c)?;
+            blocks.push(Spatial2dBlock { dw_w, dw_b, pw });
+        }
+        debug_assert_eq!(cursor, expected);
+
+        Ok(Self {
+            config: cfg,
+            quant_mode,
+            film_linear,
+            blocks,
+            fp32_tier: active_tier(),
+            backend: active_vnni_backend(),
+        })
+    }
+
+    /// Deterministic initialization (Xavier DW3x3/PW1x1, identity zero-initialized FiLM).
+    pub fn deterministic_init(
+        cfg: Spatial2dConfig,
+        quant_mode: Spatial2dQuantMode,
+        seed: u64,
+    ) -> Result<Self, String> {
+        cfg.validate()?;
+        let expected = cfg.checked_param_count()?;
+        let mut flat = Vec::with_capacity(expected);
+        let mut rng = SplitMix64::new(seed);
+        let c = cfg.channels;
+
+        if cfg.cond_dim > 0 {
+            let film_out = cfg.checked_film_out_dim()?;
+            flat.extend(core::iter::repeat_n(0.0f32, cfg.cond_dim * film_out + film_out));
+        }
+
+        let dw_bound = (1.0f32 / 9.0f32).sqrt();
+        let pw_bound = (6.0f32 / (2 * c) as f32).sqrt() * 0.25;
+        for _ in 0..cfg.blocks {
+            for _ in 0..(9 * c) {
+                flat.push((rng.next_f32() * 2.0 - 1.0) * dw_bound);
+            }
+            for _ in 0..c {
+                flat.push((rng.next_f32() * 2.0 - 1.0) * 0.02);
+            }
+            for _ in 0..(c * c) {
+                flat.push((rng.next_f32() * 2.0 - 1.0) * pw_bound);
+            }
+            for _ in 0..c {
+                flat.push((rng.next_f32() * 2.0 - 1.0) * 0.02);
+            }
+        }
+        Self::from_fp32_weights(cfg, &flat, quant_mode)
+    }
+
+    #[inline]
+    pub const fn config(&self) -> &Spatial2dConfig {
+        &self.config
+    }
+
+    #[inline]
+    pub const fn quant_mode(&self) -> Spatial2dQuantMode {
+        self.quant_mode
+    }
+
+    #[inline]
+    pub const fn fp32_tier(&self) -> SimdTier {
+        self.fp32_tier
+    }
+
+    #[inline]
+    pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        self.fp32_tier = tier;
+        self
+    }
+
+    #[inline]
+    pub const fn backend(&self) -> VnniBackend {
+        self.backend
+    }
+
+    #[inline]
+    pub fn with_backend(mut self, backend: VnniBackend) -> Self {
+        assert_vnni_backend_supported(backend);
+        self.backend = backend;
+        self
+    }
+
+    /// Resident heap bytes held by weights, scales, biases, and optional FiLM projection.
+    pub fn ram_bytes(&self) -> usize {
+        let film_bytes = self.film_linear.as_ref().map_or(0, PackedFp32Linear::ram_bytes);
+        let blk_bytes: usize = self.blocks.iter().map(Spatial2dBlock::ram_bytes).sum();
+        film_bytes + blk_bytes
+    }
+
+    /// Returns an empty reusable scratch buffer (sizes itself on first call / warmup).
+    pub fn scratch(&self) -> Spatial2dScratch {
+        Spatial2dScratch::new()
+    }
+
+    /// Pre-allocates a reusable scratch buffer for up to `(max_b, max_h, max_w)`.
+    pub fn scratch_for(&self, max_b: usize, max_h: usize, max_w: usize) -> Spatial2dScratch {
+        Spatial2dScratch::for_shape(&self.config, self.quant_mode, max_b, max_h, max_w)
+    }
+
+    /// Unpacks canonical flat FP32 weights (supported when `quant_mode == Spatial2dQuantMode::Fp32`).
+    pub fn to_fp32_weights(&self) -> Result<Vec<f32>, String> {
+        let mut flat = Vec::with_capacity(self.config.checked_param_count()?);
+        if let Some(ref fl) = self.film_linear {
+            fl.unpack_into(&mut flat);
+        }
+        for blk in &self.blocks {
+            flat.extend_from_slice(&blk.dw_w);
+            flat.extend_from_slice(&blk.dw_b);
+            blk.pw.unpack_fp32_into(&mut flat)?;
+        }
+        Ok(flat)
+    }
+
+    /// Zero-allocation (once warmed) forward pass on contiguous NHWC `[b, h, w, C]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_into(
+        &self,
+        input_nhwc: &[f32],
+        b: usize,
+        h: usize,
+        w: usize,
+        cond_opt: Option<&[f32]>,
+        out_nhwc: &mut [f32],
+        scratch: &mut Spatial2dScratch,
+    ) -> Result<(), String> {
+        let cfg = &self.config;
+        let c = cfg.channels;
+        match (cfg.cond_dim > 0, cond_opt) {
+            (true, None) => {
+                return Err(format!(
+                    "cond tensor is required when cond_dim={} > 0",
+                    cfg.cond_dim
+                ));
+            }
+            (false, Some(_)) => {
+                return Err("unexpected cond tensor when cond_dim == 0".into());
+            }
+            _ => {}
+        }
+
+        let hw = h
+            .checked_mul(w)
+            .ok_or_else(|| "h * w overflow".to_string())?;
+        let pixels = b
+            .checked_mul(hw)
+            .ok_or_else(|| "b * h * w overflow".to_string())?;
+        let n_elems = pixels
+            .checked_mul(c)
+            .ok_or_else(|| "b * h * w * channels overflow".to_string())?;
+
+        if input_nhwc.len() < n_elems {
+            return Err(format!(
+                "input_nhwc slice too short: {} < b*h*w*c={n_elems}",
+                input_nhwc.len()
+            ));
+        }
+        if out_nhwc.len() < n_elems {
+            return Err(format!(
+                "out_nhwc slice too short: {} < b*h*w*c={n_elems}",
+                out_nhwc.len()
+            ));
+        }
+
+        let cond_elems = if let Some(cond) = cond_opt {
+            let need_c = b
+                .checked_mul(cfg.cond_dim)
+                .ok_or_else(|| "b * cond_dim overflow".to_string())?;
+            if cond.len() < need_c {
+                return Err(format!(
+                    "cond slice too short: {} < b*cond_dim={need_c}",
+                    cond.len()
+                ));
+            }
+            if !all_finite(&cond[..need_c]) {
+                return Err("non-finite value in spatial2d cond input".into());
+            }
+            need_c
+        } else {
+            0
+        };
+
+        if !all_finite(&input_nhwc[..n_elems]) {
+            return Err("non-finite value in spatial2d input_nhwc".into());
+        }
+
+        if n_elems == 0 {
+            return Ok(());
+        }
+
+        let film_stride = cfg.checked_film_out_dim()?;
+        let film_elems = b
+            .checked_mul(film_stride)
+            .ok_or_else(|| "b * film_out overflow".to_string())?;
+        scratch.ensure_capacity(n_elems, pixels, c, film_elems, self.quant_mode);
+
+        let tier = self.fp32_tier;
+        let backend = self.backend;
+        let img_elems = hw * c;
+
+        if let (Some(film_lin), Some(cond)) = (&self.film_linear, cond_opt) {
+            film_lin.forward(tier, &cond[..cond_elems], b, &mut scratch.film[..film_elems]);
+        }
+
+        let out_slice = &mut out_nhwc[..n_elems];
+        out_slice.copy_from_slice(&input_nhwc[..n_elems]);
+
+        let has_film = self.film_linear.is_some();
+        for (blk_idx, blk) in self.blocks.iter().enumerate() {
+            let z_slice = &mut scratch.z[..n_elems];
+            if has_film {
+                let blk_film_off = blk_idx * 2 * c;
+                for bi in 0..b {
+                    let img_off = bi * img_elems;
+                    let f_base = bi * film_stride + blk_film_off;
+                    let gamma = &scratch.film[f_base..f_base + c];
+                    let beta = &scratch.film[f_base + c..f_base + 2 * c];
+                    dw3x3_image::<true>(
+                        &out_slice[img_off..img_off + img_elems],
+                        &mut z_slice[img_off..img_off + img_elems],
+                        h,
+                        w,
+                        c,
+                        cfg.boundary,
+                        &blk.dw_w,
+                        &blk.dw_b,
+                        gamma,
+                        beta,
+                    );
+                }
+            } else {
+                for bi in 0..b {
+                    let img_off = bi * img_elems;
+                    dw3x3_image::<false>(
+                        &out_slice[img_off..img_off + img_elems],
+                        &mut z_slice[img_off..img_off + img_elems],
+                        h,
+                        w,
+                        c,
+                        cfg.boundary,
+                        &blk.dw_w,
+                        &blk.dw_b,
+                        &[],
+                        &[],
+                    );
+                }
+            }
+
+            simd::silu_inplace(tier, z_slice);
+
+            let pw_tmp = if self.quant_mode == Spatial2dQuantMode::Fp32 {
+                &mut scratch.pw_tmp[..n_elems]
+            } else {
+                &mut [][..]
+            };
+            blk.pw.forward_add_residual(
+                tier,
+                backend,
+                z_slice,
+                pixels,
+                &mut scratch.quant,
+                pw_tmp,
+                out_slice,
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Serializes this model in `.cbin` (`CSP2` v1) format into `dst`.
+    pub fn write_cbin(&self, dst: &mut Vec<u8>) -> Result<(), String> {
+        let cfg = &self.config;
+        cfg.validate()?;
+        let payload_len = cfg.expected_payload_len(self.quant_mode)?;
+        let total_bytes = (CBIN_SPATIAL2D_HEADER_BYTES as u64)
+            .checked_add(payload_len)
+            .ok_or_else(|| "spatial2d .cbin total size overflow".to_string())?
+            as usize;
+        dst.reserve(total_bytes);
+        let start_len = dst.len();
+
+        dst.extend_from_slice(&CBIN_SPATIAL2D_MAGIC);
+        dst.extend_from_slice(&CBIN_SPATIAL2D_VERSION.to_le_bytes());
+        dst.push(cfg.boundary.to_u8());
+        dst.push(self.quant_mode.to_u8());
+        dst.push(CBIN_SPATIAL2D_LAYOUT_NHWC);
+        dst.push(0u8); // reserved_u8
+        dst.extend_from_slice(&0u32.to_le_bytes()); // flags = 0
+        dst.extend_from_slice(&(cfg.channels as u32).to_le_bytes());
+        dst.extend_from_slice(&(cfg.blocks as u32).to_le_bytes());
+        dst.extend_from_slice(&(cfg.cond_dim as u32).to_le_bytes());
+        dst.extend_from_slice(&0u32.to_le_bytes()); // reserved_u32 = 0
+        dst.extend_from_slice(&cfg.schema_hash.to_le_bytes());
+        dst.extend_from_slice(&payload_len.to_le_bytes());
+        debug_assert_eq!(dst.len() - start_len, CBIN_SPATIAL2D_HEADER_BYTES);
+
+        let write_payload = |w: &mut Vec<u8>| -> io::Result<()> {
+            if let Some(ref fl) = self.film_linear {
+                fl.write_cbin(w)?;
+            }
+            for blk in &self.blocks {
+                write_f32_slice(w, &blk.dw_w)?;
+                write_f32_slice(w, &blk.dw_b)?;
+                blk.pw.write_cbin(w)?;
+            }
+            Ok(())
+        };
+
+        write_payload(dst).map_err(|e| format!("failed to write spatial2d .cbin payload: {e}"))?;
+        let written_payload = (dst.len() - start_len - CBIN_SPATIAL2D_HEADER_BYTES) as u64;
+        if written_payload != payload_len {
+            return Err(format!(
+                "internal spatial2d .cbin payload mismatch: wrote {written_payload}, expected {payload_len}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Serializes this model into a standalone `.cbin` (`CSP2` v1) byte vector.
+    pub fn to_cbin_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        self.write_cbin(&mut out)?;
+        Ok(out)
+    }
+
+    /// Writes this model to disk in `.cbin` (`CSP2` v1) format with explicit flush.
+    pub fn save_cbin(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let bytes = self
+            .to_cbin_bytes()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        writer.write_all(&bytes)?;
+        writer.flush()
+    }
+
+    /// Parses and validates a `.cbin` (`CSP2` v1) byte buffer into a ready-to-run [`CpuSpatial2dNet`].
+    pub fn from_cbin_bytes(
+        bytes: &[u8],
+        expected_schema_hash: Option<u64>,
+    ) -> Result<Self, String> {
+        let hdr = parse_spatial2d_cbin_header(bytes)?;
+        if let Some(expected) = expected_schema_hash
+            && hdr.config.schema_hash != expected
+        {
+            return Err(format!(
+                "spatial2d .cbin schema_hash mismatch: file=0x{:016x}, expected=0x{expected:016x}",
+                hdr.config.schema_hash
+            ));
+        }
+        let expected_total = (CBIN_SPATIAL2D_HEADER_BYTES as u64)
+            .checked_add(hdr.payload_len)
+            .ok_or_else(|| "spatial2d .cbin total byte length overflow".to_string())?;
+        if (bytes.len() as u64) != expected_total {
+            return Err(format!(
+                "spatial2d .cbin byte length mismatch: actual={}, expected={expected_total}",
+                bytes.len()
+            ));
+        }
+
+        let cfg = hdr.config;
+        let q = hdr.quant_mode;
+        let c = cfg.channels;
+        let mut cursor = Cursor::new(&bytes[CBIN_SPATIAL2D_HEADER_BYTES..]);
+
+        let film_linear = if cfg.cond_dim > 0 {
+            let film_out = cfg.checked_film_out_dim()?;
+            Some(PackedFp32Linear::read_cbin(
+                &mut cursor,
+                cfg.cond_dim,
+                film_out,
+            )?)
+        } else {
+            None
+        };
+
+        let mut blocks = Vec::with_capacity(cfg.blocks);
+        for _ in 0..cfg.blocks {
+            let dw_w = read_finite_f32_vec(&mut cursor, 9 * c)?.into_boxed_slice();
+            let dw_b = read_finite_f32_vec(&mut cursor, c)?.into_boxed_slice();
+            let pw = PointwiseLinear::read_cbin(&mut cursor, q, c)?;
+            blocks.push(Spatial2dBlock { dw_w, dw_b, pw });
+        }
+
+        if cursor.position() != hdr.payload_len {
+            return Err(format!(
+                "spatial2d .cbin payload cursor mismatch: consumed={}, expected={}",
+                cursor.position(),
+                hdr.payload_len
+            ));
+        }
+
+        Ok(Self {
+            config: cfg,
+            quant_mode: q,
+            film_linear,
+            blocks,
+            fp32_tier: active_tier(),
+            backend: active_vnni_backend(),
+        })
+    }
+
+    /// Loads and validates a `.cbin` (`CSP2` v1) file from disk.
+    pub fn load_cbin(
+        path: impl AsRef<Path>,
+        expected_schema_hash: Option<u64>,
+    ) -> Result<Self, String> {
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("failed to read spatial2d .cbin: {e}"))?;
+        Self::from_cbin_bytes(&bytes, expected_schema_hash)
+    }
+}

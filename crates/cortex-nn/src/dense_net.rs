@@ -392,7 +392,7 @@ pub fn read_dense_cbin_header(path: impl AsRef<Path>) -> Result<DenseCbinHeader,
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn assert_vnni_backend_supported(backend: VnniBackend) {
+pub(crate) fn assert_vnni_backend_supported(backend: VnniBackend) {
     let ok = match backend {
         VnniBackend::Scalar => true,
         VnniBackend::Avx2 => has_avx2_u7(),
@@ -406,14 +406,14 @@ fn assert_vnni_backend_supported(backend: VnniBackend) {
 }
 
 #[inline]
-fn write_f32_slice<W: Write>(w: &mut W, data: &[f32]) -> io::Result<()> {
+pub(crate) fn write_f32_slice<W: Write>(w: &mut W, data: &[f32]) -> io::Result<()> {
     for &v in data {
         w.write_all(&v.to_le_bytes())?;
     }
     Ok(())
 }
 
-fn read_finite_f32_vec<R: Read>(r: &mut R, len: usize) -> Result<Vec<f32>, String> {
+pub(crate) fn read_finite_f32_vec<R: Read>(r: &mut R, len: usize) -> Result<Vec<f32>, String> {
     let byte_len = len
         .checked_mul(4)
         .ok_or_else(|| "f32 buffer byte length overflow".to_string())?;
@@ -507,7 +507,7 @@ fn film_apply_row(tier: SimdTier, h: &mut [f32], film: &[f32]) {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct PackedFp32Linear {
+pub(crate) struct PackedFp32Linear {
     d_in: usize,
     d_out: usize,
     w_packed: AlignedBuf,
@@ -515,7 +515,7 @@ struct PackedFp32Linear {
 }
 
 impl PackedFp32Linear {
-    fn from_row_major(w: &[f32], b: &[f32], d_in: usize, d_out: usize) -> Self {
+    pub(crate) fn from_row_major(w: &[f32], b: &[f32], d_in: usize, d_out: usize) -> Self {
         debug_assert_eq!(w.len(), d_in * d_out);
         debug_assert_eq!(b.len(), d_out);
         Self {
@@ -527,7 +527,7 @@ impl PackedFp32Linear {
     }
 
     #[inline]
-    fn forward(&self, tier: SimdTier, x: &[f32], rows: usize, out: &mut [f32]) {
+    pub(crate) fn forward(&self, tier: SimdTier, x: &[f32], rows: usize, out: &mut [f32]) {
         if rows == 0 {
             return;
         }
@@ -544,11 +544,11 @@ impl PackedFp32Linear {
     }
 
     #[inline]
-    fn ram_bytes(&self) -> usize {
+    pub(crate) fn ram_bytes(&self) -> usize {
         (self.w_packed.as_slice().len() + self.bias.len()) * core::mem::size_of::<f32>()
     }
 
-    fn unpack_into(&self, dst: &mut Vec<f32>) {
+    pub(crate) fn unpack_into(&self, dst: &mut Vec<f32>) {
         let start = dst.len();
         dst.resize(start + self.d_in * self.d_out, 0.0);
         let out = &mut dst[start..];
@@ -568,7 +568,7 @@ impl PackedFp32Linear {
         dst.extend_from_slice(&self.bias);
     }
 
-    fn write_cbin<W: Write>(&self, w: &mut W) -> io::Result<()> {
+    pub(crate) fn write_cbin<W: Write>(&self, w: &mut W) -> io::Result<()> {
         let packed = self.w_packed.as_slice();
         let panel_elems = self.d_in * 64;
         let mut row = vec![0.0f32; self.d_out];
@@ -585,7 +585,7 @@ impl PackedFp32Linear {
         write_f32_slice(w, &self.bias)
     }
 
-    fn read_cbin<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> Result<Self, String> {
+    pub(crate) fn read_cbin<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> Result<Self, String> {
         let w = read_finite_f32_vec(r, d_in * d_out)?;
         let b = read_finite_f32_vec(r, d_out)?;
         Ok(Self::from_row_major(&w, &b, d_in, d_out))
@@ -744,7 +744,7 @@ impl BodyLinear {
         }
     }
 
-    fn write_cbin<W: Write>(&self, w: &mut W) -> io::Result<()> {
+    pub(crate) fn write_cbin<W: Write>(&self, w: &mut W) -> io::Result<()> {
         match self {
             Self::Fp32(l) => l.write_cbin(w),
             Self::W8(l) => {
@@ -802,7 +802,7 @@ impl CpuLayerNorm {
         (self.gamma.len() + self.beta.len()) * core::mem::size_of::<f32>()
     }
 
-    fn write_cbin<W: Write>(&self, w: &mut W) -> io::Result<()> {
+    pub(crate) fn write_cbin<W: Write>(&self, w: &mut W) -> io::Result<()> {
         write_f32_slice(w, &self.gamma)?;
         write_f32_slice(w, &self.beta)
     }
