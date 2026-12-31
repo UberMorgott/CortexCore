@@ -6619,7 +6619,1390 @@ pub(crate) fn try_wgpu_fused_smolgen_blend<B: Backend>(
 }
 
 // ============================================================================
-// Isolated WGPU Wave 35A / 38A / 39A Fwd + Analytic Bwd + Central-FD Parity Tests
+// Wave 43A (Stage A0): Portable WGPU Sparse Grouped Expert GEMM + Fused Weighted SwiGLU
+//   - 100% SPIR-V / WGSL safe: ZERO `plane_*` / subgroup assumptions, <= 16 KiB SMEM floor,
+//     strictly uniform `sync_cube()` barriers, ZERO float atomics, ZERO host readbacks.
+//   - Deterministic device permutation + compact tile schedule `(exp_k, global_m_base, rows)`.
+//   - Grouped Gate+Up GEMM (`BM=64, BN_eff=64, BK=16`, `16x16` WG, `12.6 KiB` SMEM) with fused
+//     `silu(gate) * up * perm_w` epilogue (eliminates `[T*top_k, 2*F]` & `[T, K, F]` buffers).
+//   - Grouped Down GEMM (`BM=64, BN=64, BK=16`, `16x16` WG, `8.1 KiB` SMEM) + deterministic
+//     ascending-slot unpermute+add (+ optional shared expert output).
+// ============================================================================
+
+const W43A_SCAN_THREADS: usize = 64;
+const W43A_SCAN_ITERS: usize = 16;
+const W43A_SCAN_CHUNK: usize = W43A_SCAN_THREADS * W43A_SCAN_ITERS; // 1024 tokens / WG
+const W43A_BM: usize = 64;
+const W43A_BN: usize = 64;
+const W43A_BK: usize = 16;
+const W43A_SA_STRIDE: usize = 66; // 66 % 32 == 2 -> zero bank conflicts on transposed 4-wide write
+#[allow(dead_code)]
+const W43A_GU_SMEM_BYTES: usize = (W43A_BK * W43A_SA_STRIDE + 2 * W43A_BK * W43A_BN + 2 * W43A_BM) * 4;
+#[allow(dead_code)]
+const W43A_MIN_BINDINGS: u32 = 7; // max 6 storage buffers + 1 CubeCL metadata binding
+
+#[cube(launch_unchecked)]
+fn wgpu_moe_extract_topk_from_weights_w43a_kernel(
+    weights: &Array<f32>,
+    top_k_idx: &mut Array<i32>,
+    top_k_weights: &mut Array<f32>,
+    t_len: usize,
+    k: usize,
+    top_k: usize,
+) {
+    let stride = (CUBE_COUNT_X as usize) * 256usize;
+    let mut t_idx = (CUBE_POS_X as usize) * 256usize + (UNIT_POS_X as usize);
+    while t_idx < t_len {
+        let row_base = t_idx * k;
+        let out_base = t_idx * top_k;
+        let mut slot = 0usize;
+        let mut j = 0usize;
+        while j < k {
+            let w = weights[row_base + j];
+            if slot < top_k && w > 0.0f32 {
+                top_k_idx[out_base + slot] = j as i32;
+                top_k_weights[out_base + slot] = w;
+                slot += 1usize;
+            }
+            j += 1usize;
+        }
+        while slot < top_k {
+            top_k_idx[out_base + slot] = -1i32;
+            top_k_weights[out_base + slot] = 0.0f32;
+            slot += 1usize;
+        }
+        t_idx += stride;
+    }
+}
+
+/// Pass 1 of deterministic device permutation: counts per-expert active slots per 1024-token block.
+/// `CubeDim::new_1d(64)`, SMEM = `8.25 KiB`, 0 `plane_*`, 0 atomics, strictly uniform barriers.
+#[cube(launch_unchecked)]
+#[allow(clippy::collapsible_if)]
+fn wgpu_moe_sparse_count_blocks_w43a_kernel(
+    top_k_idx: &Array<i32>,
+    block_counts: &mut Array<u32>,
+    t_len: usize,
+    k: usize,
+    top_k: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let block_id = CUBE_POS_X as usize;
+    let mut s_cnt = SharedMemory::<u32>::new(comptime!(W43A_SCAN_THREADS * 32usize));
+    let mut s_red = SharedMemory::<u32>::new(64usize);
+
+    let mut k_base = 0usize;
+    while k_base < k {
+        let mut k_lim = k - k_base;
+        if k_lim > 32usize {
+            k_lim = 32usize;
+        }
+
+        let mut e = 0usize;
+        while e < k_lim {
+            s_cnt[tid * 32usize + e] = 0u32;
+            e += 1usize;
+        }
+
+        let mut iter = 0usize;
+        while iter < W43A_SCAN_ITERS {
+            let t_idx = block_id * W43A_SCAN_CHUNK + iter * W43A_SCAN_THREADS + tid;
+            if t_idx < t_len {
+                let row_base = t_idx * top_k;
+                let mut s = 0usize;
+                while s < top_k {
+                    let e_u = top_k_idx[row_base + s] as u32;
+                    if e_u >= (k_base as u32) && e_u < ((k_base + k_lim) as u32) {
+                        let e_loc = (e_u as usize) - k_base;
+                        s_cnt[tid * 32usize + e_loc] += 1u32;
+                    }
+                    s += 1usize;
+                }
+            }
+            iter += 1usize;
+        }
+        sync_cube();
+
+        // Parallel 2-half reduction across the 64 thread rows for all `k_lim <= 32` experts.
+        let e_loc = tid & 31usize;
+        let half = tid >> 5usize;
+        if e_loc < k_lim {
+            let mut sum = 0u32;
+            let row_start = half * 32usize;
+            let mut r = 0usize;
+            while r < 32usize {
+                sum += s_cnt[(row_start + r) * 32usize + e_loc];
+                r += 1usize;
+            }
+            s_red[half * 32usize + e_loc] = sum;
+        }
+        sync_cube();
+
+        if tid < k_lim {
+            block_counts[block_id * k + k_base + tid] = s_red[tid] + s_red[32usize + tid];
+        }
+        sync_cube();
+        k_base += 32usize;
+    }
+}
+
+/// Pass 2: computes global `block_offsets`, `expert_offsets [K+1]`, and compact `tile_table`
+/// (`tile_table[0] = total_tiles`; entry `t` at `1 + 3*t` = `(exp_k, global_m_base, rows)`).
+/// Single workgroup `CubeDim::new_1d(64)`, supports `K <= 64`, SMEM = `1 KiB`.
+#[cube(launch_unchecked)]
+fn wgpu_moe_sparse_prefix_tile_table_w43a_kernel(
+    block_counts: &Array<u32>,
+    block_offsets: &mut Array<u32>,
+    expert_offsets: &mut Array<u32>,
+    tile_table: &mut Array<u32>,
+    num_blocks: usize,
+    k: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let mut s_exp_cnt = SharedMemory::<u32>::new(64usize);
+    let mut s_exp_off = SharedMemory::<u32>::new(64usize);
+    let mut s_tile_cnt = SharedMemory::<u32>::new(64usize);
+    let mut s_tile_off = SharedMemory::<u32>::new(64usize);
+
+    if tid < k {
+        let mut running = 0u32;
+        let mut b = 0usize;
+        while b < num_blocks {
+            let idx = b * k + tid;
+            let c = block_counts[idx];
+            block_offsets[idx] = running;
+            running += c;
+            b += 1usize;
+        }
+        s_exp_cnt[tid] = running;
+        s_tile_cnt[tid] = (running + 63u32) >> 6u32;
+    }
+    sync_cube();
+
+    if tid == 0usize {
+        let mut acc_e = 0u32;
+        let mut acc_t = 0u32;
+        let mut j = 0usize;
+        while j < k {
+            s_exp_off[j] = acc_e;
+            s_tile_off[j] = acc_t;
+            acc_e += s_exp_cnt[j];
+            acc_t += s_tile_cnt[j];
+            j += 1usize;
+        }
+        expert_offsets[k] = acc_e;
+        tile_table[0] = acc_t;
+    }
+    sync_cube();
+
+    if tid < k {
+        let base_e = s_exp_off[tid];
+        expert_offsets[tid] = base_e;
+        let mut b = 0usize;
+        while b < num_blocks {
+            let idx = b * k + tid;
+            block_offsets[idx] += base_e;
+            b += 1usize;
+        }
+        let t_start = s_tile_off[tid];
+        let t_cnt = s_tile_cnt[tid];
+        let e_cnt = s_exp_cnt[tid];
+        let mut lt = 0u32;
+        while lt < t_cnt {
+            let gtile = (t_start + lt) as usize;
+            let local_m = lt * 64u32;
+            let mut rows = e_cnt - local_m;
+            if rows > 64u32 {
+                rows = 64u32;
+            }
+            let moff = 1usize + gtile * 3usize;
+            tile_table[moff] = tid as u32;
+            tile_table[moff + 1usize] = base_e + local_m;
+            tile_table[moff + 2usize] = rows;
+            lt += 1u32;
+        }
+    }
+}
+
+/// Pass 3: deterministic stable scatter into `perm_tok`, `perm_w`, and `tok_pos` (sentinel
+/// `0xFFFF_FFFF` for masked/invalid slots). `CubeDim::new_1d(64)`, SMEM = `8.125 KiB`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn wgpu_moe_sparse_scatter_index_w43a_kernel(
+    top_k_idx: &Array<i32>,
+    top_k_weights: &Array<f32>,
+    block_offsets: &Array<u32>,
+    perm_tok: &mut Array<u32>,
+    perm_w: &mut Array<f32>,
+    tok_pos: &mut Array<u32>,
+    t_len: usize,
+    k: usize,
+    top_k: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let block_id = CUBE_POS_X as usize;
+    let mut s_base = SharedMemory::<u32>::new(32usize);
+    let mut s_scan = SharedMemory::<u32>::new(comptime!(W43A_SCAN_THREADS * 32usize));
+
+    let mut k_base = 0usize;
+    while k_base < k {
+        let mut k_lim = k - k_base;
+        if k_lim > 32usize {
+            k_lim = 32usize;
+        }
+        if tid < k_lim {
+            s_base[tid] = block_offsets[block_id * k + k_base + tid];
+        }
+        sync_cube();
+
+        let mut iter = 0usize;
+        while iter < W43A_SCAN_ITERS {
+            let t_idx = block_id * W43A_SCAN_CHUNK + iter * W43A_SCAN_THREADS + tid;
+            let mut e = 0usize;
+            while e < k_lim {
+                s_scan[tid * 32usize + e] = 0u32;
+                e += 1usize;
+            }
+            if t_idx < t_len {
+                let row_base = t_idx * top_k;
+                let mut s = 0usize;
+                while s < top_k {
+                    let e_u = top_k_idx[row_base + s] as u32;
+                    if e_u >= (k_base as u32) && e_u < ((k_base + k_lim) as u32) {
+                        let e_loc = (e_u as usize) - k_base;
+                        s_scan[tid * 32usize + e_loc] += 1u32;
+                    } else if k_base == 0usize && e_u >= (k as u32) {
+                        tok_pos[row_base + s] = 0xFFFF_FFFFu32;
+                    }
+                    s += 1usize;
+                }
+            }
+            sync_cube();
+
+            // Exclusive prefix scan across 64 threads for each active expert in parallel
+            // (stride-32 column access -> bank `tid` per expert thread -> zero bank conflicts).
+            if tid < k_lim {
+                let mut cur = s_base[tid];
+                let mut r = 0usize;
+                while r < W43A_SCAN_THREADS {
+                    let c = s_scan[r * 32usize + tid];
+                    s_scan[r * 32usize + tid] = cur;
+                    cur += c;
+                    r += 1usize;
+                }
+                s_base[tid] = cur;
+            }
+            sync_cube();
+
+            if t_idx < t_len {
+                let row_base = t_idx * top_k;
+                let mut s = 0usize;
+                while s < top_k {
+                    let e_u = top_k_idx[row_base + s] as u32;
+                    if e_u >= (k_base as u32) && e_u < ((k_base + k_lim) as u32) {
+                        let e_loc = (e_u as usize) - k_base;
+                        let pos = s_scan[tid * 32usize + e_loc];
+                        s_scan[tid * 32usize + e_loc] = pos + 1u32;
+                        perm_tok[pos as usize] = t_idx as u32;
+                        perm_w[pos as usize] = top_k_weights[row_base + s];
+                        tok_pos[row_base + s] = pos;
+                    }
+                    s += 1usize;
+                }
+            }
+            sync_cube();
+            iter += 1usize;
+        }
+        k_base += 32usize;
+    }
+}
+
+#[cube]
+fn w43a_weighted_swiglu(g: f32, u: f32, w: f32) -> f32 {
+    let s = f32::new(1.0f32) / (f32::new(1.0f32) + (f32::new(0.0f32) - g).exp());
+    g * s * u * w
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn w43a_store_swiglu_row(
+    h_perm: &mut Array<f32>,
+    m_base: usize,
+    rm: usize,
+    rows_in_tile: usize,
+    w: f32,
+    c0: usize,
+    f_dim: usize,
+    g0: f32,
+    g1: f32,
+    g2: f32,
+    g3: f32,
+    u0: f32,
+    u1: f32,
+    u2: f32,
+    u3: f32,
+) {
+    if rm < rows_in_tile {
+        let out_base = (m_base + rm) * f_dim;
+        if c0 < f_dim {
+            h_perm[out_base + c0] = w43a_weighted_swiglu(g0, u0, w);
+        }
+        let c1 = c0 + 16usize;
+        if c1 < f_dim {
+            h_perm[out_base + c1] = w43a_weighted_swiglu(g1, u1, w);
+        }
+        let c2 = c0 + 32usize;
+        if c2 < f_dim {
+            h_perm[out_base + c2] = w43a_weighted_swiglu(g2, u2, w);
+        }
+        let c3 = c0 + 48usize;
+        if c3 < f_dim {
+            h_perm[out_base + c3] = w43a_weighted_swiglu(g3, u3, w);
+        }
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn w43a_store_down_row(
+    y_perm: &mut Array<f32>,
+    m_base: usize,
+    rm: usize,
+    rows_in_tile: usize,
+    c0: usize,
+    d_dim: usize,
+    v0: f32,
+    v1: f32,
+    v2: f32,
+    v3: f32,
+) {
+    if rm < rows_in_tile {
+        let out_base = (m_base + rm) * d_dim;
+        if c0 < d_dim {
+            y_perm[out_base + c0] = v0;
+        }
+        let c1 = c0 + 16usize;
+        if c1 < d_dim {
+            y_perm[out_base + c1] = v1;
+        }
+        let c2 = c0 + 32usize;
+        if c2 < d_dim {
+            y_perm[out_base + c2] = v2;
+        }
+        let c3 = c0 + 48usize;
+        if c3 < d_dim {
+            y_perm[out_base + c3] = v3;
+        }
+    }
+}
+
+/// Portable Grouped Sparse Expert Gate+Up GEMM + Fused Weighted SwiGLU (`silu(gate) * up * perm_w`).
+/// - `CubeDim::new_2d(16, 16)` (256 threads), `BM=64, BN_eff=64, BK=16`, `4x4` Gate + `4x4` Up.
+/// - `12.6 KiB` SMEM (`<= 16 KiB` WebGPU floor), 6 storage bindings, 128-bit `vec4` global loads,
+///   strictly uniform K-loop & `sync_cube()` (inactive tiles execute zero global I/O and zero FMAs).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn wgpu_moe_sparse_gu_swiglu_w43a_kernel(
+    x: &Array<Vector<f32, Const<4>>>,
+    w_gu: &Array<Vector<f32, Const<4>>>,
+    perm_tok: &Array<u32>,
+    perm_w: &Array<f32>,
+    tile_table: &Array<u32>,
+    h_perm: &mut Array<f32>,
+    d_dim: usize,
+    f_dim: usize,
+) {
+    let m_tile_id = CUBE_POS_X as usize;
+    let n_base = (CUBE_POS_Y as usize) * W43A_BN;
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16usize + tx;
+
+    let total_tiles = tile_table[0] as usize;
+    let active = m_tile_id < total_tiles;
+    let mut exp_k = 0usize;
+    let mut m_base = 0usize;
+    let mut rows_in_tile = 0usize;
+    if active {
+        let meta_base = 1usize + m_tile_id * 3usize;
+        exp_k = tile_table[meta_base] as usize;
+        m_base = tile_table[meta_base + 1usize] as usize;
+        rows_in_tile = tile_table[meta_base + 2usize] as usize;
+    }
+
+    let mut s_a = SharedMemory::<f32>::new(comptime!(W43A_BK * W43A_SA_STRIDE));
+    let mut s_bg = SharedMemory::<f32>::new(comptime!(W43A_BK * W43A_BN));
+    let mut s_bu = SharedMemory::<f32>::new(comptime!(W43A_BK * W43A_BN));
+    let mut s_tok = SharedMemory::<u32>::new(comptime!(W43A_BM));
+    let mut s_w = SharedMemory::<f32>::new(comptime!(W43A_BM));
+
+    if tid < W43A_BM {
+        if active && tid < rows_in_tile {
+            s_tok[tid] = perm_tok[m_base + tid];
+            s_w[tid] = perm_w[m_base + tid];
+        } else {
+            s_tok[tid] = 0u32;
+            s_w[tid] = 0.0f32;
+        }
+    }
+    sync_cube();
+
+    let d_vec4 = d_dim >> 2usize;
+    let f_vec4 = f_dim >> 2usize;
+
+    let a_m = tid >> 2usize;
+    let a_k4 = tid & 3usize;
+    let a_k_base = a_k4 << 2usize;
+    let a_in_m = a_m < rows_in_tile;
+    let mut a_src_row_v4 = 0usize;
+    if active && a_in_m {
+        a_src_row_v4 = (s_tok[a_m] as usize) * d_vec4;
+    }
+
+    let b_k = tid >> 4usize;
+    let b_n4 = tid & 15usize;
+    let b_n_col = n_base + (b_n4 << 2usize);
+    let b_in_n = b_n_col < f_dim;
+    let b_n_v4 = b_n_col >> 2usize;
+    let b_sm_off = b_k * W43A_BN + (b_n4 << 2usize);
+    let exp_gu_base_v4 = exp_k * d_dim * (2usize * f_vec4);
+
+    let zero = f32::new(0.0f32);
+    let mut g00 = zero;
+    let mut g01 = zero;
+    let mut g02 = zero;
+    let mut g03 = zero;
+    let mut g10 = zero;
+    let mut g11 = zero;
+    let mut g12 = zero;
+    let mut g13 = zero;
+    let mut g20 = zero;
+    let mut g21 = zero;
+    let mut g22 = zero;
+    let mut g23 = zero;
+    let mut g30 = zero;
+    let mut g31 = zero;
+    let mut g32 = zero;
+    let mut g33 = zero;
+
+    let mut u00 = zero;
+    let mut u01 = zero;
+    let mut u02 = zero;
+    let mut u03 = zero;
+    let mut u10 = zero;
+    let mut u11 = zero;
+    let mut u12 = zero;
+    let mut u13 = zero;
+    let mut u20 = zero;
+    let mut u21 = zero;
+    let mut u22 = zero;
+    let mut u23 = zero;
+    let mut u30 = zero;
+    let mut u31 = zero;
+    let mut u32 = zero;
+    let mut u33 = zero;
+
+    let r0 = ty * 4usize;
+    let mut k_off = 0usize;
+    while k_off < d_dim {
+        if active {
+            let k_col = k_off + a_k_base;
+            if a_in_m && k_col < d_dim {
+                let va = x[a_src_row_v4 + (k_col >> 2usize)];
+                s_a[a_k_base * W43A_SA_STRIDE + a_m] = va[0];
+                s_a[(a_k_base + 1usize) * W43A_SA_STRIDE + a_m] = va[1];
+                s_a[(a_k_base + 2usize) * W43A_SA_STRIDE + a_m] = va[2];
+                s_a[(a_k_base + 3usize) * W43A_SA_STRIDE + a_m] = va[3];
+            } else {
+                s_a[a_k_base * W43A_SA_STRIDE + a_m] = zero;
+                s_a[(a_k_base + 1usize) * W43A_SA_STRIDE + a_m] = zero;
+                s_a[(a_k_base + 2usize) * W43A_SA_STRIDE + a_m] = zero;
+                s_a[(a_k_base + 3usize) * W43A_SA_STRIDE + a_m] = zero;
+            }
+
+            let k_row = k_off + b_k;
+            if b_in_n && k_row < d_dim {
+                let row_v4 = exp_gu_base_v4 + k_row * (2usize * f_vec4);
+                let vg = w_gu[row_v4 + b_n_v4];
+                let vu = w_gu[row_v4 + f_vec4 + b_n_v4];
+                s_bg[b_sm_off] = vg[0];
+                s_bg[b_sm_off + 1usize] = vg[1];
+                s_bg[b_sm_off + 2usize] = vg[2];
+                s_bg[b_sm_off + 3usize] = vg[3];
+                s_bu[b_sm_off] = vu[0];
+                s_bu[b_sm_off + 1usize] = vu[1];
+                s_bu[b_sm_off + 2usize] = vu[2];
+                s_bu[b_sm_off + 3usize] = vu[3];
+            } else {
+                s_bg[b_sm_off] = zero;
+                s_bg[b_sm_off + 1usize] = zero;
+                s_bg[b_sm_off + 2usize] = zero;
+                s_bg[b_sm_off + 3usize] = zero;
+                s_bu[b_sm_off] = zero;
+                s_bu[b_sm_off + 1usize] = zero;
+                s_bu[b_sm_off + 2usize] = zero;
+                s_bu[b_sm_off + 3usize] = zero;
+            }
+        }
+        sync_cube();
+
+        if active {
+            #[unroll]
+            for kk in 0usize..16usize {
+                let a_off = kk * W43A_SA_STRIDE + r0;
+                let a0 = s_a[a_off];
+                let a1 = s_a[a_off + 1usize];
+                let a2 = s_a[a_off + 2usize];
+                let a3 = s_a[a_off + 3usize];
+
+                let b_off = kk * W43A_BN + tx;
+                let bg0 = s_bg[b_off];
+                let bg1 = s_bg[b_off + 16usize];
+                let bg2 = s_bg[b_off + 32usize];
+                let bg3 = s_bg[b_off + 48usize];
+
+                g00 += a0 * bg0;
+                g01 += a0 * bg1;
+                g02 += a0 * bg2;
+                g03 += a0 * bg3;
+                g10 += a1 * bg0;
+                g11 += a1 * bg1;
+                g12 += a1 * bg2;
+                g13 += a1 * bg3;
+                g20 += a2 * bg0;
+                g21 += a2 * bg1;
+                g22 += a2 * bg2;
+                g23 += a2 * bg3;
+                g30 += a3 * bg0;
+                g31 += a3 * bg1;
+                g32 += a3 * bg2;
+                g33 += a3 * bg3;
+
+                let bu0 = s_bu[b_off];
+                let bu1 = s_bu[b_off + 16usize];
+                let bu2 = s_bu[b_off + 32usize];
+                let bu3 = s_bu[b_off + 48usize];
+
+                u00 += a0 * bu0;
+                u01 += a0 * bu1;
+                u02 += a0 * bu2;
+                u03 += a0 * bu3;
+                u10 += a1 * bu0;
+                u11 += a1 * bu1;
+                u12 += a1 * bu2;
+                u13 += a1 * bu3;
+                u20 += a2 * bu0;
+                u21 += a2 * bu1;
+                u22 += a2 * bu2;
+                u23 += a2 * bu3;
+                u30 += a3 * bu0;
+                u31 += a3 * bu1;
+                u32 += a3 * bu2;
+                u33 += a3 * bu3;
+            }
+        }
+        sync_cube();
+        k_off += W43A_BK;
+    }
+
+    if active {
+        let c0 = n_base + tx;
+        w43a_store_swiglu_row(
+            h_perm,
+            m_base,
+            r0,
+            rows_in_tile,
+            s_w[r0],
+            c0,
+            f_dim,
+            g00,
+            g01,
+            g02,
+            g03,
+            u00,
+            u01,
+            u02,
+            u03,
+        );
+        w43a_store_swiglu_row(
+            h_perm,
+            m_base,
+            r0 + 1usize,
+            rows_in_tile,
+            s_w[r0 + 1usize],
+            c0,
+            f_dim,
+            g10,
+            g11,
+            g12,
+            g13,
+            u10,
+            u11,
+            u12,
+            u13,
+        );
+        w43a_store_swiglu_row(
+            h_perm,
+            m_base,
+            r0 + 2usize,
+            rows_in_tile,
+            s_w[r0 + 2usize],
+            c0,
+            f_dim,
+            g20,
+            g21,
+            g22,
+            g23,
+            u20,
+            u21,
+            u22,
+            u23,
+        );
+        w43a_store_swiglu_row(
+            h_perm,
+            m_base,
+            r0 + 3usize,
+            rows_in_tile,
+            s_w[r0 + 3usize],
+            c0,
+            f_dim,
+            g30,
+            g31,
+            g32,
+            g33,
+            u30,
+            u31,
+            u32,
+            u33,
+        );
+    }
+}
+
+/// Portable Grouped Sparse Expert Down GEMM (`[P, F] @ [K, F, D] -> [P, D]`).
+/// - `CubeDim::new_2d(16, 16)` (256 threads), `BM=64, BN=64, BK=16`, `4x4` accumulators.
+/// - `8.125 KiB` SMEM (`<= 16 KiB` WebGPU floor), 4 storage bindings, 128-bit `vec4` global loads.
+#[cube(launch_unchecked)]
+#[allow(clippy::collapsible_if)]
+fn wgpu_moe_sparse_down_w43a_kernel(
+    h_perm: &Array<Vector<f32, Const<4>>>,
+    w_dn: &Array<Vector<f32, Const<4>>>,
+    tile_table: &Array<u32>,
+    y_perm: &mut Array<f32>,
+    f_dim: usize,
+    d_dim: usize,
+) {
+    let m_tile_id = CUBE_POS_X as usize;
+    let n_base = (CUBE_POS_Y as usize) * W43A_BN;
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16usize + tx;
+
+    let total_tiles = tile_table[0] as usize;
+    let active = m_tile_id < total_tiles;
+    let mut exp_k = 0usize;
+    let mut m_base = 0usize;
+    let mut rows_in_tile = 0usize;
+    if active {
+        let meta_base = 1usize + m_tile_id * 3usize;
+        exp_k = tile_table[meta_base] as usize;
+        m_base = tile_table[meta_base + 1usize] as usize;
+        rows_in_tile = tile_table[meta_base + 2usize] as usize;
+    }
+
+    let mut s_a = SharedMemory::<f32>::new(comptime!(W43A_BK * W43A_SA_STRIDE));
+    let mut s_b = SharedMemory::<f32>::new(comptime!(W43A_BK * W43A_BN));
+
+    let f_vec4 = f_dim >> 2usize;
+    let d_vec4 = d_dim >> 2usize;
+
+    let a_m = tid >> 2usize;
+    let a_k4 = tid & 3usize;
+    let a_k_base = a_k4 << 2usize;
+    let a_in_m = a_m < rows_in_tile;
+    let a_row_v4 = (m_base + a_m) * f_vec4;
+
+    let b_k = tid >> 4usize;
+    let b_n4 = tid & 15usize;
+    let b_n_col = n_base + (b_n4 << 2usize);
+    let b_in_n = b_n_col < d_dim;
+    let b_n_v4 = b_n_col >> 2usize;
+    let b_sm_off = b_k * W43A_BN + (b_n4 << 2usize);
+    let exp_dn_base_v4 = exp_k * f_dim * d_vec4;
+
+    let zero = f32::new(0.0f32);
+    let mut c00 = zero;
+    let mut c01 = zero;
+    let mut c02 = zero;
+    let mut c03 = zero;
+    let mut c10 = zero;
+    let mut c11 = zero;
+    let mut c12 = zero;
+    let mut c13 = zero;
+    let mut c20 = zero;
+    let mut c21 = zero;
+    let mut c22 = zero;
+    let mut c23 = zero;
+    let mut c30 = zero;
+    let mut c31 = zero;
+    let mut c32 = zero;
+    let mut c33 = zero;
+
+    let r0 = ty * 4usize;
+    let mut k_off = 0usize;
+    while k_off < f_dim {
+        if active {
+            let k_col = k_off + a_k_base;
+            if a_in_m && k_col < f_dim {
+                let va = h_perm[a_row_v4 + (k_col >> 2usize)];
+                s_a[a_k_base * W43A_SA_STRIDE + a_m] = va[0];
+                s_a[(a_k_base + 1usize) * W43A_SA_STRIDE + a_m] = va[1];
+                s_a[(a_k_base + 2usize) * W43A_SA_STRIDE + a_m] = va[2];
+                s_a[(a_k_base + 3usize) * W43A_SA_STRIDE + a_m] = va[3];
+            } else {
+                s_a[a_k_base * W43A_SA_STRIDE + a_m] = zero;
+                s_a[(a_k_base + 1usize) * W43A_SA_STRIDE + a_m] = zero;
+                s_a[(a_k_base + 2usize) * W43A_SA_STRIDE + a_m] = zero;
+                s_a[(a_k_base + 3usize) * W43A_SA_STRIDE + a_m] = zero;
+            }
+
+            let k_row = k_off + b_k;
+            if b_in_n && k_row < f_dim {
+                let vb = w_dn[exp_dn_base_v4 + k_row * d_vec4 + b_n_v4];
+                s_b[b_sm_off] = vb[0];
+                s_b[b_sm_off + 1usize] = vb[1];
+                s_b[b_sm_off + 2usize] = vb[2];
+                s_b[b_sm_off + 3usize] = vb[3];
+            } else {
+                s_b[b_sm_off] = zero;
+                s_b[b_sm_off + 1usize] = zero;
+                s_b[b_sm_off + 2usize] = zero;
+                s_b[b_sm_off + 3usize] = zero;
+            }
+        }
+        sync_cube();
+
+        if active {
+            #[unroll]
+            for kk in 0usize..16usize {
+                let a_off = kk * W43A_SA_STRIDE + r0;
+                let a0 = s_a[a_off];
+                let a1 = s_a[a_off + 1usize];
+                let a2 = s_a[a_off + 2usize];
+                let a3 = s_a[a_off + 3usize];
+
+                let b_off = kk * W43A_BN + tx;
+                let b0 = s_b[b_off];
+                let b1 = s_b[b_off + 16usize];
+                let b2 = s_b[b_off + 32usize];
+                let b3 = s_b[b_off + 48usize];
+
+                c00 += a0 * b0;
+                c01 += a0 * b1;
+                c02 += a0 * b2;
+                c03 += a0 * b3;
+                c10 += a1 * b0;
+                c11 += a1 * b1;
+                c12 += a1 * b2;
+                c13 += a1 * b3;
+                c20 += a2 * b0;
+                c21 += a2 * b1;
+                c22 += a2 * b2;
+                c23 += a2 * b3;
+                c30 += a3 * b0;
+                c31 += a3 * b1;
+                c32 += a3 * b2;
+                c33 += a3 * b3;
+            }
+        }
+        sync_cube();
+        k_off += W43A_BK;
+    }
+
+    if active {
+        let c0 = n_base + tx;
+        w43a_store_down_row(y_perm, m_base, r0, rows_in_tile, c0, d_dim, c00, c01, c02, c03);
+        w43a_store_down_row(
+            y_perm,
+            m_base,
+            r0 + 1usize,
+            rows_in_tile,
+            c0,
+            d_dim,
+            c10,
+            c11,
+            c12,
+            c13,
+        );
+        w43a_store_down_row(
+            y_perm,
+            m_base,
+            r0 + 2usize,
+            rows_in_tile,
+            c0,
+            d_dim,
+            c20,
+            c21,
+            c22,
+            c23,
+        );
+        w43a_store_down_row(
+            y_perm,
+            m_base,
+            r0 + 3usize,
+            rows_in_tile,
+            c0,
+            d_dim,
+            c30,
+            c31,
+            c32,
+            c33,
+        );
+    }
+}
+
+/// Deterministic ascending-slot unpermute + add (+ optional shared expert output).
+/// `CubeDim::new_2d(64, 4)` (4 tokens / WG, 64 vec4 lanes across `D`), zero `sync_cube()`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn wgpu_moe_sparse_unpermute_add_w43a_kernel<V: Size>(
+    y_perm: &Array<Vector<f32, V>>,
+    y_shared: &Array<Vector<f32, V>>,
+    tok_pos: &Array<u32>,
+    out: &mut Array<Vector<f32, V>>,
+    t_len: usize,
+    d_vec: usize,
+    top_k: usize,
+    #[comptime] add_shared: bool,
+) {
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let stride_t = (CUBE_COUNT_X as usize) * 4usize;
+    let mut t_idx = (CUBE_POS_X as usize) * 4usize + ty;
+    let zero_v = Vector::<f32, V>::new(f32::new(0.0f32));
+
+    while t_idx < t_len {
+        let slot_base = t_idx * top_k;
+        let row_base = t_idx * d_vec;
+        let mut c = tx;
+        while c < d_vec {
+            let mut acc = if comptime!(add_shared) {
+                y_shared[row_base + c]
+            } else {
+                zero_v
+            };
+            let mut s = 0usize;
+            while s < top_k {
+                let pos = tok_pos[slot_base + s];
+                if pos != 0xFFFF_FFFFu32 {
+                    acc += y_perm[(pos as usize) * d_vec + c];
+                }
+                s += 1usize;
+            }
+            out[row_base + c] = acc;
+            c += 64usize;
+        }
+        t_idx += stride_t;
+    }
+}
+
+#[derive(Debug)]
+#[allow(dead_code)]
+struct WgpuSparseMoeStage0FwdOp {
+    x: TensorIr,
+    /// When `from_weights == false`: `[T, top_k]` `i32` (`-1` / `0xFFFF_FFFF` sentinel).
+    /// When `from_weights == true`: unused dummy `i32`.
+    top_k_idx: TensorIr,
+    /// When `from_weights == false`: `[T, top_k]` `f32`.
+    /// When `from_weights == true`: dense router weights `[T, K]` `f32`.
+    top_k_weights: TensorIr,
+    w_gu: TensorIr,
+    w_dn: TensorIr,
+    y_shared: Option<TensorIr>,
+    out: TensorIr,
+    top_k: usize,
+    from_weights: bool,
+}
+
+impl Operation<WgpuRt> for WgpuSparseMoeStage0FwdOp {
+    fn execute(&self, handles: &mut HandleContainer<<InnerWgpu as burn_ir::BackendIr>::Handle>) {
+        let x = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.x));
+        let w_gu = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.w_gu));
+        let w_dn = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.w_dn));
+        let y_shared_t = self
+            .y_shared
+            .as_ref()
+            .map(|ir| into_contiguous(handles.get_float_tensor::<InnerWgpu>(ir)));
+
+        let t_len = self.x.shape[0];
+        let d_dim = self.x.shape[1];
+        let k = self.w_gu.shape[0];
+        let f_dim = self.w_dn.shape[1];
+        let top_k = self.top_k;
+        let client = x.client.clone();
+        let device = x.device.clone();
+
+        let out = empty_device_contiguous_dtype(
+            client.clone(),
+            device.clone(),
+            self.out.shape.clone(),
+            DType::F32,
+        );
+
+        let (top_k_idx, top_k_weights) = if self.from_weights {
+            let weights = into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.top_k_weights));
+            let _unused = handles.get_int_tensor::<InnerWgpu>(&self.top_k_idx);
+            let idx_buf = empty_device_contiguous_dtype(
+                client.clone(),
+                device.clone(),
+                Shape::from([t_len.max(1), top_k]),
+                DType::I32,
+            );
+            let w_buf = empty_device_contiguous_dtype(
+                client.clone(),
+                device.clone(),
+                Shape::from([t_len.max(1), top_k]),
+                DType::F32,
+            );
+            if t_len > 0 {
+                let grid_x = t_len.div_ceil(256).min(65_535) as u32;
+                unsafe {
+                    wgpu_moe_extract_topk_from_weights_w43a_kernel::launch_unchecked(
+                        &client,
+                        CubeCount::Static(grid_x, 1, 1),
+                        CubeDim::new_1d(256),
+                        weights.into_array_arg(),
+                        idx_buf.clone().into_array_arg(),
+                        w_buf.clone().into_array_arg(),
+                        t_len,
+                        k,
+                        top_k,
+                    );
+                }
+            }
+            (idx_buf, w_buf)
+        } else {
+            (
+                into_contiguous(handles.get_int_tensor::<InnerWgpu>(&self.top_k_idx)),
+                into_contiguous(handles.get_float_tensor::<InnerWgpu>(&self.top_k_weights)),
+            )
+        };
+
+        if t_len > 0 {
+            let m_cap = (t_len * top_k).max(1);
+            let num_blocks = t_len.div_ceil(W43A_SCAN_CHUNK).max(1);
+            let max_tiles = (t_len * top_k + k * (W43A_BM - 1)).div_ceil(W43A_BM).max(1);
+
+            let block_counts = empty_device_contiguous_dtype(
+                client.clone(),
+                device.clone(),
+                Shape::from([num_blocks * k]),
+                DType::U32,
+            );
+            let block_offsets = empty_device_contiguous_dtype(
+                client.clone(),
+                device.clone(),
+                Shape::from([num_blocks * k]),
+                DType::U32,
+            );
+            let expert_offsets = empty_device_contiguous_dtype(
+                client.clone(),
+                device.clone(),
+                Shape::from([k + 1]),
+                DType::U32,
+            );
+            let tile_table = empty_device_contiguous_dtype(
+                client.clone(),
+                device.clone(),
+                Shape::from([1 + max_tiles * 3]),
+                DType::U32,
+            );
+            let perm_tok = empty_device_contiguous_dtype(
+                client.clone(),
+                device.clone(),
+                Shape::from([m_cap]),
+                DType::U32,
+            );
+            let perm_w = empty_device_contiguous_dtype(
+                client.clone(),
+                device.clone(),
+                Shape::from([m_cap]),
+                DType::F32,
+            );
+            let tok_pos = empty_device_contiguous_dtype(
+                client.clone(),
+                device.clone(),
+                Shape::from([m_cap]),
+                DType::U32,
+            );
+            let h_perm = empty_device_contiguous_dtype(
+                client.clone(),
+                device.clone(),
+                Shape::from([m_cap, f_dim]),
+                DType::F32,
+            );
+            let y_perm = empty_device_contiguous_dtype(
+                client.clone(),
+                device.clone(),
+                Shape::from([m_cap, d_dim]),
+                DType::F32,
+            );
+
+            // 1. Device permutation + compact tile schedule (zero host readback).
+            unsafe {
+                wgpu_moe_sparse_count_blocks_w43a_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::Static(num_blocks as u32, 1, 1),
+                    CubeDim::new_1d(W43A_SCAN_THREADS as u32),
+                    top_k_idx.clone().into_array_arg(),
+                    block_counts.clone().into_array_arg(),
+                    t_len,
+                    k,
+                    top_k,
+                );
+                wgpu_moe_sparse_prefix_tile_table_w43a_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(64),
+                    block_counts.into_array_arg(),
+                    block_offsets.clone().into_array_arg(),
+                    expert_offsets.into_array_arg(),
+                    tile_table.clone().into_array_arg(),
+                    num_blocks,
+                    k,
+                );
+                wgpu_moe_sparse_scatter_index_w43a_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::Static(num_blocks as u32, 1, 1),
+                    CubeDim::new_1d(W43A_SCAN_THREADS as u32),
+                    top_k_idx.into_array_arg(),
+                    top_k_weights.into_array_arg(),
+                    block_offsets.into_array_arg(),
+                    perm_tok.clone().into_array_arg(),
+                    perm_w.clone().into_array_arg(),
+                    tok_pos.clone().into_array_arg(),
+                    t_len,
+                    k,
+                    top_k,
+                );
+            }
+
+            // 2. Grouped Gate+Up GEMM + Fused Weighted SwiGLU (`[P, D] @ [K, D, 2*F] -> [P, F]`).
+            let n_tiles_gu = f_dim.div_ceil(W43A_BN) as u32;
+            unsafe {
+                wgpu_moe_sparse_gu_swiglu_w43a_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::Static(max_tiles as u32, n_tiles_gu, 1),
+                    CubeDim::new_2d(16, 16),
+                    x.into_array_arg(),
+                    w_gu.into_array_arg(),
+                    perm_tok.into_array_arg(),
+                    perm_w.into_array_arg(),
+                    tile_table.clone().into_array_arg(),
+                    h_perm.clone().into_array_arg(),
+                    d_dim,
+                    f_dim,
+                );
+            }
+
+            // 3. Grouped Down GEMM (`[P, F] @ [K, F, D] -> [P, D]`).
+            let n_tiles_dn = d_dim.div_ceil(W43A_BN) as u32;
+            unsafe {
+                wgpu_moe_sparse_down_w43a_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::Static(max_tiles as u32, n_tiles_dn, 1),
+                    CubeDim::new_2d(16, 16),
+                    h_perm.into_array_arg(),
+                    w_dn.into_array_arg(),
+                    tile_table.into_array_arg(),
+                    y_perm.clone().into_array_arg(),
+                    f_dim,
+                    d_dim,
+                );
+            }
+
+            // 4. Deterministic ascending-slot unpermute + add (+ optional shared expert).
+            let add_shared = y_shared_t.is_some();
+            let y_shared_arg = match y_shared_t {
+                Some(t) => t.into_array_arg(),
+                None => empty_device_contiguous_dtype(
+                    client.clone(),
+                    device.clone(),
+                    Shape::from([4]),
+                    DType::F32,
+                )
+                .into_array_arg(),
+            };
+            let vec_size = pick_vec_size(d_dim);
+            let d_vec = d_dim / (vec_size as usize);
+            let unperm_grid_x = t_len.div_ceil(4).min(65_535) as u32;
+            unsafe {
+                wgpu_moe_sparse_unpermute_add_w43a_kernel::launch_unchecked(
+                    &client,
+                    CubeCount::Static(unperm_grid_x, 1, 1),
+                    CubeDim::new_2d(64, 4),
+                    vec_size,
+                    y_perm.into_array_arg(),
+                    y_shared_arg,
+                    tok_pos.into_array_arg(),
+                    out.clone().into_array_arg(),
+                    t_len,
+                    d_vec,
+                    top_k,
+                    add_shared,
+                );
+            }
+        }
+
+        handles.register_float_tensor::<InnerWgpu>(&self.out.id, out);
+    }
+}
+
+#[cfg(test)]
+fn can_wgpu_sparse_moe_stage0(
+    device: &WgpuDevice,
+    t_len: usize,
+    d_dim: usize,
+    f_dim: usize,
+    k: usize,
+    top_k: usize,
+) -> bool {
+    if d_dim == 0
+        || f_dim == 0
+        || !d_dim.is_multiple_of(4)
+        || !f_dim.is_multiple_of(4)
+        || k == 0
+        || k > 64
+        || top_k == 0
+        || top_k > k
+    {
+        return false;
+    }
+    let hw = wgpu_hw_limits(device);
+    let max_tiles = (t_len * top_k + k * (W43A_BM - 1)).div_ceil(W43A_BM).max(1);
+    let n_tiles_max = f_dim.div_ceil(W43A_BN).max(d_dim.div_ceil(W43A_BN));
+    let num_blocks = t_len.div_ceil(W43A_SCAN_CHUNK).max(1);
+    hw.max_bindings >= W43A_MIN_BINDINGS
+        && hw.max_smem >= W43A_GU_SMEM_BYTES
+        && hw.max_units >= 256
+        && hw.max_dim_x >= 64
+        && max_tiles <= (hw.max_cnt_x as usize)
+        && num_blocks <= (hw.max_cnt_x as usize)
+        && n_tiles_max <= (hw.max_cnt_y as usize)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn wgpu_sparse_moe_stage0_fwd_prim(
+    x: FusionTensor<WgpuRt>,
+    top_k_idx: FusionTensor<WgpuRt>,
+    top_k_weights: FusionTensor<WgpuRt>,
+    w_gu: FusionTensor<WgpuRt>,
+    w_dn: FusionTensor<WgpuRt>,
+    y_shared: Option<FusionTensor<WgpuRt>>,
+    top_k: usize,
+    from_weights: bool,
+) -> FusionTensor<WgpuRt> {
+    let client = x.client.clone();
+    let out_shape = x.shape.clone();
+    let mut streams = OperationStreams::default();
+    streams.tensor(&x);
+    streams.tensor(&top_k_idx);
+    streams.tensor(&top_k_weights);
+    streams.tensor(&w_gu);
+    streams.tensor(&w_dn);
+    if let Some(ref ys) = y_shared {
+        streams.tensor(ys);
+    }
+
+    let x_ir = x.into_ir();
+    let idx_ir = top_k_idx.into_ir();
+    let w_ir = top_k_weights.into_ir();
+    let w_gu_ir = w_gu.into_ir();
+    let w_dn_ir = w_dn.into_ir();
+    let ys_ir = y_shared.map(|t| t.into_ir());
+    let out_ir = TensorIr::uninit(client.create_empty_handle(), out_shape, DType::F32);
+
+    let mut inputs = Vec::with_capacity(6);
+    inputs.push(x_ir.clone());
+    inputs.push(idx_ir.clone());
+    inputs.push(w_ir.clone());
+    inputs.push(w_gu_ir.clone());
+    inputs.push(w_dn_ir.clone());
+    if let Some(ref ys) = ys_ir {
+        inputs.push(ys.clone());
+    }
+    let ir = OperationIr::Custom(CustomOpIr::new(
+        "v4_wgpu_sparse_moe_stage0_fwd",
+        &inputs,
+        core::slice::from_ref(&out_ir),
+    ));
+    let op = WgpuSparseMoeStage0FwdOp {
+        x: x_ir,
+        top_k_idx: idx_ir,
+        top_k_weights: w_ir,
+        w_gu: w_gu_ir,
+        w_dn: w_dn_ir,
+        y_shared: ys_ir,
+        out: out_ir,
+        top_k,
+        from_weights,
+    };
+    client.register(streams, ir, op).pop().unwrap()
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_sparse_moe_stage0_plain<B: Backend, BT: BoolElement>(
+    x: Tensor<B, 2>,
+    top_k_idx: Tensor<B, 2, BurnInt>,
+    top_k_weights: Tensor<B, 2>,
+    w_gu: Tensor<B, 3>,
+    w_dn: Tensor<B, 3>,
+    y_shared: Option<Tensor<B, 2>>,
+    top_k: usize,
+    from_weights: bool,
+) -> Tensor<B, 2> {
+    let x_w: Tensor<WgpuB<BT>, 2> = try_cast(x).ok().unwrap();
+    let idx_w: Tensor<WgpuB<BT>, 2, BurnInt> = try_cast(top_k_idx).ok().unwrap();
+    let kw_w: Tensor<WgpuB<BT>, 2> = try_cast(top_k_weights).ok().unwrap();
+    let gu_w: Tensor<WgpuB<BT>, 3> = try_cast(w_gu).ok().unwrap();
+    let dn_w: Tensor<WgpuB<BT>, 3> = try_cast(w_dn).ok().unwrap();
+    let ys_w = y_shared.map(|t| {
+        let tw: Tensor<WgpuB<BT>, 2> = try_cast(t).ok().unwrap();
+        tw.into_primitive().tensor()
+    });
+    let out = wgpu_sparse_moe_stage0_fwd_prim(
+        x_w.into_primitive().tensor(),
+        idx_w.into_primitive(),
+        kw_w.into_primitive().tensor(),
+        gu_w.into_primitive().tensor(),
+        dn_w.into_primitive().tensor(),
+        ys_w,
+        top_k,
+        from_weights,
+    );
+    let out_t = Tensor::<WgpuB<BT>, 2>::from_primitive(TensorPrimitive::Float(out));
+    try_cast(out_t).ok().unwrap()
+}
+
+/// Stage A0 portable WGPU sparse routed expert FFN forward from explicit `(top_k_idx, top_k_weights)`.
+/// Works on plain `Wgpu<f32, i32, u32>` and `Vulkan<f32, i32>` (`Wgpu<f32, i32, u8>`).
+#[cfg(test)]
+pub(crate) fn try_wgpu_sparse_moe_routed_stage0_fwd<B: Backend>(
+    x: Tensor<B, 2>,
+    top_k_idx: Tensor<B, 2, BurnInt>,
+    top_k_weights: Tensor<B, 2>,
+    w_gu: Tensor<B, 3>,
+    w_dn: Tensor<B, 3>,
+    y_shared: Option<Tensor<B, 2>>,
+) -> Result<Tensor<B, 2>, ()> {
+    let [t, d] = x.dims();
+    let [t_i, top_k] = top_k_idx.dims();
+    let [k, d_gu, f2] = w_gu.dims();
+    let [k_dn, f, d_dn] = w_dn.dims();
+    if t_i != t
+        || top_k_weights.dims() != [t, top_k]
+        || d_gu != d
+        || f2 != 2 * f
+        || k_dn != k
+        || d_dn != d
+        || x.dtype() != DType::F32
+        || top_k_weights.dtype() != DType::F32
+        || w_gu.dtype() != DType::F32
+        || w_dn.dtype() != DType::F32
+        || y_shared
+            .as_ref()
+            .is_some_and(|ys| ys.dims() != [t, d] || ys.dtype() != DType::F32)
+    {
+        return Err(());
+    }
+    let dev = x.device();
+    let Some(wdev) = (&dev as &dyn Any).downcast_ref::<WgpuDevice>() else {
+        return Err(());
+    };
+    if !can_wgpu_sparse_moe_stage0(wdev, t, d, f, k, top_k) {
+        return Err(());
+    }
+    if TypeId::of::<B>() == TypeId::of::<WgpuB<u32>>() {
+        Ok(dispatch_sparse_moe_stage0_plain::<B, u32>(
+            x,
+            top_k_idx,
+            top_k_weights,
+            w_gu,
+            w_dn,
+            y_shared,
+            top_k,
+            false,
+        ))
+    } else if TypeId::of::<B>() == TypeId::of::<WgpuB<u8>>() {
+        Ok(dispatch_sparse_moe_stage0_plain::<B, u8>(
+            x,
+            top_k_idx,
+            top_k_weights,
+            w_gu,
+            w_dn,
+            y_shared,
+            top_k,
+            false,
+        ))
+    } else {
+        Err(())
+    }
+}
+
+/// Stage A0 portable WGPU sparse routed expert FFN forward from dense router `weights: [T, K]`.
+#[cfg(test)]
+pub(crate) fn try_wgpu_sparse_moe_routed_from_weights_stage0_fwd<B: Backend>(
+    x: Tensor<B, 2>,
+    weights: Tensor<B, 2>,
+    w_gu: Tensor<B, 3>,
+    w_dn: Tensor<B, 3>,
+    y_shared: Option<Tensor<B, 2>>,
+    top_k: usize,
+) -> Result<Tensor<B, 2>, ()> {
+    let [t, d] = x.dims();
+    let [t_w, k] = weights.dims();
+    let [k_gu, d_gu, f2] = w_gu.dims();
+    let [k_dn, f, d_dn] = w_dn.dims();
+    if t_w != t
+        || k_gu != k
+        || d_gu != d
+        || f2 != 2 * f
+        || k_dn != k
+        || d_dn != d
+        || x.dtype() != DType::F32
+        || weights.dtype() != DType::F32
+        || w_gu.dtype() != DType::F32
+        || w_dn.dtype() != DType::F32
+        || y_shared
+            .as_ref()
+            .is_some_and(|ys| ys.dims() != [t, d] || ys.dtype() != DType::F32)
+    {
+        return Err(());
+    }
+    let dev = x.device();
+    let Some(wdev) = (&dev as &dyn Any).downcast_ref::<WgpuDevice>() else {
+        return Err(());
+    };
+    if !can_wgpu_sparse_moe_stage0(wdev, t, d, f, k, top_k) {
+        return Err(());
+    }
+    let dummy_idx = Tensor::<B, 2, BurnInt>::zeros([1, 1], &dev);
+    if TypeId::of::<B>() == TypeId::of::<WgpuB<u32>>() {
+        Ok(dispatch_sparse_moe_stage0_plain::<B, u32>(
+            x, dummy_idx, weights, w_gu, w_dn, y_shared, top_k, true,
+        ))
+    } else if TypeId::of::<B>() == TypeId::of::<WgpuB<u8>>() {
+        Ok(dispatch_sparse_moe_stage0_plain::<B, u8>(
+            x, dummy_idx, weights, w_gu, w_dn, y_shared, top_k, true,
+        ))
+    } else {
+        Err(())
+    }
+}
+
+// ============================================================================
+// Isolated WGPU Wave 35A / 38A / 39A / 43A Fwd + Analytic Bwd + Central-FD Parity Tests
 // ============================================================================
 
 #[cfg(all(test, feature = "burn-ndarray"))]
@@ -8124,5 +9507,746 @@ mod tests {
                 "[Wave39A isolated parity] gather(fwd={max_g_fwd:.2e} dact={max_g_dact:.2e} dactor={max_g_dactor:.2e} dtarget={max_g_dtarget:.2e}) | xattn(fwd={max_x_fwd:.2e} dq={max_x_dq:.2e} dk={max_x_dk:.2e} dv={max_x_dv:.2e} fd={max_fd:.2e}) | row0={max_r0_err:.2e} | smolgen_blend={max_sg_err:.2e}"
             );
         }
+    }
+
+    // ========================================================================
+    // Wave 43A (Stage A0): Portable WGPU Sparse Grouped Expert GEMM Parity,
+    // Solo RTX 5070 Ti Vulkan A/B Benchmark, and Separate-Process VRAM Probe
+    // ========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_sparse_moe_ref_f32(
+        x: &[f32],
+        top_k_idx: &[i32],
+        top_k_w: &[f32],
+        w_gu: &[f32],
+        w_dn: &[f32],
+        y_shared: Option<&[f32]>,
+        t_len: usize,
+        d_dim: usize,
+        f_dim: usize,
+        k: usize,
+        top_k: usize,
+    ) -> Vec<f32> {
+        let mut out = match y_shared {
+            Some(ys) => ys.to_vec(),
+            None => vec![0.0f32; t_len * d_dim],
+        };
+        let mut h = vec![0.0f32; f_dim];
+        for t in 0..t_len {
+            let x_row = &x[t * d_dim..(t + 1) * d_dim];
+            let out_row = &mut out[t * d_dim..(t + 1) * d_dim];
+            for s in 0..top_k {
+                let e_raw = top_k_idx[t * top_k + s];
+                let e_u = e_raw as u32;
+                if e_u >= (k as u32) {
+                    continue;
+                }
+                let e = e_u as usize;
+                let w = top_k_w[t * top_k + s];
+                let gu_base = e * d_dim * (2 * f_dim);
+                for j in 0..f_dim {
+                    let mut g_acc = 0.0f32;
+                    let mut u_acc = 0.0f32;
+                    for (kk, &xv) in x_row.iter().enumerate() {
+                        let row = gu_base + kk * (2 * f_dim);
+                        g_acc += xv * w_gu[row + j];
+                        u_acc += xv * w_gu[row + f_dim + j];
+                    }
+                    let sig = 1.0f32 / (1.0f32 + (-g_acc).exp());
+                    h[j] = g_acc * sig * u_acc * w;
+                }
+                let dn_base = e * f_dim * d_dim;
+                for c in 0..d_dim {
+                    let mut acc = 0.0f32;
+                    for j in 0..f_dim {
+                        acc += h[j] * w_dn[dn_base + j * d_dim + c];
+                    }
+                    out_row[c] += acc;
+                }
+            }
+        }
+        out
+    }
+
+    fn gen_routing_dist(
+        t_len: usize,
+        k: usize,
+        top_k: usize,
+        dist: &str,
+        seed: u64,
+    ) -> (Vec<i32>, Vec<f32>) {
+        let mut rng = SplitMix64::new(seed);
+        let mut idx = vec![-1i32; t_len * top_k];
+        let mut w = vec![0.0f32; t_len * top_k];
+        for t in 0..t_len {
+            let masked = match dist {
+                "all_masked" => true,
+                "balanced_masked" => t % 7 == 0,
+                "skewed_empty" => t % 11 == 0,
+                _ => false,
+            };
+            if masked {
+                continue;
+            }
+            let mut chosen = Vec::with_capacity(top_k);
+            match dist {
+                "balanced" | "balanced_masked" => {
+                    for s in 0..top_k {
+                        chosen.push(((t + s * 3) % k) as i32);
+                    }
+                }
+                "skewed" | "skewed_empty" => {
+                    // 80/20 Zipf-like skew, leaving tail experts empty when `skewed_empty`.
+                    let active_k = if dist == "skewed_empty" && k >= 4 {
+                        k - 2
+                    } else {
+                        k
+                    };
+                    let mut s = 0usize;
+                    while s < top_k {
+                        let r = rng.next_f32();
+                        let cand = if r < 0.80 && active_k >= top_k {
+                            (s % top_k.min(2)) as i32
+                        } else {
+                            (rng.next_u64() % active_k as u64) as i32
+                        };
+                        let mut c = cand;
+                        while chosen.contains(&c) {
+                            c = ((c as usize + 1) % active_k) as i32;
+                        }
+                        chosen.push(c);
+                        s += 1;
+                    }
+                }
+                "single_hot" => {
+                    // Expert 0 gets 100% of slot-0 (and when top_k==1, 100% of all routed load);
+                    // for top_k > 1, put all slots on expert 0 to stress max single-expert tile fanout!
+                    chosen.resize(top_k, 0i32);
+                }
+                "single_hot_distinct" => {
+                    for s in 0..top_k {
+                        chosen.push((s % k) as i32);
+                    }
+                }
+                _ => panic!("unknown dist={dist}"),
+            }
+            // Generate deterministic positive normalized weights.
+            let mut ws = Vec::with_capacity(top_k);
+            let mut sum = 0.0f32;
+            for _ in 0..top_k {
+                let v = 0.2 + rng.next_f32() * 0.8;
+                ws.push(v);
+                sum += v;
+            }
+            for s in 0..top_k {
+                idx[t * top_k + s] = chosen[s];
+                w[t * top_k + s] = ws[s] / sum;
+            }
+        }
+        (idx, w)
+    }
+
+    fn init_wgpu_adapter_desc() -> (WgpuDevice, String) {
+        static INFO: std::sync::OnceLock<(WgpuDevice, String)> = std::sync::OnceLock::new();
+        INFO.get_or_init(|| {
+            let dev = WgpuDevice::default();
+            let setup = init_setup::<AutoGraphicsApi>(&dev, RuntimeOptions::default());
+            let info = setup.adapter.get_info();
+            let desc = format!(
+                "adapter=\"{}\" vendor=0x{:04x} device=0x{:04x} type={:?} backend={:?} driver=\"{}\" driver_info=\"{}\"",
+                info.name, info.vendor, info.device, info.device_type, info.backend, info.driver, info.driver_info
+            );
+            let dt = format!("{:?}", info.device_type);
+            assert!(
+                dt == "DiscreteGpu" || dt == "IntegratedGpu",
+                "WGPU must be a hardware GPU: {desc}"
+            );
+            (dev, desc)
+        })
+        .clone()
+    }
+
+    #[test]
+    #[ignore = "Wave 43A Stage A0: Portable WGPU Sparse Grouped Expert GEMM + Fused SwiGLU parity (Wgpu<u32> + Vulkan<u8>); run with --ignored --nocapture --test-threads=1"]
+    fn wgpu_wave43a_stage0_sparse_moe_gemm_parity() {
+        let _guard = SwitchGuard;
+        let (wdev, desc) = init_wgpu_adapter_desc();
+        eprintln!(
+            "[Wave43A Stage A0 Parity] {desc} | note=RTX 5070 Ti Vulkan SPIR-V only, never implies AMD ROCm/CUDA"
+        );
+
+        // Verify hardware guard rejects 16 KiB-violating SMEM override cleanly.
+        assert!(can_wgpu_sparse_moe_stage0(&wdev, 256, 192, 128, 8, 2));
+        set_w38a_hw_overrides(0, 8192);
+        assert!(!can_wgpu_sparse_moe_stage0(&wdev, 256, 192, 128, 8, 2));
+        set_w38a_hw_overrides(0, 16_384);
+        assert!(can_wgpu_sparse_moe_stage0(&wdev, 256, 192, 128, 8, 2));
+        set_w38a_hw_overrides(6, 0);
+        assert!(!can_wgpu_sparse_moe_stage0(&wdev, 256, 192, 128, 8, 2));
+        set_w38a_hw_overrides(0, 0);
+
+        #[allow(clippy::type_complexity)]
+        let cases: &[(&str, usize, usize, usize, usize, usize, &str, bool, u64)] = &[
+            // (label, T, D, F, K, top_k, dist, add_shared, seed)
+            ("t17_d64_f64_k2_tk1_bal", 17, 64, 64, 2, 1, "balanced_masked", true, 43_001),
+            ("t17_d68_f72_k8_tk2_skew", 17, 68, 72, 8, 2, "skewed_empty", false, 43_002),
+            ("t17_d192_f128_k8_tk2_allmask", 17, 192, 128, 8, 2, "all_masked", true, 43_003),
+            ("t256_d64_f64_k8_tk2_bal", 256, 64, 64, 8, 2, "balanced", true, 43_004),
+            ("t256_d192_f128_k8_tk2_skew", 256, 192, 128, 8, 2, "skewed_empty", true, 43_005),
+            ("t256_d192_f128_k8_tk2_hot", 256, 192, 128, 8, 2, "single_hot", false, 43_006),
+            ("t256_d192_f128_k8_tk4_hotd", 256, 192, 128, 8, 4, "single_hot_distinct", true, 43_007),
+            ("t256_d64_f128_k32_tk2_bal", 256, 64, 128, 32, 2, "balanced_masked", true, 43_008),
+            ("t256_d192_f64_k32_tk4_skew", 256, 192, 64, 32, 4, "skewed_empty", false, 43_009),
+            ("t2048_d192_f128_k8_tk2_bal", 2048, 192, 128, 8, 2, "balanced", true, 43_010),
+            ("t2048_d192_f128_k8_tk2_skew", 2048, 192, 128, 8, 2, "skewed_empty", true, 43_011),
+            ("t2048_d192_f128_k8_tk1_hot", 2048, 192, 128, 8, 1, "single_hot", false, 43_012),
+            ("t2048_d64_f64_k32_tk4_bal", 2048, 64, 64, 32, 4, "balanced_masked", true, 43_013),
+        ];
+
+        let mut worst_wgpu = 0.0f32;
+        let mut worst_vk = 0.0f32;
+
+        for &(label, t, d, f, k, top_k, dist, add_shared, seed) in cases {
+            let x_v = rand_vec(t * d, seed, 0.5);
+            let w_gu_v = rand_vec(k * d * 2 * f, seed + 1, 0.2);
+            let w_dn_v = rand_vec(k * f * d, seed + 2, 0.2);
+            let ys_v = add_shared.then(|| rand_vec(t * d, seed + 3, 0.4));
+            let (idx_v, kw_v) = gen_routing_dist(t, k, top_k, dist, seed + 4);
+
+            let ref_out = cpu_sparse_moe_ref_f32(
+                &x_v,
+                &idx_v,
+                &kw_v,
+                &w_gu_v,
+                &w_dn_v,
+                ys_v.as_deref(),
+                t,
+                d,
+                f,
+                k,
+                top_k,
+            );
+
+            // Wgpu<u32>
+            let x_w = Tensor::<WgpuPlain, 2>::from_data(TensorData::new(x_v.clone(), [t, d]), &wdev);
+            let idx_w = Tensor::<WgpuPlain, 2, BurnInt>::from_data(
+                TensorData::new(idx_v.clone(), [t, top_k]),
+                &wdev,
+            );
+            let kw_w =
+                Tensor::<WgpuPlain, 2>::from_data(TensorData::new(kw_v.clone(), [t, top_k]), &wdev);
+            let gu_w = Tensor::<WgpuPlain, 3>::from_data(
+                TensorData::new(w_gu_v.clone(), [k, d, 2 * f]),
+                &wdev,
+            );
+            let dn_w = Tensor::<WgpuPlain, 3>::from_data(
+                TensorData::new(w_dn_v.clone(), [k, f, d]),
+                &wdev,
+            );
+            let ys_w = ys_v
+                .as_ref()
+                .map(|v| Tensor::<WgpuPlain, 2>::from_data(TensorData::new(v.clone(), [t, d]), &wdev));
+
+            let out_w = try_wgpu_sparse_moe_routed_stage0_fwd(x_w, idx_w, kw_w, gu_w, dn_w, ys_w)
+                .expect("WgpuPlain Stage A0 dispatch");
+            let out_w_v = out_w.into_data().to_vec::<f32>().unwrap();
+            let err_w = max_abs_diff(&ref_out, &out_w_v);
+            worst_wgpu = worst_wgpu.max(err_w);
+
+            // Vulkan<u8>
+            let x_vk = Tensor::<VulkanPlain, 2>::from_data(TensorData::new(x_v.clone(), [t, d]), &wdev);
+            let idx_vk = Tensor::<VulkanPlain, 2, BurnInt>::from_data(
+                TensorData::new(idx_v.clone(), [t, top_k]),
+                &wdev,
+            );
+            let kw_vk = Tensor::<VulkanPlain, 2>::from_data(
+                TensorData::new(kw_v.clone(), [t, top_k]),
+                &wdev,
+            );
+            let gu_vk = Tensor::<VulkanPlain, 3>::from_data(
+                TensorData::new(w_gu_v.clone(), [k, d, 2 * f]),
+                &wdev,
+            );
+            let dn_vk = Tensor::<VulkanPlain, 3>::from_data(
+                TensorData::new(w_dn_v.clone(), [k, f, d]),
+                &wdev,
+            );
+            let ys_vk = ys_v.as_ref().map(|v| {
+                Tensor::<VulkanPlain, 2>::from_data(TensorData::new(v.clone(), [t, d]), &wdev)
+            });
+
+            let out_vk =
+                try_wgpu_sparse_moe_routed_stage0_fwd(x_vk, idx_vk, kw_vk, gu_vk, dn_vk, ys_vk)
+                    .expect("VulkanPlain Stage A0 dispatch");
+            let out_vk_v = out_vk.into_data().to_vec::<f32>().unwrap();
+            let err_vk = max_abs_diff(&ref_out, &out_vk_v);
+            worst_vk = worst_vk.max(err_vk);
+
+            // Deterministic ascending unpermute check: Wgpu<u32> vs Vulkan<u8> bit-identical.
+            let err_wv = max_abs_diff(&out_w_v, &out_vk_v);
+            eprintln!(
+                "[W43A Parity {label:28}] T={t:4} D={d:3} F={f:3} K={k:2} tk={top_k} {dist:19} | Wgpu={err_w:.2e} Vulkan={err_vk:.2e} Wgpu-Vk={err_wv:.2e}"
+            );
+            assert!(err_w <= 1e-4, "[{label}] Wgpu err={err_w:.2e} > 1e-4");
+            assert!(err_vk <= 1e-4, "[{label}] Vulkan err={err_vk:.2e} > 1e-4");
+            assert_eq!(err_wv, 0.0, "[{label}] Wgpu vs Vulkan must be bit-exact deterministic");
+        }
+
+        // Also verify `from_weights` path against `V4MoeFfn::forward_device` on K=8, top_k=2, D=192, F=128.
+        {
+            let cfg = crate::v4_config::V4Config::tactical_192x3().with_moe(8, 2, 128, 128);
+            let ffn = crate::v4_moe_burn::V4MoeFfn::<WgpuPlain>::new(&cfg, &wdev).unwrap();
+            let (b, n, d, f, k, top_k) = (4usize, 32usize, 192usize, 128usize, 8usize, 2usize);
+            let t = b * n;
+            let x_v = rand_vec(t * d, 43_500, 0.6);
+            let x_3d = Tensor::<WgpuPlain, 3>::from_data(TensorData::new(x_v, [b, n, d]), &wdev);
+            let (y_dense_3d, _) = ffn.forward_device(x_3d.clone(), None);
+            let y_dense = y_dense_3d.reshape([t, d]).into_data().to_vec::<f32>().unwrap();
+
+            // Compute identical router weights & shared expert + Stage A0 sparse routed.
+            let x_flat = x_3d.reshape([t, d]);
+            let logits = ffn.router.forward(x_flat.clone());
+            let scores = burn_core::tensor::activation::sigmoid(logits);
+            let b_i = scores.clone().unsqueeze_dim::<3>(2);
+            let b_j = scores.clone().unsqueeze_dim::<3>(1);
+            let idx_r = Tensor::<WgpuPlain, 1, BurnInt>::arange(0..k as i64, &wdev);
+            let j_lt_i = idx_r.clone().reshape([1, 1, k]).lower(idx_r.reshape([1, k, 1]));
+            let beats = b_j.clone().greater(b_i.clone()).bool_or(b_j.equal(b_i).bool_and(j_lt_i));
+            let sel_mask = beats.float().sum_dim(2).reshape([t, k]).lower_elem(top_k as f32).float();
+            let sel_scores = scores * sel_mask;
+            let weights = sel_scores.clone() / sel_scores.sum_dim(1).clamp_min(1e-20f32);
+
+            let y_shared = ffn.shared.forward(x_flat.clone(), f);
+            let w_gu = Tensor::stack::<3>(
+                ffn.routed.iter().map(|e| e.gate_up.weight.val()).collect(),
+                0,
+            );
+            let w_dn = Tensor::stack::<3>(
+                ffn.routed.iter().map(|e| e.down.weight.val()).collect(),
+                0,
+            );
+            let y_sparse = try_wgpu_sparse_moe_routed_from_weights_stage0_fwd(
+                x_flat,
+                weights,
+                w_gu,
+                w_dn,
+                Some(y_shared),
+                top_k,
+            )
+            .expect("from_weights Stage A0 dispatch")
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+            let err_ffn = max_abs_diff(&y_dense, &y_sparse);
+            eprintln!("[W43A Parity vs V4MoeFfn dense] T={t} D={d} F={f} K={k} tk={top_k} max_abs={err_ffn:.2e}");
+            assert!(err_ffn <= 1e-4, "V4MoeFfn parity err={err_ffn:.2e}");
+        }
+
+        eprintln!(
+            "[Wave43A Stage A0 Parity PASS] 13 configs + V4MoeFfn | worst_Wgpu={worst_wgpu:.2e} worst_Vulkan={worst_vk:.2e}"
+        );
+    }
+
+    fn run_dense_routed_only(
+        x: Tensor<WgpuPlain, 2>,
+        weights: Tensor<WgpuPlain, 2>,
+        w_g_cat: Tensor<WgpuPlain, 2>,
+        w_u_cat: Tensor<WgpuPlain, 2>,
+        w_d_cat: Tensor<WgpuPlain, 2>,
+        k: usize,
+        f: usize,
+    ) -> Tensor<WgpuPlain, 2> {
+        let [t, _] = x.dims();
+        let gate = x.clone().matmul(w_g_cat).reshape([t, k, f]);
+        let up = x.matmul(w_u_cat).reshape([t, k, f]);
+        let h = (silu(gate) * up) * weights.unsqueeze_dim::<3>(2);
+        h.reshape([t, k * f]).matmul(w_d_cat)
+    }
+
+    fn build_ffn_for_dist(
+        cfg: &crate::v4_moe::V4MoeConfig,
+        dist: &str,
+        wdev: &WgpuDevice,
+    ) -> crate::v4_moe_burn::V4MoeFfn<WgpuPlain> {
+        let mut ffn = crate::v4_moe_burn::V4MoeFfn::<WgpuPlain>::new(cfg, wdev).unwrap();
+        let k = cfg.num_routed_experts;
+        let d = cfg.base.d_model;
+        match dist {
+            "balanced" => {
+                // Keep small random router weights -> near-uniform balanced distribution across all 8 experts.
+            }
+            "skewed" => {
+                // Strongly favor experts 0..2 (~80%+ load) while keeping others active (~20%).
+                let mut rb = vec![-0.45f32; k];
+                rb[0] = 0.55;
+                rb[1] = 0.45;
+                ffn.routing_bias_mut().copy_from_slice(&rb);
+            }
+            "single_hot" => {
+                // Zero router weights + steep bias -> 100% of tokens hit top-k hot experts (experts 0,1), 6 experts empty.
+                ffn.router.weight = burn_core::module::Param::from_tensor(
+                    Tensor::<WgpuPlain, 2>::zeros([d, k], wdev),
+                );
+                let mut bias = vec![-10.0f32; k];
+                bias[0] = 10.0;
+                bias[1] = 8.0;
+                ffn.router.bias = Some(burn_core::module::Param::from_tensor(
+                    Tensor::<WgpuPlain, 1>::from_data(TensorData::new(bias, [k]), wdev),
+                ));
+            }
+            _ => panic!("unknown dist={dist}"),
+        }
+        ffn
+    }
+
+    #[test]
+    #[ignore = "Wave 43A Stage A0: Solo RTX 5070 Ti Vulkan A/B Benchmark (Sparse vs Dense V4MoeFfn + Effective FLOP/s); run with --ignored --nocapture --test-threads=1"]
+    fn wgpu_wave43a_stage0_sparse_moe_ab_bench() {
+        let _guard = SwitchGuard;
+        let (wdev, desc) = init_wgpu_adapter_desc();
+        let max_storage = crate::v4_moe_burn::wgpu_moe_max_storage_buffer_bytes::<WgpuPlain>(&wdev)
+            .unwrap_or(0);
+        eprintln!(
+            "[Wave43A Stage A0 A/B Bench] {desc} | max_storage={:.1} MiB | note=RTX 5070 Ti Vulkan SPIR-V only, never implies AMD ROCm/CUDA",
+            max_storage as f64 / (1024.0 * 1024.0),
+        );
+
+        let (d, f, k, top_k) = (192usize, 128usize, 8usize, 2usize);
+        let cfg = crate::v4_config::V4Config::tactical_192x3().with_moe(k, top_k, f, f);
+
+        for &t in &[8192usize, 16384usize, 32768usize] {
+            let n = 64usize;
+            let b = t / n;
+            let x_v = rand_vec(t * d, 43_800 + t as u64, 0.5);
+            let x_3d = Tensor::<WgpuPlain, 3>::from_data(TensorData::new(x_v, [b, n, d]), &wdev);
+            let x_2d = x_3d.clone().reshape([t, d]);
+
+            for &dist in &["balanced", "skewed", "single_hot"] {
+                let ffn = build_ffn_for_dist(&cfg, dist, &wdev);
+
+                // Pre-stack weights for isolated routed-only FLOP/s comparison.
+                let w_gu_stack = Tensor::stack::<3>(
+                    ffn.routed.iter().map(|e| e.gate_up.weight.val()).collect(),
+                    0,
+                );
+                let w_dn_stack = Tensor::stack::<3>(
+                    ffn.routed.iter().map(|e| e.down.weight.val()).collect(),
+                    0,
+                );
+                let w_g_cat = Tensor::cat(
+                    ffn.routed
+                        .iter()
+                        .map(|e| e.gate_up.weight.val().slice([0..d, 0..f]))
+                        .collect(),
+                    1,
+                );
+                let w_u_cat = Tensor::cat(
+                    ffn.routed
+                        .iter()
+                        .map(|e| e.gate_up.weight.val().slice([0..d, f..2 * f]))
+                        .collect(),
+                    1,
+                );
+                let w_d_cat = Tensor::cat(
+                    ffn.routed.iter().map(|e| e.down.weight.val()).collect(),
+                    0,
+                );
+
+                // Build routing `(top_k_idx, top_k_weights, dense_weights)` for isolated routed bench.
+                // Note: for `single_hot` in isolated routed bench, 100% of active rows go to expert 0!
+                let (idx_v, kw_v) = gen_routing_dist(t, k, top_k, dist, 43_900 + t as u64);
+                let mut dense_w_v = vec![0.0f32; t * k];
+                for ti in 0..t {
+                    for s in 0..top_k {
+                        let e = idx_v[ti * top_k + s] as usize;
+                        dense_w_v[ti * k + e] += kw_v[ti * top_k + s];
+                    }
+                }
+                let idx_t = Tensor::<WgpuPlain, 2, BurnInt>::from_data(
+                    TensorData::new(idx_v, [t, top_k]),
+                    &wdev,
+                );
+                let kw_t =
+                    Tensor::<WgpuPlain, 2>::from_data(TensorData::new(kw_v, [t, top_k]), &wdev);
+                let dw_t =
+                    Tensor::<WgpuPlain, 2>::from_data(TensorData::new(dense_w_v, [t, k]), &wdev);
+
+                // -----------------------------------------------------------------
+                // Part 1: Isolated Routed Expert FFN (Dense cubek vs W43A Sparse)
+                // -----------------------------------------------------------------
+                for _ in 0..2 {
+                    let yd = run_dense_routed_only(
+                        x_2d.clone(),
+                        dw_t.clone(),
+                        w_g_cat.clone(),
+                        w_u_cat.clone(),
+                        w_d_cat.clone(),
+                        k,
+                        f,
+                    );
+                    let ys = try_wgpu_sparse_moe_routed_stage0_fwd(
+                        x_2d.clone(),
+                        idx_t.clone(),
+                        kw_t.clone(),
+                        w_gu_stack.clone(),
+                        w_dn_stack.clone(),
+                        None,
+                    )
+                    .unwrap();
+                    std::hint::black_box((yd, ys));
+                }
+                WgpuPlain::sync(&wdev).unwrap();
+
+                let dense_routed_gflops_total = 6.0 * (t as f64) * (d as f64) * ((k * f) as f64) * 1e-9;
+                let sparse_routed_gflops_total =
+                    6.0 * ((t * top_k) as f64) * (d as f64) * (f as f64) * 1e-9;
+
+                for run in 1..=2usize {
+                    let rounds = 6usize;
+                    let mut ms_d = Vec::with_capacity(rounds);
+                    let mut ms_s = Vec::with_capacity(rounds);
+                    for r in 0..rounds {
+                        let sparse_first = (r + run) % 2 == 1;
+                        for step in 0..2 {
+                            let is_sparse = (step == 0) == sparse_first;
+                            WgpuPlain::sync(&wdev).unwrap();
+                            let t0 = std::time::Instant::now();
+                            if is_sparse {
+                                let ys = try_wgpu_sparse_moe_routed_stage0_fwd(
+                                    x_2d.clone(),
+                                    idx_t.clone(),
+                                    kw_t.clone(),
+                                    w_gu_stack.clone(),
+                                    w_dn_stack.clone(),
+                                    None,
+                                )
+                                .unwrap();
+                                std::hint::black_box(ys);
+                            } else {
+                                let yd = run_dense_routed_only(
+                                    x_2d.clone(),
+                                    dw_t.clone(),
+                                    w_g_cat.clone(),
+                                    w_u_cat.clone(),
+                                    w_d_cat.clone(),
+                                    k,
+                                    f,
+                                );
+                                std::hint::black_box(yd);
+                            }
+                            WgpuPlain::sync(&wdev).unwrap();
+                            let dt = t0.elapsed().as_secs_f64() * 1e3;
+                            if is_sparse {
+                                ms_s.push(dt);
+                            } else {
+                                ms_d.push(dt);
+                            }
+                        }
+                    }
+                    ms_d.sort_by(|a, b| a.total_cmp(b));
+                    ms_s.sort_by(|a, b| a.total_cmp(b));
+                    let med_d = (ms_d[rounds / 2 - 1] + ms_d[rounds / 2]) * 0.5;
+                    let med_s = (ms_s[rounds / 2 - 1] + ms_s[rounds / 2]) * 0.5;
+                    let gflops_d = dense_routed_gflops_total / (med_d * 1e-3);
+                    let gflops_s = sparse_routed_gflops_total / (med_s * 1e-3);
+                    let eff_pct = 100.0 * gflops_s / gflops_d;
+                    eprintln!(
+                        "[W43A Routed R{run} T={t:5} {dist:10}] dense={:.2}ms ({:.0} GF/s) | sparse={:.2}ms ({:.0} GF/s, {:.1}% of dense GF/s) | speedup={:.2}x",
+                        med_d,
+                        gflops_d,
+                        med_s,
+                        gflops_s,
+                        eff_pct,
+                        med_d / med_s,
+                    );
+                }
+
+                // -----------------------------------------------------------------
+                // Part 2: Full `V4MoeFfn` Forward (Router + Shared + Routed)
+                // -----------------------------------------------------------------
+                let run_sparse_ffn_full = || -> Tensor<WgpuPlain, 3> {
+                    let xf = x_3d.clone().reshape([t, d]);
+                    let logits = ffn.router.forward(xf.clone());
+                    let scores = burn_core::tensor::activation::sigmoid(logits);
+                    let biased = if ffn.routing_bias.iter().all(|&v| v == 0.0) {
+                        scores.clone()
+                    } else {
+                        let bt = Tensor::<WgpuPlain, 2>::from_data(
+                            TensorData::new(ffn.routing_bias.clone(), [1, k]),
+                            &wdev,
+                        );
+                        scores.clone() + bt
+                    };
+                    let b_i = biased.clone().unsqueeze_dim::<3>(2);
+                    let b_j = biased.unsqueeze_dim::<3>(1);
+                    let idx_r = Tensor::<WgpuPlain, 1, BurnInt>::arange(0..k as i64, &wdev);
+                    let j_lt_i = idx_r
+                        .clone()
+                        .reshape([1, 1, k])
+                        .lower(idx_r.reshape([1, k, 1]));
+                    let beats = b_j
+                        .clone()
+                        .greater(b_i.clone())
+                        .bool_or(b_j.equal(b_i).bool_and(j_lt_i));
+                    let sel_mask = beats
+                        .float()
+                        .sum_dim(2)
+                        .reshape([t, k])
+                        .lower_elem(top_k as f32)
+                        .float();
+                    let sel_scores = scores * sel_mask;
+                    let weights = sel_scores.clone() / sel_scores.sum_dim(1).clamp_min(1e-20f32);
+
+                    let y_shared = ffn.shared.forward(xf.clone(), f);
+                    let w_gu = Tensor::stack::<3>(
+                        ffn.routed.iter().map(|e| e.gate_up.weight.val()).collect(),
+                        0,
+                    );
+                    let w_dn = Tensor::stack::<3>(
+                        ffn.routed.iter().map(|e| e.down.weight.val()).collect(),
+                        0,
+                    );
+                    try_wgpu_sparse_moe_routed_from_weights_stage0_fwd(
+                        xf,
+                        weights,
+                        w_gu,
+                        w_dn,
+                        Some(y_shared),
+                        top_k,
+                    )
+                    .unwrap()
+                    .reshape([b, n, d])
+                };
+
+                for _ in 0..2 {
+                    let (yd, _) = ffn.forward_device(x_3d.clone(), None);
+                    let ys = run_sparse_ffn_full();
+                    std::hint::black_box((yd, ys));
+                }
+                WgpuPlain::sync(&wdev).unwrap();
+
+                for run in 1..=2usize {
+                    let rounds = 6usize;
+                    let mut ms_d = Vec::with_capacity(rounds);
+                    let mut ms_s = Vec::with_capacity(rounds);
+                    for r in 0..rounds {
+                        let sparse_first = (r + run) % 2 == 1;
+                        for step in 0..2 {
+                            let is_sparse = (step == 0) == sparse_first;
+                            WgpuPlain::sync(&wdev).unwrap();
+                            let t0 = std::time::Instant::now();
+                            if is_sparse {
+                                let ys = run_sparse_ffn_full();
+                                std::hint::black_box(ys);
+                            } else {
+                                let (yd, _) = ffn.forward_device(x_3d.clone(), None);
+                                std::hint::black_box(yd);
+                            }
+                            WgpuPlain::sync(&wdev).unwrap();
+                            let dt = t0.elapsed().as_secs_f64() * 1e3;
+                            if is_sparse {
+                                ms_s.push(dt);
+                            } else {
+                                ms_d.push(dt);
+                            }
+                        }
+                    }
+                    ms_d.sort_by(|a, b| a.total_cmp(b));
+                    ms_s.sort_by(|a, b| a.total_cmp(b));
+                    let med_d = (ms_d[rounds / 2 - 1] + ms_d[rounds / 2]) * 0.5;
+                    let med_s = (ms_s[rounds / 2 - 1] + ms_s[rounds / 2]) * 0.5;
+                    eprintln!(
+                        "[W43A FullFFN R{run} T={t:5} {dist:10}] dense={:.2}ms | sparse={:.2}ms | speedup={:.2}x",
+                        med_d,
+                        med_s,
+                        med_d / med_s,
+                    );
+                }
+            }
+            let _ = WgpuPlain::sync(&wdev);
+            <WgpuRuntime as cubecl::prelude::Runtime>::client(&wdev).memory_cleanup();
+        }
+    }
+
+    /// Separate-process CubeCL reserved VRAM probe at `T=32768 (B=512, N=64), D=192, F=128, K=8, top_k=2`.
+    /// Configure via `W43A_MODE=dense|sparse`.
+    #[test]
+    #[ignore = "Wave 43A Stage A0: Separate-process CubeCL reserved VRAM probe (dense vs sparse at T=32768); run with --ignored --nocapture --test-threads=1"]
+    fn wgpu_wave43a_stage0_sparse_moe_vram_probe() {
+        let _guard = SwitchGuard;
+        let mode = std::env::var("W43A_MODE").unwrap_or_else(|_| "sparse".to_string());
+        let (wdev, desc) = init_wgpu_adapter_desc();
+        let (b, n, d, f, k, top_k) = (512usize, 64usize, 192usize, 128usize, 8usize, 2usize);
+        let t = b * n;
+        let cfg = crate::v4_config::V4Config::tactical_192x3().with_moe(k, top_k, f, f);
+        let ffn = crate::v4_moe_burn::V4MoeFfn::<WgpuPlain>::new(&cfg, &wdev).unwrap();
+        let x_3d = Tensor::<WgpuPlain, 3>::from_data(
+            TensorData::new(rand_vec(t * d, 43_999, 0.5), [b, n, d]),
+            &wdev,
+        );
+
+        for _ in 0..3 {
+            match mode.as_str() {
+                "dense" => {
+                    let (yd, _) = ffn.forward_device(x_3d.clone(), None);
+                    std::hint::black_box(yd);
+                }
+                "sparse" => {
+                    let xf = x_3d.clone().reshape([t, d]);
+                    let logits = ffn.router.forward(xf.clone());
+                    let scores = burn_core::tensor::activation::sigmoid(logits);
+                    let b_i = scores.clone().unsqueeze_dim::<3>(2);
+                    let b_j = scores.clone().unsqueeze_dim::<3>(1);
+                    let idx_r = Tensor::<WgpuPlain, 1, BurnInt>::arange(0..k as i64, &wdev);
+                    let j_lt_i = idx_r
+                        .clone()
+                        .reshape([1, 1, k])
+                        .lower(idx_r.reshape([1, k, 1]));
+                    let beats = b_j
+                        .clone()
+                        .greater(b_i.clone())
+                        .bool_or(b_j.equal(b_i).bool_and(j_lt_i));
+                    let sel_mask = beats
+                        .float()
+                        .sum_dim(2)
+                        .reshape([t, k])
+                        .lower_elem(top_k as f32)
+                        .float();
+                    let sel_scores = scores * sel_mask;
+                    let weights = sel_scores.clone() / sel_scores.sum_dim(1).clamp_min(1e-20f32);
+                    let y_shared = ffn.shared.forward(xf.clone(), f);
+                    let w_gu = Tensor::stack::<3>(
+                        ffn.routed.iter().map(|e| e.gate_up.weight.val()).collect(),
+                        0,
+                    );
+                    let w_dn = Tensor::stack::<3>(
+                        ffn.routed.iter().map(|e| e.down.weight.val()).collect(),
+                        0,
+                    );
+                    let ys = try_wgpu_sparse_moe_routed_from_weights_stage0_fwd(
+                        xf,
+                        weights,
+                        w_gu,
+                        w_dn,
+                        Some(y_shared),
+                        top_k,
+                    )
+                    .unwrap();
+                    std::hint::black_box(ys);
+                }
+                other => panic!("unknown W43A_MODE={other} (expected dense|sparse)"),
+            }
+            WgpuPlain::sync(&wdev).unwrap();
+        }
+
+        let client = <WgpuRuntime as cubecl::prelude::Runtime>::client(&wdev);
+        let mem = client.memory_usage().expect("wgpu memory_usage");
+        let reserved_mib = mem.bytes_reserved as f64 / (1024.0 * 1024.0);
+        let in_use_mib = mem.bytes_in_use as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "[W43A VRAM Probe] mode={mode:6} T={t} D={d} F={f} K={k} tk={top_k} cubecl_reserved={reserved_mib:.1} MiB cubecl_in_use={in_use_mib:.1} MiB allocs={} | {desc}",
+            mem.number_allocs
+        );
     }
 }
