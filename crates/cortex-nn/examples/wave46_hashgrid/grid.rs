@@ -295,6 +295,9 @@ impl CpuHashGrid {
 
     /// Zero-allocation forward encoding: maps normalized coordinates `coords[..rows * dims]` in
     /// `[0.0, 1.0]^D` into `out[..rows * levels * features]`.
+    ///
+    /// Shared finite-domain contract with `HashGridBurn::try_forward`: every coordinate must be
+    /// finite and within `[0.0, 1.0]` (`NaN`, `±Inf`, `< 0.0`, and `> 1.0` return `Err`).
     pub fn encode_into(&self, coords: &[f32], rows: usize, out: &mut [f32]) -> Result<(), String> {
         let dims = self.config.dims;
         let out_dim = self.output_dim();
@@ -663,6 +666,37 @@ impl CpuHashGrid {
     }
 }
 
+/// Maximum number of dyadic Fourier frequencies supported (`pi * 2^0 .. pi * 2^15`).
+pub const MAX_FOURIER_FREQS: usize = 16;
+
+/// Validates Fourier encoder dimensions (`dims >= 1`, `num_freqs in 1..=16`) and returns
+/// checked `(out_dim, need_in, need_out)` products. Shared identically by CPU and Burn encoders.
+pub fn validate_fourier_shape(
+    rows: usize,
+    dims: usize,
+    num_freqs: usize,
+) -> Result<(usize, usize, usize), String> {
+    if dims == 0 {
+        return Err("Fourier dims must be >= 1, got 0".into());
+    }
+    if num_freqs == 0 || num_freqs > MAX_FOURIER_FREQS {
+        return Err(format!(
+            "num_freqs must be in 1..={MAX_FOURIER_FREQS}, got {num_freqs}"
+        ));
+    }
+    let out_dim = dims
+        .checked_mul(num_freqs)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| "Fourier out_dim overflow".to_string())?;
+    let need_in = rows
+        .checked_mul(dims)
+        .ok_or_else(|| "Fourier rows * dims overflow".to_string())?;
+    let need_out = rows
+        .checked_mul(out_dim)
+        .ok_or_else(|| "Fourier rows * out_dim overflow".to_string())?;
+    Ok((out_dim, need_in, need_out))
+}
+
 /// Zero-allocation dyadic Fourier coordinate encoder (`sin`/`cos` at `pi * 2^k`, `k in 0..num_freqs`).
 /// Emits `[rows, dims * num_freqs * 2]` ordered `[coord_0: (sin f0, cos f0, ...), coord_1: ...]`.
 pub fn encode_fourier_into(
@@ -672,16 +706,14 @@ pub fn encode_fourier_into(
     num_freqs: usize,
     out: &mut [f32],
 ) -> Result<(), String> {
-    let out_dim = dims * num_freqs * 2;
-    let need_in = rows * dims;
-    let need_out = rows * out_dim;
+    let (out_dim, need_in, need_out) = validate_fourier_shape(rows, dims, num_freqs)?;
     if coords.len() < need_in || out.len() < need_out {
         return Err("Fourier encoder slice too short".into());
     }
-    let mut freqs = [0.0f32; 16];
-    if num_freqs == 0 || num_freqs > freqs.len() {
-        return Err(format!("num_freqs must be in 1..={}", freqs.len()));
+    if rows == 0 {
+        return Ok(());
     }
+    let mut freqs = [0.0f32; MAX_FOURIER_FREQS];
     for (k, slot) in freqs.iter_mut().take(num_freqs).enumerate() {
         *slot = core::f32::consts::PI * ((1u32 << k) as f32);
     }

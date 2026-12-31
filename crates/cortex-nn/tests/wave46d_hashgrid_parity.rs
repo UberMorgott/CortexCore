@@ -17,7 +17,57 @@ use std::hint::black_box;
 use cortex_env::SplitMix64;
 use cortex_nn::{CpuDenseNet, DenseArch, DenseConfig, DenseQuantMode};
 
-use grid::{CpuHashGrid, HashGridConfig, encode_fourier_into};
+use grid::{CpuHashGrid, HashGridConfig, encode_fourier_into, validate_fourier_shape};
+
+/// NaN-safe, length-checked maximum absolute difference for `f32` slices.
+#[cfg(feature = "burn-ndarray")]
+fn max_abs_diff_finite(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "max_abs_diff_finite length mismatch: {} vs {}",
+        a.len(),
+        b.len()
+    );
+    let mut max_diff = 0.0f32;
+    for (idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "non-finite value at index {idx}: lhs={x}, rhs={y}"
+        );
+        let d = (x - y).abs();
+        assert!(d.is_finite(), "non-finite diff at index {idx}: {x} vs {y}");
+        if d > max_diff {
+            max_diff = d;
+        }
+    }
+    max_diff
+}
+
+/// NaN-safe, length-checked maximum absolute difference for `f64` slices.
+#[cfg(feature = "burn-ndarray")]
+fn max_abs_diff_finite_f64(a: &[f64], b: &[f64]) -> f64 {
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "max_abs_diff_finite_f64 length mismatch: {} vs {}",
+        a.len(),
+        b.len()
+    );
+    let mut max_diff = 0.0f64;
+    for (idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "non-finite value at index {idx}: lhs={x}, rhs={y}"
+        );
+        let d = (x - y).abs();
+        assert!(d.is_finite(), "non-finite diff at index {idx}: {x} vs {y}");
+        if d > max_diff {
+            max_diff = d;
+        }
+    }
+    max_diff
+}
 
 struct CountingAlloc;
 
@@ -267,7 +317,13 @@ fn hashgrid_cpu_warmed_zero_alloc_proof() {
         }
     }
 
-    // Also prove Fourier baseline encoder is zero-alloc.
+    // Also prove Fourier baseline encoder is zero-alloc and shares shape validation.
+    assert!(validate_fourier_shape(1, 0, 8).is_err());
+    assert!(validate_fourier_shape(1, 3, 0).is_err());
+    assert!(validate_fourier_shape(1, 3, 17).is_err());
+    assert!(validate_fourier_shape(usize::MAX, 3, 8).is_err());
+    assert!(encode_fourier_into(&[], 0, 3, 8, &mut []).is_ok());
+
     let mut rng = SplitMix64::new(46_403);
     let coords: Vec<f32> = (0..64 * 3).map(|_| rng.next_f32()).collect();
     let mut enc = vec![0.0f32; 64 * 48];
@@ -286,7 +342,9 @@ mod burn_parity {
     use burn_ndarray::{NdArray, NdArrayDevice};
     use cortex_nn::{DenseMlp, V4FusedAdamWConfig};
 
-    use crate::burn_grid::{HashGridBurn, HashGridMlpBurn, encode_fourier_burn};
+    use crate::burn_grid::{
+        HashGridBurn, HashGridMlpBurn, encode_fourier_burn, try_encode_fourier_burn,
+    };
 
     type B = Autodiff<NdArray<f32>>;
 
@@ -341,11 +399,7 @@ mod burn_parity {
                         .to_vec::<f32>()
                         .unwrap();
 
-                    let max_diff = cpu_out
-                        .iter()
-                        .zip(burn_out.iter())
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0.0f32, f32::max);
+                    let max_diff = max_abs_diff_finite(&cpu_out, &burn_out);
                     assert!(
                         max_diff < 1e-5,
                         "CPU vs Burn HashGrid mismatch (dims={dims} smooth={smoothstep} F={features} log2={log2_capacity}): max_diff={max_diff}"
@@ -382,11 +436,7 @@ mod burn_parity {
                             .forward_into(&cpu_out, None, n_rows, &mut sc, &mut cpu_y)
                             .unwrap();
                         let burn_y = model.forward(x_t).into_data().to_vec::<f32>().unwrap();
-                        let e2e_diff = cpu_y
-                            .iter()
-                            .zip(burn_y.iter())
-                            .map(|(a, b)| (a - b).abs())
-                            .fold(0.0f32, f32::max);
+                        let e2e_diff = max_abs_diff_finite(&cpu_y, &burn_y);
                         assert!(e2e_diff < 1e-4, "E2E HashGrid+MLP diff={e2e_diff}");
                     }
                 }
@@ -405,12 +455,83 @@ mod burn_parity {
         .into_data()
         .to_vec::<f32>()
         .unwrap();
-        let f_diff = cpu_f
-            .iter()
-            .zip(burn_f.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let f_diff = max_abs_diff_finite(&cpu_f, &burn_f);
         assert!(f_diff < 1e-5, "Fourier CPU vs Burn diff={f_diff}");
+    }
+
+    #[test]
+    fn cpu_and_burn_domain_contract_empty_batch_and_fourier_validation() {
+        let device = NdArrayDevice::Cpu;
+        for &dims in &[2usize, 3] {
+            let cfg = HashGridConfig {
+                dims,
+                levels: 4,
+                features: 2,
+                base_resolution: 4,
+                growth: 2.0,
+                log2_capacity: 6,
+                smoothstep: false,
+            };
+            let cpu_grid = CpuHashGrid::deterministic_init(cfg, 46_580 + dims as u64, 0.5).unwrap();
+            let burn_grid = HashGridBurn::<B>::from_cpu(&cpu_grid, &device);
+
+            // Empty batch (n == 0) must succeed cleanly on both CPU and Burn without select/div0.
+            let mut empty_out = Vec::<f32>::new();
+            cpu_grid.encode_into(&[], 0, &mut empty_out).expect("cpu empty");
+            let empty_t = Tensor::<B, 2>::zeros([0, dims], &device);
+            let burn_empty = burn_grid.try_forward(empty_t.clone()).expect("burn empty");
+            assert_eq!(burn_empty.dims(), [0, cfg.output_dim()]);
+            let f_empty = try_encode_fourier_burn(empty_t, 8).expect("burn fourier empty");
+            assert_eq!(f_empty.dims(), [0, dims * 16]);
+
+            // Identical rejection of NaN, ±Inf, and out-of-domain (<0, >1) on BOTH CPU and Burn.
+            let mut out_one = vec![0.0f32; cfg.output_dim()];
+            for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1e-6, 1.0001] {
+                let mut bad = vec![0.5f32; dims];
+                bad[dims - 1] = bad_val;
+                assert!(
+                    cpu_grid.encode_into(&bad, 1, &mut out_one).is_err(),
+                    "CPU must reject bad coord {bad_val}"
+                );
+                let bad_t = Tensor::<B, 2>::from_data(TensorData::new(bad, [1, dims]), &device);
+                assert!(
+                    burn_grid.try_forward(bad_t).is_err(),
+                    "Burn must reject bad coord {bad_val}"
+                );
+            }
+
+            // Shared Fourier validation (1..=16) on Burn matches CPU.
+            let ok_t = Tensor::<B, 2>::from_data(TensorData::new(vec![0.25f32; dims], [1, dims]), &device);
+            assert!(try_encode_fourier_burn(ok_t.clone(), 0).is_err());
+            assert!(try_encode_fourier_burn(ok_t.clone(), 17).is_err());
+            assert!(try_encode_fourier_burn(ok_t, 16).is_ok());
+        }
+
+        // High-resolution dense index safety (resolution=257 -> max_idx=256, beyond BF16 integer precision).
+        let hi_cfg = HashGridConfig {
+            dims: 2,
+            levels: 1,
+            features: 2,
+            base_resolution: 257,
+            growth: 1.0,
+            log2_capacity: 17, // 258^2 = 66,564 <= 131,072 -> dense!
+            smoothstep: false,
+        };
+        let hi_cpu = CpuHashGrid::deterministic_init(hi_cfg, 46_590, 0.5).unwrap();
+        let hi_burn = HashGridBurn::<B>::from_cpu(&hi_cpu, &device);
+        let hi_coords = vec![0.0f32, 0.0, 1.0, 1.0, 1.0 - f32::EPSILON, 1.0];
+        let mut hi_cpu_out = vec![0.0f32; 3 * 2];
+        hi_cpu.encode_into(&hi_coords, 3, &mut hi_cpu_out).unwrap();
+        let hi_burn_out = hi_burn
+            .try_forward(Tensor::<B, 2>::from_data(
+                TensorData::new(hi_coords, [3, 2]),
+                &device,
+            ))
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(max_abs_diff_finite(&hi_cpu_out, &hi_burn_out) < 1e-5);
     }
 
     /// Central finite-difference verification of BOTH table-entry gradients (including heavy
@@ -504,9 +625,11 @@ mod burn_parity {
 
                 let eps_t = 1e-3f32;
                 let mut tbl_pert = cpu_grid.table().to_vec();
-                let mut max_tbl_err = 0.0f64;
+                let n_tbl = total_entries * cfg.features;
+                let mut ana_tbl = Vec::with_capacity(n_tbl);
+                let mut fd_tbl = Vec::with_capacity(n_tbl);
                 let mut nonzero_grads = 0usize;
-                for idx in 0..(total_entries * cfg.features) {
+                for idx in 0..n_tbl {
                     let orig = tbl_pert[idx];
                     tbl_pert[idx] = orig + eps_t;
                     let lp = eval_loss_cpu(&tbl_pert, &coords);
@@ -519,11 +642,11 @@ mod burn_parity {
                     if ana.abs() > 1e-4 {
                         nonzero_grads += 1;
                     }
-                    let err = (ana - fd).abs();
-                    if err > max_tbl_err {
-                        max_tbl_err = err;
-                    }
+                    ana_tbl.push(ana);
+                    fd_tbl.push(fd);
                 }
+                assert_eq!(table_grad.len(), n_tbl);
+                let max_tbl_err = max_abs_diff_finite_f64(&ana_tbl, &fd_tbl);
                 assert!(
                     nonzero_grads > 10,
                     "expected active table gradients, got {nonzero_grads}"
@@ -533,8 +656,7 @@ mod burn_parity {
                     "table FD grad mismatch (dims={dims} smooth={smoothstep}): max_err={max_tbl_err:.6}"
                 );
                 eprintln!(
-                    "[fd-table] dims={dims} smooth={smoothstep} log2=4 (collisions): nonzero={nonzero_grads}/{}, max_err={max_tbl_err:.3e}",
-                    total_entries * cfg.features
+                    "[fd-table] dims={dims} smooth={smoothstep} log2=4 (collisions): nonzero={nonzero_grads}/{n_tbl}, max_err={max_tbl_err:.3e}"
                 );
 
                 // 2. Analytical input coordinate gradients (interior points away from k/R_l boundaries).
@@ -578,7 +700,8 @@ mod burn_parity {
 
                 let eps_c = 1e-4f32;
                 let mut c_pert = interior_coords.clone();
-                let mut max_coord_err = 0.0f64;
+                let mut ana_coords = Vec::with_capacity(interior_coords.len());
+                let mut fd_coords = Vec::with_capacity(interior_coords.len());
                 for i in 0..interior_coords.len() {
                     let orig = c_pert[i];
                     c_pert[i] = orig + eps_c;
@@ -601,18 +724,113 @@ mod burn_parity {
                     c_pert[i] = orig;
 
                     let fd = (lp - lm) / (2.0 * eps_c as f64);
-                    let ana = coord_grad[i] as f64;
-                    let err = (ana - fd).abs();
-                    if err > max_coord_err {
-                        max_coord_err = err;
-                    }
+                    ana_coords.push(coord_grad[i] as f64);
+                    fd_coords.push(fd);
                 }
+                let max_coord_err = max_abs_diff_finite_f64(&ana_coords, &fd_coords);
                 assert!(
                     max_coord_err < 2e-2,
                     "coord FD grad mismatch (dims={dims} smooth={smoothstep}): max_err={max_coord_err:.6}"
                 );
                 eprintln!(
                     "[fd-coord] dims={dims} smooth={smoothstep}: max_err={max_coord_err:.3e}"
+                );
+
+                // 3. One-sided endpoint coordinate FD checks at exact 0.0 (right FD) and 1.0 (left FD):
+                //    smoothstep=false -> exact non-zero linear slope; smoothstep=true -> zero derivative.
+                let endpoint_coords: Vec<f32> = if dims == 2 {
+                    vec![
+                        0.0, 0.0, // exact 0.0 corner
+                        1.0, 1.0, // exact 1.0 corner
+                        0.0, 0.37, // x=0.0 edge
+                        1.0, 0.63, // x=1.0 edge
+                    ]
+                } else {
+                    vec![
+                        0.0, 0.0, 0.0, // exact 0.0 corner
+                        1.0, 1.0, 1.0, // exact 1.0 corner
+                        0.0, 0.37, 0.63, // x=0.0 face
+                        1.0, 0.63, 0.37, // x=1.0 face
+                    ]
+                };
+                let n_ep = endpoint_coords.len() / dims;
+                let w_ep: Vec<f32> = (0..n_ep * out_dim)
+                    .map(|_| rng.next_f32() * 2.0 - 1.0)
+                    .collect();
+
+                let burn_grid_ep = HashGridBurn::<B>::from_cpu(&cpu_grid, &device);
+                let x_ep_req = Tensor::<B, 2>::from_data(
+                    TensorData::new(endpoint_coords.clone(), [n_ep, dims]),
+                    &device,
+                )
+                .require_grad();
+                let w_ep_t = Tensor::<B, 2>::from_data(
+                    TensorData::new(w_ep.clone(), [n_ep, out_dim]),
+                    &device,
+                );
+                let loss_ep = (burn_grid_ep.forward(x_ep_req.clone()) * w_ep_t).sum();
+                let grads_ep = loss_ep.backward();
+                let ep_grad = x_ep_req
+                    .grad(&grads_ep)
+                    .expect("endpoint coord grad must exist")
+                    .into_data()
+                    .to_vec::<f32>()
+                    .unwrap();
+
+                let eval_ep_cpu = |c: &[f32]| -> f64 {
+                    let mut out = vec![0.0f32; n_ep * out_dim];
+                    cpu_grid.encode_into(c, n_ep, &mut out).unwrap();
+                    out.iter()
+                        .zip(w_ep.iter())
+                        .map(|(&a, &b)| (a as f64) * (b as f64))
+                        .sum()
+                };
+                let l0_ep = eval_ep_cpu(&endpoint_coords);
+                let mut ep_pert = endpoint_coords.clone();
+                let mut ana_ep = Vec::new();
+                let mut fd_ep = Vec::new();
+                let mut nonzero_linear_ep = 0usize;
+                for i in 0..endpoint_coords.len() {
+                    let v = endpoint_coords[i];
+                    if v != 0.0 && v != 1.0 {
+                        continue;
+                    }
+                    let fd = if v == 0.0 {
+                        ep_pert[i] = eps_c;
+                        let lp = eval_ep_cpu(&ep_pert);
+                        ep_pert[i] = v;
+                        (lp - l0_ep) / (eps_c as f64)
+                    } else {
+                        ep_pert[i] = 1.0 - eps_c;
+                        let lm = eval_ep_cpu(&ep_pert);
+                        ep_pert[i] = v;
+                        (l0_ep - lm) / (eps_c as f64)
+                    };
+                    let ana = ep_grad[i] as f64;
+                    if smoothstep {
+                        assert!(
+                            ana.abs() < 1e-6,
+                            "smoothstep endpoint grad must be 0 at idx={i} (v={v}), got {ana}"
+                        );
+                    } else if ana.abs() > 1e-3 {
+                        nonzero_linear_ep += 1;
+                    }
+                    ana_ep.push(ana);
+                    fd_ep.push(fd);
+                }
+                let max_ep_err = max_abs_diff_finite_f64(&ana_ep, &fd_ep);
+                if !smoothstep {
+                    assert!(
+                        nonzero_linear_ep > 0,
+                        "expected non-zero linear endpoint derivatives for smoothstep=false"
+                    );
+                }
+                assert!(
+                    max_ep_err < 2e-2,
+                    "endpoint one-sided FD mismatch (dims={dims} smooth={smoothstep}): max_err={max_ep_err:.6}"
+                );
+                eprintln!(
+                    "[fd-endpoint] dims={dims} smooth={smoothstep}: max_err={max_ep_err:.3e} nonzero_linear={nonzero_linear_ep}"
                 );
             }
         }
@@ -665,6 +883,7 @@ mod burn_parity {
             let d = pred - y_t.clone();
             let loss = (d.clone() * d).mean();
             let v = loss.clone().into_data().to_vec::<f32>().unwrap()[0];
+            assert!(v.is_finite(), "non-finite training loss at step {step}: {v}");
             if step == 0 {
                 first_loss = v;
             }
@@ -688,11 +907,7 @@ mod burn_parity {
             .forward_into(&enc, None, n, &mut sc, &mut cpu_out)
             .unwrap();
         let burn_out = model.forward(x_t).into_data().to_vec::<f32>().unwrap();
-        let diff = cpu_out
-            .iter()
-            .zip(burn_out.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
+        let diff = max_abs_diff_finite(&cpu_out, &burn_out);
         assert!(diff < 1e-4, "exported CPU vs Burn mismatch: {diff}");
     }
 }
