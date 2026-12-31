@@ -1,12 +1,14 @@
 //! Dedicated integration test with a counting `GlobalAlloc` proving **0 heap allocations
 //! and 0 allocated bytes** in `--release` for warmed `CpuSpatial2dNet::forward_into`
-//! (FP32 & PointwiseW8, `cond=None` & `cond=Some`, interior & boundary shapes).
+//! (`DirectResidual` & `ConservativeFlux`, `FP32` / `PointwiseW8` / `PointwiseW4`,
+//! `cond=None` & `cond=Some`, interior & boundary shapes).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 
 use cortex_env::SplitMix64;
+use cortex_nn::spatial2d::Spatial2dStepMode;
 use cortex_nn::{CpuSpatial2dNet, Spatial2dBoundary, Spatial2dConfig, Spatial2dQuantMode};
 
 struct CountingAlloc;
@@ -46,6 +48,7 @@ fn run_zero_alloc_case(
     c: usize,
     cond_dim: usize,
     boundary: Spatial2dBoundary,
+    step_mode: Spatial2dStepMode,
     quant: Spatial2dQuantMode,
     h: usize,
     w: usize,
@@ -55,6 +58,7 @@ fn run_zero_alloc_case(
         blocks: 2,
         cond_dim,
         boundary,
+        step_mode,
         schema_hash: 0,
     };
     cfg.schema_hash = cfg.compute_schema_hash("zero_alloc");
@@ -94,21 +98,30 @@ fn run_zero_alloc_case(
     assert_eq!(
         (allocs, bytes),
         (0, 0),
-        "expected (0 allocs, 0 bytes) for c={c} cond={cond_dim} {boundary:?} {quant:?} {h}x{w}, got ({allocs}, {bytes})"
+        "expected (0 allocs, 0 bytes) for c={c} cond={cond_dim} {boundary:?} {step_mode:?} {quant:?} {h}x{w}, got ({allocs}, {bytes})"
     );
 }
 
 #[test]
 fn spatial2d_zero_alloc_all_modes_and_shapes() {
-    for &quant in &[Spatial2dQuantMode::Fp32, Spatial2dQuantMode::PointwiseW8] {
-        for &cond_dim in &[0usize, 8] {
-            for &boundary in &[Spatial2dBoundary::ZeroPad, Spatial2dBoundary::ClampEdge] {
-                // Interior + boundary with C % 16 == 0 (fast C16 interior path)
-                run_zero_alloc_case(32, cond_dim, boundary, quant, 16, 16);
-                // Odd C tail + tiny boundary-only shape
-                run_zero_alloc_case(3, cond_dim, boundary, quant, 1, 1);
-                // Odd C tail + interior + border
-                run_zero_alloc_case(7, cond_dim, boundary, quant, 5, 5);
+    for &step_mode in &[
+        Spatial2dStepMode::DirectResidual,
+        Spatial2dStepMode::ConservativeFlux,
+    ] {
+        for &quant in &[
+            Spatial2dQuantMode::Fp32,
+            Spatial2dQuantMode::PointwiseW8,
+            Spatial2dQuantMode::PointwiseW4,
+        ] {
+            for &cond_dim in &[0usize, 8] {
+                for &boundary in &[Spatial2dBoundary::ZeroPad, Spatial2dBoundary::ClampEdge] {
+                    // Interior + boundary with C % 16 == 0 (fast C16 interior path)
+                    run_zero_alloc_case(32, cond_dim, boundary, step_mode, quant, 16, 16);
+                    // Odd C tail + tiny boundary-only shape
+                    run_zero_alloc_case(3, cond_dim, boundary, step_mode, quant, 1, 1);
+                    // Odd C tail + interior + border
+                    run_zero_alloc_case(7, cond_dim, boundary, step_mode, quant, 5, 5);
+                }
             }
         }
     }

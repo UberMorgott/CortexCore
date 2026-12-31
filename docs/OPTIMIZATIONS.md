@@ -1839,3 +1839,27 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | `SimBaV2 96→128→48` | e2e `Gelu→ReluSq+NNZ` | W8 `B=1`: `1.86→1.71 µs` (**`1.09×`**) | W8 `B=4`: `3.25→2.93 µs` (**`1.11×`**) |
 
 - **Zero-Alloc & Gates**: `--release` `v4_zero_alloc` (`wave44b_nnz_simbav2_modulator_zero_alloc`) = **0 allocs / 0 bytes**; all 5 Clippy `-D warnings` feature-matrix gates PASS.
+
+
+---
+
+## 67. Wave 44C — `Spatial2d` Conservative-Flux PDE-NCA (`div(F)=0`), Closed-Loop Rollout & Rollout-Aware W8/W4 QAT (`spatial2d.rs`, `spatial2d_burn.rs`)
+
+- **Goal**: Eliminate autoregressive rollout drift and mass explosion in 2D learned physics/surface surrogates via exact finite-volume flux conservation (`Spatial2dStepMode::ConservativeFlux`), randomized perturbed closed-loop rollout training, and rollout-aware `W8`/`W4Group32` QAT.
+- **Changes**:
+  - **Part C1 — `Spatial2dStepMode::ConservativeFlux` (`spatial2d.rs`, `spatial2d_burn.rs`)**: Lax-Friedrichs shared-face flux splitting (`4·C` final PW: `F_x(y,x+½)=0.5*(fx_p(y,x)-fx_m(y,x+1))`, `F_y(y+½,x)=0.5*(fy_p(y,x)-fy_m(y+1,x))`, zero outer-wall flux, zero checkerboard null-space), encoded in `CSP2` v1 header byte 11 (backward-compatible), branch-free `c16` CPU kernel & differentiable Burn mirror (`max_fp32_vs_f64=1.192e-7`, `burn_vs_cpu=2.384e-7`, FD grads `<=2.53e-6`).
+  - **Part C2 — `PointwiseW4` + Rollout-Aware QAT + Closed-Loop Trainer**: Added `Spatial2dQuantMode::PointwiseW4` (`QuantLinearW4`, 0-ULP bit-exact across all VNNI tiers), `Spatial2dBurn::forward_with_qat` (`W8` & `W4Group32` weight STE + `u7` act STE), and `spatial2d_rollout_loss<B>` (randomized horizon + mass-preserving Gaussian perturbation).
+- **Exact Mass Conservation (`ConservativeFlux`)**:
+  - CPU (`FP32`/`W8`/`W4`, `1×1..16×16`): 16s `1.05e-7` | 64s `2.93e-7` | **256s `1.62e-6`** (`<1e-5`).
+  - Burn (`NdArray`, `FP32`/QAT W8/QAT W4): 16s `5.63e-8` | 64s `1.12e-7` | **256s `8.20e-7`** (`<1e-6`).
+- **2D Conservative Diffusion-Wave PDE A/B (`16×16×16, blocks=2`, unseen initial conditions)**:
+
+| Variant | 16-step MSE / MAE | **64-step MSE / MAE** | **64-step Mass Drift** |
+|---|---:|---:|---:|
+| `DirectResidual` 1-step FP32 | `0.2407 / 0.3362` | `5.3480 / 1.4964` | `2.564` (256%) |
+| `ConservativeFlux` 1-step FP32 | `0.0143 / 0.0841` | `0.3975 / 0.3056` | **`7.22e-8`** |
+| `ConservativeFlux` Closed-Loop FP32 | `0.0129 / 0.0812` | `0.3749 / 0.2843` | **`7.21e-8`** |
+| `ConservativeFlux` PTQ W8 → **QAT W8** | `0.0812 → 0.0753` MAE | `0.3729 →` **`0.2704`** MSE (**`19.8×`** vs Direct!) | **`5.23e-8`** |
+| `ConservativeFlux` PTQ W4 → **QAT W4** | `0.0823 → 0.0758` MAE | `0.4524 →` **`0.3099`** MSE (`-31.5%` vs PTQ) | **`4.74e-8`** |
+
+- **Zen-5 1T 60 Hz Bench (`--release -C target-cpu=native`, `blocks=2, cond=8`)**: `32×32×16` Flux W8 **`24,404 FPS` (`0.25%` 60 Hz, `5.7 KB`)**; `64×64×32` Flux W8 **`3,479 FPS` (`1.72%`, `13.9 KB`)**; `64×64×64` Flux W8/W4 **`1,659 / 1,506 FPS` (`3.62% / 3.98%`, `37.8 / 27.8 KB`)**; `--release spatial2d_zero_alloc` = **0 allocs / 0 bytes**; all 5 Clippy `-D warnings` gates PASS.
