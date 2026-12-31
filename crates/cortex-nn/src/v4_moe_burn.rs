@@ -50,6 +50,21 @@ pub fn wgpu_moe_flash_pair_bias_switch() -> bool {
     ENABLE_WGPU_MOE_FLASH_PAIR_BIAS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Runtime A/B toggle for Wave 43A portable WGPU sparse grouped MoE routed experts.
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn set_wgpu_moe_sparse_enabled(enabled: bool) {
+    crate::v4_wgpu_kernels::set_moe_sparse_switch(enabled);
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[doc(hidden)]
+#[inline]
+pub fn wgpu_moe_sparse_enabled() -> bool {
+    crate::v4_wgpu_kernels::moe_sparse_switch()
+}
+
 /// Test-only override for the WGPU adapter storage buffer binding byte limit (`0` = real adapter).
 #[cfg(feature = "gpu-wgpu")]
 #[doc(hidden)]
@@ -747,6 +762,79 @@ impl<B: Backend> V4MoeFfn<B> {
             let e_ff = self.expert_d_ff;
             let s_ff = self.shared_d_ff;
             if let Some(limit) = wgpu_moe_max_storage_buffer_bytes::<B>(&x_in.device()) {
+                // Wave 43A: Portable WGPU Sparse Grouped Expert GEMM + Fused Weighted SwiGLU
+                // (runs after CUDA rejection and before dense chunking; falls back cleanly to
+                // dense if toggled off, non-F32, or storage/grid limits cannot fit even 1 token).
+                let max_sparse_chunk = crate::v4_wgpu_kernels::wgpu_moe_sparse_max_chunk_tokens::<B>(
+                    &x_in.device(),
+                    d,
+                    k,
+                    self.top_k,
+                    e_ff,
+                    s_ff,
+                    x_in.dtype(),
+                    limit,
+                );
+                if t > 0 && max_sparse_chunk > 0 && !use_bf16_amp {
+                    let mut w_gus = Vec::with_capacity(k);
+                    let mut w_dns = Vec::with_capacity(k);
+                    for expert in &self.routed {
+                        w_gus.push(expert.gate_up.weight.val());
+                        w_dns.push(expert.down.weight.val());
+                    }
+                    let w_gu_stack = Tensor::stack::<3>(w_gus, 0);
+                    let w_dn_stack = Tensor::stack::<3>(w_dns, 0);
+
+                    if t <= max_sparse_chunk {
+                        let y_shared = self.shared.forward_opts(x_in.clone(), s_ff, false);
+                        if let Ok(out) = crate::v4_wgpu_kernels::try_wgpu_fused_moe_sparse_routed(
+                            x_in.clone(),
+                            weights.clone(),
+                            w_gu_stack,
+                            w_dn_stack,
+                            y_shared,
+                            self.top_k,
+                            limit,
+                        ) {
+                            return out;
+                        }
+                    } else {
+                        let chunk_t = if max_sparse_chunk >= 128 {
+                            max_sparse_chunk & !127
+                        } else {
+                            max_sparse_chunk.max(1)
+                        };
+                        let mut chunks = Vec::with_capacity(t.div_ceil(chunk_t));
+                        let mut start = 0usize;
+                        let mut all_ok = true;
+                        while start < t {
+                            let end = (start + chunk_t).min(t);
+                            let x_c = x_in.clone().slice([start..end, 0..d]);
+                            let w_c = weights.clone().slice([start..end, 0..k]);
+                            let y_shared_c = self.shared.forward_opts(x_c.clone(), s_ff, false);
+                            match crate::v4_wgpu_kernels::try_wgpu_fused_moe_sparse_routed(
+                                x_c,
+                                w_c,
+                                w_gu_stack.clone(),
+                                w_dn_stack.clone(),
+                                y_shared_c,
+                                self.top_k,
+                                limit,
+                            ) {
+                                Ok(out_c) => chunks.push(out_c),
+                                Err(_) => {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            start = end;
+                        }
+                        if all_ok {
+                            return Tensor::cat(chunks, 0);
+                        }
+                    }
+                }
+
                 // Keep `[chunk_t, padded_cols]` FP32 buffers within the adapter's binding limit.
                 let max_cols = if s_ff == e_ff {
                     (k + 1).saturating_mul(e_ff)
