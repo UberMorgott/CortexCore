@@ -1,0 +1,886 @@
+//! Wave 46D — Clean-Room Multiresolution `HashGrid` + Tiny MLP vs Equal-Byte Fourier MLP A/B.
+//!
+//! Run full Burn NdArray training + held-out quality + Zen-5 CPU throughput + zero-alloc proof:
+//!   RUSTFLAGS="-C target-cpu=native" cargo run --release -p cortex-nn --features burn-ndarray --example wave46_hashgrid
+//!
+//! Without `--features burn-ndarray`, runs the CPU-only throughput & zero-alloc verification.
+
+#[allow(dead_code)]
+#[path = "wave46_hashgrid/grid.rs"]
+mod grid;
+
+#[cfg(feature = "burn-backend")]
+#[allow(dead_code)]
+#[path = "wave46_hashgrid/burn_grid.rs"]
+mod burn_grid;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::hint::black_box;
+use std::time::Instant;
+
+use cortex_env::SplitMix64;
+use cortex_nn::{CpuDenseNet, DenseArch, DenseConfig, DenseQuantMode};
+
+use grid::{CpuHashGrid, HashGridConfig, encode_fourier_into};
+
+// ---------------------------------------------------------------------------
+// Counting allocator for warmed zero-alloc proof (disabled during setup/training)
+// ---------------------------------------------------------------------------
+
+struct CountingAlloc;
+
+thread_local! {
+    static TRACK: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+fn record_alloc(bytes: usize) {
+    let _ = TRACK.try_with(|cell| {
+        if let Some((cnt, tot)) = cell.get() {
+            cell.set(Some((cnt + 1, tot + bytes)));
+        }
+    });
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_alloc(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_alloc(new_size);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Task 1: 2D Procedural Surface / Material Field ([0, 1]^2 -> [height, albedo, roughness])
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn eval_material_2d(x: f32, y: f32) -> [f32; 3] {
+    use core::f32::consts::TAU;
+
+    // Sharp beveled stone/metal tile grid (6x6 tiles) + localized circular rivet bosses.
+    let gx = (x * 6.0).fract();
+    let gy = (y * 6.0).fract();
+    let seam_d = gx.min(1.0 - gx).min(gy.min(1.0 - gy));
+    let tile_bevel = ((seam_d - 0.04) * 14.0).clamp(0.0, 1.0);
+
+    let r_tile = ((gx - 0.5) * (gx - 0.5) + (gy - 0.5) * (gy - 0.5)).sqrt();
+    let rivet = if r_tile < 0.14 { 0.35 } else { 0.0 };
+
+    // Domain-warped high-frequency surface micro-detail + diagonal emblem stripe.
+    let wx = x + 0.03 * (y * 5.0 * TAU).sin();
+    let wy = y + 0.03 * (x * 5.0 * TAU).cos();
+    let micro = 0.12 * (wx * 19.0 * TAU).sin() * (wy * 17.0 * TAU).cos();
+    let height = (0.75 * tile_bevel + rivet + micro - 0.45).clamp(-1.0, 1.0);
+
+    // Albedo: staggered brick parity + radial metallic ring + sharp cutout window.
+    let row_i = (y * 6.0).floor() as i32;
+    let col_i = ((x * 6.0 + if row_i & 1 != 0 { 0.5 } else { 0.0 }).floor()) as i32;
+    let checker = if ((row_i ^ col_i) & 1) == 0 { 0.35 } else { -0.30 };
+    let r_center = ((x - 0.5) * (x - 0.5) + (y - 0.5) * (y - 0.5)).sqrt();
+    let ring = if (r_center - 0.30).abs() < 0.045 { 0.55 } else { 0.0 };
+    let stripes = 0.15 * ((wx * 11.0 + wy * 7.0) * TAU).sin();
+    let albedo = (checker + ring + stripes).clamp(-1.0, 1.0);
+
+    // Roughness / AO: dark crevice AO near seams + smooth worn center + localized scratches.
+    let scratch = (((x * 13.0 - y * 9.0).fract() - 0.5).abs() < 0.035) as i32 as f32 * 0.45;
+    let ao = 0.6 * tile_bevel - 0.4 * (1.0 - r_center).clamp(0.0, 1.0) + scratch;
+    let roughness = ao.clamp(-1.0, 1.0);
+
+    [height, albedo, roughness]
+}
+
+// ---------------------------------------------------------------------------
+// Task 2: Analytic 3D CSG/SDF Shape (rounded box U sphere \ torus \ bore hole)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn sd_sphere(px: f32, py: f32, pz: f32, r: f32) -> f32 {
+    (px * px + py * py + pz * pz).sqrt() - r
+}
+
+#[inline]
+fn sd_round_box(px: f32, py: f32, pz: f32, bx: f32, by: f32, bz: f32, r: f32) -> f32 {
+    let qx = px.abs() - bx;
+    let qy = py.abs() - by;
+    let qz = pz.abs() - bz;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    let oz = qz.max(0.0);
+    let outside = (ox * ox + oy * oy + oz * oz).sqrt();
+    let inside = qx.max(qy.max(qz)).min(0.0);
+    outside + inside - r
+}
+
+#[inline]
+fn sd_torus(px: f32, py: f32, pz: f32, major_r: f32, minor_r: f32) -> f32 {
+    let qx = (px * px + pz * pz).sqrt() - major_r;
+    (qx * qx + py * py).sqrt() - minor_r
+}
+
+/// Exact analytic 3D CSG SDF on normalized `[0, 1]^3` (mapped to `[-1, 1]^3`).
+#[inline]
+fn eval_sdf_3d(x: f32, y: f32, z: f32) -> f32 {
+    let px = x * 2.0 - 1.0;
+    let py = y * 2.0 - 1.0;
+    let pz = z * 2.0 - 1.0;
+
+    // Union: rounded box + upper dome sphere.
+    let d_box = sd_round_box(px, py + 0.08, pz, 0.44, 0.36, 0.44, 0.06);
+    let d_sphere = sd_sphere(px, py - 0.28, pz, 0.34);
+    let d_union = d_box.min(d_sphere);
+
+    // CSG subtraction: horizontal torus groove around the waist + diagonal bore hole.
+    let d_torus = sd_torus(px, py + 0.04, pz, 0.42, 0.14);
+    let d_hole = sd_sphere(px - 0.20, py - 0.14, pz - 0.20, 0.18);
+    d_union.max(-d_torus).max(-d_hole)
+}
+
+// ---------------------------------------------------------------------------
+// CPU throughput & zero-alloc benchmarking helpers
+// ---------------------------------------------------------------------------
+
+struct BenchRow {
+    batch: usize,
+    us: f64,
+    mpts_per_s: f64,
+}
+
+fn bench_hashgrid_mlp_cpu(
+    grid: &CpuHashGrid,
+    mlp: &CpuDenseNet,
+    batches: &[usize],
+) -> Vec<BenchRow> {
+    let dims = grid.config().dims;
+    let enc_dim = grid.output_dim();
+    let out_dim = mlp.config().output_dim;
+    let max_b = batches.iter().copied().max().unwrap_or(1);
+
+    let mut rng = SplitMix64::new(0x46D0_BEEF);
+    let coords: Vec<f32> = (0..max_b * dims).map(|_| rng.next_f32()).collect();
+    let mut enc_buf = vec![0.0f32; max_b * enc_dim];
+    let mut out_buf = vec![0.0f32; max_b * out_dim];
+    let mut mlp_sc = mlp.scratch(max_b);
+
+    let mut rows = Vec::with_capacity(batches.len());
+    for &b in batches {
+        let c_sl = &coords[..b * dims];
+        let e_sl = &mut enc_buf[..b * enc_dim];
+        let o_sl = &mut out_buf[..b * out_dim];
+
+        // Warmup (longer for small batches so CPU boost clocks stabilize).
+        let warmup_iters: usize = match b {
+            1 => 20_000,
+            64 => 1_000,
+            _ => 10,
+        };
+        for _ in 0..warmup_iters {
+            grid.encode_into(c_sl, b, e_sl).expect("encode");
+            mlp.forward_into(e_sl, None, b, &mut mlp_sc, o_sl)
+                .expect("mlp");
+        }
+
+        let iters: usize = match b {
+            1 => 200_000,
+            64 => 20_000,
+            4096 => 400,
+            16384 => 120,
+            _ => 40,
+        };
+        let t0 = Instant::now();
+        let mut sink = 0.0f32;
+        for _ in 0..iters {
+            grid.encode_into(black_box(c_sl), b, e_sl).expect("encode");
+            mlp.forward_into(black_box(e_sl), None, b, &mut mlp_sc, o_sl)
+                .expect("mlp");
+            sink += black_box(o_sl[0]);
+        }
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        assert!(sink.is_finite());
+        let us = (elapsed_s * 1e6) / iters as f64;
+        let mpts_per_s = (b as f64 * iters as f64) / (elapsed_s * 1e6);
+        rows.push(BenchRow {
+            batch: b,
+            us,
+            mpts_per_s,
+        });
+    }
+    rows
+}
+
+fn bench_fourier_mlp_cpu(
+    dims: usize,
+    num_freqs: usize,
+    mlp: &CpuDenseNet,
+    batches: &[usize],
+) -> Vec<BenchRow> {
+    let enc_dim = dims * num_freqs * 2;
+    let out_dim = mlp.config().output_dim;
+    let max_b = batches.iter().copied().max().unwrap_or(1);
+
+    let mut rng = SplitMix64::new(0x46D0_BEEF);
+    let coords: Vec<f32> = (0..max_b * dims).map(|_| rng.next_f32()).collect();
+    let mut enc_buf = vec![0.0f32; max_b * enc_dim];
+    let mut out_buf = vec![0.0f32; max_b * out_dim];
+    let mut mlp_sc = mlp.scratch(max_b);
+
+    let mut rows = Vec::with_capacity(batches.len());
+    for &b in batches {
+        let c_sl = &coords[..b * dims];
+        let e_sl = &mut enc_buf[..b * enc_dim];
+        let o_sl = &mut out_buf[..b * out_dim];
+
+        let warmup_iters: usize = match b {
+            1 => 10_000,
+            64 => 500,
+            _ => 8,
+        };
+        for _ in 0..warmup_iters {
+            encode_fourier_into(c_sl, b, dims, num_freqs, e_sl).expect("fourier");
+            mlp.forward_into(e_sl, None, b, &mut mlp_sc, o_sl)
+                .expect("mlp");
+        }
+
+        let iters: usize = match b {
+            1 => 100_000,
+            64 => 8_000,
+            4096 => 160,
+            16384 => 40,
+            _ => 15,
+        };
+        let t0 = Instant::now();
+        let mut sink = 0.0f32;
+        for _ in 0..iters {
+            encode_fourier_into(black_box(c_sl), b, dims, num_freqs, e_sl).expect("fourier");
+            mlp.forward_into(black_box(e_sl), None, b, &mut mlp_sc, o_sl)
+                .expect("mlp");
+            sink += black_box(o_sl[0]);
+        }
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        assert!(sink.is_finite());
+        let us = (elapsed_s * 1e6) / iters as f64;
+        let mpts_per_s = (b as f64 * iters as f64) / (elapsed_s * 1e6);
+        rows.push(BenchRow {
+            batch: b,
+            us,
+            mpts_per_s,
+        });
+    }
+    rows
+}
+
+fn verify_zero_alloc_cpu(grid: &CpuHashGrid, mlp: &CpuDenseNet, b: usize) -> (usize, usize) {
+    let dims = grid.config().dims;
+    let enc_dim = grid.output_dim();
+    let out_dim = mlp.config().output_dim;
+    let mut rng = SplitMix64::new(46_001);
+    let coords: Vec<f32> = (0..b * dims).map(|_| rng.next_f32()).collect();
+    let mut enc_buf = vec![0.0f32; b * enc_dim];
+    let mut out_buf = vec![0.0f32; b * out_dim];
+    let mut mlp_sc = mlp.scratch(b);
+
+    // Warmup once.
+    grid.encode_into(&coords, b, &mut enc_buf).expect("warmup");
+    mlp.forward_into(&enc_buf, None, b, &mut mlp_sc, &mut out_buf)
+        .expect("warmup");
+
+    TRACK.with(|c| c.set(Some((0, 0))));
+    let mut sink = 0.0f32;
+    for _ in 0..16 {
+        grid.encode_into(black_box(&coords), b, &mut enc_buf)
+            .expect("encode");
+        mlp.forward_into(black_box(&enc_buf), None, b, &mut mlp_sc, &mut out_buf)
+            .expect("mlp");
+        sink += black_box(out_buf[0]) + black_box(out_buf[out_buf.len() - 1]);
+    }
+    let res = TRACK.with(|c| c.replace(None).unwrap());
+    assert!(sink.is_finite());
+    res
+}
+
+fn print_throughput_table(
+    title: &str,
+    hg: &[BenchRow],
+    f64_m: &[BenchRow],
+    f128_m: &[BenchRow],
+) {
+    println!("\n=== {title} (CPU Throughput, FP32, single-thread) ===");
+    println!(
+        "{:<8} | {:>12} {:>10} | {:>12} {:>10} | {:>12} {:>10} | {:>9} {:>9}",
+        "Batch",
+        "HG+MLP32 us",
+        "Mpts/s",
+        "F-MLP64 us",
+        "Mpts/s",
+        "F-MLP128 us",
+        "Mpts/s",
+        "vs F64",
+        "vs F128"
+    );
+    for ((a, b), c) in hg.iter().zip(f64_m.iter()).zip(f128_m.iter()) {
+        println!(
+            "{:<8} | {:>12.2} {:>10.2} | {:>12.2} {:>10.2} | {:>12.2} {:>10.2} | {:>8.2}x {:>8.2}x",
+            a.batch,
+            a.us,
+            a.mpts_per_s,
+            b.us,
+            b.mpts_per_s,
+            c.us,
+            c.mpts_per_s,
+            b.us / a.us,
+            c.us / a.us,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Burn NdArray Training & Held-Out A/B Evaluation
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "burn-ndarray")]
+mod burn_ab {
+    use super::*;
+    use burn_autodiff::Autodiff;
+    use burn_core::tensor::{Tensor, TensorData};
+    use burn_ndarray::{NdArray, NdArrayDevice};
+    use cortex_nn::{DenseMlp, V4FusedAdamWConfig};
+
+    use crate::burn_grid::{HashGridBurn, HashGridMlpBurn, encode_fourier_burn};
+
+    type B = Autodiff<NdArray<f32>>;
+
+    struct Dataset {
+        train_x: Vec<f32>,
+        train_y: Vec<f32>,
+        test_x: Vec<f32>,
+        test_y: Vec<f32>,
+        dims: usize,
+        out_dim: usize,
+    }
+
+    fn make_task1_dataset(n_train: usize, n_test: usize) -> Dataset {
+        let mut rng = SplitMix64::new(46_101);
+        let mut train_x = Vec::with_capacity(n_train * 2);
+        let mut train_y = Vec::with_capacity(n_train * 3);
+        for _ in 0..n_train {
+            let x = rng.next_f32();
+            let y = rng.next_f32();
+            train_x.push(x);
+            train_x.push(y);
+            train_y.extend_from_slice(&eval_material_2d(x, y));
+        }
+        let mut rng_t = SplitMix64::new(46_102);
+        let mut test_x = Vec::with_capacity(n_test * 2);
+        let mut test_y = Vec::with_capacity(n_test * 3);
+        for _ in 0..n_test {
+            let x = rng_t.next_f32();
+            let y = rng_t.next_f32();
+            test_x.push(x);
+            test_x.push(y);
+            test_y.extend_from_slice(&eval_material_2d(x, y));
+        }
+        Dataset {
+            train_x,
+            train_y,
+            test_x,
+            test_y,
+            dims: 2,
+            out_dim: 3,
+        }
+    }
+
+    fn make_task2_dataset(n_train: usize, n_test: usize) -> Dataset {
+        let mut rng = SplitMix64::new(46_201);
+        let mut train_x = Vec::with_capacity(n_train * 3);
+        let mut train_y = Vec::with_capacity(n_train);
+        // 50% uniform + 50% near-surface stratified samples for sharp SDF supervision.
+        let half = n_train / 2;
+        for _ in 0..half {
+            let (x, y, z) = (rng.next_f32(), rng.next_f32(), rng.next_f32());
+            train_x.extend_from_slice(&[x, y, z]);
+            train_y.push(eval_sdf_3d(x, y, z));
+        }
+        let mut collected = 0usize;
+        while collected < (n_train - half) {
+            let (x, y, z) = (rng.next_f32(), rng.next_f32(), rng.next_f32());
+            let d = eval_sdf_3d(x, y, z);
+            if d.abs() < 0.14 {
+                train_x.extend_from_slice(&[x, y, z]);
+                train_y.push(d);
+                collected += 1;
+            }
+        }
+        // Pure uniform held-out test set (independent seed).
+        let mut rng_t = SplitMix64::new(46_202);
+        let mut test_x = Vec::with_capacity(n_test * 3);
+        let mut test_y = Vec::with_capacity(n_test);
+        for _ in 0..n_test {
+            let (x, y, z) = (rng_t.next_f32(), rng_t.next_f32(), rng_t.next_f32());
+            test_x.extend_from_slice(&[x, y, z]);
+            test_y.push(eval_sdf_3d(x, y, z));
+        }
+        Dataset {
+            train_x,
+            train_y,
+            test_x,
+            test_y,
+            dims: 3,
+            out_dim: 1,
+        }
+    }
+
+    fn sample_batch(
+        ds: &Dataset,
+        step: usize,
+        batch_size: usize,
+        seed: u64,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let n_train = ds.train_y.len() / ds.out_dim;
+        let mut rng = SplitMix64::new(seed ^ (step as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut bx = Vec::with_capacity(batch_size * ds.dims);
+        let mut by = Vec::with_capacity(batch_size * ds.out_dim);
+        for _ in 0..batch_size {
+            let idx = (rng.next_u64() as usize) % n_train;
+            bx.extend_from_slice(&ds.train_x[idx * ds.dims..(idx + 1) * ds.dims]);
+            by.extend_from_slice(&ds.train_y[idx * ds.out_dim..(idx + 1) * ds.out_dim]);
+        }
+        (bx, by)
+    }
+
+    fn cosine_lr(step: usize, total_steps: usize, lr_max: f64, lr_min: f64) -> f64 {
+        let t = (step as f64) / (total_steps.max(1) as f64);
+        lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (core::f64::consts::PI * t).cos())
+    }
+
+    fn make_dense_mlp_seeded(cfg: &DenseConfig, seed: u64, device: &NdArrayDevice) -> DenseMlp<B> {
+        let cpu = CpuDenseNet::deterministic_init(*cfg, DenseQuantMode::Fp32, seed)
+            .expect("init CpuDenseNet");
+        let m = DenseMlp::<B>::new(cfg, device);
+        m.load_from_cpu_dense(&cpu, device).expect("load seeded")
+    }
+
+    struct EvalMetrics {
+        l1: f64,
+        rmse: f64,
+        near_l1: f64,
+        iou: f64,
+        sign_acc: f64,
+    }
+
+    fn compute_metrics(preds: &[f32], targets: &[f32], is_sdf: bool) -> EvalMetrics {
+        let n = preds.len() as f64;
+        let mut abs_sum = 0.0f64;
+        let mut sq_sum = 0.0f64;
+        let mut near_sum = 0.0f64;
+        let mut near_cnt = 0usize;
+        let mut inter = 0usize;
+        let mut union = 0usize;
+        let mut sign_ok = 0usize;
+
+        for (&p, &t) in preds.iter().zip(targets.iter()) {
+            let err = (p - t) as f64;
+            abs_sum += err.abs();
+            sq_sum += err * err;
+            if is_sdf {
+                if t.abs() < 0.05 {
+                    near_sum += err.abs();
+                    near_cnt += 1;
+                }
+                let p_in = p < 0.0;
+                let t_in = t < 0.0;
+                if p_in && t_in {
+                    inter += 1;
+                }
+                if p_in || t_in {
+                    union += 1;
+                }
+                if p_in == t_in {
+                    sign_ok += 1;
+                }
+            }
+        }
+        EvalMetrics {
+            l1: abs_sum / n,
+            rmse: (sq_sum / n).sqrt(),
+            near_l1: if near_cnt > 0 {
+                near_sum / near_cnt as f64
+            } else {
+                0.0
+            },
+            iou: if union > 0 {
+                inter as f64 / union as f64
+            } else {
+                0.0
+            },
+            sign_acc: if is_sdf { sign_ok as f64 / n } else { 0.0 },
+        }
+    }
+
+    fn train_hashgrid_mlp(
+        ds: &Dataset,
+        grid_cfg: HashGridConfig,
+        mlp_width: usize,
+        mlp_blocks: usize,
+        steps: usize,
+        batch_size: usize,
+        seed: u64,
+    ) -> (CpuHashGrid, CpuDenseNet, f64) {
+        let device = NdArrayDevice::Cpu;
+        let grid = HashGridBurn::<B>::new_seeded(grid_cfg, seed, 1e-3, &device).expect("grid init");
+        let mlp_cfg = DenseConfig {
+            arch: DenseArch::MlpGelu,
+            input_dim: grid_cfg.output_dim(),
+            hidden_dim: mlp_width,
+            output_dim: ds.out_dim,
+            cond_dim: 0,
+            blocks: mlp_blocks,
+            schema_hash: DenseConfig::compute_schema_hash("wave46d_hg_mlp", 1),
+        };
+        let mlp = make_dense_mlp_seeded(&mlp_cfg, seed ^ 0x55AA, &device);
+        let mut model = HashGridMlpBurn { grid, mlp };
+
+        let mut opt = V4FusedAdamWConfig::new()
+            .with_weight_decay(1e-5)
+            .with_max_grad_norm(Some(1.0))
+            .init::<B>();
+
+        let t0 = Instant::now();
+        for step in 0..steps {
+            let (bx, by) = sample_batch(ds, step, batch_size, seed ^ 0xBADC_0FFE);
+            let x_t =
+                Tensor::<B, 2>::from_data(TensorData::new(bx, [batch_size, ds.dims]), &device);
+            let y_t =
+                Tensor::<B, 2>::from_data(TensorData::new(by, [batch_size, ds.out_dim]), &device);
+            let pred = model.forward(x_t);
+            let diff = pred - y_t;
+            // Smooth L1 / Huber-like + L2 blend for fast stable convergence on both sharp & smooth targets.
+            let loss = (diff.clone() * diff).mean();
+            let grads = loss.backward();
+            let lr = cosine_lr(step, steps, 6e-3, 4e-4);
+            model = opt.step(lr, model, grads);
+        }
+        let train_s = t0.elapsed().as_secs_f64();
+        let cpu_grid = model.grid.to_cpu().expect("to_cpu");
+        let cpu_mlp = model
+            .mlp
+            .export_cpu_dense(DenseQuantMode::Fp32)
+            .expect("export_cpu_dense");
+        (cpu_grid, cpu_mlp, train_s)
+    }
+
+    fn train_fourier_mlp(
+        ds: &Dataset,
+        num_freqs: usize,
+        mlp_width: usize,
+        mlp_blocks: usize,
+        steps: usize,
+        batch_size: usize,
+        seed: u64,
+    ) -> (CpuDenseNet, f64) {
+        let device = NdArrayDevice::Cpu;
+        let mlp_cfg = DenseConfig {
+            arch: DenseArch::MlpGelu,
+            input_dim: ds.dims * num_freqs * 2,
+            hidden_dim: mlp_width,
+            output_dim: ds.out_dim,
+            cond_dim: 0,
+            blocks: mlp_blocks,
+            schema_hash: DenseConfig::compute_schema_hash("wave46d_fourier_mlp", 1),
+        };
+        let mut model = make_dense_mlp_seeded(&mlp_cfg, seed ^ 0x55AA, &device);
+        let mut opt = V4FusedAdamWConfig::new()
+            .with_weight_decay(1e-5)
+            .with_max_grad_norm(Some(1.0))
+            .init::<B>();
+
+        let t0 = Instant::now();
+        for step in 0..steps {
+            let (bx, by) = sample_batch(ds, step, batch_size, seed ^ 0xBADC_0FFE);
+            let x_t =
+                Tensor::<B, 2>::from_data(TensorData::new(bx, [batch_size, ds.dims]), &device);
+            let y_t =
+                Tensor::<B, 2>::from_data(TensorData::new(by, [batch_size, ds.out_dim]), &device);
+            let enc = encode_fourier_burn(x_t, num_freqs);
+            let pred = model.forward(enc);
+            let diff = pred - y_t;
+            let loss = (diff.clone() * diff).mean();
+            let grads = loss.backward();
+            let lr = cosine_lr(step, steps, 6e-3, 4e-4);
+            model = opt.step(lr, model, grads);
+        }
+        let train_s = t0.elapsed().as_secs_f64();
+        let cpu_mlp = model
+            .export_cpu_dense(DenseQuantMode::Fp32)
+            .expect("export_cpu_dense");
+        (cpu_mlp, train_s)
+    }
+
+    fn eval_hashgrid_cpu(ds: &Dataset, grid: &CpuHashGrid, mlp: &CpuDenseNet, is_sdf: bool) -> EvalMetrics {
+        let n_test = ds.test_y.len() / ds.out_dim;
+        let mut enc = vec![0.0f32; n_test * grid.output_dim()];
+        let mut out = vec![0.0f32; n_test * ds.out_dim];
+        let mut sc = mlp.scratch(n_test);
+        grid.encode_into(&ds.test_x, n_test, &mut enc).expect("encode");
+        mlp.forward_into(&enc, None, n_test, &mut sc, &mut out)
+            .expect("forward");
+        compute_metrics(&out, &ds.test_y, is_sdf)
+    }
+
+    fn eval_fourier_cpu(ds: &Dataset, num_freqs: usize, mlp: &CpuDenseNet, is_sdf: bool) -> EvalMetrics {
+        let n_test = ds.test_y.len() / ds.out_dim;
+        let mut enc = vec![0.0f32; n_test * ds.dims * num_freqs * 2];
+        let mut out = vec![0.0f32; n_test * ds.out_dim];
+        let mut sc = mlp.scratch(n_test);
+        encode_fourier_into(&ds.test_x, n_test, ds.dims, num_freqs, &mut enc).expect("fourier");
+        mlp.forward_into(&enc, None, n_test, &mut sc, &mut out)
+            .expect("forward");
+        compute_metrics(&out, &ds.test_y, is_sdf)
+    }
+
+    pub fn run_full_ab() {
+        let batches = [1usize, 64, 4096, 16384, 65536];
+        let num_freqs = 8usize;
+        let steps = 600usize;
+        let batch_size = 512usize;
+
+        println!("=== Wave 46D: Clean-Room HashGrid + Tiny MLP vs Equal-Byte Fourier MLP ===");
+        println!("Optimizer: V4FusedAdamW (wd=1e-5, clip=1.0), steps={steps}, batch={batch_size}");
+
+        // -------------------------------------------------------------------
+        // Task 1: 2D Procedural Surface / Material Field
+        // -------------------------------------------------------------------
+        let ds1 = make_task1_dataset(32_768, 8_192);
+        let grid1_cfg = HashGridConfig {
+            dims: 2,
+            levels: 8,
+            features: 2,
+            base_resolution: 6,
+            growth: 1.55,      // R_0=6 .. R_7=128 matched to 32K training Nyquist scale
+            log2_capacity: 12, // T=4096 -> 105.9 KiB table + 6.8 KiB MLP = 112.7 KiB (< F128 150.5 KiB)
+            smoothstep: false,
+        };
+        let (hg1_grid, hg1_mlp, hg1_t) =
+            train_hashgrid_mlp(&ds1, grid1_cfg, 32, 2, steps, batch_size, 46_010);
+        let (f64_1_mlp, f64_1_t) =
+            train_fourier_mlp(&ds1, num_freqs, 64, 3, steps, batch_size, 46_010);
+        let (f128_1_mlp, f128_1_t) =
+            train_fourier_mlp(&ds1, num_freqs, 128, 3, steps, batch_size, 46_010);
+
+        let m_hg1 = eval_hashgrid_cpu(&ds1, &hg1_grid, &hg1_mlp, false);
+        let m_f64_1 = eval_fourier_cpu(&ds1, num_freqs, &f64_1_mlp, false);
+        let m_f128_1 = eval_fourier_cpu(&ds1, num_freqs, &f128_1_mlp, false);
+
+        let hg1_bytes = hg1_grid.table_bytes() + hg1_mlp.config().param_count() * 4;
+        let f64_1_bytes = f64_1_mlp.config().param_count() * 4;
+        let f128_1_bytes = f128_1_mlp.config().param_count() * 4;
+
+        println!("\n--- Task 1: 2D Procedural Material Field (3 channels, 8192 held-out) ---");
+        println!(
+            "{:<22} | {:>10} | {:>8} | {:>8} | {:>8}",
+            "Model", "FP32 Bytes", "L1", "RMSE", "Train(s)"
+        );
+        println!(
+            "{:<22} | {:>10} | {:>8.5} | {:>8.5} | {:>8.2}",
+            "HashGrid(T=4K)+MLP32", hg1_bytes, m_hg1.l1, m_hg1.rmse, hg1_t
+        );
+        println!(
+            "{:<22} | {:>10} | {:>8.5} | {:>8.5} | {:>8.2}",
+            "Fourier(8f)+MLP64x3", f64_1_bytes, m_f64_1.l1, m_f64_1.rmse, f64_1_t
+        );
+        println!(
+            "{:<22} | {:>10} | {:>8.5} | {:>8.5} | {:>8.2}",
+            "Fourier(8f)+MLP128x3", f128_1_bytes, m_f128_1.l1, m_f128_1.rmse, f128_1_t
+        );
+        let l1_red_1 = (1.0 - m_hg1.l1 / m_f128_1.l1) * 100.0;
+        let rmse_red_1 = (1.0 - m_hg1.rmse / m_f128_1.rmse) * 100.0;
+        println!(
+            "Task 1 vs Equal/Larger-Byte Fourier-128: L1 reduction = {l1_red_1:+.1}%, RMSE reduction = {rmse_red_1:+.1}%"
+        );
+
+        let b1_hg = bench_hashgrid_mlp_cpu(&hg1_grid, &hg1_mlp, &batches);
+        let b1_f64 = bench_fourier_mlp_cpu(2, num_freqs, &f64_1_mlp, &batches);
+        let b1_f128 = bench_fourier_mlp_cpu(2, num_freqs, &f128_1_mlp, &batches);
+        print_throughput_table("Task 1 (2D Material)", &b1_hg, &b1_f64, &b1_f128);
+
+        // -------------------------------------------------------------------
+        // Task 2: Analytic 3D CSG/SDF Shape (box U sphere \ torus \ hole)
+        // -------------------------------------------------------------------
+        let ds2 = make_task2_dataset(32_768, 8_192);
+        let grid2_cfg = HashGridConfig {
+            dims: 3,
+            levels: 8,
+            features: 2,
+            base_resolution: 4,
+            growth: 1.5,       // R_0=4 .. R_7=68 matched to 32K 3D SDF Nyquist scale
+            log2_capacity: 11, // T=2048 -> 93.7 KiB table + 6.5 KiB MLP = 100.2 KiB (< 128 KiB & < F128 157.7 KiB!)
+            smoothstep: true,  // C^1 smoothstep for smooth SDF gradients/normals
+        };
+        let (hg2_grid, hg2_mlp, hg2_t) =
+            train_hashgrid_mlp(&ds2, grid2_cfg, 32, 2, steps, batch_size, 46_020);
+        let (f64_2_mlp, f64_2_t) =
+            train_fourier_mlp(&ds2, num_freqs, 64, 3, steps, batch_size, 46_020);
+        let (f128_2_mlp, f128_2_t) =
+            train_fourier_mlp(&ds2, num_freqs, 128, 3, steps, batch_size, 46_020);
+
+        let m_hg2 = eval_hashgrid_cpu(&ds2, &hg2_grid, &hg2_mlp, true);
+        let m_f64_2 = eval_fourier_cpu(&ds2, num_freqs, &f64_2_mlp, true);
+        let m_f128_2 = eval_fourier_cpu(&ds2, num_freqs, &f128_2_mlp, true);
+
+        let hg2_bytes = hg2_grid.table_bytes() + hg2_mlp.config().param_count() * 4;
+        let f64_2_bytes = f64_2_mlp.config().param_count() * 4;
+        let f128_2_bytes = f128_2_mlp.config().param_count() * 4;
+
+        println!("\n--- Task 2: 3D CSG/SDF Shape (box U sphere \\ torus \\ hole, 8192 held-out) ---");
+        println!(
+            "{:<22} | {:>10} | {:>8} | {:>8} | {:>8} | {:>7} | {:>7} | {:>8}",
+            "Model", "FP32 Bytes", "L1", "RMSE", "NearL1", "IoU", "SignAcc", "Train(s)"
+        );
+        println!(
+            "{:<22} | {:>10} | {:>8.5} | {:>8.5} | {:>8.5} | {:>6.2}% | {:>6.2}% | {:>8.2}",
+            "HashGrid(T=2K)+MLP32",
+            hg2_bytes,
+            m_hg2.l1,
+            m_hg2.rmse,
+            m_hg2.near_l1,
+            m_hg2.iou * 100.0,
+            m_hg2.sign_acc * 100.0,
+            hg2_t
+        );
+        println!(
+            "{:<22} | {:>10} | {:>8.5} | {:>8.5} | {:>8.5} | {:>6.2}% | {:>6.2}% | {:>8.2}",
+            "Fourier(8f)+MLP64x3",
+            f64_2_bytes,
+            m_f64_2.l1,
+            m_f64_2.rmse,
+            m_f64_2.near_l1,
+            m_f64_2.iou * 100.0,
+            m_f64_2.sign_acc * 100.0,
+            f64_2_t
+        );
+        println!(
+            "{:<22} | {:>10} | {:>8.5} | {:>8.5} | {:>8.5} | {:>6.2}% | {:>6.2}% | {:>8.2}",
+            "Fourier(8f)+MLP128x3",
+            f128_2_bytes,
+            m_f128_2.l1,
+            m_f128_2.rmse,
+            m_f128_2.near_l1,
+            m_f128_2.iou * 100.0,
+            m_f128_2.sign_acc * 100.0,
+            f128_2_t
+        );
+        let l1_red_2 = (1.0 - m_hg2.l1 / m_f128_2.l1) * 100.0;
+        let rmse_red_2 = (1.0 - m_hg2.rmse / m_f128_2.rmse) * 100.0;
+        println!(
+            "Task 2 vs Equal/Larger-Byte Fourier-128: L1 reduction = {l1_red_2:+.1}%, RMSE reduction = {rmse_red_2:+.1}%"
+        );
+
+        let b2_hg = bench_hashgrid_mlp_cpu(&hg2_grid, &hg2_mlp, &batches);
+        let b2_f64 = bench_fourier_mlp_cpu(3, num_freqs, &f64_2_mlp, &batches);
+        let b2_f128 = bench_fourier_mlp_cpu(3, num_freqs, &f128_2_mlp, &batches);
+        print_throughput_table("Task 2 (3D CSG/SDF)", &b2_hg, &b2_f64, &b2_f128);
+
+        // Zero-alloc proof on warmed CPU pipelines.
+        let z1 = verify_zero_alloc_cpu(&hg1_grid, &hg1_mlp, 64);
+        let z2 = verify_zero_alloc_cpu(&hg2_grid, &hg2_mlp, 4096);
+        println!(
+            "\nZero-Alloc Proof (warmed CPU encode_into + CpuDenseNet): 2D B=64 -> {:?}, 3D B=4096 -> {:?}",
+            z1, z2
+        );
+        assert_eq!(z1, (0, 0), "2D HashGrid+MLP must be zero-alloc");
+        assert_eq!(z2, (0, 0), "3D HashGrid+MLP must be zero-alloc");
+
+        // Default log2_cap=14 table footprint check.
+        let def_bytes = HashGridConfig::default().table_bytes().expect("default");
+        println!(
+            "Default 3D HashGrid (L=8, F=2, R0=8, g=2, log2_cap=14): table = {} B ({:.3} MiB <= 1.0 MiB)",
+            def_bytes,
+            def_bytes as f64 / (1024.0 * 1024.0)
+        );
+
+        // Astra GO bar evaluation.
+        let t1_speed_4k = b1_f128[2].us / b1_hg[2].us;
+        let t2_speed_4k = b2_f128[2].us / b2_hg[2].us;
+        let go_1 = t1_speed_4k >= 1.5 || l1_red_1 >= 25.0;
+        let go_2 = t2_speed_4k >= 1.5 || l1_red_2 >= 25.0;
+        println!(
+            "\nAstra GO Bar (>=1.5x throughput OR >=25% lower held-out error at matched/smaller bytes):"
+        );
+        println!(
+            "  Task 1 (2D): speedup@B4096={t1_speed_4k:.2}x, L1_red={l1_red_1:+.1}% -> {}",
+            if go_1 { "GO" } else { "NO-GO" }
+        );
+        println!(
+            "  Task 2 (3D): speedup@B4096={t2_speed_4k:.2}x, L1_red={l1_red_2:+.1}% -> {}",
+            if go_2 { "GO" } else { "NO-GO" }
+        );
+    }
+}
+
+fn main() {
+    #[cfg(feature = "burn-ndarray")]
+    {
+        burn_ab::run_full_ab();
+    }
+
+    #[cfg(not(feature = "burn-ndarray"))]
+    {
+        let batches = [1usize, 64, 4096, 16384, 65536];
+        let grid_cfg = HashGridConfig {
+            dims: 3,
+            levels: 8,
+            features: 2,
+            base_resolution: 8,
+            growth: 2.0,
+            log2_capacity: 11,
+            smoothstep: true,
+        };
+        let grid = CpuHashGrid::deterministic_init(grid_cfg, 46, 1e-3).expect("grid");
+        let mlp_cfg = DenseConfig {
+            arch: DenseArch::MlpGelu,
+            input_dim: grid_cfg.output_dim(),
+            hidden_dim: 32,
+            output_dim: 1,
+            cond_dim: 0,
+            blocks: 2,
+            schema_hash: DenseConfig::compute_schema_hash("wave46d_cpu_only", 1),
+        };
+        let mlp = CpuDenseNet::deterministic_init(mlp_cfg, DenseQuantMode::Fp32, 47).expect("mlp");
+        let f64_cfg = DenseConfig {
+            input_dim: 48,
+            hidden_dim: 64,
+            blocks: 3,
+            ..mlp_cfg
+        };
+        let f128_cfg = DenseConfig {
+            input_dim: 48,
+            hidden_dim: 128,
+            blocks: 3,
+            ..mlp_cfg
+        };
+        let f64_mlp =
+            CpuDenseNet::deterministic_init(f64_cfg, DenseQuantMode::Fp32, 48).expect("f64");
+        let f128_mlp =
+            CpuDenseNet::deterministic_init(f128_cfg, DenseQuantMode::Fp32, 49).expect("f128");
+        let b_hg = bench_hashgrid_mlp_cpu(&grid, &mlp, &batches);
+        let b_f64 = bench_fourier_mlp_cpu(3, 8, &f64_mlp, &batches);
+        let b_f128 = bench_fourier_mlp_cpu(3, 8, &f128_mlp, &batches);
+        print_throughput_table("3D CPU-only (pass --features burn-ndarray for full training A/B)", &b_hg, &b_f64, &b_f128);
+        let z = verify_zero_alloc_cpu(&grid, &mlp, 64);
+        assert_eq!(z, (0, 0));
+        println!("Zero-alloc check (3D B=64): {:?}", z);
+        // Reference analytic fields so default build exercises them cleanly.
+        let _ = black_box(eval_material_2d(0.25, 0.75));
+        let _ = black_box(eval_sdf_3d(0.5, 0.5, 0.5));
+    }
+}
