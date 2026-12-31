@@ -1745,3 +1745,34 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
   - Widened 6 `#[cfg(all(test, feature = "burn-ndarray"))]` helper gates (`linear_split_3d`, `linear_multi_3d`, `linear_forward_3d_legacy`, `smolgen_pair_bias_factorized`, `forward_with_eff_pair_bias_legacy_3d`, `forward_legacy_3d_ref`) to `#[cfg(all(test, any(feature = "burn-ndarray", feature = "gpu-cuda")))]` so standalone `--features gpu-cuda` test targets compile cleanly.
   - Added `#[allow(clippy::extra_unused_type_parameters)]` on `is_cubek_gpu_backend` and `is_cubek_autodiff_backend` (matching `is_cubek_cuda_backend`) for standalone `--features burn-ndarray` Clippy `-D warnings`.
 - **Verification**: Independent `cargo test --no-run` + `cargo clippy --all-targets -- -D warnings` PASS across `burn-ndarray`, `gpu-cuda`, `gpu-wgpu`, combined `burn-ndarray,gpu-wgpu,gpu-cuda`, and workspace default, plus `v4_burn` NdArray tests (4/4 PASS).
+
+
+---
+
+## 63. Wave 42A — Portable WGPU `V4MoeModel` Policy Head & Outside-Trunk Parity (`v4_moe_burn.rs`, `wgpu_moe_parity.rs`)
+
+- **Goal**: Wire Wave 39A's 4 portable WGPU/SPIR-V helpers (`try_wgpu_fused_gather_pair_add`, `try_wgpu_fused_policy_cross_attn`, `try_wgpu_fused_extract_row0`, `try_wgpu_fused_smolgen_blend`) into `V4MoeModel` with zero new GPU kernels while preserving original `entity_mask` routing counts and CUDA paths untouched.
+- **Changes (`v4_moe_burn.rs`, `wgpu_moe_parity.rs`)**:
+  - Wired portable WGPU `smolgen_blend` and `extract_row0` right after CUDA rejection across Smolgen fused trunk, factorized fallback, and value head.
+  - Mirrored `v4_burn.rs` CUDA → WGPU → guarded Burn fallback for policy `gather_pair_add` and `policy_cross_attn`, keeping independent fallbacks (so `gather` stays fused when `xattn` falls back at `A/N > 64` or `hd != 32`).
+  - Preserved original `entity_mask` for router (`mask > 0`) and exact device routing counts.
+- **Adapter note**: Validated on `NVIDIA GeForce RTX 5070 Ti` (`0x10de:0x2c05`, Vulkan driver `617.14`, `max_storage=3998.8 MiB`) only — never implies AMD ROCm or CUDA compatibility; portable SPIR-V source awaits AMD RX 9070 XT validation.
+- **Parity (`wgpu_moe_parity.rs`)**:
+  - `wgpu_wave42a_v4_moe_policy_and_outside_edge_parity` (10 cases: `A/N∈{1,15,16,31,32,63,64,70}`, `A=70`/`hd=16` independent fallback, dup/neg/OOB indices, partial/all-masked, unequal `s_ff!=e_ff`, frozen experts, switch isolation `gather=0.00e0`, `xattn=4.47e-8`, `row0+smolgen=1.19e-7`): worst vs WGPU-unfused `fwd=1.49e-7 grad=5.96e-8`, `Vulkan<u8>` `fwd=1.49e-7 grad=5.96e-8`, vs CPU `fwd=3.36e-5 grad=2.01e-5`; exact routing counts.
+  - `wgpu_wave42a_v4_moe_5step_adamw_parity` (`192x3 K=8 top_k=2 128/128`): vs WGPU-unfused `w5_mae=3.92e-9`, vs CPU `w5_mae=1.96e-7`, exact counts & 5-step `routing_bias`; existing Wave 39B tests PASS.
+- **2-Run Synced Interleaved 3-Way A/B (`V4MoeModel 192x3 K=8 top_k=2 128/128`, FlashPairBias ON, identical `m0.clone()`, medians `R1 / R2`)**:
+
+| Mode & Shape `(B, N, A)` | Train Base (`ms`) | **Train A1+A2 Speedup (`R1 / R2`)** | Infer Base (`ms`) | **Infer A1+A2 Speedup (`R1 / R2`)** |
+|---|---:|---:|---:|---:|
+| `static 128×16×16` | `17.69 / 17.72` | **`1.200× / 1.208×`** | `5.16 / 5.50` | **`1.126× / 1.215×`** |
+| `static 256×64×16` | `75.78 / 76.80` | **`1.093× / 1.092×`** | `16.74 / 16.89` | **`1.052× / 1.076×`** |
+| `static 512×16×16` | `48.20 / 47.94` | **`1.305× / 1.300×`** | `10.56 / 10.82` | **`1.188× / 1.183×`** |
+| `static 512×32×16` | `81.46 / 80.27*` | **`1.181× / 1.162×*`** | `19.66 / 17.53` | **`1.107× / 1.121×`** |
+| `static 512×64×16` | `137.95 / 137.58` | **`1.095× / 1.091×`** | `30.52 / 30.54` | **`1.085× / 1.071×`** |
+| `smolgen 128×16×16` | `20.74 / 20.78` | **`1.169× / 1.182×`** (`A2` `+3–12%`) | `7.77 / 7.21` | **`1.132× / 1.079×`** |
+| `smolgen 256×64×16` | `77.57 / 76.54` | **`1.089× / 1.080×`** | `17.78 / 17.68` | **`1.066× / 1.059×`** |
+| `smolgen 512×16×16` | `48.04 / 48.65` | **`1.286× / 1.273×`** | `11.82 / 12.81` | **`1.137× / 1.226×`** |
+| `smolgen 512×32×16` | `91.56* / 85.75` | **`1.022×* / 1.142×`** | `19.69 / 20.29` | **`1.121× / 1.124×`** |
+| `smolgen 512×64×16` | `140.07 / 139.09` | **`1.100× / 1.074×`** | `31.77 / 31.86` | **`1.065× / 1.080×`** |
+
+- **Separate-process CubeCL reserved VRAM (`B=512, N=64, A=16`)**: `5,428.7 MiB` static / `5,428.8 MiB` smolgen (`0.0 MiB` delta; MoE expert buffers set allocator pool high-water mark).
