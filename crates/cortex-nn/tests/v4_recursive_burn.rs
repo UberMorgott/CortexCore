@@ -85,10 +85,18 @@ fn tensor_to_f32_vec<B: Backend, const D: usize>(t: Tensor<B, D>) -> Vec<f32> {
 
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
+    let mut best = 0.0f32;
+    for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "max_abs_diff: non-finite element at index {i}: a={x}, b={y}"
+        );
+        let d = (x - y).abs();
+        if d > best {
+            best = d;
+        }
+    }
+    best
 }
 
 #[test]
@@ -461,14 +469,24 @@ struct ChainBatch {
     labels: Vec<usize>,
 }
 
-/// Generates a permutation-equivariant 3-hop directed pointer-chasing dataset (`N = 7`: token 0
-/// GlobalSummary + 6 graph nodes arranged in a random directed 6-cycle). Only `p_0` is marked
-/// start (`feature[1] = 1.0`); directed edges `p_k -> p_{(k+1)%6}` are encoded exclusively in
-/// `pair_codes`; target action is `p_3` (exact 3-hop destination).
-fn build_3hop_chain_batch(b: usize, entity_dim: usize, action_dim: usize, seed: u64) -> ChainBatch {
-    let n = 7usize;
-    let a = 6usize;
-    let mut rng = SplitMix64::new(seed);
+/// Builds a disjoint batch of 3-hop directed pointer-chasing graphs on 8 nodes (`1..=8`) plus
+/// GlobalSummary token `0` (`N = 9`, `A = 8`), sampled **without replacement** from `perms`.
+///
+/// Each graph has TWO structurally identical disjoint directed 4-node chains (no reverse edges):
+/// - Start chain: `perm[0] -> perm[1] -> perm[2] -> perm[3]` (only `perm[0]` marked as start)
+/// - Distractor chain: `perm[4] -> perm[5] -> perm[6] -> perm[7]` (same degree profile, unmarked)
+///
+/// Because both `perm[3]` and `perm[7]` are degree-(in=1, out=0) sinks with no edge to nodes at
+/// distance <= 1 from `perm[0]`, neither 1-hop nor 2-hop exclusion can distinguish `perm[3]` from
+/// `perm[7]` — only 3 recursive attention hops (`K = 3`) propagate the start marker to `perm[3]`.
+fn build_3hop_chain_batch_from_perms(
+    perms: &[[usize; 8]],
+    entity_dim: usize,
+    action_dim: usize,
+) -> ChainBatch {
+    let b = perms.len();
+    let n = 9usize; // token 0 = GlobalSummary, tokens 1..=8 = 8 graph nodes
+    let a = 8usize;
     let mut entities = vec![0.0f32; b * n * entity_dim];
     let mask = vec![1.0f32; b * n];
     let mut pair_codes = vec![0i64; b * n * n];
@@ -477,13 +495,7 @@ fn build_3hop_chain_batch(b: usize, entity_dim: usize, action_dim: usize, seed: 
     let mut targets = vec![0i64; b * a];
     let mut labels = Vec::with_capacity(b);
 
-    for bi in 0..b {
-        // Fisher-Yates shuffle of nodes 1..=6
-        let mut perm = [1usize, 2, 3, 4, 5, 6];
-        for i in (1..6).rev() {
-            let j = (rng.next_u64() as usize) % (i + 1);
-            perm.swap(i, j);
-        }
+    for (bi, perm) in perms.iter().enumerate() {
         // GlobalSummary token 0
         entities[(bi * n) * entity_dim] = 1.0;
         // Start node perm[0]
@@ -493,11 +505,20 @@ fn build_3hop_chain_batch(b: usize, entity_dim: usize, action_dim: usize, seed: 
         for i in 0..n {
             pair_codes[pc_base + i * n + i] = 3; // self
         }
-        for k in 0..6 {
-            let u = perm[k];
-            let v = perm[(k + 1) % 6];
-            pair_codes[pc_base + u * n + v] = 1; // forward edge u -> v
-            pair_codes[pc_base + v * n + u] = 2; // reverse edge v <- u
+        // Directed incoming edge code 1 (v <- u) and outgoing edge code 2 (u -> v) on TWO
+        // disjoint 4-node directed paths (NO cycle!). By exact 2-hop neighborhood isomorphism,
+        // h^(t)[perm[3]] == h^(t)[perm[7]] for t in {1, 2} for ANY 1-layer Transformer weights
+        // (capping K=1 and K=2 at <=50% acc and CE >= ln(2)), while K=3 breaks symmetry!
+        for &(u, v) in &[
+            (perm[0], perm[1]),
+            (perm[1], perm[2]),
+            (perm[2], perm[3]),
+            (perm[4], perm[5]),
+            (perm[5], perm[6]),
+            (perm[6], perm[7]),
+        ] {
+            pair_codes[pc_base + v * n + u] = 1;
+            pair_codes[pc_base + u * n + v] = 2;
         }
 
         for ai in 0..a {
@@ -518,12 +539,35 @@ fn build_3hop_chain_batch(b: usize, entity_dim: usize, action_dim: usize, seed: 
     }
 }
 
+fn sample_unique_perms_without_replacement(count: usize, seed: u64) -> Vec<[usize; 8]> {
+    let mut rng = SplitMix64::new(seed);
+    let mut seen = std::collections::HashSet::with_capacity(count);
+    let mut out = Vec::with_capacity(count);
+    while out.len() < count {
+        let mut perm = [1usize, 2, 3, 4, 5, 6, 7, 8];
+        for i in (1..8).rev() {
+            let j = (rng.next_u64() as usize) % (i + 1);
+            perm.swap(i, j);
+        }
+        if seen.insert(perm) {
+            out.push(perm);
+        }
+    }
+    out
+}
+
 fn eval_policy_ce_and_acc(logits: &[f32], labels: &[usize], a: usize) -> (f32, f32) {
     let b = labels.len();
     let mut total_ce = 0.0f32;
     let mut correct = 0usize;
     for (bi, &lbl) in labels.iter().enumerate() {
         let row = &logits[bi * a..(bi + 1) * a];
+        for (ai, &v) in row.iter().enumerate() {
+            assert!(
+                v.is_finite(),
+                "non-finite policy logit at sample {bi} action {ai}: {v}"
+            );
+        }
         let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let z: f32 = row.iter().map(|&v| (v - mx).exp()).sum();
         total_ce += -(row[lbl] - mx - z.ln());
@@ -563,11 +607,24 @@ fn astra_adversarial_gate_3hop_chain_k3_vs_k1() {
 
     let b_train = 64usize;
     let b_eval = 64usize;
-    let n = 7usize;
-    let a = 6usize;
+    let n = 9usize;
+    let a = 8usize;
 
-    let train = build_3hop_chain_batch(b_train, cfg.entity_dim, cfg.action_dim, 0x1111_2222);
-    let eval = build_3hop_chain_batch(b_eval, cfg.entity_dim, cfg.action_dim, 0x9999_AAAA);
+    // Sample train & held-out eval permutations WITHOUT replacement (strict 0 overlap!).
+    let all_perms = sample_unique_perms_without_replacement(b_train + b_eval, 0x44F0_3B09);
+    let (train_perms, eval_perms) = all_perms.split_at(b_train);
+    let train_set: std::collections::HashSet<[usize; 8]> = train_perms.iter().copied().collect();
+    let eval_set: std::collections::HashSet<[usize; 8]> = eval_perms.iter().copied().collect();
+    assert_eq!(train_set.len(), b_train, "train permutations must be unique");
+    assert_eq!(eval_set.len(), b_eval, "eval permutations must be unique");
+    assert_eq!(
+        train_set.intersection(&eval_set).count(),
+        0,
+        "held-out eval set must have zero overlap with train set"
+    );
+
+    let train = build_3hop_chain_batch_from_perms(train_perms, cfg.entity_dim, cfg.action_dim);
+    let eval = build_3hop_chain_batch_from_perms(eval_perms, cfg.entity_dim, cfg.action_dim);
 
     let cpu_init = CpuV4Net::deterministic_init(cfg, 44_001).expect("init 1-layer");
     let mut model = V4Model::<AdCpu>::new(cfg, &device)
@@ -591,7 +648,7 @@ fn astra_adversarial_gate_3hop_chain_k3_vs_k1() {
     let t_oh = Tensor::<AdCpu, 2>::from_data(TensorData::new(one_hot, [b_train, a]), &device);
 
     let ds_w = recursive_deep_supervision_weights(3);
-    for _step in 0..80 {
+    for _step in 0..100 {
         let outs = model.forward_recursive_passes(
             t_ent.clone(),
             t_mask.clone(),
@@ -613,7 +670,7 @@ fn astra_adversarial_gate_3hop_chain_k3_vs_k1() {
         model = optim.step(1.5e-2, model, grads);
     }
 
-    // Evaluate held-out batch on the SAME trained model: compare K=1 vs K=2 vs K=3!
+    // Evaluate strictly disjoint held-out batch on the SAME trained model: K=1 vs K=2 vs K=3!
     let eval_model = model.valid();
     let e_ent = Tensor::<CpuBackend, 3>::from_data(TensorData::new(eval.entities, [b_eval, n, cfg.entity_dim]), &device);
     let e_mask = Tensor::<CpuBackend, 2>::from_data(TensorData::new(eval.mask, [b_eval, n]), &device);
@@ -628,14 +685,14 @@ fn astra_adversarial_gate_3hop_chain_k3_vs_k1() {
     let (ce3, acc3) = eval_policy_ce_and_acc(&tensor_to_f32_vec(eval_outs[2].1.policy_logits.clone()), &eval.labels, a);
 
     eprintln!(
-        "[W44E Astra Adversarial Gate (3-hop chain, 1-layer V4, held-out B={b_eval})] K=1: CE={ce1:.4}, acc={:.1}% | K=2: CE={ce2:.4}, acc={:.1}% | K=3: CE={ce3:.4}, acc={:.1}%",
+        "[W44E/44F Astra Adversarial Gate (3-hop disjoint directed chains, 0 overlap, held-out B={b_eval})] K=1: CE={ce1:.4}, acc={:.1}% | K=2: CE={ce2:.4}, acc={:.1}% | K=3: CE={ce3:.4}, acc={:.1}%",
         acc1 * 100.0,
         acc2 * 100.0,
         acc3 * 100.0,
     );
 
     assert!(
-        ce3 < ce1 && acc3 > acc1,
-        "expected recursive K=3 (CE={ce3:.4}, acc={acc3:.3}) to beat K=1 (CE={ce1:.4}, acc={acc1:.3}) on 3-hop chain"
+        ce3 < ce1 && ce3 < ce2 && acc3 > acc1 && acc3 > acc2,
+        "expected recursive K=3 (CE={ce3:.4}, acc={acc3:.3}) to strictly beat both K=1 (CE={ce1:.4}, acc={acc1:.3}) and K=2 (CE={ce2:.4}, acc={acc2:.3}) on 3-hop directed chains"
     );
 }

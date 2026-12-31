@@ -18,7 +18,10 @@ use cortex_env::SplitMix64;
 use crate::spatial2d::{
     CpuSpatial2dNet, Spatial2dBoundary, Spatial2dConfig, Spatial2dQuantMode, Spatial2dStepMode,
 };
-use crate::v4_burn::{cubek_safe_matmul_2d, linear_forward_2d, zero_init_linear};
+use crate::v4_burn::{
+    cubek_safe_matmul_2d, dtype_to_float_dtype, linear_forward_2d, zero_init_linear,
+};
+use crate::v4_config::{f16_to_f32, f32_to_f16};
 
 /// Fake-quantization mode for pointwise 1×1 layers during Burn QAT training.
 ///
@@ -383,17 +386,41 @@ pub fn spatial2d_rollout_loss<B: Backend>(
         cfg.max_steps
     );
     assert!(
+        targets.len() >= cfg.min_steps,
+        "spatial2d_rollout_loss: targets.len() ({}) < cfg.min_steps ({})",
+        targets.len(),
+        cfg.min_steps
+    );
+    assert!(
+        cfg.step_loss_weight.is_finite() && cfg.step_loss_weight >= 0.0,
+        "spatial2d_rollout_loss: step_loss_weight must be finite and >= 0, got {}",
+        cfg.step_loss_weight
+    );
+    assert!(
+        cfg.final_loss_weight.is_finite() && cfg.final_loss_weight >= 0.0,
+        "spatial2d_rollout_loss: final_loss_weight must be finite and >= 0, got {}",
+        cfg.final_loss_weight
+    );
+    assert!(
         cfg.state_noise_std.is_finite() && cfg.state_noise_std >= 0.0,
         "spatial2d_rollout_loss: state_noise_std must be finite and >= 0, got {}",
         cfg.state_noise_std
     );
 
-    let eff_max = cfg.max_steps.min(targets.len());
-    let eff_min = cfg.min_steps.min(eff_max);
-    let span = (eff_max - eff_min + 1) as u64;
-    let steps_run = eff_min + (rng.next_u64() % span) as usize;
-
     let dims = x0.dims();
+    for (idx, target) in targets.iter().enumerate() {
+        assert_eq!(
+            target.dims(),
+            dims,
+            "spatial2d_rollout_loss: target[{idx}] dims {:?} != x0 dims {dims:?}",
+            target.dims()
+        );
+    }
+
+    let eff_max = cfg.max_steps.min(targets.len());
+    let span = (eff_max - cfg.min_steps + 1) as u64;
+    let steps_run = cfg.min_steps + (rng.next_u64() % span) as usize;
+
     let device = x0.device();
     let is_conservative = model.config.step_mode == Spatial2dStepMode::ConservativeFlux;
 
@@ -444,6 +471,13 @@ fn compute_step_loss<B: Backend>(
     target: Tensor<B, 4>,
     kind: Spatial2dStepLoss,
 ) -> Tensor<B, 1> {
+    assert_eq!(
+        pred.dims(),
+        target.dims(),
+        "compute_step_loss: pred dims {:?} != target dims {:?}",
+        pred.dims(),
+        target.dims()
+    );
     let diff = pred - target;
     match kind {
         Spatial2dStepLoss::L1 => diff.abs().mean(),
@@ -516,17 +550,58 @@ fn fake_quant_act_u7_2d<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
     x + (x_fq - x_off)
 }
 
+/// Mirrors [`crate::v4_w4_vnni::PackedW4Group32Matrix`] exact IEEE-754 `f16` per-32-group scale
+/// rounding, including underflow-to-zero and overflow rejection (`raw_scale > 65504.0`).
+fn round_w4_group_scales_f16<B: Backend, const D: usize>(
+    max_abs: Tensor<B, D>,
+) -> (Tensor<B, D>, Tensor<B, D>) {
+    let shape = max_abs.dims();
+    let device = max_abs.device();
+    let float_dt = dtype_to_float_dtype(max_abs.dtype());
+    let raw_vals = max_abs
+        .into_data()
+        .convert::<f32>()
+        .to_vec::<f32>()
+        .expect("f32 group max_abs");
+    let mut scales = Vec::with_capacity(raw_vals.len());
+    let mut inv_scales = Vec::with_capacity(raw_vals.len());
+    for &m in &raw_vals {
+        assert!(
+            m.is_finite(),
+            "fake_quant_weight_w4_group32: non-finite weight magnitude {m}"
+        );
+        let raw_scale = if m > 1e-12 { m / 7.0 } else { 0.0 };
+        assert!(
+            raw_scale <= 65_504.0,
+            "fake_quant_weight_w4_group32: group scale {raw_scale} overflows FP16 max (65504.0)"
+        );
+        let eff_scale = f16_to_f32(f32_to_f16(raw_scale));
+        assert!(
+            eff_scale.is_finite(),
+            "fake_quant_weight_w4_group32: FP16 group scale overflowed for raw_scale={raw_scale}"
+        );
+        let inv_scale = if eff_scale > 0.0 { 1.0 / eff_scale } else { 0.0 };
+        scales.push(eff_scale);
+        inv_scales.push(inv_scale);
+    }
+    let scale_t = Tensor::<B, D>::from_data(TensorData::new(scales, shape), &device)
+        .cast(float_dt)
+        .set_require_grad(false);
+    let inv_scale_t = Tensor::<B, D>::from_data(TensorData::new(inv_scales, shape), &device)
+        .cast(float_dt)
+        .set_require_grad(false);
+    (scale_t, inv_scale_t)
+}
+
 /// Symmetric per-32-input-group `W4Group32` (`-7..=+7`) weight fake quantization with STE.
-/// Burn `Linear::weight` has shape `[d_in, d_out]`, matching [`crate::QuantLinearW4`].
+/// Burn `Linear::weight` has shape `[d_in, d_out]`, matching [`crate::QuantLinearW4`] and
+/// [`crate::v4_w4_vnni::PackedW4Group32Matrix`] FP16 group scales bit-for-bit.
 fn fake_quant_weight_w4_group32<B: Backend>(w: Tensor<B, 2>) -> Tensor<B, 2> {
     let [d_in, d_out] = w.dims();
     let w_off = w.clone().set_require_grad(false);
     let w_fq = if d_in <= 32 {
         let max_abs = w_off.clone().abs().max_dim(0);
-        let active = max_abs.clone().greater_elem(1e-12f32).float();
-        let safe_max = max_abs.clone().clamp_min(1e-12f32);
-        let scale = (max_abs / 7.0f32) * active.clone();
-        let inv_scale = (safe_max.ones_like() * 7.0f32 / safe_max) * active;
+        let (scale, inv_scale) = round_w4_group_scales_f16(max_abs);
         let q = (w_off.clone() * inv_scale).round().clamp(-7.0f32, 7.0f32);
         q * scale
     } else {
@@ -541,10 +616,7 @@ fn fake_quant_weight_w4_group32<B: Backend>(w: Tensor<B, 2>) -> Tensor<B, 2> {
         };
         let w_grp = w_padded.reshape([n_groups, 32, d_out]);
         let max_abs = w_grp.clone().abs().max_dim(1);
-        let active = max_abs.clone().greater_elem(1e-12f32).float();
-        let safe_max = max_abs.clone().clamp_min(1e-12f32);
-        let scale = (max_abs / 7.0f32) * active.clone();
-        let inv_scale = (safe_max.ones_like() * 7.0f32 / safe_max) * active;
+        let (scale, inv_scale) = round_w4_group_scales_f16(max_abs);
         let q = (w_grp * inv_scale).round().clamp(-7.0f32, 7.0f32);
         let fq_pad = (q * scale).reshape([k_pad32, d_out]);
         if k_pad32 > d_in {
@@ -643,4 +715,72 @@ fn load_linear<B: Backend>(
     let b = lin.bias.as_ref().expect("spatial2d linear bias");
     out.bias = Some(load_param(b, flat, cursor, device));
     out
+}
+
+#[cfg(all(test, feature = "burn-ndarray"))]
+mod tests {
+    use super::*;
+    use crate::v4_w4_vnni::PackedW4Group32Matrix;
+    use burn_ndarray::NdArray;
+
+    type CpuB = NdArray<f32>;
+
+    #[test]
+    fn wave44f_w4_ste_matches_deployment_f16_scale_counterexample_and_underflow() {
+        let device = Default::default();
+        // Astra counterexample: group_max = 1.0, weight = 0.07142.
+        // FP32 scale 1/7 gives 0.07142 / 0.14285715 = 0.49994 -> code 0;
+        // FP16 rounded scale f16(1/7) = 0.14282227 gives 0.07142 / 0.14282227 = 0.50006 -> code 1!
+        let mut w_data = vec![0.0f32; 32];
+        w_data[0] = 1.0;
+        w_data[1] = 0.07142;
+
+        let expected_scale = f16_to_f32(f32_to_f16(1.0 / 7.0));
+        let w_t = Tensor::<CpuB, 2>::from_data(TensorData::new(w_data.clone(), [32, 1]), &device);
+        let fq = fake_quant_weight_w4_group32(w_t)
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_eq!(
+            fq[1].to_bits(),
+            expected_scale.to_bits(),
+            "QAT STE must round 0.07142 to code +1 * f16(1/7)={expected_scale}, got {}",
+            fq[1]
+        );
+
+        // Verify exact match with deployment PackedW4Group32Matrix nibble code +1.
+        let packed = PackedW4Group32Matrix::try_from_f32(&w_data, 32, 1).expect("pack w4");
+        let sc_deploy = f16_to_f32(packed.group_scales_f16.as_slice()[0]);
+        assert_eq!(sc_deploy.to_bits(), expected_scale.to_bits());
+        // k=1 is in p=0, kb=1, low nibble of dst_nib[lane*4 + 1] (lane=0 -> index 1).
+        let q1_deploy = ((packed.nibbles.as_slice()[1] & 0x0F) as i32) - 8;
+        assert_eq!(q1_deploy, 1, "deployment W4 code for 0.07142 must be +1");
+        let q1_qat = (fq[1] / expected_scale).round() as i32;
+        assert_eq!(q1_qat, q1_deploy, "QAT STE code must equal deployment code");
+
+        // Underflow-to-zero: 1e-10 > 1e-12, but raw_scale = 1e-10/7 underflows f16 to 0.0.
+        let mut w_tiny = vec![0.0f32; 32];
+        w_tiny[0] = 1e-10;
+        let w_tiny_t = Tensor::<CpuB, 2>::from_data(TensorData::new(w_tiny.clone(), [32, 1]), &device);
+        let fq_tiny = fake_quant_weight_w4_group32(w_tiny_t)
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        assert!(
+            fq_tiny.iter().all(|&v| v == 0.0),
+            "f16 scale underflow must yield exact zero, got {fq_tiny:?}"
+        );
+        let packed_tiny = PackedW4Group32Matrix::try_from_f32(&w_tiny, 32, 1).expect("pack tiny");
+        assert_eq!(packed_tiny.group_scales_f16.as_slice()[0], 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows FP16 max")]
+    fn wave44f_w4_ste_rejects_f16_scale_overflow() {
+        let device = Default::default();
+        let mut w_big = vec![0.0f32; 32];
+        w_big[0] = 500_000.0; // 500_000 / 7 = 71_428.57 > 65_504.0
+        let w_t = Tensor::<CpuB, 2>::from_data(TensorData::new(w_big, [32, 1]), &device);
+        let _ = fake_quant_weight_w4_group32(w_t);
+    }
 }

@@ -201,7 +201,7 @@ impl Spatial2dConfig {
     ///
     /// Canonical flat layout:
     /// 1. Optional global FiLM linear (`cond_dim > 0`): `weight[cond_dim, blocks*2*C]`, `bias[blocks*2*C]`
-    /// 2. For each block `blk_idx in 0..blocks` (with `out_c = 2*C` on the last block in
+    /// 2. For each block `blk_idx in 0..blocks` (with `out_c = 4*C` on the last block in
     ///    `ConservativeFlux`, else `C`):
     ///    - `dw_w[9, C]` (cross-correlation offsets `(-1,-1)..(+1,+1)`, row-major `[ky*3+kx, c]`)
     ///    - `dw_b[C]`
@@ -209,7 +209,7 @@ impl Spatial2dConfig {
     ///    - `pw_b[out_c]`
     pub fn checked_param_count(&self) -> Result<usize, String> {
         let c = self.channels;
-        let mut total = if self.cond_dim > 0 {
+        let total = if self.cond_dim > 0 {
             let film_out = self.checked_film_out_dim()?;
             self.cond_dim
                 .checked_mul(film_out)
@@ -218,23 +218,31 @@ impl Spatial2dConfig {
         } else {
             0
         };
+        if self.blocks == 0 {
+            return Ok(total);
+        }
         let dw_params = 10usize
             .checked_mul(c)
             .ok_or_else(|| "DW3x3 parameter count overflow".to_string())?;
-        for blk_idx in 0..self.blocks {
-            let out_c = self.block_pw_out_dim(blk_idx)?;
+        let block_params = |out_c: usize| -> Result<usize, String> {
             let pw_params = c
                 .checked_mul(out_c)
                 .and_then(|w| w.checked_add(out_c))
                 .ok_or_else(|| "PW1x1 parameter count overflow".to_string())?;
-            let blk_params = dw_params
+            dw_params
                 .checked_add(pw_params)
-                .ok_or_else(|| "block parameter count overflow".to_string())?;
-            total = total
-                .checked_add(blk_params)
-                .ok_or_else(|| "total parameter count overflow".to_string())?;
-        }
-        Ok(total)
+                .ok_or_else(|| "block parameter count overflow".to_string())
+        };
+        let ordinary_blk = block_params(c)?;
+        let final_out_c = self.block_pw_out_dim(self.blocks - 1)?;
+        let final_blk = block_params(final_out_c)?;
+        let ordinary_total = ordinary_blk
+            .checked_mul(self.blocks - 1)
+            .ok_or_else(|| "total parameter count overflow".to_string())?;
+        total
+            .checked_add(ordinary_total)
+            .and_then(|v| v.checked_add(final_blk))
+            .ok_or_else(|| "total parameter count overflow".to_string())
     }
 
     /// Total canonical FP32 parameter count. Panics if configuration overflows `usize`.
@@ -243,10 +251,10 @@ impl Spatial2dConfig {
             .expect("valid non-overflowing Spatial2dConfig")
     }
 
-    /// Exact byte length of the serialized `.cbin` (`CSP2` v1) payload for `quant_mode`.
+    /// Exact byte length of the serialized `.cbin` (`CSP2` v1) payload for `quant_mode` in O(1).
     pub fn expected_payload_len(&self, quant_mode: Spatial2dQuantMode) -> Result<u64, String> {
         let c = self.channels as u64;
-        let mut total = if self.cond_dim > 0 {
+        let total = if self.cond_dim > 0 {
             let film_out = self.checked_film_out_dim()? as u64;
             (self.cond_dim as u64)
                 .checked_mul(film_out)
@@ -256,12 +264,14 @@ impl Spatial2dConfig {
         } else {
             0
         };
+        if self.blocks == 0 {
+            return Ok(total);
+        }
         let dw_bytes = c
             .checked_mul(10)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| "DW3x3 payload byte length overflow".to_string())?;
-        for blk_idx in 0..self.blocks {
-            let out_c = self.block_pw_out_dim(blk_idx)? as u64;
+        let block_bytes = |out_c: u64| -> Result<u64, String> {
             let pw_w_bytes = match quant_mode {
                 Spatial2dQuantMode::Fp32 => c
                     .checked_mul(out_c)
@@ -289,15 +299,21 @@ impl Spatial2dConfig {
             let pw_b_bytes = out_c
                 .checked_mul(4)
                 .ok_or_else(|| "PW1x1 bias payload byte length overflow".to_string())?;
-            let blk_bytes = dw_bytes
+            dw_bytes
                 .checked_add(pw_w_bytes)
                 .and_then(|v| v.checked_add(pw_b_bytes))
-                .ok_or_else(|| "block payload byte length overflow".to_string())?;
-            total = total
-                .checked_add(blk_bytes)
-                .ok_or_else(|| "total payload byte length overflow".to_string())?;
-        }
-        Ok(total)
+                .ok_or_else(|| "block payload byte length overflow".to_string())
+        };
+        let ordinary_blk = block_bytes(c)?;
+        let final_out_c = self.block_pw_out_dim(self.blocks - 1)? as u64;
+        let final_blk = block_bytes(final_out_c)?;
+        let ordinary_total = ordinary_blk
+            .checked_mul((self.blocks - 1) as u64)
+            .ok_or_else(|| "total payload byte length overflow".to_string())?;
+        total
+            .checked_add(ordinary_total)
+            .and_then(|v| v.checked_add(final_blk))
+            .ok_or_else(|| "total payload byte length overflow".to_string())
     }
 }
 
@@ -1523,6 +1539,7 @@ impl CpuSpatial2dNet {
 
     #[inline]
     pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         self.fp32_tier = tier;
         self
     }

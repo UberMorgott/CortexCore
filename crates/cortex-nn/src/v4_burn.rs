@@ -2977,7 +2977,9 @@ impl<B: Backend> V4Model<B> {
     ///
     /// - `passes == 1`: delegates directly to `self.forward(...)`.
     /// - `passes > 1`: computes `z = enc_linear(entities)`, Goal-FiLM, and static pair prep once;
-    ///   executes `h_1 = F(z)` and `h_t = F(0.5 * z + 0.5 * h_{t-1})` in FP32 recurrent state,
+    ///   executes `h_1 = F(z)` and `h_t = F(0.5 * z + 0.5 * h_{t-1})` (accumulating the blend in
+    ///   FP32: AMP keeps FP32 weights and blended recurrent state, while pure-BF16/low-precision
+    ///   inference casts the blended state back to the model's tensor dtype before the trunk),
     ///   recomputing per-layer Smolgen biases and value/policy/Q heads on every pass.
     /// - When `detach_between_passes == true`, detaches `h_{t-1}` while keeping `z` differentiable.
     #[allow(clippy::too_many_arguments)]

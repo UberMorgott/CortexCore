@@ -1419,6 +1419,7 @@ impl CpuDenseNet {
 
     #[inline]
     pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         self.fp32_tier = tier;
         self
     }

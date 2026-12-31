@@ -125,6 +125,35 @@ impl SimdTier {
             SimdTier::Scalar => "Scalar",
         }
     }
+
+    /// Returns `true` if this SIMD tier's required CPU instructions are supported on the host.
+    #[inline]
+    pub fn is_supported_on_host(self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        match self {
+            SimdTier::Scalar => true,
+            SimdTier::Avx2 => {
+                std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+            }
+            SimdTier::Avx512 => {
+                std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("fma")
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            matches!(self, SimdTier::Scalar)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn assert_supported(self) {
+        assert!(
+            self.is_supported_on_host(),
+            "requested SimdTier::{self:?} is not supported on this CPU"
+        );
+    }
 }
 
 #[inline]
@@ -9099,14 +9128,86 @@ pub(crate) fn relu_sq_inplace(tier: SimdTier, buf: &mut [f32]) {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn l2_norm_row_scaled_cold(row: &mut [f32], eps: f32) {
+    let mut m = 0.0f32;
+    for &v in row.iter() {
+        if v.is_nan() {
+            row.fill(f32::NAN);
+            return;
+        }
+        let a = v.abs();
+        if a > m {
+            m = a;
+        }
+    }
+    if !m.is_finite() || m == 0.0 {
+        // Non-finite inputs (Inf) or all-zero fall back to standard NaN/zero semantics.
+        let inv = if m == 0.0 { 1.0f32 / eps.sqrt() } else { 0.0 };
+        for v in row.iter_mut() {
+            *v *= inv;
+        }
+        return;
+    }
+    let mut scaled_sq = (eps / m) / m;
+    for &v in row.iter() {
+        let s = v / m;
+        scaled_sq = s.mul_add(s, scaled_sq);
+    }
+    let scaled_norm = scaled_sq.sqrt();
+    for v in row.iter_mut() {
+        *v = (*v / m) / scaled_norm;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn l2_shift_row_scaled_cold(src: &[f32], c_shift: f32, eps: f32, dst: &mut [f32]) -> f32 {
+    if c_shift.is_nan() || src.iter().any(|v| v.is_nan()) {
+        dst.fill(f32::NAN);
+        return f32::NAN;
+    }
+    let mut m = c_shift.abs();
+    for &v in src.iter() {
+        let a = v.abs();
+        if a > m {
+            m = a;
+        }
+    }
+    if !m.is_finite() || m == 0.0 {
+        let inv = if m == 0.0 { 1.0f32 / eps.sqrt() } else { 0.0 };
+        for (d, &v) in dst.iter_mut().zip(src.iter()) {
+            *d = v * inv;
+        }
+        return c_shift * inv;
+    }
+    let cs = c_shift / m;
+    let mut scaled_sq = cs.mul_add(cs, (eps / m) / m);
+    for &v in src.iter() {
+        let s = v / m;
+        scaled_sq = s.mul_add(s, scaled_sq);
+    }
+    let scaled_norm = scaled_sq.sqrt();
+    for (d, &v) in dst.iter_mut().zip(src.iter()) {
+        *d = (v / m) / scaled_norm;
+    }
+    cs / scaled_norm
+}
+
 /// In-place L2 normalization onto unit hypersphere: `row /= sqrt(||row||_2^2 + eps)`.
+/// Falls back to max-abs-scaled normalization on `x^2` overflow (e.g. `1e20` vectors).
 #[inline]
 pub(crate) fn l2_norm_row_inplace(tier: SimdTier, row: &mut [f32], eps: f32) {
     if row.is_empty() {
         return;
     }
-    let sum_sq = dot_f32(tier, row, row);
-    let inv = 1.0f32 / (sum_sq + eps).sqrt();
+    let denom_sq = dot_f32(tier, row, row) + eps;
+    if !denom_sq.is_finite() {
+        l2_norm_row_scaled_cold(row, eps);
+        return;
+    }
+    let inv = 1.0f32 / denom_sq.sqrt();
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { wave44b_fp32::scale_inplace_avx512(row, inv) },
@@ -9121,6 +9222,7 @@ pub(crate) fn l2_norm_row_inplace(tier: SimdTier, row: &mut [f32], eps: f32) {
 
 /// Hyperspherical input shift + L2 normalization:
 /// `denom = sqrt(||src||_2^2 + c_shift^2 + eps)`, `dst = src / denom`, returns `c_shift / denom`.
+/// Falls back to max-abs-scaled normalization on `x^2` overflow.
 #[inline]
 pub(crate) fn l2_shift_row_into(
     tier: SimdTier,
@@ -9130,8 +9232,11 @@ pub(crate) fn l2_shift_row_into(
     dst: &mut [f32],
 ) -> f32 {
     debug_assert_eq!(src.len(), dst.len());
-    let sum_sq = dot_f32(tier, src, src);
-    let inv = 1.0f32 / (sum_sq + c_shift * c_shift + eps).sqrt();
+    let denom_sq = dot_f32(tier, src, src) + c_shift * c_shift + eps;
+    if !denom_sq.is_finite() {
+        return l2_shift_row_scaled_cold(src, c_shift, eps, dst);
+    }
+    let inv = 1.0f32 / denom_sq.sqrt();
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { wave44b_fp32::scale_into_avx512(src, inv, dst) },
@@ -9169,7 +9274,12 @@ pub(crate) fn lerp_l2_norm_inplace(
     #[cfg(not(target_arch = "x86_64"))]
     let sum_sq = wave44b_fp32::lerp_sum_sq_scalar(x, h, one_m_a, alpha);
 
-    let inv = 1.0f32 / (sum_sq + eps).sqrt();
+    let denom_sq = sum_sq + eps;
+    if !denom_sq.is_finite() {
+        l2_norm_row_scaled_cold(x, eps);
+        return;
+    }
+    let inv = 1.0f32 / denom_sq.sqrt();
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe { wave44b_fp32::scale_inplace_avx512(x, inv) },
@@ -9954,6 +10064,10 @@ pub(crate) mod w8_w4_nnz {
         w_sum_scaled: AlignedBuf,
     }
 
+    /// Maximum input dimension guaranteed never to overflow `i32` in `W8/u7` VNNI dot products:
+    /// `floor(i32::MAX / (127 * 127)) = floor(2_147_483_647 / 16_129) = 133_144`.
+    pub(crate) const MAX_SAFE_W8_IN_DIM: usize = (i32::MAX as usize) / (127 * 127);
+
     impl PackedW8NnzMatrix {
         fn alloc(d_in: usize, d_out: usize) -> Self {
             let k_pad4 = d_in.div_ceil(4) * 4;
@@ -9974,6 +10088,11 @@ pub(crate) mod w8_w4_nnz {
             d_in: usize,
             d_out: usize,
         ) -> Result<Self, &'static str> {
+            if d_in > MAX_SAFE_W8_IN_DIM {
+                return Err(
+                    "PackedW8NnzMatrix: in_dim exceeds MAX_SAFE_W8_IN_DIM (133144) for overflow-free i32 VNNI accumulation",
+                );
+            }
             if src.len() != d_in.saturating_mul(d_out) {
                 return Err("PackedW8NnzMatrix: weight slice length mismatch");
             }
@@ -9999,6 +10118,9 @@ pub(crate) mod w8_w4_nnz {
                 } else {
                     (0.0, 0.0)
                 };
+                if !scale.is_finite() || !inv_scale.is_finite() {
+                    return Err("PackedW8NnzMatrix: non-finite W8 scale");
+                }
                 scales[o] = scale;
 
                 let ob = o / 16;
@@ -10012,7 +10134,13 @@ pub(crate) mod w8_w4_nnz {
                     col_sum += q as i32;
                     dst_w[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] = q;
                 }
-                sums_scaled[o] = (col_sum as f32) * scale;
+                let sum_scaled = (col_sum as f32) * scale;
+                if !sum_scaled.is_finite() {
+                    return Err(
+                        "PackedW8NnzMatrix: non-finite w_sum_scaled (weight magnitude overflow)",
+                    );
+                }
+                sums_scaled[o] = sum_scaled;
             }
             Ok(mat)
         }
@@ -10026,6 +10154,11 @@ pub(crate) mod w8_w4_nnz {
         #[inline]
         pub(crate) fn w_scale_slice(&self) -> &[f32] {
             &self.w_scale.as_slice()[..self.d_out]
+        }
+
+        #[inline]
+        pub(crate) fn w_sum_scaled_slice(&self) -> &[f32] {
+            &self.w_sum_scaled.as_slice()[..self.d_out]
         }
 
         pub(crate) fn write_w8<W: Write>(&self, w: &mut W) -> io::Result<()> {
@@ -10048,6 +10181,14 @@ pub(crate) mod w8_w4_nnz {
         }
 
         pub(crate) fn read_w8<R: Read>(r: &mut R, d_in: usize, d_out: usize) -> io::Result<Self> {
+            if d_in > MAX_SAFE_W8_IN_DIM {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "W8 in_dim {d_in} exceeds MAX_SAFE_W8_IN_DIM ({MAX_SAFE_W8_IN_DIM}) for overflow-free i32 VNNI accumulation"
+                    ),
+                ));
+            }
             let mut mat = Self::alloc(d_in, d_out);
             let mut raw_scales = vec![0u8; d_out * 4];
             r.read_exact(&mut raw_scales)?;
@@ -10076,7 +10217,14 @@ pub(crate) mod w8_w4_nnz {
                     col_sum += q as i32;
                     dst_w[block_base + ((k / 4) * 16 + lane) * 4 + (k % 4)] = q;
                 }
-                sums_scaled[o] = (col_sum as f32) * scales[o];
+                let sum_scaled = (col_sum as f32) * scales[o];
+                if !sum_scaled.is_finite() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("non-finite W8 w_sum_scaled at channel {o}"),
+                    ));
+                }
+                sums_scaled[o] = sum_scaled;
             }
             Ok(mat)
         }

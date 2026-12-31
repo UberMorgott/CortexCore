@@ -11,9 +11,13 @@
 use std::io::{self, Read, Write};
 
 use crate::simd::w8_w4_nnz::{
-    PackedW8NnzMatrix, build_w4_active_groups, find_nnz_u32_chunks, gemm_w4u7_nnz,
-    gemm_w8u7_dense, gemm_w8u7_nnz,
+    MAX_SAFE_W8_IN_DIM as SIMD_MAX_SAFE_W8_IN_DIM, PackedW8NnzMatrix, build_w4_active_groups,
+    find_nnz_u32_chunks, gemm_w4u7_nnz, gemm_w8u7_dense, gemm_w8u7_nnz,
 };
+
+/// Maximum input dimension guaranteed never to overflow `i32` in `W8/u7` VNNI dot products:
+/// `floor(i32::MAX / (127 * 127)) = 133_144`.
+pub const MAX_SAFE_W8_IN_DIM: usize = SIMD_MAX_SAFE_W8_IN_DIM;
 use crate::simd::{self, AlignedBuf, SimdTier, active_tier};
 use crate::v4_config::f16_to_f32;
 use crate::v4_vnni::{
@@ -538,9 +542,20 @@ impl QuantLinearW8 {
         in_dim: usize,
         out_dim: usize,
     ) -> Result<Self, &'static str> {
+        if in_dim > MAX_SAFE_W8_IN_DIM {
+            return Err(
+                "in_dim exceeds MAX_SAFE_W8_IN_DIM (133144) for overflow-free i32 VNNI accumulation",
+            );
+        }
         validate_matrix_args(weights, bias, in_dim, out_dim)?;
+        let packed = PackedW8NnzMatrix::try_from_f32(weights, in_dim, out_dim)?;
+        if !packed.w_scale_slice().iter().all(|s| s.is_finite())
+            || !packed.w_sum_scaled_slice().iter().all(|s| s.is_finite())
+        {
+            return Err("non-finite W8 scale or w_sum_scaled (weight magnitude overflow)");
+        }
         Ok(Self {
-            weights: PackedW8NnzMatrix::try_from_f32(weights, in_dim, out_dim)?,
+            weights: packed,
             bias: bias.map(Box::<[f32]>::from),
             backend: active_vnni_backend(),
         })
@@ -588,6 +603,11 @@ impl QuantLinearW8 {
         // Keep v4_vnni::PackedI8Matrix::w_scale_slice referenced without touching v4_vnni.rs.
         let _ = crate::v4_vnni::PackedI8Matrix::w_scale_slice;
         self.weights.w_scale_slice().iter().all(|s| s.is_finite())
+            && self
+                .weights
+                .w_sum_scaled_slice()
+                .iter()
+                .all(|s| s.is_finite())
     }
 
     pub(crate) fn write_w8_weights<W: Write>(&self, w: &mut W) -> io::Result<()> {
@@ -608,10 +628,12 @@ impl QuantLinearW8 {
         bias: Option<Box<[f32]>>,
     ) -> io::Result<Self> {
         let weights = PackedW8NnzMatrix::read_w8(r, in_dim, out_dim)?;
-        if !weights.w_scale_slice().iter().all(|s| s.is_finite()) {
+        if !weights.w_scale_slice().iter().all(|s| s.is_finite())
+            || !weights.w_sum_scaled_slice().iter().all(|s| s.is_finite())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "non-finite W8 scale in checkpoint",
+                "non-finite W8 scale or w_sum_scaled in checkpoint",
             ));
         }
         Ok(Self {
@@ -1024,6 +1046,12 @@ impl QuantLinearW4 {
         validate_matrix_args(weights, bias, in_dim, out_dim)?;
         let mat = PackedW4Group32Matrix::try_from_f32(weights, in_dim, out_dim)?;
         let w_sum_scaled = compute_w4_total_w_sum_scaled(&mat);
+        if !w_sum_scaled.as_slice()[..out_dim]
+            .iter()
+            .all(|s| s.is_finite())
+        {
+            return Err("non-finite W4 w_sum_scaled (weight magnitude overflow)");
+        }
         Ok(Self {
             weights: mat,
             w_sum_scaled,
@@ -1152,10 +1180,14 @@ impl QuantLinearW4 {
             bias,
             backend: active_vnni_backend(),
         };
-        if !out.has_all_finite_scales() {
+        if !out.has_all_finite_scales()
+            || !out.w_sum_scaled.as_slice()[..out_dim]
+                .iter()
+                .all(|s| s.is_finite())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "non-finite or overflowed FP16 W4Group32 scale in checkpoint",
+                "non-finite or overflowed FP16 W4Group32 scale or w_sum_scaled in checkpoint",
             ));
         }
         Ok(out)
@@ -1638,6 +1670,7 @@ impl FactorizedModulator {
 
     #[inline]
     pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         self.fp32_tier = tier;
         self
     }
@@ -1673,6 +1706,7 @@ impl FactorizedModulator {
     }
 
     /// Evaluates slow context gate `out_gate[..rank] = cond @ gate_w + gate_b` with 0 heap allocs.
+    /// Rejects non-finite conditioning inputs or overflowing gate outputs without writing NaN/Inf.
     #[inline]
     pub fn eval_gate_into(&self, cond: &[f32], out_gate: &mut [f32]) -> Result<(), &'static str> {
         let gp = self
@@ -1683,12 +1717,43 @@ impl FactorizedModulator {
             return Err("FactorizedModulator::eval_gate_into: buffer too short");
         }
         let cond = &cond[..gp.cond_dim];
-        for (k, dst) in out_gate.iter_mut().enumerate().take(self.rank) {
-            let mut acc = gp.bias[k];
-            for (i, &ci) in cond.iter().enumerate() {
-                acc = ci.mul_add(gp.weight[i * self.rank + k], acc);
+        if cond.iter().any(|v| !v.is_finite()) {
+            return Err("FactorizedModulator::eval_gate_into: non-finite conditioning input");
+        }
+        if self.rank <= 64 {
+            let mut tmp = [0.0f32; 64];
+            for (k, slot) in tmp.iter_mut().enumerate().take(self.rank) {
+                let mut acc = gp.bias[k];
+                for (i, &ci) in cond.iter().enumerate() {
+                    acc = ci.mul_add(gp.weight[i * self.rank + k], acc);
+                }
+                if !acc.is_finite() {
+                    return Err(
+                        "FactorizedModulator::eval_gate_into: non-finite gate output (overflow)",
+                    );
+                }
+                *slot = acc;
             }
-            *dst = acc;
+            out_gate[..self.rank].copy_from_slice(&tmp[..self.rank]);
+        } else {
+            for k in 0..self.rank {
+                let mut acc = gp.bias[k];
+                for (i, &ci) in cond.iter().enumerate() {
+                    acc = ci.mul_add(gp.weight[i * self.rank + k], acc);
+                }
+                if !acc.is_finite() {
+                    return Err(
+                        "FactorizedModulator::eval_gate_into: non-finite gate output (overflow)",
+                    );
+                }
+            }
+            for (k, dst) in out_gate.iter_mut().enumerate().take(self.rank) {
+                let mut acc = gp.bias[k];
+                for (i, &ci) in cond.iter().enumerate() {
+                    acc = ci.mul_add(gp.weight[i * self.rank + k], acc);
+                }
+                *dst = acc;
+            }
         }
         Ok(())
     }
@@ -1766,6 +1831,11 @@ impl FactorizedModulator {
             gate.len(),
             self.rank
         );
+        let gate_sl = &gate[..self.rank];
+        assert!(
+            gate_sl.iter().all(|v| v.is_finite()),
+            "FactorizedModulator: non-finite value in cached gate"
+        );
         if rows == 0 {
             return;
         }
@@ -1776,7 +1846,6 @@ impl FactorizedModulator {
         } else {
             self.base.forward_impl::<false>(x, rows, scratch, out, backend);
         }
-        let gate_sl = &gate[..self.rank];
         for r in 0..rows {
             let xr = &x[r * in_dim..(r + 1) * in_dim];
             let or = &mut out[r * out_dim..(r + 1) * out_dim];

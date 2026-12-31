@@ -429,7 +429,7 @@ fn cache_contamination_and_kv_invalidation_fp32_w8_w4() {
         assert_slice_bit_exact("fp32 slot0 pol", &pa_ref, &pa_after);
         assert_slice_bit_exact("fp32 slot0 q", &qa_ref, &qa_after);
         // Confirm K=3 actually changed policy logits vs K=1 (not stale pass-1 KV).
-        let diff_k3_k1: f32 = p_ad.iter().zip(pa_ref.iter()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+        let diff_k3_k1 = max_abs_diff_finite(&p_ad, &pa_ref);
         assert!(diff_k3_k1 > 1e-4, "expected K=3 policy logits to differ from K=1, got {diff_k3_k1}");
     }
 
@@ -747,6 +747,7 @@ fn w8_w4_vs_fp32_per_pass_parity_and_vnni_scalar_bit_exact() {
                 sample.state(), &sample.actions, &sample.actors, &sample.targets, rcfg, &mut sc_w4s, &mut z, &mut p_w4s, &mut q_w4s
             );
 
+            assert!(of.all_finite && o8.all_finite && o8s.all_finite && o4.all_finite && o4s.all_finite);
             // VNNI SIMD vs Scalar must be 100% bit-exact for both W8 and W4 at every pass.
             assert_value_bit_exact("w8 simd vs scalar", &o8.value, &o8s.value);
             assert_slice_bit_exact("w8 pol simd vs scalar", &p_w8, &p_w8s);
@@ -755,19 +756,21 @@ fn w8_w4_vs_fp32_per_pass_parity_and_vnni_scalar_bit_exact() {
             assert_slice_bit_exact("w4 pol simd vs scalar", &p_w4, &p_w4s);
             assert_slice_bit_exact("w4 q simd vs scalar", &q_w4, &q_w4s);
 
-            let max_diff = |xs: &[f32], ys: &[f32]| -> f32 {
-                xs.iter().zip(ys.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
-            };
             let argmax = |xs: &[f32]| -> usize {
                 xs.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
             };
 
+            assert!(
+                of.value.value_unit.is_finite()
+                    && o8.value.value_unit.is_finite()
+                    && o4.value.value_unit.is_finite()
+            );
             let w8_v_err = (of.value.value_unit - o8.value.value_unit).abs();
-            let w8_p_err = max_diff(&p_f, &p_w8);
-            let w8_q_err = max_diff(&q_f, &q_w8);
+            let w8_p_err = max_abs_diff_finite(&p_f, &p_w8);
+            let w8_q_err = max_abs_diff_finite(&q_f, &q_w8);
             let w4_v_err = (of.value.value_unit - o4.value.value_unit).abs();
-            let w4_p_err = max_diff(&p_f, &p_w4);
-            let w4_q_err = max_diff(&q_f, &q_w4);
+            let w4_p_err = max_abs_diff_finite(&p_f, &p_w4);
+            let w4_q_err = max_abs_diff_finite(&q_f, &q_w4);
 
             eprintln!(
                 "[W44E parity] smolgen={has_smolgen} K={k} | W8(val={w8_v_err:.4e}, pol={w8_p_err:.4e}, q={w8_q_err:.4e}, top1={}) | W4(val={w4_v_err:.4e}, pol={w4_p_err:.4e}, q={w4_q_err:.4e}, top1={})",
@@ -776,6 +779,268 @@ fn w8_w4_vs_fp32_per_pass_parity_and_vnni_scalar_bit_exact() {
             );
             assert!(w8_v_err < 0.05 && w8_p_err < 0.15 && w8_q_err < 0.15);
             assert!(w4_v_err < 0.15 && w4_p_err < 0.45 && w4_q_err < 0.45);
+        }
+    }
+}
+
+fn max_abs_diff_finite(xs: &[f32], ys: &[f32]) -> f32 {
+    assert_eq!(xs.len(), ys.len());
+    let mut best = 0.0f32;
+    for (i, (&x, &y)) in xs.iter().zip(ys.iter()).enumerate() {
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "non-finite value at index {i}: x={x}, y={y}"
+        );
+        let d = (x - y).abs();
+        if d > best {
+            best = d;
+        }
+    }
+    best
+}
+
+#[test]
+fn wave44f_adaptive_all_finite_detects_non_finite_policy_q_hl_and_aux() {
+    let cfg = small_v4_cfg(false);
+    let base_net = init_cpu_net_with_smolgen_weights(cfg, 44_901);
+    let layout = cfg.layout();
+    let n = 8usize;
+    let a = 6usize;
+    let sample = SampleInput::generate(&cfg, n, a, 44_902, false);
+    let k1 = V4Refinement::fixed(1).unwrap();
+    let k3 = V4Refinement::fixed(3).unwrap();
+
+    // 1. Healthy run reports all_finite == true.
+    {
+        let mut sc = CpuV4Scratch::for_config(&cfg, n, a, 2);
+        let mut z = vec![0.0f32; n * cfg.d_model];
+        let (mut pol, mut q) = (vec![0.0f32; a], vec![0.0f32; a]);
+        let out = base_net.forward_adaptive_into(
+            sample.state(),
+            &sample.actions,
+            &sample.actors,
+            &sample.targets,
+            k3,
+            &mut sc,
+            &mut z,
+            &mut pol,
+            &mut q,
+        );
+        assert!(out.all_finite, "healthy FP32 run must report all_finite=true");
+        assert_eq!(out.passes, 3);
+    }
+
+    // 2. Isolated policy-only overflow (pol_fc2 col 0) -> all_finite == false (exits cleanly at pass 1!).
+    {
+        let mut w = base_net.weights().to_vec();
+        let pf2 = layout.pol_fc2;
+        w[pf2.b_off] = 3e38f32;
+        for k in 0..pf2.d_in {
+            w[pf2.w_off + k * pf2.d_out] = 3e38f32;
+        }
+        let net = CpuV4Net::from_weights(cfg, w).expect("finite weights");
+        let mut sc = CpuV4Scratch::for_config(&cfg, n, a, 2);
+        let mut z = vec![0.0f32; n * cfg.d_model];
+        let (mut pol, mut q) = (vec![0.0f32; a], vec![0.0f32; a]);
+        let out = net.forward_adaptive_into(
+            sample.state(),
+            &sample.actions,
+            &sample.actors,
+            &sample.targets,
+            k3,
+            &mut sc,
+            &mut z,
+            &mut pol,
+            &mut q,
+        );
+        assert!(
+            pol.iter().any(|v| !v.is_finite()),
+            "expected non-finite policy logit, got {pol:?}"
+        );
+        assert!(q.iter().all(|v| v.is_finite()), "Q should stay finite");
+        assert!(
+            sc.hl_logits().iter().all(|v| v.is_finite()),
+            "HL logits should stay finite"
+        );
+        assert!(!out.all_finite, "non-finite policy must set all_finite=false");
+        assert_eq!(out.passes, 1, "non-finite pass 1 must return cleanly on pass 1");
+    }
+
+    // 3. Isolated sibling-Q-only overflow (pol_fc2 col 1) -> all_finite == false.
+    {
+        let mut w = base_net.weights().to_vec();
+        let pf2 = layout.pol_fc2;
+        w[pf2.b_off + 1] = 3e38f32;
+        for k in 0..pf2.d_in {
+            w[pf2.w_off + k * pf2.d_out + 1] = 3e38f32;
+        }
+        let net = CpuV4Net::from_weights(cfg, w).expect("finite weights");
+        let mut sc = CpuV4Scratch::for_config(&cfg, n, a, 2);
+        let mut z = vec![0.0f32; n * cfg.d_model];
+        let (mut pol, mut q) = (vec![0.0f32; a], vec![0.0f32; a]);
+        let out = net.forward_adaptive_into(
+            sample.state(),
+            &sample.actions,
+            &sample.actors,
+            &sample.targets,
+            k3,
+            &mut sc,
+            &mut z,
+            &mut pol,
+            &mut q,
+        );
+        assert!(
+            q.iter().any(|v| !v.is_finite()),
+            "expected non-finite sibling-Q, got {q:?}"
+        );
+        assert!(pol.iter().all(|v| v.is_finite()), "policy should stay finite");
+        assert!(
+            sc.hl_logits().iter().all(|v| v.is_finite()),
+            "HL logits should stay finite"
+        );
+        assert!(!out.all_finite, "non-finite sibling-Q must set all_finite=false");
+        assert_eq!(out.passes, 1);
+    }
+
+    // 4. Isolated HL-logits-only overflow (val_fc2 col 0) -> all_finite == false.
+    {
+        let mut w = base_net.weights().to_vec();
+        let vf2 = layout.val_fc2;
+        w[vf2.b_off] = 3e38f32;
+        for k in 0..vf2.d_in {
+            w[vf2.w_off + k * vf2.d_out] = 3e38f32;
+        }
+        let net = CpuV4Net::from_weights(cfg, w).expect("finite weights");
+        let mut sc = CpuV4Scratch::for_config(&cfg, n, a, 2);
+        let mut z = vec![0.0f32; n * cfg.d_model];
+        let (mut pol, mut q) = (vec![0.0f32; a], vec![0.0f32; a]);
+        let out = net.forward_adaptive_into(
+            sample.state(),
+            &sample.actions,
+            &sample.actors,
+            &sample.targets,
+            k3,
+            &mut sc,
+            &mut z,
+            &mut pol,
+            &mut q,
+        );
+        assert!(
+            sc.hl_logits().iter().any(|v| !v.is_finite()),
+            "expected non-finite HL logits, got {:?}",
+            sc.hl_logits()
+        );
+        assert!(!out.all_finite, "non-finite HL logits must set all_finite=false");
+        assert_eq!(out.passes, 1);
+    }
+
+    // 5. Isolated aux_scalars overflow (val_fc2 last col) -> all_finite == false even when policy/Q/HL are finite.
+    {
+        let mut w = base_net.weights().to_vec();
+        let vf2 = layout.val_fc2;
+        let aux_col = cfg.hl_bins + cfg.aux_probs;
+        w[vf2.b_off + aux_col] = 3e38f32;
+        for k in 0..vf2.d_in {
+            w[vf2.w_off + k * vf2.d_out + aux_col] = 3e38f32;
+        }
+        let net = CpuV4Net::from_weights(cfg, w).expect("finite weights");
+        let mut sc = CpuV4Scratch::for_config(&cfg, n, a, 2);
+        let mut z = vec![0.0f32; n * cfg.d_model];
+        let (mut pol, mut q) = (vec![0.0f32; a], vec![0.0f32; a]);
+        let out = net.forward_adaptive_into(
+            sample.state(),
+            &sample.actions,
+            &sample.actors,
+            &sample.targets,
+            k3,
+            &mut sc,
+            &mut z,
+            &mut pol,
+            &mut q,
+        );
+        assert!(pol.iter().all(|v| v.is_finite()) && q.iter().all(|v| v.is_finite()));
+        assert!(sc.hl_logits().iter().all(|v| v.is_finite()));
+        assert!(!out.value.aux_scalars[0].is_finite());
+        assert!(!out.all_finite, "non-finite aux_scalar must set all_finite=false");
+        assert_eq!(out.passes, 1);
+    }
+
+    // 6. Verify all_finite == false across ALL THREE engines (FP32, W8, W4) for both K=1 and K=3
+    //    when policy logits or HL logits overflow to non-finite.
+    {
+        let mut w_pol = base_net.weights().to_vec();
+        let pf2 = layout.pol_fc2;
+        w_pol[pf2.b_off] = 3e38f32;
+        for k in 0..pf2.d_in {
+            w_pol[pf2.w_off + k * pf2.d_out] = 3e38f32;
+        }
+        let fp_pol = CpuV4Net::from_weights(cfg, w_pol).expect("fp pol");
+        let w8_pol = CpuV4VnniNet::from_cpu_v4(fp_pol.clone());
+        let w4_pol = CpuV4W4Net::from_v4_net(&fp_pol);
+
+        let mut w_hl = base_net.weights().to_vec();
+        let vf2 = layout.val_fc2;
+        w_hl[vf2.b_off] = 3e38f32;
+        for k in 0..vf2.d_in {
+            w_hl[vf2.w_off + k * vf2.d_out] = 3e38f32;
+        }
+        let fp_hl = CpuV4Net::from_weights(cfg, w_hl).expect("fp hl");
+        let w8_hl = CpuV4VnniNet::from_cpu_v4(fp_hl.clone());
+        let w4_hl = CpuV4W4Net::from_v4_net(&fp_hl);
+
+        let mut z = vec![0.0f32; n * cfg.d_model];
+        let (mut pol, mut q) = (vec![0.0f32; a], vec![0.0f32; a]);
+
+        for (label, fp_n, w8_n, w4_n) in [
+            ("policy overflow", &fp_pol, &w8_pol, &w4_pol),
+            ("HL overflow", &fp_hl, &w8_hl, &w4_hl),
+        ] {
+            for rcfg in [k1, k3] {
+                let mut sc_f = CpuV4Scratch::for_config(&cfg, n, a, 2);
+                let of = fp_n.forward_adaptive_into(
+                    sample.state(),
+                    &sample.actions,
+                    &sample.actors,
+                    &sample.targets,
+                    rcfg,
+                    &mut sc_f,
+                    &mut z,
+                    &mut pol,
+                    &mut q,
+                );
+                assert!(!of.all_finite, "FP32 {label} must set all_finite=false");
+                assert_eq!(of.passes, 1);
+
+                let mut sc_8 = CpuV4VnniScratch::for_config(&cfg, n, a, 2);
+                let o8 = w8_n.forward_adaptive_into(
+                    sample.state(),
+                    &sample.actions,
+                    &sample.actors,
+                    &sample.targets,
+                    rcfg,
+                    &mut sc_8,
+                    &mut z,
+                    &mut pol,
+                    &mut q,
+                );
+                assert!(!o8.all_finite, "W8 {label} must set all_finite=false");
+                assert_eq!(o8.passes, 1);
+
+                let mut sc_4 = CpuV4W4Scratch::for_config(&cfg, n, a, 2);
+                let o4 = w4_n.forward_adaptive_into(
+                    sample.state(),
+                    &sample.actions,
+                    &sample.actors,
+                    &sample.targets,
+                    rcfg,
+                    &mut sc_4,
+                    &mut z,
+                    &mut pol,
+                    &mut q,
+                );
+                assert!(!o4.all_finite, "W4 {label} must set all_finite=false");
+                assert_eq!(o4.passes, 1);
+            }
         }
     }
 }
