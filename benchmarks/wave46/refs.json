@@ -57,8 +57,8 @@
     "warmups_fast": 100,
     "warmups_slow_min": 5,
     "samples_fast": 1000,
-    "min_seconds_slow": 1.0,
-    "abba_rounds": 5,
+    "min_seconds_total": 1.0,
+    "abba_rounds_min": 5,
     "percentiles": [
       "p50_ns",
       "p95_ns"
@@ -68,11 +68,14 @@
       "states_per_s"
     ],
     "memory_metrics": [
-      "steady_allocs",
-      "steady_alloc_bytes",
+      "calling_thread_steady_allocs",
+      "calling_thread_steady_alloc_bytes",
       "model_ram_bytes",
-      "scratch_ram_bytes"
+      "model_ram_bytes_kind",
+      "scratch_ram_bytes",
+      "scratch_ram_bytes_kind"
     ],
+    "alloc_counter_scope": "calling_thread_tls_only_excludes_rayon_workers",
     "parity_gate_before_timing": true,
     "fp32_max_abs_diff_limit": 1e-4,
     "w8_min_cosine_sim": 0.95,

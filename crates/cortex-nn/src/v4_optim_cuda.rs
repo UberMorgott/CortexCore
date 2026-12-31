@@ -576,15 +576,21 @@ impl<B: AutodiffBackend> V4FusedAdamW<B> {
                 && entry.g_f.client.device() == p_device
                 && entry.p_f.dtype == DType::F32
                 && entry.g_f.dtype == DType::F32
-                && m_in
-                    .as_ref()
-                    .is_none_or(|t| t.dtype() == DType::F32 && t.dims() == [len])
-                && v_in
-                    .as_ref()
-                    .is_none_or(|t| t.dtype() == DType::F32 && t.dims() == [len])
-                && ema_in
-                    .as_ref()
-                    .is_none_or(|t| t.dtype() == DType::F32 && t.dims() == [len]);
+                && m_in.as_ref().is_none_or(|t| {
+                    t.dtype() == DType::F32
+                        && t.dims() == [len]
+                        && cubecl_impl::inner_tensor_on_cuda_device(t, p_device)
+                })
+                && v_in.as_ref().is_none_or(|t| {
+                    t.dtype() == DType::F32
+                        && t.dims() == [len]
+                        && cubecl_impl::inner_tensor_on_cuda_device(t, p_device)
+                })
+                && ema_in.as_ref().is_none_or(|t| {
+                    t.dtype() == DType::F32
+                        && t.dims() == [len]
+                        && cubecl_impl::inner_tensor_on_cuda_device(t, p_device)
+                });
 
             if can_group {
                 let device = entry.p_f.client.device().clone();
@@ -1095,19 +1101,20 @@ impl<B: AutodiffBackend> V4FusedAdamW<B> {
     }
 
     /// Loads a [`FusedAdamWCheckpoint`] onto `model`'s current [`ParamId`]s (validating parameter
-    /// count and shapes).
+    /// count, shapes, and device equality with `device`).
     pub fn load_checkpoint<M: AutodiffModule<B>>(
         &mut self,
         model: &M,
         ckpt: &FusedAdamWCheckpoint,
         device: &B::Device,
     ) -> Result<(), String> {
-        struct CollectIds {
-            ids: Vec<(ParamId, Vec<usize>)>,
+        struct CollectIds<Dev> {
+            ids: Vec<(ParamId, Vec<usize>, Dev)>,
         }
-        impl<B: AutodiffBackend> ModuleVisitor<B> for CollectIds {
+        impl<B: AutodiffBackend> ModuleVisitor<B> for CollectIds<B::Device> {
             fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
-                self.ids.push((param.id, param.val().dims().to_vec()));
+                let val = param.val();
+                self.ids.push((param.id, val.dims().to_vec(), val.device()));
             }
         }
         let mut collector = CollectIds { ids: Vec::new() };
@@ -1122,9 +1129,14 @@ impl<B: AutodiffBackend> V4FusedAdamW<B> {
         }
 
         let mut new_states = HashMap::with_capacity(collector.ids.len());
-        for (idx, ((id, dims), snap_opt)) in
+        for (idx, ((id, dims, param_device), snap_opt)) in
             collector.ids.into_iter().zip(ckpt.params.iter()).enumerate()
         {
+            if &param_device != device {
+                return Err(format!(
+                    "optimizer checkpoint param #{idx} device mismatch: model param on {param_device:?}, checkpoint target device {device:?}"
+                ));
+            }
             let Some(snap) = snap_opt else {
                 continue;
             };
@@ -4343,6 +4355,18 @@ mod cubecl_impl {
     /// Single-parameter CUDA step directly on rank-erased `FusionTensor`s (zero `.reshape()` ops),
     /// returning `Err` if bindings or dtype require the generic Burn fallback.
     #[cfg(feature = "gpu-cuda")]
+    #[inline]
+    pub(super) fn inner_tensor_on_cuda_device<Inner: Backend>(
+        t: &Tensor<Inner, 1>,
+        expected: &burn_cuda::CudaDevice,
+    ) -> bool {
+        let dev = t.device();
+        (&dev as &dyn Any)
+            .downcast_ref::<burn_cuda::CudaDevice>()
+            .is_some_and(|d| d == expected)
+    }
+
+    #[cfg(feature = "gpu-cuda")]
     #[allow(clippy::type_complexity, clippy::result_large_err)]
     pub(super) fn try_step_single_cuda_fusion<Inner: Backend>(
         p_f: FusionTensor<FusionCubeRuntime<CudaRuntime>>,
@@ -4373,15 +4397,21 @@ mod cubecl_impl {
             || g_f.client.device() != &device
             || p_f.dtype != DType::F32
             || g_f.dtype != DType::F32
-            || m_in
-                .as_ref()
-                .is_some_and(|t| t.dtype() != DType::F32 || t.dims() != [len])
-            || v_in
-                .as_ref()
-                .is_some_and(|t| t.dtype() != DType::F32 || t.dims() != [len])
-            || ema_in
-                .as_ref()
-                .is_some_and(|t| t.dtype() != DType::F32 || t.dims() != [len])
+            || m_in.as_ref().is_some_and(|t| {
+                t.dtype() != DType::F32
+                    || t.dims() != [len]
+                    || !inner_tensor_on_cuda_device(t, &device)
+            })
+            || v_in.as_ref().is_some_and(|t| {
+                t.dtype() != DType::F32
+                    || t.dims() != [len]
+                    || !inner_tensor_on_cuda_device(t, &device)
+            })
+            || ema_in.as_ref().is_some_and(|t| {
+                t.dtype() != DType::F32
+                    || t.dims() != [len]
+                    || !inner_tensor_on_cuda_device(t, &device)
+            })
             || effective_max_bindings::<CudaRuntime>(&device) < required
         {
             return Err((g_f, m_in, v_in, ema_in));
@@ -4406,12 +4436,27 @@ mod cubecl_impl {
         streams.tensor(&p_f);
         streams.tensor(&g_f);
         if let Some(ref mf) = m_f {
+            assert_eq!(
+                mf.client.device(),
+                &device,
+                "single CUDA fusion moment m device mismatch"
+            );
             streams.tensor(mf);
         }
         if let Some(ref vf) = v_f {
+            assert_eq!(
+                vf.client.device(),
+                &device,
+                "single CUDA fusion moment v device mismatch"
+            );
             streams.tensor(vf);
         }
         if let Some(ref ef) = ema_f {
+            assert_eq!(
+                ef.client.device(),
+                &device,
+                "single CUDA fusion ema device mismatch"
+            );
             streams.tensor(ef);
         }
 
@@ -4745,6 +4790,7 @@ mod cubecl_impl {
         let mut meta = Vec::with_capacity(num_slots);
         let mut client_opt = None;
 
+        let group_device = chunk[0].p_f.client.device().clone();
         for item in chunk {
             let p_f = item.p_f;
             let g_f = item.g_f;
@@ -4752,6 +4798,16 @@ mod cubecl_impl {
             let v_f = item.v_f;
             let ema_f = item.ema_f;
 
+            assert_eq!(
+                p_f.client.device(),
+                &group_device,
+                "grouped CUDA fusion param device mismatch"
+            );
+            assert_eq!(
+                g_f.client.device(),
+                &group_device,
+                "grouped CUDA fusion grad device mismatch"
+            );
             let client = client_opt
                 .get_or_insert_with(|| p_f.client.clone())
                 .clone();
@@ -4761,12 +4817,27 @@ mod cubecl_impl {
             streams.tensor(&p_f);
             streams.tensor(&g_f);
             if let Some(ref mf) = m_f {
+                assert_eq!(
+                    mf.client.device(),
+                    &group_device,
+                    "grouped CUDA fusion moment m device mismatch"
+                );
                 streams.tensor(mf);
             }
             if let Some(ref vf) = v_f {
+                assert_eq!(
+                    vf.client.device(),
+                    &group_device,
+                    "grouped CUDA fusion moment v device mismatch"
+                );
                 streams.tensor(vf);
             }
             if let Some(ref ef) = ema_f {
+                assert_eq!(
+                    ef.client.device(),
+                    &group_device,
+                    "grouped CUDA fusion ema device mismatch"
+                );
                 streams.tensor(ef);
             }
 
@@ -7639,6 +7710,47 @@ mod tests {
                     eprintln!("{line}");
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn wave45c_optim_device_validation_and_checkpoint_guard() {
+        use burn_ndarray::{NdArray, NdArrayDevice};
+        type AdNd = Autodiff<NdArray<f32>>;
+
+        #[derive(Module, Debug)]
+        struct TinyMod<B: Backend> {
+            w: Param<Tensor<B, 1>>,
+        }
+
+        let dev = NdArrayDevice::Cpu;
+        let model = TinyMod::<AdNd> {
+            w: Param::from_tensor(
+                Tensor::<AdNd, 1>::from_data(TensorData::new(vec![1.0f32, -2.0], [2]), &dev)
+                    .require_grad(),
+            ),
+        };
+        let mut opt = V4FusedAdamW::<AdNd>::new(V4FusedAdamWConfig::default());
+        let grads = (model.w.val().square().sum()).backward();
+        let model = opt.step(1e-3, model, grads);
+        let ckpt = opt.export_checkpoint(&model);
+
+        // Matching device loads cleanly.
+        let mut opt2 = V4FusedAdamW::<AdNd>::new(V4FusedAdamWConfig::default());
+        opt2.load_checkpoint(&model, &ckpt, &dev)
+            .expect("matching device checkpoint must load");
+
+        // When gpu-cuda is compiled, verify inner_tensor_on_cuda_device rejects non-CUDA backend
+        // tensors cleanly without touching any GPU hardware.
+        #[cfg(feature = "gpu-cuda")]
+        {
+            let cpu_t = Tensor::<NdArray<f32>, 1>::zeros([2], &dev);
+            let cuda_dev0 = burn_cuda::CudaDevice::new(0);
+            assert!(
+                !cubecl_impl::inner_tensor_on_cuda_device(&cpu_t, &cuda_dev0),
+                "non-CUDA tensor must not pass CUDA device equality check"
+            );
         }
     }
 }

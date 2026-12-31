@@ -705,8 +705,8 @@ pub fn dapo_clipped_surrogate_loss(
 /// Differentiable Burn tensor DAPO asymmetric clipped surrogate loss (`[1 - eps_low, 1 + eps_high]`).
 ///
 /// # Panics
-/// Panics if tensor shapes do not match exactly (no silent singleton broadcast) or if
-/// `eps_low` / `eps_high` is non-finite or negative.
+/// Panics if tensor shapes do not match exactly (no silent singleton broadcast), if
+/// `eps_low` / `eps_high` is non-finite or negative, or if `mask` contains any non-finite entry.
 #[cfg(feature = "burn-backend")]
 pub fn dapo_clipped_surrogate_loss_burn<B: burn_core::tensor::backend::Backend>(
     log_probs: burn_core::tensor::Tensor<B, 1>,
@@ -747,6 +747,26 @@ pub fn dapo_clipped_surrogate_loss_burn<B: burn_core::tensor::backend::Backend>(
         "dapo_clipped_surrogate_loss_burn: invalid eps_high {eps_high}"
     );
 
+    // Reject non-finite masks (`NaN`, `+Inf`, `-Inf`) consistently with CPU checked DAPO.
+    if dims[0] > 0 {
+        let mask_finite = mask
+            .clone()
+            .greater_equal_elem(-f32::MAX)
+            .bool_and(mask.clone().lower_equal_elem(f32::MAX));
+        let all_finite = mask_finite
+            .all()
+            .into_data()
+            .convert::<bool>()
+            .to_vec::<bool>()
+            .expect("dapo_clipped_surrogate_loss_burn: mask_finite to_vec")
+            .into_iter()
+            .all(|v| v);
+        assert!(
+            all_finite,
+            "dapo_clipped_surrogate_loss_burn: non-finite mask entry (NaN or Inf)"
+        );
+    }
+
     let active_bool = mask.greater_elem(0.0f32);
     let inactive_bool = active_bool.clone().bool_not();
     // Sanitize inactive lanes BEFORE subtraction/exp/mul so `NaN * 0` cannot poison fwd or bwd.
@@ -763,7 +783,9 @@ pub fn dapo_clipped_surrogate_loss_burn<B: burn_core::tensor::backend::Backend>(
     let obj = surr1.min_pair(surr2);
     let active = active_bool.float();
     let denom = active.clone().sum().clamp_min(1.0f32);
-    (obj.neg() * active).sum() / denom
+    // Normalize by active_count BEFORE summing so large finite advantages (e.g. -2e38 x 2)
+    // do not overflow FP32 intermediate sum to +Inf.
+    ((obj.neg() * active) / denom).sum()
 }
 
 /// DAPO Dynamic Sampling zero-variance rollout group filter (`arXiv:2503.14476`).
@@ -2339,5 +2361,53 @@ mod tests {
         let dev = Default::default();
         let t = Tensor::<B, 1>::from_data(TensorData::new(vec![0.1f32], [1]), &dev);
         let _ = dapo_clipped_surrogate_loss_burn(t.clone(), t.clone(), t.clone(), t, -0.1, 0.2);
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn wave45c_burn_dapo_extreme_finite_adv_avoids_sum_overflow_and_rejects_non_finite_mask() {
+        use burn_autodiff::Autodiff;
+        use burn_core::tensor::{Tensor, TensorData};
+        use burn_ndarray::NdArray;
+        type B = Autodiff<NdArray<f32>>;
+        let dev = Default::default();
+
+        // 1. Two active entries with adv = -2e38, lp = old_lp = 0.0 -> sum would overflow f32
+        //    if computed before dividing by active_count; dividing first yields exact 2e38!
+        let lp = Tensor::<B, 1>::from_data(TensorData::new(vec![0.0f32, 0.0f32], [2]), &dev)
+            .require_grad();
+        let olp = Tensor::<B, 1>::from_data(TensorData::new(vec![0.0f32, 0.0f32], [2]), &dev);
+        let adv =
+            Tensor::<B, 1>::from_data(TensorData::new(vec![-2e38f32, -2e38f32], [2]), &dev);
+        let mask = Tensor::<B, 1>::from_data(TensorData::new(vec![1.0f32, 1.0f32], [2]), &dev);
+        let loss = dapo_clipped_surrogate_loss_burn(lp.clone(), olp, adv, mask, 0.2, 0.28);
+        let burn_val = loss.clone().inner().into_data().to_vec::<f32>().unwrap()[0];
+        let cpu_val = dapo_clipped_surrogate_loss_checked(
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[-2e38, -2e38],
+            &[1.0, 1.0],
+            0.2,
+            0.28,
+        )
+        .unwrap();
+        assert_eq!(burn_val, 2e38f32, "expected exact finite 2e38, got {burn_val}");
+        assert_eq!(burn_val, cpu_val, "burn {burn_val} != cpu {cpu_val}");
+        let grads = loss.backward();
+        let g_lp = lp.grad(&grads).unwrap().into_data().to_vec::<f32>().unwrap();
+        assert!(g_lp.iter().all(|v| v.is_finite()), "non-finite grad: {g_lp:?}");
+
+        // 2. Non-finite masks (NaN, +Inf, -Inf) must be rejected consistently with CPU checked DAPO.
+        for bad_mask in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let z = Tensor::<NdArray<f32>, 1>::from_data(TensorData::new(vec![0.0f32], [1]), &dev);
+                let m = Tensor::<NdArray<f32>, 1>::from_data(TensorData::new(vec![bad_mask], [1]), &dev);
+                let _ = dapo_clipped_surrogate_loss_burn(z.clone(), z.clone(), z, m, 0.2, 0.28);
+            }));
+            assert!(
+                res.is_err(),
+                "expected panic on non-finite mask {bad_mask}"
+            );
+        }
     }
 }

@@ -2574,7 +2574,31 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
         let t = b * n;
 
         let mut ffn_c = V4MoeFfn::<CpuAd>::new(&cfg, &cdev).unwrap();
-        if skew_empty && k >= 4 {
+        if k == 33 {
+            // Force selected experts `{0, 32}` so the second 32-expert scan block (`k_base = 32`)
+            // is actively exercised while expert `1` stays empty.
+            for (ei, rb) in ffn_c.routing_bias_mut().iter_mut().enumerate() {
+                *rb = if ei == 0 || ei == 32 {
+                    6.0
+                } else if ei == 1 {
+                    -8.0
+                } else {
+                    0.0
+                };
+            }
+        } else if k == 64 {
+            // Force selected experts `{31, 63}` spanning both scan blocks (`k_base = 0` and `32`)
+            // while expert `0` stays empty.
+            for (ei, rb) in ffn_c.routing_bias_mut().iter_mut().enumerate() {
+                *rb = if ei == 31 || ei == 63 {
+                    6.0
+                } else if ei == 0 {
+                    -8.0
+                } else {
+                    0.0
+                };
+            }
+        } else if skew_empty && k >= 4 {
             for (ei, rb) in ffn_c.routing_bias_mut().iter_mut().enumerate() {
                 *rb = if ei < top_k { 4.0 } else if ei >= k - 2 { -8.0 } else { 0.0 };
             }
@@ -2641,6 +2665,34 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
         if all_masked {
             assert!(cs.iter().all(|&c| c == 0));
             assert!(drlgs.iter().all(|&v| v == 0.0) && drlds.iter().all(|&v| v == 0.0));
+        } else if k == 33 {
+            assert!(
+                cs[0] > 0 && cs[32] > 0,
+                "[{label}] expected forced experts {{0, 32}} active across both scan blocks, got cs[0]={}, cs[32]={}",
+                cs[0],
+                cs[32]
+            );
+            assert_eq!(cs[1], 0, "[{label}] expected empty expert 1");
+            assert!(
+                drlgs.iter().any(|&v| v != 0.0) && drlds.iter().any(|&v| v != 0.0),
+                "[{label}] expected non-zero gradients on second-block expert 32"
+            );
+        } else if k == 64 {
+            assert!(
+                cs[31] > 0 && cs[63] > 0,
+                "[{label}] expected forced experts {{31, 63}} active across both scan blocks, got cs[31]={}, cs[63]={}",
+                cs[31],
+                cs[63]
+            );
+            assert_eq!(cs[0], 0, "[{label}] expected empty expert 0");
+            assert!(
+                dr0gs.iter().all(|&v| v == 0.0) && dr0ds.iter().all(|&v| v == 0.0),
+                "[{label}] expected zero gradients on empty expert 0"
+            );
+            assert!(
+                drlgs.iter().any(|&v| v != 0.0) && drlds.iter().any(|&v| v != 0.0),
+                "[{label}] expected non-zero gradients on second-block expert 63"
+            );
         } else if skew_empty && k >= 4 {
             assert_eq!(cs[k - 1], 0, "[{label}] expected empty expert k-1");
             assert!(drlgs.iter().all(|&v| v == 0.0) && drlds.iter().all(|&v| v == 0.0));
@@ -2662,19 +2714,75 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
         assert!(e_dx < gtol && e_drw < gtol && e_ds < gtol && e_dr < gtol, "[{label}] grad err exceeded {gtol:.1e}");
     }
 
-    // 1b. NaN routing weight propagation parity (poisoned NaN router logit/weight must
-    //     propagate NaN identically to dense instead of being silently dropped by `w > 0.0`).
+    // 1b. Router-only NaN weight propagation parity with FINITE shared expert output
+    //     (so bypassed routed NaN cannot hide behind shared expert NaN) + single-token isolation.
     {
         let base_cfg = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32);
         let cfg = base_cfg.with_moe(8, 2, 64, 64);
         let cpu_ffn = V4MoeFfn::<CpuAd>::new(&cfg, &cdev).unwrap().to_cpu_moe_ffn();
         let (b, n, d) = (2usize, 8usize, 64usize);
-        let mut x_v = rand_vec(b * n * d, 43_199, 0.5);
-        // Poison token 3's input with NaN so router logits/weights become NaN on token 3 only.
-        x_v[3 * d] = f32::NAN;
+        let x_clean = rand_vec(b * n * d, 43_199, 0.5);
         let m_v = vec![1.0f32; b * n];
 
-        let eval_nan = |sparse: bool| -> Vec<f32> {
+        // First verify shared expert output on clean finite `x_clean` is 100% finite.
+        {
+            let ffn_chk = V4MoeFfn::<WgpuPlain>::new(&cfg, wdev)
+                .unwrap()
+                .load_from_cpu_ffn(&cpu_ffn, wdev);
+            let xf = Tensor::<WgpuPlain, 2>::from_data(TensorData::new(x_clean.clone(), [b * n, d]), wdev);
+            let y_shared = ffn_chk
+                .shared
+                .forward(xf, 64)
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            assert!(
+                y_shared.iter().all(|v| v.is_finite()),
+                "shared expert output must be strictly finite for router-only NaN test"
+            );
+        }
+
+        // Inject NaN ONLY into router.bias[0] while keeping x_clean and shared/routed experts finite.
+        let eval_router_nan = |sparse: bool| -> Vec<f32> {
+            set_wgpu_moe_sparse_enabled(sparse);
+            let before = wgpu_moe_sparse_dispatch_count();
+            let mut ffn = V4MoeFfn::<WgpuPlain>::new(&cfg, wdev)
+                .unwrap()
+                .load_from_cpu_ffn(&cpu_ffn, wdev);
+            let mut rb = vec![0.0f32; 8];
+            rb[0] = f32::NAN;
+            ffn.router.bias = Some(Param::from_tensor(Tensor::<WgpuPlain, 1>::from_data(
+                TensorData::new(rb, [8]),
+                wdev,
+            )));
+            let xt = Tensor::<WgpuPlain, 3>::from_data(TensorData::new(x_clean.clone(), [b, n, d]), wdev);
+            let mt = Tensor::<WgpuPlain, 2>::from_data(TensorData::new(m_v.clone(), [b, n]), wdev);
+            let (yt, _) = ffn.forward_device(xt, Some(&mt));
+            let out = yt.into_data().to_vec::<f32>().unwrap();
+            let after = wgpu_moe_sparse_dispatch_count();
+            if sparse {
+                assert!(after > before, "router-only NaN propagation test must dispatch sparse kernel");
+            }
+            out
+        };
+
+        let y_dense_rnan = eval_router_nan(false);
+        let y_sparse_rnan = eval_router_nan(true);
+        set_wgpu_moe_sparse_enabled(true);
+
+        assert!(
+            y_dense_rnan.iter().all(|v| v.is_nan()),
+            "dense reference must propagate router-only NaN even with finite shared expert"
+        );
+        assert!(
+            y_sparse_rnan.iter().all(|v| v.is_nan()),
+            "sparse kernel must propagate router-only NaN even with finite shared expert (cannot hide behind shared NaN)"
+        );
+
+        // Also check single-token input NaN isolation (token 3 NaN, all other tokens match dense).
+        let mut x_v = x_clean;
+        x_v[3 * d] = f32::NAN;
+        let eval_tok_nan = |sparse: bool| -> Vec<f32> {
             set_wgpu_moe_sparse_enabled(sparse);
             let before = wgpu_moe_sparse_dispatch_count();
             let ffn = V4MoeFfn::<WgpuPlain>::new(&cfg, wdev)
@@ -2686,13 +2794,13 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
             let out = yt.into_data().to_vec::<f32>().unwrap();
             let after = wgpu_moe_sparse_dispatch_count();
             if sparse {
-                assert!(after > before, "NaN propagation test must dispatch sparse kernel");
+                assert!(after > before, "token NaN isolation test must dispatch sparse kernel");
             }
             out
         };
 
-        let y_dense = eval_nan(false);
-        let y_sparse = eval_nan(true);
+        let y_dense = eval_tok_nan(false);
+        let y_sparse = eval_tok_nan(true);
         set_wgpu_moe_sparse_enabled(true);
 
         assert!(
@@ -2701,7 +2809,7 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
         );
         assert!(
             y_sparse[3 * d..(3 + 1) * d].iter().all(|v| v.is_nan()),
-            "sparse kernel must propagate NaN on poisoned token 3 (never silently drop NaN weights)"
+            "sparse kernel must propagate NaN on poisoned token 3"
         );
         for tok in 0..(b * n) {
             if tok == 3 {
@@ -2710,7 +2818,7 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
             let e = max_abs_diff(&y_sparse[tok * d..(tok + 1) * d], &y_dense[tok * d..(tok + 1) * d]);
             assert!(e < 2e-4, "clean token {tok} mismatch in NaN routing test: {e:.2e}");
         }
-        eprintln!("[W43A NaN Routing Propagation] sparse == dense PASS");
+        eprintln!("[W43A Router-Only & Token NaN Propagation] sparse == dense PASS");
     }
 
     // 1c. Grid-stride weighted-SwiGLU backward (`m_cap = 66_048 > 65_535` grid_x cap) verifying
@@ -2870,24 +2978,24 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
         eprintln!("[W43A Frozen {freeze_mode:22}] Vulkan<u8> sparse vs dense PASS");
     }
 
-    // 4. Storage-limit override: sparse token chunking (512 KiB), dense fallback (16 KiB), sub-row (64 B)
-    for &(label, override_bytes) in &[
-        ("sparse_chunk_512KiB", 512 * 1024u64),
-        ("dense_fallback_16KiB", 16 * 1024u64),
-        ("subrow_fallback_64B", 64u64),
-    ] {
+    // 4. Storage-limit override: verify valid chunked paths (sparse, dense, per-expert) AND
+    //    explicitly reject unsupported shapes (never silently exceed advertised storage cap!).
+    {
         let base_cfg = V4Config::for_domain(12, 10, 6, PAIR_BUCKETS_TACTICAL, 64, 2, 2, 128, 32);
         let cfg = base_cfg.with_moe(8, 2, 64, 64);
         let cpu_ffn = V4MoeFfn::<CpuAd>::new(&cfg, &cdev).unwrap().to_cpu_moe_ffn();
-        // T = 640 -> gu_perm = 640 * 2 * 128 * 4 = 640 KiB > 512 KiB, w_gu = 256 KiB <= 512 KiB -> forces sparse chunking!
+        // T = 640, D = 64, K = 8, s_ff = e_ff = 64:
+        // - io [640, 64] = 160 KiB, router_w [128, 128] = 64 KiB, single_expert_w [128, 128] = 64 KiB
+        // - w_gu_stack = 256 KiB, dense_static_cat = 320 KiB, gu_perm = 640 KiB
         let (b, n, d) = (20usize, 32usize, 64usize);
         let x_v = rand_vec(b * n * d, 43_400, 0.5);
         let wl_v = rand_vec(b * n * d, 43_401, 0.25);
         let m_v = vec![1.0f32; b * n];
 
-        let run_lim = |ov: u64| {
-            set_wgpu_moe_sparse_enabled(true);
+        let run_lim = |ov: u64, sparse_en: bool| {
+            set_wgpu_moe_sparse_enabled(sparse_en);
             set_wgpu_moe_max_storage_bytes_override(ov);
+            let before = wgpu_moe_sparse_dispatch_count();
             let ffn = V4MoeFfn::<WgpuAd>::new(&cfg, wdev)
                 .unwrap()
                 .load_from_cpu_ffn(&cpu_ffn, wdev);
@@ -2900,16 +3008,58 @@ fn wgpu_wave43a_v4_moe_sparse_full_parity() {
             let g = (y * wl).sum().backward();
             let dx = x.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
             let dr0 = ffn.routed[0].gate_up.weight.grad(&g).unwrap().into_data().to_vec::<f32>().unwrap();
+            let after = wgpu_moe_sparse_dispatch_count();
             set_wgpu_moe_max_storage_bytes_override(0);
-            (yv, dx, dr0)
+            set_wgpu_moe_sparse_enabled(true);
+            (yv, dx, dr0, after.saturating_sub(before))
         };
-        let (y_ref, dx_ref, dr0_ref) = run_lim(0);
-        let (y_lim, dx_lim, dr0_lim) = run_lim(override_bytes);
-        let ey = max_abs_diff(&y_ref, &y_lim);
-        let edx = max_abs_diff(&dx_ref, &dx_lim);
-        let edr0 = max_abs_diff(&dr0_ref, &dr0_lim);
-        eprintln!("[W43A StorageGuard {label:22}] limit={override_bytes}B | fwd={ey:.2e} dx={edx:.2e} dr0={edr0:.2e}");
-        assert!(ey < 2e-4 && edx < 3e-4 && edr0 < 5e-4);
+        let (y_ref, dx_ref, dr0_ref, _) = run_lim(0, true);
+
+        // Valid chunked limits:
+        // - 512 KiB: sparse token chunking (256 KiB weights fit, 640 KiB gu_perm chunked -> sparse dispatches >= 2)
+        // - 384 KiB (sparse off): dense chunking (320 KiB static cat fits, 1600 KiB dense acts chunked)
+        // - 200 KiB: per-expert chunking (256 KiB sparse & 320 KiB dense exceed cap -> 0 sparse dispatches; 160 KiB io & 64 KiB single expert fit!)
+        for &(label, override_bytes, sparse_en, expect_sparse_min_dispatches) in &[
+            ("sparse_chunk_512KiB", 512 * 1024u64, true, 2u64),
+            ("dense_chunk_384KiB", 384 * 1024u64, false, 0u64),
+            ("per_expert_chunk_200KiB", 200 * 1024u64, true, 0u64),
+        ] {
+            let (y_lim, dx_lim, dr0_lim, dispatches) = run_lim(override_bytes, sparse_en);
+            if expect_sparse_min_dispatches > 0 {
+                assert!(
+                    dispatches >= expect_sparse_min_dispatches,
+                    "[{label}] expected >= {expect_sparse_min_dispatches} chunked sparse dispatches, got {dispatches}"
+                );
+            } else {
+                assert_eq!(
+                    dispatches, 0,
+                    "[{label}] expected 0 sparse dispatches under cap {override_bytes}B, got {dispatches}"
+                );
+            }
+            let ey = max_abs_diff(&y_ref, &y_lim);
+            let edx = max_abs_diff(&dx_ref, &dx_lim);
+            let edr0 = max_abs_diff(&dr0_ref, &dr0_lim);
+            eprintln!("[W43A StorageGuard {label:24}] limit={override_bytes}B dispatches={dispatches} | fwd={ey:.2e} dx={edx:.2e} dr0={edr0:.2e}");
+            assert!(ey < 2e-4 && edx < 3e-4 && edr0 < 5e-4);
+        }
+
+        // Unsupported limits (16 KiB and 64 B cannot fit 160 KiB io or 64 KiB single expert weight):
+        // must fail explicitly rather than silently exceeding the advertised storage cap.
+        for &(label, override_bytes) in &[
+            ("unsupported_16KiB", 16 * 1024u64),
+            ("unsupported_64B", 64u64),
+        ] {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = run_lim(override_bytes, true);
+            }));
+            set_wgpu_moe_max_storage_bytes_override(0);
+            set_wgpu_moe_sparse_enabled(true);
+            assert!(
+                res.is_err(),
+                "[{label}] limit={override_bytes}B must reject unsupported shape instead of silently exceeding cap"
+            );
+            eprintln!("[W43A StorageGuard {label:24}] limit={override_bytes}B rejected unsupported shape PASS");
+        }
     }
 
     // 5. Central Finite-Difference gradient check on V4MoeFfn (x, router.weight, routed[0].gate_up, routed[0].down)

@@ -884,3 +884,101 @@ fn wave46_v4_fixture_parity_and_zero_alloc() {
         assert_eq!((a_w4, b_w4), (0, 0), "CpuV4W4Net allocated ({a_w4}, {b_w4})");
     }
 }
+
+#[test]
+fn wave46_itemforge_sparse_w8_dense_vs_nnz_identical_fp32_head_parity() {
+    use cortex_nn::math::gelu_f32;
+    let cfg = DenseConfig {
+        arch: DenseArch::MlpGelu,
+        input_dim: 768,
+        hidden_dim: 1344,
+        output_dim: 32,
+        cond_dim: 0,
+        blocks: 1,
+        schema_hash: DenseConfig::compute_schema_hash("w46_if_dense", 1),
+    };
+    let base = CpuDenseNet::deterministic_init(cfg, DenseQuantMode::Fp32, 460201).expect("init");
+    let flat = base.to_fp32_weights().expect("flat");
+    let fc1_w_len = cfg.input_dim * cfg.hidden_dim;
+    let fc1_w = &flat[0..fc1_w_len];
+    let fc1_b = &flat[fc1_w_len..fc1_w_len + cfg.hidden_dim];
+    let head_off = fc1_w_len + cfg.hidden_dim;
+    let head_w = &flat[head_off..head_off + cfg.hidden_dim * cfg.output_dim];
+    let head_b = &flat[head_off + cfg.hidden_dim * cfg.output_dim..];
+
+    let fc1 = QuantLinearW8::from_f32_row_major(fc1_w, Some(fc1_b), cfg.input_dim, cfg.hidden_dim);
+    let mut head_w_t = vec![0.0f32; cfg.output_dim * cfg.hidden_dim];
+    for h in 0..cfg.hidden_dim {
+        for o in 0..cfg.output_dim {
+            head_w_t[o * cfg.hidden_dim + h] = head_w[h * cfg.output_dim + o];
+        }
+    }
+
+    let ref_net = CpuDenseNet::from_fp32_weights(cfg, DenseQuantMode::Fp32, &flat)
+        .expect("ref")
+        .with_fp32_tier(SimdTier::Scalar);
+
+    let mut rng = SplitMix64::new(460202);
+    for &batch in &[1usize, 16usize] {
+        let _skip_dense = gen_vec(&mut rng, batch * cfg.input_dim, 1.0);
+        let mut ref_sc = ref_net.scratch(batch);
+        let mut qsc = QuantLinearScratch::for_dims(batch, cfg.input_dim);
+        let mut hid = vec![0.0f32; batch * cfg.hidden_dim];
+        let mut out_dense = vec![0.0f32; batch * cfg.output_dim];
+        let mut out_nnz = vec![0.0f32; batch * cfg.output_dim];
+        let mut golden = vec![0.0f32; batch * cfg.output_dim];
+
+        for &sp in &[0.75f32, 0.85, 0.95] {
+            let x_sp = gen_sparse_relu_sq(&mut rng, batch, cfg.input_dim, sp, true);
+            ref_net
+                .forward_into(&x_sp, None, batch, &mut ref_sc, &mut golden)
+                .expect("golden");
+
+            let run_pipe = |use_nnz: bool, qsc: &mut QuantLinearScratch, hid: &mut [f32], out: &mut [f32]| {
+                if use_nnz {
+                    fc1.forward_nnz(&x_sp, batch, qsc, hid);
+                } else {
+                    fc1.forward(&x_sp, batch, qsc, hid);
+                }
+                for v in hid.iter_mut() {
+                    *v = gelu_f32(*v);
+                }
+                for r in 0..batch {
+                    let h_row = &hid[r * cfg.hidden_dim..(r + 1) * cfg.hidden_dim];
+                    let o_row = &mut out[r * cfg.output_dim..(r + 1) * cfg.output_dim];
+                    for o in 0..cfg.output_dim {
+                        let w_row = &head_w_t[o * cfg.hidden_dim..(o + 1) * cfg.hidden_dim];
+                        let mut acc = head_b[o];
+                        for (&xv, &wv) in h_row.iter().zip(w_row.iter()) {
+                            acc += xv * wv;
+                        }
+                        o_row[o] = acc;
+                    }
+                }
+            };
+
+            run_pipe(false, &mut qsc, &mut hid, &mut out_dense);
+            run_pipe(true, &mut qsc, &mut hid, &mut out_nnz);
+
+            // 0-ULP bit-exact identity between W8 dense and W8 NNZ with identical FP32 head + GELU!
+            for i in 0..batch * cfg.output_dim {
+                assert_eq!(
+                    out_nnz[i].to_bits(),
+                    out_dense[i].to_bits(),
+                    "ItemForge sparse B={batch} sp={sp} W8-NNZ != W8-dense at {i}"
+                );
+            }
+            let (_, _, cos) = parity_metrics(&out_nnz, &golden);
+            assert!(
+                cos >= 0.95,
+                "ItemForge sparse B={batch} sp={sp} W8 cosine {cos:.5} < 0.95"
+            );
+
+            let (allocs, bytes) = measure_allocs(|| {
+                run_pipe(true, &mut qsc, &mut hid, &mut out_nnz);
+                black_box(out_nnz[0]);
+            });
+            assert_eq!((allocs, bytes), (0, 0), "ItemForge W8-NNZ allocated ({allocs}, {bytes})");
+        }
+    }
+}

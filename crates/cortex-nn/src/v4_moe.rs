@@ -1118,6 +1118,7 @@ impl CpuV4MoeFfn {
 
     #[inline]
     pub fn with_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         self.tier = tier;
         self
     }
@@ -1170,6 +1171,12 @@ impl CpuV4MoeFfn {
     #[inline]
     pub fn apply_routing_bias_update(&mut self, expert_counts: &[u64]) {
         update_routing_bias(&mut self.routing_bias, expert_counts, self.bias_update_rate);
+    }
+
+    /// Fallibly quantizes this FP32 MoE FFN into a single-representation `CpuV4VnniMoeFfn`
+    /// (`W8/u7` experts + FP32 router), returning `Err` on non-finite values or W8 scale/sum overflow.
+    pub fn try_to_vnni(&self) -> Result<CpuV4VnniMoeFfn, String> {
+        CpuV4VnniMoeFfn::try_from_fp32(self)
     }
 
     /// Quantizes this FP32 MoE FFN into a single-representation `CpuV4VnniMoeFfn` (`W8/u7` experts + FP32 router).
@@ -1543,29 +1550,42 @@ pub struct CpuV4VnniMoeFfn {
 }
 
 impl CpuV4VnniMoeFfn {
-    /// Quantizes a `CpuV4MoeFfn` into `W8/u7` packed expert panels while keeping the router FP32.
-    pub fn from_fp32(src: &CpuV4MoeFfn) -> Self {
+    /// Fallibly quantizes a `CpuV4MoeFfn` into `W8/u7` packed expert panels while keeping the
+    /// router weights, router bias, and load-balancing `routing_bias` in exact FP32. Returns
+    /// `Err` if any router/expert weight is non-finite or overflows W8 quantization bounds.
+    pub fn try_from_fp32(src: &CpuV4MoeFfn) -> Result<Self, String> {
         let d = src.d_model;
+        check_finite_slice(src.router_w.as_slice(), "router_w")?;
+        check_finite_slice(
+            &src.router_bias.as_slice()[..src.num_routed_experts],
+            "router_bias",
+        )?;
+        check_finite_slice(&src.routing_bias, "routing_bias")?;
+
         let shared_gu = unpack_matrix_o64(src.shared.gate_up_w.as_slice(), d, 2 * src.shared_d_ff);
         let shared_dn = unpack_matrix_o64(src.shared.down_w.as_slice(), src.shared_d_ff, d);
         let shared = PackedVnniExpert {
-            gate_up: PackedI8Matrix::from_f32(&shared_gu, d, 2 * src.shared_d_ff),
-            down: PackedI8Matrix::from_f32(&shared_dn, src.shared_d_ff, d),
+            gate_up: PackedI8Matrix::try_from_f32(&shared_gu, d, 2 * src.shared_d_ff)
+                .map_err(String::from)?,
+            down: PackedI8Matrix::try_from_f32(&shared_dn, src.shared_d_ff, d)
+                .map_err(String::from)?,
         };
         let routed = src
             .routed
             .iter()
-            .map(|e| {
+            .map(|e| -> Result<PackedVnniExpert, String> {
                 let gu = unpack_matrix_o64(e.gate_up_w.as_slice(), d, 2 * src.expert_d_ff);
                 let dn = unpack_matrix_o64(e.down_w.as_slice(), src.expert_d_ff, d);
-                PackedVnniExpert {
-                    gate_up: PackedI8Matrix::from_f32(&gu, d, 2 * src.expert_d_ff),
-                    down: PackedI8Matrix::from_f32(&dn, src.expert_d_ff, d),
-                }
+                Ok(PackedVnniExpert {
+                    gate_up: PackedI8Matrix::try_from_f32(&gu, d, 2 * src.expert_d_ff)
+                        .map_err(String::from)?,
+                    down: PackedI8Matrix::try_from_f32(&dn, src.expert_d_ff, d)
+                        .map_err(String::from)?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
-        Self {
+        Ok(Self {
             d_model: src.d_model,
             num_routed_experts: src.num_routed_experts,
             k_pad16: src.k_pad16,
@@ -1580,7 +1600,13 @@ impl CpuV4VnniMoeFfn {
             routed,
             backend: active_vnni_backend(),
             fp32_tier: src.tier,
-        }
+        })
+    }
+
+    /// Quantizes a `CpuV4MoeFfn` into `W8/u7` packed expert panels while keeping the router FP32.
+    pub fn from_fp32(src: &CpuV4MoeFfn) -> Self {
+        Self::try_from_fp32(src)
+            .unwrap_or_else(|err| panic!("CpuV4VnniMoeFfn::from_fp32: {err}"))
     }
 
     /// Loads a `.cbin` v6 MoE checkpoint and quantizes expert weights straight to `W8/u7`.
@@ -1589,11 +1615,12 @@ impl CpuV4VnniMoeFfn {
         expected_schema_hash: Option<u64>,
     ) -> io::Result<Self> {
         let fp32 = CpuV4MoeFfn::load_cbin_v6(path, expected_schema_hash)?;
-        Ok(Self::from_fp32(&fp32))
+        Self::try_from_fp32(&fp32).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
     #[inline]
     pub fn with_backend(mut self, backend: VnniBackend) -> Self {
+        backend.assert_supported();
         self.backend = backend;
         self
     }
@@ -1605,6 +1632,7 @@ impl CpuV4VnniMoeFfn {
 
     #[inline]
     pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         self.fp32_tier = tier;
         self
     }
@@ -2135,6 +2163,7 @@ impl CpuV4W4MoeFfn {
 
     #[inline]
     pub fn with_backend(mut self, backend: VnniBackend) -> Self {
+        backend.assert_supported();
         self.backend = backend;
         self
     }
@@ -2146,6 +2175,7 @@ impl CpuV4W4MoeFfn {
 
     #[inline]
     pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         self.fp32_tier = tier;
         self
     }
@@ -4227,6 +4257,7 @@ impl CpuV4MoeNet {
 
     #[inline]
     pub fn with_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         if self.tier != tier {
             self.tier = tier;
             for layer in &mut self.layers {
@@ -4235,6 +4266,12 @@ impl CpuV4MoeNet {
             self.model_gen = next_model_gen();
         }
         self
+    }
+
+    /// Fallibly quantizes this FP32 full-trunk MoE network into a single-representation `W8/u7`
+    /// [`CpuV4VnniMoeNet`], returning `Err` on non-finite values or W8 scale/sum overflow.
+    pub fn try_to_vnni(&self) -> Result<CpuV4VnniMoeNet, String> {
+        CpuV4VnniMoeNet::try_from_fp32(self)
     }
 
     /// Quantizes this FP32 full-trunk MoE network into a single-representation `W8/u7`
@@ -6245,13 +6282,32 @@ impl Clone for CpuV4VnniMoeNet {
     }
 }
 
+// Keep pub(crate) panicking W8 constructors in `v4_vnni.rs` (outside Wave 45C ownership) free of
+// `-D dead_code` after migrating all MoE loaders and `from_parts` to fallible `try_from_*`.
+const _: () = {
+    let _ = (
+        PackedI8Matrix::from_f32,
+        PackedI8Matrix::from_concat4_f32,
+        PackedI8Linear::from_f32,
+    );
+};
+
 impl CpuV4VnniMoeNet {
     /// Quantizes an FP32 [`CpuV4MoeNet`] into a single-representation `W8/u7` `CpuV4VnniMoeNet`.
+    /// Fallibly quantizes a `CpuV4MoeNet` into a single-representation `W8/u7` [`CpuV4VnniMoeNet`],
+    /// returning `Err` on non-finite values or W8 quantization scale/sum overflow.
+    pub fn try_from_fp32(src: &CpuV4MoeNet) -> Result<Self, String> {
+        let layer_ffns = src
+            .layers
+            .iter()
+            .map(|l| CpuV4VnniMoeFfn::try_from_fp32(&l.ffn))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::from_parts(src.config, &src.trunk_weights, layer_ffns)?.with_fp32_tier(src.tier))
+    }
+
     pub fn from_fp32(src: &CpuV4MoeNet) -> Self {
-        let layer_ffns = src.layers.iter().map(|l| l.ffn.to_vnni()).collect();
-        Self::from_parts(src.config, &src.trunk_weights, layer_ffns)
-            .expect("valid CpuV4MoeNet weights")
-            .with_fp32_tier(src.tier)
+        Self::try_from_fp32(src)
+            .unwrap_or_else(|err| panic!("CpuV4VnniMoeNet::from_fp32: {err}"))
     }
 
     pub fn from_parts(
@@ -6298,16 +6354,22 @@ impl CpuV4VnniMoeNet {
         let backend = active_vnni_backend();
         let fp32_tier = simd::active_tier();
 
-        let q_mat = |sl: MatrixSlice| {
-            PackedI8Matrix::from_f32(&flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out], sl.d_in, sl.d_out)
+        let q_mat = |sl: MatrixSlice| -> Result<PackedI8Matrix, String> {
+            PackedI8Matrix::try_from_f32(
+                &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
+                sl.d_in,
+                sl.d_out,
+            )
+            .map_err(String::from)
         };
-        let q_lin = |sl: LinearSlice| {
-            PackedI8Linear::from_f32(
+        let q_lin = |sl: LinearSlice| -> Result<PackedI8Linear, String> {
+            PackedI8Linear::try_from_f32(
                 &flat[sl.w_off..sl.w_off + sl.d_in * sl.d_out],
                 &flat[sl.b_off..sl.b_off + sl.d_out],
                 sl.d_in,
                 sl.d_out,
             )
+            .map_err(String::from)
         };
         let pack_vec =
             |sl: VecSlice| AlignedBuf::from_slice_padded(&flat[sl.off..sl.off + sl.len]);
@@ -6317,18 +6379,20 @@ impl CpuV4VnniMoeNet {
             .iter()
             .zip(layer_ffns)
             .enumerate()
-            .map(|(i, (l, ffn))| PackedMoeLayerVnni {
-                norm1: pack_vec(l.norm1),
-                qkv: q_mat(l.qkv),
-                o_proj: q_mat(l.o_proj),
-                norm2: pack_vec(l.norm2),
-                smolgen: layout
-                    .smolgen_projs
-                    .get(i)
-                    .map(|&sl| PackedSmolgen::from_flat(sl, flat)),
-                ffn: ffn.with_backend(backend).with_fp32_tier(fp32_tier),
+            .map(|(i, (l, ffn))| -> Result<PackedMoeLayerVnni, String> {
+                Ok(PackedMoeLayerVnni {
+                    norm1: pack_vec(l.norm1),
+                    qkv: q_mat(l.qkv)?,
+                    o_proj: q_mat(l.o_proj)?,
+                    norm2: pack_vec(l.norm2),
+                    smolgen: layout
+                        .smolgen_projs
+                        .get(i)
+                        .map(|&sl| PackedSmolgen::from_flat(sl, flat)),
+                    ffn: ffn.with_backend(backend).with_fp32_tier(fp32_tier),
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
         let val_out = base.val_out_dim();
         let val_out_pad = val_out.div_ceil(16) * 16;
@@ -6356,16 +6420,16 @@ impl CpuV4VnniMoeNet {
         Ok(Self {
             config,
             baked_pair_lut,
-            enc_proj: q_mat(layout.enc_proj),
-            film_proj: layout.film_proj.map(q_lin),
+            enc_proj: q_mat(layout.enc_proj)?,
+            film_proj: layout.film_proj.map(q_lin).transpose()?,
             layers,
             final_norm: pack_vec(layout.final_norm),
-            val_fc1: q_lin(layout.val_fc1),
+            val_fc1: q_lin(layout.val_fc1)?,
             val_fc2_w_pad,
             val_fc2_b_pad,
             val_out_pad,
-            act_proj: q_lin(layout.act_proj),
-            pol_kvat: PackedI8Matrix::from_concat4_f32(
+            act_proj: q_lin(layout.act_proj)?,
+            pol_kvat: PackedI8Matrix::try_from_concat4_f32(
                 &flat[layout.pol_k.w_off..layout.pol_k.w_off + base.d_model * base.d_pol],
                 &flat[layout.pol_v.w_off..layout.pol_v.w_off + base.d_model * base.d_pol],
                 &flat[layout.actor_proj.w_off..layout.actor_proj.w_off + base.d_model * base.d_pol],
@@ -6373,9 +6437,10 @@ impl CpuV4VnniMoeNet {
                     ..layout.target_proj.w_off + base.d_model * base.d_pol],
                 base.d_model,
                 base.d_pol,
-            ),
-            pol_o: q_lin(layout.pol_o),
-            pol_fc1: q_lin(layout.pol_fc1),
+            )
+            .map_err(String::from)?,
+            pol_o: q_lin(layout.pol_o)?,
+            pol_fc1: q_lin(layout.pol_fc1)?,
             pol_fc2_w0,
             pol_fc2_w1,
             pol_fc2_b,
@@ -6404,6 +6469,7 @@ impl CpuV4VnniMoeNet {
 
     #[inline]
     pub fn with_backend(mut self, backend: VnniBackend) -> Self {
+        backend.assert_supported();
         if self.backend != backend {
             self.backend = backend;
             for layer in &mut self.layers {
@@ -6421,6 +6487,7 @@ impl CpuV4VnniMoeNet {
 
     #[inline]
     pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         if self.fp32_tier != tier {
             self.fp32_tier = tier;
             for layer in &mut self.layers {
@@ -9107,6 +9174,7 @@ impl CpuV4W4MoeNet {
 
     #[inline]
     pub fn with_backend(mut self, backend: VnniBackend) -> Self {
+        backend.assert_supported();
         if self.backend != backend {
             self.backend = backend;
             for layer in &mut self.layers {
@@ -9124,6 +9192,7 @@ impl CpuV4W4MoeNet {
 
     #[inline]
     pub fn with_fp32_tier(mut self, tier: SimdTier) -> Self {
+        tier.assert_supported();
         if self.fp32_tier != tier {
             self.fp32_tier = tier;
             for layer in &mut self.layers {
@@ -12144,7 +12213,8 @@ pub fn load_cbin_v6_vnni_moe_net(
     expected_schema_hash: Option<u64>,
 ) -> io::Result<CpuV4VnniMoeNet> {
     let fp32 = load_cbin_v6_moe_net(path, expected_schema_hash)?;
-    Ok(fp32.to_vnni())
+    CpuV4VnniMoeNet::try_from_fp32(&fp32)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Saves a native `W4Group32` full-trunk [`CpuV4W4MoeNet`] to a self-validating `.cbin` v6
@@ -16207,6 +16277,213 @@ mod tests {
             let err = CpuV4W4MoeNet::load_cbin_v6(&fp32_exp_path, Some(base_cfg.schema_hash))
                 .expect_err("CpuV4W4MoeNet::load_cbin_v6 must reject expert FP16 scale overflow");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave45c_moe_isa_setters_validate_supported_and_reject_unsupported() {
+        let base_cfg =
+            V4Config::for_domain(8, 6, 4, crate::PAIR_BUCKETS_TACTICAL, 32, 1, 2, 32, 16);
+        let cfg = base_cfg.with_moe(4, 2, 32, 32);
+        let fp_net = CpuV4MoeNet::deterministic_init(cfg, 45_101).expect("init fp32 moe net");
+        let w8_net = fp_net.to_vnni();
+        let w4_net = fp_net.to_w4();
+        let fp_ffn = fp_net.layer_ffn(0).clone();
+        let w8_ffn = fp_ffn.to_vnni();
+        let w4_ffn = fp_ffn.to_w4();
+
+        // 1. Every SimdTier: supported passes on all 6 fp32_tier/tier setters; unsupported panics.
+        for tier in [SimdTier::Scalar, SimdTier::Avx2, SimdTier::Avx512] {
+            let ok = tier.is_supported_on_host();
+            let check = |res: std::thread::Result<SimdTier>, label: &str| {
+                if ok {
+                    assert_eq!(res.expect(label), tier, "{label}");
+                } else {
+                    assert!(res.is_err(), "{label} must panic on unsupported {tier:?}");
+                }
+            };
+            check(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fp_ffn.clone().with_tier(tier).tier()
+                })),
+                "CpuV4MoeFfn::with_tier",
+            );
+            check(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    w8_ffn.clone().with_fp32_tier(tier).fp32_tier()
+                })),
+                "CpuV4VnniMoeFfn::with_fp32_tier",
+            );
+            check(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    w4_ffn.clone().with_fp32_tier(tier).fp32_tier()
+                })),
+                "CpuV4W4MoeFfn::with_fp32_tier",
+            );
+            check(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fp_net.clone().with_tier(tier).tier()
+                })),
+                "CpuV4MoeNet::with_tier",
+            );
+            check(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    w8_net.clone().with_fp32_tier(tier).fp32_tier()
+                })),
+                "CpuV4VnniMoeNet::with_fp32_tier",
+            );
+            check(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    w4_net.clone().with_fp32_tier(tier).fp32_tier()
+                })),
+                "CpuV4W4MoeNet::with_fp32_tier",
+            );
+        }
+
+        // 2. Every VnniBackend: supported passes on all 4 backend setters; unsupported panics.
+        for backend in [
+            VnniBackend::Scalar,
+            VnniBackend::Avx2,
+            VnniBackend::AvxVnni,
+            VnniBackend::Avx512Vnni,
+        ] {
+            let ok = backend.is_supported_on_host();
+            let check = |res: std::thread::Result<VnniBackend>, label: &str| {
+                if ok {
+                    assert_eq!(res.expect(label), backend, "{label}");
+                } else {
+                    assert!(res.is_err(), "{label} must panic on unsupported {backend:?}");
+                }
+            };
+            check(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    w8_ffn.clone().with_backend(backend).backend()
+                })),
+                "CpuV4VnniMoeFfn::with_backend",
+            );
+            check(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    w4_ffn.clone().with_backend(backend).backend()
+                })),
+                "CpuV4W4MoeFfn::with_backend",
+            );
+            check(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    w8_net.clone().with_backend(backend).backend()
+                })),
+                "CpuV4VnniMoeNet::with_backend",
+            );
+            check(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    w4_net.clone().with_backend(backend).backend()
+                })),
+                "CpuV4W4MoeNet::with_backend",
+            );
+        }
+    }
+
+    #[test]
+    fn wave45c_moe_w8_fallible_quantization_rejects_overflow_2e38() {
+        let base_cfg =
+            V4Config::for_domain(8, 6, 4, crate::PAIR_BUCKETS_TACTICAL, 32, 1, 2, 32, 16);
+        let cfg = base_cfg.with_moe(4, 2, 32, 32);
+        let d = base_cfg.d_model;
+        let k = cfg.num_routed_experts;
+        let fp_net = CpuV4MoeNet::deterministic_init(cfg, 45_202).expect("init fp32 moe net");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cortex_wave45c_w8_overflow_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 1. Finite 2e38 weights inside an expert column cause W8 `w_sum_scaled` FP32 overflow:
+        //    must return clean Err(InvalidData) instead of panicking in FFN & full-net loaders!
+        let rw = vec![0.1f32; d * k];
+        let rb = vec![0.05f32; k];
+        let rbias = vec![0.0f32; k];
+        let mut sh_gu = vec![0.1f32; d * 2 * cfg.shared_d_ff];
+        for row in 0..4 {
+            sh_gu[row * (2 * cfg.shared_d_ff)] = 2e38f32;
+        }
+        let sh_dn = vec![0.1f32; cfg.shared_d_ff * d];
+        let rt_gu: Vec<Vec<f32>> = (0..k).map(|_| vec![0.1f32; d * 2 * cfg.expert_d_ff]).collect();
+        let rt_dn: Vec<Vec<f32>> = (0..k).map(|_| vec![0.1f32; cfg.expert_d_ff * d]).collect();
+        let refs: Vec<(&[f32], &[f32])> = rt_gu
+            .iter()
+            .zip(rt_dn.iter())
+            .map(|(g, dn)| (g.as_slice(), dn.as_slice()))
+            .collect();
+        let big_ffn = CpuV4MoeFfn::from_parts(
+            d,
+            k,
+            cfg.top_k,
+            cfg.shared_d_ff,
+            cfg.expert_d_ff,
+            cfg.bias_update_rate,
+            &rw,
+            &rb,
+            &rbias,
+            (&sh_gu, &sh_dn),
+            &refs,
+        )
+        .expect("valid FP32 FFN with finite 2e38");
+
+        assert!(
+            CpuV4VnniMoeFfn::try_from_fp32(&big_ffn).is_err(),
+            "CpuV4VnniMoeFfn::try_from_fp32 must reject finite 2e38 W8 overflow"
+        );
+        let ffn_path = tmp.join("overflow_w8_ffn.cbin");
+        big_ffn
+            .save_cbin_v6(&ffn_path, base_cfg.schema_hash)
+            .expect("save big ffn");
+        let err_ffn = CpuV4VnniMoeFfn::load_cbin_v6(&ffn_path, Some(base_cfg.schema_hash))
+            .expect_err("CpuV4VnniMoeFfn::load_cbin_v6 must return Err(InvalidData) on 2e38");
+        assert_eq!(err_ffn.kind(), io::ErrorKind::InvalidData);
+
+        let big_exp_net = CpuV4MoeNet::from_parts(cfg, fp_net.trunk_weights.clone(), vec![big_ffn])
+            .expect("valid FP32 MoE net with 2e38 expert");
+        assert!(CpuV4VnniMoeNet::try_from_fp32(&big_exp_net).is_err());
+        let exp_net_path = tmp.join("overflow_w8_exp_net.cbin");
+        big_exp_net
+            .save_cbin_v6(&exp_net_path)
+            .expect("save big exp net");
+        let err_exp_net = CpuV4VnniMoeNet::load_cbin_v6(&exp_net_path, Some(base_cfg.schema_hash))
+            .expect_err("load_cbin_v6_vnni_moe_net must return Err(InvalidData) on 2e38 expert");
+        assert_eq!(err_exp_net.kind(), io::ErrorKind::InvalidData);
+
+        // 2. Finite 2e38 weights inside trunk (enc_proj & pol_k concat4) in from_parts & loader!
+        let layout = V4MoeTrunkLayout::compute(&base_cfg);
+        for (tag, off, stride) in [
+            ("enc_proj", layout.enc_proj.w_off, layout.enc_proj.d_out),
+            ("pol_k", layout.pol_k.w_off, base_cfg.d_pol),
+        ] {
+            let mut big_trunk = fp_net.trunk_weights.clone();
+            for row in 0..4 {
+                big_trunk[off + row * stride] = 2e38f32;
+            }
+            let clean_vnni_ffns: Vec<CpuV4VnniMoeFfn> =
+                fp_net.layers.iter().map(|l| l.ffn.to_vnni()).collect();
+            assert!(
+                CpuV4VnniMoeNet::from_parts(cfg, &big_trunk, clean_vnni_ffns).is_err(),
+                "CpuV4VnniMoeNet::from_parts must reject finite 2e38 W8 overflow in {tag}"
+            );
+            let big_trunk_net = CpuV4MoeNet::from_parts(
+                cfg,
+                big_trunk,
+                fp_net.layers.iter().map(|l| l.ffn.clone()).collect(),
+            )
+            .expect("valid FP32 MoE net with 2e38 trunk");
+            let trunk_net_path = tmp.join(format!("overflow_w8_trunk_{tag}.cbin"));
+            big_trunk_net
+                .save_cbin_v6(&trunk_net_path)
+                .expect("save big trunk net");
+            let err_trunk =
+                CpuV4VnniMoeNet::load_cbin_v6(&trunk_net_path, Some(base_cfg.schema_hash))
+                    .expect_err("load_cbin_v6_vnni_moe_net must return Err(InvalidData) on 2e38 trunk");
+            assert_eq!(err_trunk.kind(), io::ErrorKind::InvalidData);
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

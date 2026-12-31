@@ -14,8 +14,11 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Push-Location $RepoRoot
 try {
     $prevRustFlags = $env:RUSTFLAGS
-    if ($Backend -eq "native") {
-        $env:RUSTFLAGS = "-C target-cpu=native"
+    $hasPrevRustFlags = Test-Path Env:RUSTFLAGS
+    switch ($Backend) {
+        "native" { $env:RUSTFLAGS = "-C target-cpu=native" }
+        "avx2"   { $env:RUSTFLAGS = "-C target-feature=+avx2,+fma,-avx512f,-avx512bw,-avx512vl,-avx512vnni" }
+        "scalar" { Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue }
     }
 
     if ($RunParityTests) {
@@ -43,6 +46,10 @@ try {
     exit $LASTEXITCODE
 }
 finally {
-    $env:RUSTFLAGS = $prevRustFlags
+    if ($hasPrevRustFlags) {
+        $env:RUSTFLAGS = $prevRustFlags
+    } else {
+        Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+    }
     Pop-Location
 }

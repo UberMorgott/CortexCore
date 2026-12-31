@@ -19,17 +19,17 @@ Reproducible, zero-external-dependency benchmark and parity suite comparing **Co
 
 1. **Cold vs. Warmed Separation**:
    - `cold_init_pack_ns`: time to construct/pack weights and allocate scratch from canonical flat FP32 weights.
-   - `cold_first_eval_ns`: first cold evaluation latency prior to warmup.
-2. **Parity Gate Before Timing**:
-   - Every candidate is executed on held-out canonical inputs before any timing is accepted.
-   - All outputs must be strictly finite; FP32 variants must satisfy `max_abs_diff <= 1e-4` against the FP32 golden reference; quantized variants report exact `max_abs_err`, `mae`, and `cosine_sim`.
+   - `cold_first_eval_ns`: first cold `run_once` evaluation latency prior to parity extraction or warmup (zero `Vec::clone()` overhead; V4 Burn & Cortex both compute full decoded values).
+2. **Parity Gate Before Warm Timing**:
+   - Every candidate is executed on held-out canonical inputs before any warm timing is accepted.
+   - All outputs must be strictly finite; FP32 variants must satisfy `max_abs_diff <= 1e-4` against the FP32 golden reference; W8 variants must satisfy `cosine_sim >= 0.95`; W4 variants must satisfy `cosine_sim >= 0.90` (strictly matching `refs.json`, never downgraded).
 3. **Zero-Alloc & Memory Verification**:
-   - Steady-state allocations (`steady_allocs`, `steady_alloc_bytes`) are measured via a dedicated thread-local counting `#[global_allocator]` pass after warmup (strictly `(0, 0)` asserted for CortexCore CPU runtimes; actual allocation count reported for Stock Burn `NdArray`).
-   - Resident model bytes (`ram_bytes()` / `resident_bytes()`) and scratch capacity (`ram_bytes()`) are reported per variant.
-4. **Warmed Interleaved 5-Round ABBA Timing**:
-   - Fast ops: `100` warmups + `1,000` timed samples across `5` interleaved ABBA rounds (`forward` + `reverse` variant order per round to cancel thermal/frequency drift; sub-20 µs kernels batch `inner_reps` calls per sample to avoid QPC quantization noise).
-   - Slow ops (e.g., large Burn `NdArray` shapes): `>= 5` warmups and `>= 1.0s` total timed across `5` interleaved ABBA rounds (actual `warmups`, `samples`, and `inner_reps` emitted per row in JSON).
-   - Reports `p50_ns`, `p95_ns`, `ns_per_state`, `states_per_s`, and `speedup_vs_baseline`.
+   - Steady-state allocations (`calling_thread_steady_allocs`, `calling_thread_steady_alloc_bytes`) are measured via a dedicated thread-local counting `#[global_allocator]` pass after warmup (**scope: calling thread TLS only; rayon worker threads are outside TLS scope**; strictly `(0, 0)` asserted for CortexCore CPU runtimes; actual allocation count reported for Stock Burn `NdArray`).
+   - Model RAM reports both byte count (`model_ram_bytes`) and measurement kind (`model_ram_bytes_kind`: `"resident"` vs `"construction_peak"`); scratch RAM reports `null` for unmeasured Stock Burn `NdArray` scratch (never `0`).
+4. **Warmed Interleaved ABBA Timing (`>= 1.0s` Floor & Real Provenance)**:
+   - Every candidate runs `>= 5` interleaved ABBA rounds (`forward` + `reverse` variant order per round to cancel thermal/frequency drift), dynamically scaling `inner_reps` and sample counts (past 200 if needed) and adding balanced ABBA rounds when required so every candidate meets a verified `>= 1.0s` elapsed-time floor (`timed_elapsed_ns`, `abba_rounds`, `warmups`, `samples`, `inner_reps` emitted per row).
+   - JSON reports record real effective provenance (`git_head`, `git_dirty`, `cargo_lock_sha256`, `cpu_brand`, `fp32_tier`, `vnni_backend`, `thread_count`, `effective_rustflags`, `compiled_target_features`); `run.ps1` explicitly overrides/clears ambient `RUSTFLAGS` for `native` / `avx2` / `scalar` profiles so native flags never leak.
+   - `--export-fixtures <dir>` writes complete per-workload manifests (`<workload>.manifest.json` + top-level `manifest.json`) with shapes, dtypes, ALL required inputs (incl. ItemForge sparse inputs, NNZ sweep inputs, Spatial2d `cond`, V4 `mask`/`pair_codes`/`goal`), golden outputs, and SHA-256 + FNV-1a checksums.
 
 ## Representative Benchmark Matrix
 
