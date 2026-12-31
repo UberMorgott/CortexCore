@@ -1884,3 +1884,25 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
 | `(16384, 512, 512)` | `234.8` (36.6) | `121.5` (**`1.93×`**) | `164.4` (**`1.43×`**) | `178.9` (**`1.31×`**) | `125.2` (**`1.88×`**) | `211.0` (`1.11×`) |
 
 - **Verdict — GO**: Clears `>=1.20×` conversion-inclusive bar across all 5 shapes for inference (`FP8-ActQ` **`1.23–1.90×`**, geomean **`1.45×`**) and dynamic training (geomean **`1.34–1.35×`**), with raw prepacked GEMM hitting **`1.84–3.04×`** (up to **76.7 TF/s** vs 41.7 BF16). All 3 Clippy `-D warnings` feature-matrix gates PASS.
+
+
+---
+
+## 69. Wave 44D — Next-Gen Training Toolkit: `C-AdamW` + `CWD`, `WsdLrSchedule` (`1-sqrt`), `DAPO` Clip-Higher & Karras EDM2 `PowerEmaBank` (`v4_optim_cuda.rs`, `pipeline.rs`, `distill.rs`, `power_ema.rs`)
+
+- **Goal**: Add proven 2024–2026 training convergence accelerators with zero extra VRAM/deps (`C-AdamW`, `CWD`, `WSD`, `DAPO`, Karras EDM2 Post-Hoc Power EMA) and run a rigorous 5-seed matched-budget bake-off against standard `AdamW` and `MuonHybrid`.
+- **Changes**:
+  - **`v4_optim_cuda.rs`**: Added `cautious: bool` (`C-AdamW`, `arXiv:2411.16085`, `CAUTIOUS_AGREE_FLOOR = 1e-3`, reusing `partials` with 0 extra bindings) and `cautious_wd: bool` (`CWD`, `arXiv:2510.12402`, decoupled WD only where `u * param >= 0`) across Burn fallback + fused CUDA/WGPU CubeCL kernels (`*_w44d_kernel`); `false/false` remains 100% bit-exact with Wave 38C.
+  - **`pipeline.rs`**: Added `WsdLrSchedule` (linear warmup + constant plateau + `1 - sqrt(t)` warmdown + optional resume rewarm, `< 1e-12` parity).
+  - **`distill.rs`**: Added `dapo_clipped_surrogate_loss[_checked|_burn]` (asymmetric `[0.20, 0.28]` Clip-Higher) + 0-alloc `filter_zero_variance_group`.
+  - **`power_ema.rs`**: Added Karras EDM2 (`arXiv:2312.02696`) `PowerEmaProfile` (`< 1e-12` cubic inversion), zero-alloc `PowerEmaBank`, and closed-form stack-only offline synthesis (`< 1e-3` rel L2 on unseen widths, beats both fixed narrow/wide EMAs on held-out val MSE).
+- **Honest 5-Seed Matched-Budget Bake-Off (`V4Model 32×2`, 31,329 params, 50 steps, WSD `1-sqrt`, `burn-ndarray` release)**:
+
+| Arm | Val Loss (`mean ± std`) | Steps-to-Target (`n/5`) | Wall (`ms`) | Paired `ΔLoss` vs AdamW |
+|---|---:|---:|---:|---:|
+| `AdamW` | `0.0915 ± 0.0105` | `29.0 ± 8.2` (4/5) | `222.7 ± 14.1` | baseline |
+| **`C-AdamW`** | **`0.0752 ± 0.0091`** | **`27.6 ± 11.6` (5/5)** | **`218.9 ± 13.3`** | **`-0.0163 ± 0.0044` (`-17.8%`, `>3.6σ`)** |
+| **`C-AdamW + CWD`** | **`0.0751 ± 0.0091`** | **`27.6 ± 11.6` (5/5)** | **`222.4 ± 15.1`** | **`-0.0164 ± 0.0045` (`-17.9%`, `>3.6σ`)** |
+| `MuonHybrid` (NS-5, QKV/GU split) | `0.0930 ± 0.0175` | `24.7 ± 4.1` (3/5) | `325.6 ± 18.5` | `+0.0015 ± 0.0108` (`+46%` wall — kept in harness only) |
+
+- **Verification**: `v4_optim_ndarray_cautious_and_cwd_parity` (`< 1e-5` across all 4 combos × `[3..5003]` × clip/EMA/edge cases), live RTX 5070 Ti CUDA & WGPU parity tests, `nextgen_optim_bakeoff` debug+release, and all 5 Clippy `-D warnings` feature-matrix gates PASS.

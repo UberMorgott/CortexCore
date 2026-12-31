@@ -58,6 +58,11 @@ use std::sync::atomic::AtomicUsize;
 /// (`< 1e-9` relative difference for any norm `>= 1e-3`).
 const CLIP_NORM_SQ_EPS: f32 = 1e-12;
 
+/// Minimum agreement fraction floor for Cautious AdamW (`C-AdamW`, arXiv:2411.16085) renormalization
+/// `1.0 / agree_frac.max(CAUTIOUS_AGREE_FLOOR)`. Prevents `NaN`/`Inf` when all lanes disagree or
+/// gradients are identically zero.
+pub const CAUTIOUS_AGREE_FLOOR: f32 = 1e-3;
+
 /// Threshold (in scalar elements) below which per-param L2 clipping + AdamW + EMA executes in a
 /// single 256-thread workgroup (`1` kernel launch, `0` intermediate buffers, L1-resident gradient
 /// reuse).
@@ -152,6 +157,13 @@ pub struct V4FusedAdamWConfig {
     /// Optional Polyak EMA decay fused into the optimizer pass (warmup-clamped identically to
     /// [`crate::V4GpuEma::update`]: `eff_decay = decay.min((1 + step) / (10 + step))`).
     pub ema_decay: Option<f32>,
+    /// Enables Cautious AdamW (`C-AdamW`, arXiv:2411.16085): masks the momentum update `u` where
+    /// `u * g > 0.0` and rescales active coordinates by `1.0 / agree_frac.max(CAUTIOUS_AGREE_FLOOR)`
+    /// (default `false`).
+    pub cautious: bool,
+    /// Enables Cautious Weight Decay (`CWD`, arXiv:2510.12402): applies decoupled weight decay
+    /// only where `u * param >= 0.0` (0 extra buffers, 0 extra reductions; default `false`).
+    pub cautious_wd: bool,
 }
 
 impl Default for V4FusedAdamWConfig {
@@ -163,6 +175,8 @@ impl Default for V4FusedAdamWConfig {
             weight_decay: 1e-4,
             max_grad_norm: Some(1.0),
             ema_decay: None,
+            cautious: false,
+            cautious_wd: false,
         }
     }
 }
@@ -206,6 +220,18 @@ impl V4FusedAdamWConfig {
     #[inline]
     pub fn with_ema_decay(mut self, ema_decay: Option<f32>) -> Self {
         self.ema_decay = ema_decay;
+        self
+    }
+
+    #[inline]
+    pub fn with_cautious(mut self, cautious: bool) -> Self {
+        self.cautious = cautious;
+        self
+    }
+
+    #[inline]
+    pub fn with_cautious_wd(mut self, cautious_wd: bool) -> Self {
+        self.cautious_wd = cautious_wd;
         self
     }
 
@@ -282,6 +308,8 @@ struct StepScalars {
     wd_scale: f32,
     max_grad_norm: Option<f32>,
     ema_eff_decay: Option<f32>,
+    cautious: bool,
+    cautious_wd: bool,
 }
 
 impl StepScalars {
@@ -306,6 +334,8 @@ impl StepScalars {
             wd_scale: (1.0f64 - lr * (cfg.weight_decay as f64)) as f32,
             max_grad_norm: cfg.max_grad_norm,
             ema_eff_decay,
+            cautious: cfg.cautious,
+            cautious_wd: cfg.cautious_wd,
         }
     }
 }
@@ -1398,19 +1428,40 @@ fn burn_fallback_step_param<Inner: Backend, const D: usize>(
     let (m_prev, v_prev, m_cand, v_cand) = match (m_in, v_in) {
         (Some(m), Some(v)) => {
             let mn = m.clone() * s.beta1 + g_clipped.clone() * s.one_minus_b1;
-            let vn = v.clone() * s.beta2 + g_clipped.square() * s.one_minus_b2;
+            let vn = v.clone() * s.beta2 + g_clipped.clone().square() * s.one_minus_b2;
             (m, v, mn, vn)
         }
         _ => {
             let z = p_flat.zeros_like();
             let mn = g_clipped.clone() * s.one_minus_b1;
-            let vn = g_clipped.square() * s.one_minus_b2;
+            let vn = g_clipped.clone().square() * s.one_minus_b2;
             (z.clone(), z, mn, vn)
         }
     };
 
     let denom = (v_cand.clone() * s.inv_bc2).sqrt() + s.eps;
-    let p_cand = p_flat.clone() * s.wd_scale - (m_cand.clone() * s.step_size) / denom;
+    let p_cand = if !s.cautious && !s.cautious_wd {
+        p_flat.clone() * s.wd_scale - (m_cand.clone() * s.step_size) / denom
+    } else {
+        let u_raw = (m_cand.clone() * s.step_size) / denom;
+        let p_dec = if s.cautious_wd {
+            let wd_mask = (u_raw.clone() * p_flat.clone()).greater_equal_elem(0.0f32);
+            p_flat.clone().mask_where(wd_mask, p_flat.clone() * s.wd_scale)
+        } else {
+            p_flat.clone() * s.wd_scale
+        };
+        let u_eff = if s.cautious {
+            let agree_mask = (u_raw.clone() * g_clipped)
+                .greater_elem(0.0f32)
+                .bool_and(valid_mask.clone());
+            let agree_frac = agree_mask.clone().float().mean();
+            let cautious_scale = agree_frac.clamp_min(CAUTIOUS_AGREE_FLOOR).recip();
+            u_raw.mask_fill(agree_mask.bool_not(), 0.0f32) * cautious_scale
+        } else {
+            u_raw
+        };
+        p_dec - u_eff
+    };
 
     let m_new = m_prev.mask_where(valid_mask.clone(), m_cand);
     let v_new = v_prev.mask_where(valid_mask.clone(), v_cand);
@@ -1646,6 +1697,114 @@ mod cubecl_impl {
         acc
     }
 
+    /// Counts lanes in `u` and `g` where `u[k] * g[k] > 0.0` (Cautious AdamW agreement).
+    #[cube]
+    fn vec_count_agree<N: Size>(u: Vector<f32, N>, g: Vector<f32, N>) -> f32 {
+        let mut acc = 0.0f32;
+        let vs = comptime!(u.size());
+        #[unroll]
+        for k in 0..vs {
+            if u[k] * g[k] > 0.0f32 {
+                acc += 1.0f32;
+            }
+        }
+        acc
+    }
+
+    /// Computes Cautious AdamW rescaling factor `1.0 / max(agree_count / len_scalars, CAUTIOUS_AGREE_FLOOR)`.
+    #[cube]
+    fn safe_cautious_scale(agree_count: f32, len_scalars: f32) -> f32 {
+        let mut frac = agree_count / len_scalars;
+        let floor = comptime!(CAUTIOUS_AGREE_FLOOR);
+        if frac < floor {
+            frac = floor;
+        }
+        1.0f32 / frac
+    }
+
+    /// Applies optional Cautious Weight Decay (`u * p >= 0.0`) and Cautious AdamW (`u * g > 0.0`)
+    /// to a vector lane. When both are `false`, compiles to the exact Wave 38C expression.
+    #[cube]
+    #[allow(clippy::collapsible_else_if)]
+    fn apply_param_update_vec<N: Size>(
+        p_in: Vector<f32, N>,
+        u_raw: Vector<f32, N>,
+        g: Vector<f32, N>,
+        wd_scale: f32,
+        cautious_scale: f32,
+        #[comptime] cautious: bool,
+        #[comptime] cautious_wd: bool,
+    ) -> Vector<f32, N> {
+        if comptime!(!cautious && !cautious_wd) {
+            p_in * Vector::<f32, N>::new(wd_scale) - u_raw
+        } else {
+            let mut out = p_in;
+            let vs = comptime!(p_in.size());
+            #[unroll]
+            for k in 0..vs {
+                let pk = p_in[k];
+                let uk = u_raw[k];
+                let p_dec = if comptime!(cautious_wd) {
+                    if uk * pk >= 0.0f32 {
+                        pk * wd_scale
+                    } else {
+                        pk
+                    }
+                } else {
+                    pk * wd_scale
+                };
+                let u_eff = if comptime!(cautious) {
+                    if uk * g[k] > 0.0f32 {
+                        uk * cautious_scale
+                    } else {
+                        f32::new(0.0f32)
+                    }
+                } else {
+                    uk
+                };
+                out[k] = p_dec - u_eff;
+            }
+            out
+        }
+    }
+
+    /// Scalar counterpart of [`apply_param_update_vec`] for partial-bad-lane unclipped fallback.
+    #[cube]
+    #[allow(clippy::collapsible_else_if)]
+    fn apply_param_update_scalar(
+        pk: f32,
+        uk: f32,
+        gk: f32,
+        wd_scale: f32,
+        cautious_scale: f32,
+        #[comptime] cautious: bool,
+        #[comptime] cautious_wd: bool,
+    ) -> f32 {
+        if comptime!(!cautious && !cautious_wd) {
+            pk * wd_scale - uk
+        } else {
+            let p_dec = if comptime!(cautious_wd) {
+                if uk * pk >= 0.0f32 {
+                    pk * wd_scale
+                } else {
+                    pk
+                }
+            } else {
+                pk * wd_scale
+            };
+            let u_eff = if comptime!(cautious) {
+                if uk * gk > 0.0f32 {
+                    uk * cautious_scale
+                } else {
+                    f32::new(0.0f32)
+                }
+            } else {
+                uk
+            };
+            p_dec - u_eff
+        }
+    }
+
     /// 256-thread (`CubeDim::new_1d(256)`) portable shared-memory binary tree sum broadcast to
     /// all 256 threads. Uses zero `plane_sum` intrinsics so it is 100% exact across Wave32,
     /// AMD Wave64, Intel Xe16, Apple SIMD32, and NVIDIA.
@@ -1697,11 +1856,11 @@ mod cubecl_impl {
     // Kernel 1A / 1B: Single-Workgroup (`len <= 4096`) Fused NormSq + Clip + AdamW [+ EMA]
     // ------------------------------------------------------------------------
 
-    // Kernel names carry a `_w38c` suffix to invalidate CubeCL 0.10's on-disk PTX cache
+    // Kernel names carry a `_w44d` suffix to invalidate CubeCL 0.10's on-disk PTX cache
     // (keyed by kernel struct name + comptime args, without hashing kernel body IR).
     #[cube(launch_unchecked)]
-    #[allow(clippy::assign_op_pattern)]
-    fn fused_adamw_small_w38c_kernel<N: Size>(
+    #[allow(clippy::assign_op_pattern, clippy::too_many_arguments)]
+    fn fused_adamw_small_w44d_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -1721,6 +1880,8 @@ mod cubecl_impl {
         len_vec: usize,
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
+        #[comptime] cautious: bool,
+        #[comptime] cautious_wd: bool,
     ) {
         let tid = UNIT_POS_X as usize;
 
@@ -1754,7 +1915,83 @@ mod cubecl_impl {
         let step_v = Vector::<f32, N>::new(step_size);
         let ibc2_v = Vector::<f32, N>::new(inv_bc2);
         let eps_v = Vector::<f32, N>::new(eps);
-        let wd_v = Vector::<f32, N>::new(wd_scale);
+
+        let cautious_scale = if comptime!(cautious) {
+            let mut local_agree = 0.0f32;
+            if comptime!(has_clip) {
+                if clip_scale >= 0.0f32 {
+                    let mut i = tid;
+                    while i < len_vec {
+                        let g = grad[i] * clip_v;
+                        let m_new = if comptime!(init_mv) {
+                            g * omb1_v
+                        } else {
+                            m_in[i] * b1_v + g * omb1_v
+                        };
+                        let v_new = if comptime!(init_mv) {
+                            g * g * omb2_v
+                        } else {
+                            v_in[i] * b2_v + g * g * omb2_v
+                        };
+                        let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                        let u_raw = (m_new * step_v) / denom;
+                        local_agree += vec_count_agree(u_raw, g);
+                        i += 256;
+                    }
+                }
+            } else {
+                let mut i = tid;
+                while i < len_vec {
+                    let g_raw = grad[i];
+                    if vec_all_safe_grad(g_raw) {
+                        let m_new = if comptime!(init_mv) {
+                            g_raw * omb1_v
+                        } else {
+                            m_in[i] * b1_v + g_raw * omb1_v
+                        };
+                        let v_new = if comptime!(init_mv) {
+                            g_raw * g_raw * omb2_v
+                        } else {
+                            v_in[i] * b2_v + g_raw * g_raw * omb2_v
+                        };
+                        let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                        let u_raw = (m_new * step_v) / denom;
+                        local_agree += vec_count_agree(u_raw, g_raw);
+                    } else {
+                        let m_v = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                        let v_v = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                        let vs = comptime!(g_raw.size());
+                        #[unroll]
+                        for k in 0..vs {
+                            let gk = g_raw[k];
+                            if is_safe_grad_f32(gk) {
+                                let mk = if comptime!(init_mv) {
+                                    gk * one_minus_b1
+                                } else {
+                                    m_v[k] * beta1 + gk * one_minus_b1
+                                };
+                                let vk = if comptime!(init_mv) {
+                                    gk * gk * one_minus_b2
+                                } else {
+                                    v_v[k] * beta2 + gk * gk * one_minus_b2
+                                };
+                                let dk = (vk * inv_bc2).sqrt() + eps;
+                                let uk = (mk * step_size) / dk;
+                                if uk * gk > 0.0f32 {
+                                    local_agree += 1.0f32;
+                                }
+                            }
+                        }
+                    }
+                    i += 256;
+                }
+            }
+            let total_agree = block_sum_256_broadcast(local_agree);
+            let len_scalars = (len_vec * comptime!(zero_v.size())) as f32;
+            safe_cautious_scale(total_agree, len_scalars)
+        } else {
+            f32::new(1.0f32)
+        };
 
         if comptime!(has_clip) {
             if clip_scale < 0.0f32 {
@@ -1780,7 +2017,16 @@ mod cubecl_impl {
                         v_in[i] * b2_v + g * g * omb2_v
                     };
                     let denom = (v_new * ibc2_v).sqrt() + eps_v;
-                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let u_raw = (m_new * step_v) / denom;
+                    let p_new = apply_param_update_vec(
+                        p_in[i],
+                        u_raw,
+                        g,
+                        wd_scale,
+                        cautious_scale,
+                        cautious,
+                        cautious_wd,
+                    );
                     m_out[i] = m_new;
                     v_out[i] = v_new;
                     p_out[i] = p_new;
@@ -1803,7 +2049,16 @@ mod cubecl_impl {
                         v_in[i] * b2_v + g_raw * g_raw * omb2_v
                     };
                     let denom = (v_new * ibc2_v).sqrt() + eps_v;
-                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let u_raw = (m_new * step_v) / denom;
+                    let p_new = apply_param_update_vec(
+                        p_in[i],
+                        u_raw,
+                        g_raw,
+                        wd_scale,
+                        cautious_scale,
+                        cautious,
+                        cautious_wd,
+                    );
                     m_out[i] = m_new;
                     v_out[i] = v_new;
                     p_out[i] = p_new;
@@ -1827,7 +2082,16 @@ mod cubecl_impl {
                                 v_v[k] * beta2 + gk * gk * one_minus_b2
                             };
                             let dk = (vk * inv_bc2).sqrt() + eps;
-                            p_v[k] = p_v[k] * wd_scale - (mk * step_size) / dk;
+                            let uk = (mk * step_size) / dk;
+                            p_v[k] = apply_param_update_scalar(
+                                p_v[k],
+                                uk,
+                                gk,
+                                wd_scale,
+                                cautious_scale,
+                                cautious,
+                                cautious_wd,
+                            );
                             m_v[k] = mk;
                             v_v[k] = vk;
                         }
@@ -1842,8 +2106,8 @@ mod cubecl_impl {
     }
 
     #[cube(launch_unchecked)]
-    #[allow(clippy::assign_op_pattern)]
-    fn fused_adamw_small_ema_w38c_kernel<N: Size>(
+    #[allow(clippy::assign_op_pattern, clippy::too_many_arguments)]
+    fn fused_adamw_small_ema_w44d_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -1867,6 +2131,8 @@ mod cubecl_impl {
         len_vec: usize,
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
+        #[comptime] cautious: bool,
+        #[comptime] cautious_wd: bool,
     ) {
         let tid = UNIT_POS_X as usize;
 
@@ -1900,9 +2166,85 @@ mod cubecl_impl {
         let step_v = Vector::<f32, N>::new(step_size);
         let ibc2_v = Vector::<f32, N>::new(inv_bc2);
         let eps_v = Vector::<f32, N>::new(eps);
-        let wd_v = Vector::<f32, N>::new(wd_scale);
         let ed_v = Vector::<f32, N>::new(ema_decay);
         let eom_v = Vector::<f32, N>::new(ema_one_minus);
+
+        let cautious_scale = if comptime!(cautious) {
+            let mut local_agree = 0.0f32;
+            if comptime!(has_clip) {
+                if clip_scale >= 0.0f32 {
+                    let mut i = tid;
+                    while i < len_vec {
+                        let g = grad[i] * clip_v;
+                        let m_new = if comptime!(init_mv) {
+                            g * omb1_v
+                        } else {
+                            m_in[i] * b1_v + g * omb1_v
+                        };
+                        let v_new = if comptime!(init_mv) {
+                            g * g * omb2_v
+                        } else {
+                            v_in[i] * b2_v + g * g * omb2_v
+                        };
+                        let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                        let u_raw = (m_new * step_v) / denom;
+                        local_agree += vec_count_agree(u_raw, g);
+                        i += 256;
+                    }
+                }
+            } else {
+                let mut i = tid;
+                while i < len_vec {
+                    let g_raw = grad[i];
+                    if vec_all_safe_grad(g_raw) {
+                        let m_new = if comptime!(init_mv) {
+                            g_raw * omb1_v
+                        } else {
+                            m_in[i] * b1_v + g_raw * omb1_v
+                        };
+                        let v_new = if comptime!(init_mv) {
+                            g_raw * g_raw * omb2_v
+                        } else {
+                            v_in[i] * b2_v + g_raw * g_raw * omb2_v
+                        };
+                        let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                        let u_raw = (m_new * step_v) / denom;
+                        local_agree += vec_count_agree(u_raw, g_raw);
+                    } else {
+                        let m_v = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                        let v_v = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                        let vs = comptime!(g_raw.size());
+                        #[unroll]
+                        for k in 0..vs {
+                            let gk = g_raw[k];
+                            if is_safe_grad_f32(gk) {
+                                let mk = if comptime!(init_mv) {
+                                    gk * one_minus_b1
+                                } else {
+                                    m_v[k] * beta1 + gk * one_minus_b1
+                                };
+                                let vk = if comptime!(init_mv) {
+                                    gk * gk * one_minus_b2
+                                } else {
+                                    v_v[k] * beta2 + gk * gk * one_minus_b2
+                                };
+                                let dk = (vk * inv_bc2).sqrt() + eps;
+                                let uk = (mk * step_size) / dk;
+                                if uk * gk > 0.0f32 {
+                                    local_agree += 1.0f32;
+                                }
+                            }
+                        }
+                    }
+                    i += 256;
+                }
+            }
+            let total_agree = block_sum_256_broadcast(local_agree);
+            let len_scalars = (len_vec * comptime!(zero_v.size())) as f32;
+            safe_cautious_scale(total_agree, len_scalars)
+        } else {
+            f32::new(1.0f32)
+        };
 
         if comptime!(has_clip) {
             if clip_scale < 0.0f32 {
@@ -1929,7 +2271,16 @@ mod cubecl_impl {
                         v_in[i] * b2_v + g * g * omb2_v
                     };
                     let denom = (v_new * ibc2_v).sqrt() + eps_v;
-                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let u_raw = (m_new * step_v) / denom;
+                    let p_new = apply_param_update_vec(
+                        p_in[i],
+                        u_raw,
+                        g,
+                        wd_scale,
+                        cautious_scale,
+                        cautious,
+                        cautious_wd,
+                    );
                     let e_new = ema_in[i] * ed_v + p_new * eom_v;
                     m_out[i] = m_new;
                     v_out[i] = v_new;
@@ -1954,7 +2305,16 @@ mod cubecl_impl {
                         v_in[i] * b2_v + g_raw * g_raw * omb2_v
                     };
                     let denom = (v_new * ibc2_v).sqrt() + eps_v;
-                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let u_raw = (m_new * step_v) / denom;
+                    let p_new = apply_param_update_vec(
+                        p_in[i],
+                        u_raw,
+                        g_raw,
+                        wd_scale,
+                        cautious_scale,
+                        cautious,
+                        cautious_wd,
+                    );
                     let e_new = ema_in[i] * ed_v + p_new * eom_v;
                     m_out[i] = m_new;
                     v_out[i] = v_new;
@@ -1981,7 +2341,16 @@ mod cubecl_impl {
                                 v_v[k] * beta2 + gk * gk * one_minus_b2
                             };
                             let dk = (vk * inv_bc2).sqrt() + eps;
-                            let pk = p_v[k] * wd_scale - (mk * step_size) / dk;
+                            let uk = (mk * step_size) / dk;
+                            let pk = apply_param_update_scalar(
+                                p_v[k],
+                                uk,
+                                gk,
+                                wd_scale,
+                                cautious_scale,
+                                cautious,
+                                cautious_wd,
+                            );
                             p_v[k] = pk;
                             m_v[k] = mk;
                             v_v[k] = vk;
@@ -2092,8 +2461,214 @@ mod cubecl_impl {
         smem[0]
     }
 
+    /// Portable 32-element shared-memory binary tree reduction over Stage-1 norm partials
+    /// (`num_partials <= 32`) on a mutable buffer (used by `cautious_agree_partials_w44d_kernel`
+    /// where `partials[0..num_partials]` holds norm_sq and `partials[num_partials..]` receives
+    /// agree-count partials).
+    #[cube]
+    #[allow(clippy::if_same_then_else)]
+    fn load_clip_scale_from_partials_mut(
+        partials: &mut Array<f32>,
+        num_partials: usize,
+        max_norm: f32,
+    ) -> f32 {
+        let tid = UNIT_POS_X as usize;
+        let mut smem = SharedMemory::<f32>::new(32usize);
+        let mut sbad = SharedMemory::<u32>::new(32usize);
+        if tid < 32usize {
+            let mut pv = f32::new(0.0f32);
+            let mut pb = 0u32;
+            if tid < num_partials {
+                let raw = partials[tid];
+                if !is_finite_bits_f32(raw) {
+                    pb = 1u32;
+                } else if raw < 0.0f32 {
+                    pb = 1u32;
+                } else {
+                    pv = raw;
+                }
+            }
+            smem[tid] = pv;
+            sbad[tid] = pb;
+        }
+        sync_cube();
+        #[unroll]
+        for shift in 0..4u32 {
+            let stride = comptime!(16usize >> shift);
+            if tid < stride {
+                smem[tid] = smem[tid] + smem[tid + stride];
+                sbad[tid] = sbad[tid] | sbad[tid + stride];
+            }
+            sync_cube();
+        }
+        if tid == 0usize {
+            let total_bad = sbad[0] | sbad[1];
+            let total_sq = smem[0] + smem[1];
+            let mut sc = f32::new(-1.0f32);
+            if total_bad == 0u32 {
+                sc = safe_clip_scale(total_sq, max_norm);
+            }
+            smem[0] = sc;
+        }
+        sync_cube();
+        smem[0]
+    }
+
+    /// Portable 32-element shared-memory reduction over Cautious AdamW agree-count partials stored
+    /// at `partials[num_partials .. 2 * num_partials]`, returning `1.0 / max(agree_frac, floor)`.
+    #[cube]
+    fn load_agree_scale_from_partials(
+        partials: &Array<f32>,
+        num_partials: usize,
+        len_scalars: f32,
+    ) -> f32 {
+        let tid = UNIT_POS_X as usize;
+        let mut smem = SharedMemory::<f32>::new(32usize);
+        if tid < 32usize {
+            let mut pv = f32::new(0.0f32);
+            if tid < num_partials {
+                pv = partials[num_partials + tid];
+            }
+            smem[tid] = pv;
+        }
+        sync_cube();
+        #[unroll]
+        for shift in 0..4u32 {
+            let stride = comptime!(16usize >> shift);
+            if tid < stride {
+                smem[tid] = smem[tid] + smem[tid + stride];
+            }
+            sync_cube();
+        }
+        if tid == 0usize {
+            let total_agree = smem[0] + smem[1];
+            smem[0] = safe_cautious_scale(total_agree, len_scalars);
+        }
+        sync_cube();
+        smem[0]
+    }
+
+    /// Stage-1B for large tensors (`len > 4096`) when `cautious == true`: reduces per-block
+    /// agreement counts `u * g > 0.0` into `partials[num_partials .. 2 * num_partials]` (0 extra
+    /// storage-buffer bindings on the downstream fused AdamW kernel).
     #[cube(launch_unchecked)]
-    fn fused_adamw_large_w38c_kernel<N: Size>(
+    #[allow(clippy::too_many_arguments)]
+    fn cautious_agree_partials_w44d_kernel<N: Size>(
+        grad: &Array<Vector<f32, N>>,
+        m_in: &Array<Vector<f32, N>>,
+        v_in: &Array<Vector<f32, N>>,
+        partials: &mut Array<f32>,
+        beta1: f32,
+        one_minus_b1: f32,
+        beta2: f32,
+        one_minus_b2: f32,
+        step_size: f32,
+        inv_bc2: f32,
+        eps: f32,
+        max_norm: f32,
+        len_vec: usize,
+        num_blocks: usize,
+        #[comptime] has_clip: bool,
+        #[comptime] init_mv: bool,
+    ) {
+        let tid = UNIT_POS_X as usize;
+        let block = CUBE_POS_X as usize;
+        let stride = num_blocks * 256;
+
+        let clip_scale = if comptime!(has_clip) {
+            load_clip_scale_from_partials_mut(partials, num_blocks, max_norm)
+        } else {
+            f32::new(1.0f32)
+        };
+
+        let zero_v = Vector::<f32, N>::new(0.0f32);
+        let clip_v = Vector::<f32, N>::new(clip_scale);
+        let b1_v = Vector::<f32, N>::new(beta1);
+        let omb1_v = Vector::<f32, N>::new(one_minus_b1);
+        let b2_v = Vector::<f32, N>::new(beta2);
+        let omb2_v = Vector::<f32, N>::new(one_minus_b2);
+        let step_v = Vector::<f32, N>::new(step_size);
+        let ibc2_v = Vector::<f32, N>::new(inv_bc2);
+        let eps_v = Vector::<f32, N>::new(eps);
+
+        let mut local_agree = 0.0f32;
+        if comptime!(has_clip) {
+            if clip_scale >= 0.0f32 {
+                let mut i = block * 256 + tid;
+                while i < len_vec {
+                    let g = grad[i] * clip_v;
+                    let m_new = if comptime!(init_mv) {
+                        g * omb1_v
+                    } else {
+                        m_in[i] * b1_v + g * omb1_v
+                    };
+                    let v_new = if comptime!(init_mv) {
+                        g * g * omb2_v
+                    } else {
+                        v_in[i] * b2_v + g * g * omb2_v
+                    };
+                    let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                    let u_raw = (m_new * step_v) / denom;
+                    local_agree += vec_count_agree(u_raw, g);
+                    i += stride;
+                }
+            }
+        } else {
+            let mut i = block * 256 + tid;
+            while i < len_vec {
+                let g_raw = grad[i];
+                if vec_all_safe_grad(g_raw) {
+                    let m_new = if comptime!(init_mv) {
+                        g_raw * omb1_v
+                    } else {
+                        m_in[i] * b1_v + g_raw * omb1_v
+                    };
+                    let v_new = if comptime!(init_mv) {
+                        g_raw * g_raw * omb2_v
+                    } else {
+                        v_in[i] * b2_v + g_raw * g_raw * omb2_v
+                    };
+                    let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                    let u_raw = (m_new * step_v) / denom;
+                    local_agree += vec_count_agree(u_raw, g_raw);
+                } else {
+                    let m_v = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                    let v_v = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                    let vs = comptime!(g_raw.size());
+                    #[unroll]
+                    for k in 0..vs {
+                        let gk = g_raw[k];
+                        if is_safe_grad_f32(gk) {
+                            let mk = if comptime!(init_mv) {
+                                gk * one_minus_b1
+                            } else {
+                                m_v[k] * beta1 + gk * one_minus_b1
+                            };
+                            let vk = if comptime!(init_mv) {
+                                gk * gk * one_minus_b2
+                            } else {
+                                v_v[k] * beta2 + gk * gk * one_minus_b2
+                            };
+                            let dk = (vk * inv_bc2).sqrt() + eps;
+                            let uk = (mk * step_size) / dk;
+                            if uk * gk > 0.0f32 {
+                                local_agree += 1.0f32;
+                            }
+                        }
+                    }
+                }
+                i += stride;
+            }
+        }
+        let bsum = block_sum_256_to_lane0(local_agree);
+        if tid == 0usize {
+            partials[num_blocks + block] = bsum;
+        }
+    }
+
+    #[cube(launch_unchecked)]
+    #[allow(clippy::too_many_arguments)]
+    fn fused_adamw_large_w44d_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -2115,6 +2690,8 @@ mod cubecl_impl {
         len_vec: usize,
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
+        #[comptime] cautious: bool,
+        #[comptime] cautious_wd: bool,
     ) {
         let tid = UNIT_POS_X as usize;
         let idx = (CUBE_POS_X as usize) * 256 + tid;
@@ -2125,11 +2702,18 @@ mod cubecl_impl {
             f32::new(1.0f32)
         };
 
+        let zero_v = Vector::<f32, N>::new(0.0f32);
+        let cautious_scale = if comptime!(cautious) {
+            let len_scalars = (len_vec * comptime!(zero_v.size())) as f32;
+            load_agree_scale_from_partials(partials, num_partials, len_scalars)
+        } else {
+            f32::new(1.0f32)
+        };
+
         if idx >= len_vec {
             terminate!();
         }
 
-        let zero_v = Vector::<f32, N>::new(0.0f32);
         if comptime!(has_clip) {
             if clip_scale < 0.0f32 {
                 p_out[idx] = p_in[idx];
@@ -2151,8 +2735,16 @@ mod cubecl_impl {
                 v_in[idx] * Vector::<f32, N>::new(beta2) + g * g * omb2_v
             };
             let denom = (v_new * Vector::<f32, N>::new(inv_bc2)).sqrt() + Vector::<f32, N>::new(eps);
-            let p_new = p_in[idx] * Vector::<f32, N>::new(wd_scale)
-                - (m_new * Vector::<f32, N>::new(step_size)) / denom;
+            let u_raw = (m_new * Vector::<f32, N>::new(step_size)) / denom;
+            let p_new = apply_param_update_vec(
+                p_in[idx],
+                u_raw,
+                g,
+                wd_scale,
+                cautious_scale,
+                cautious,
+                cautious_wd,
+            );
 
             m_out[idx] = m_new;
             v_out[idx] = v_new;
@@ -2174,8 +2766,16 @@ mod cubecl_impl {
                 };
                 let denom =
                     (v_new * Vector::<f32, N>::new(inv_bc2)).sqrt() + Vector::<f32, N>::new(eps);
-                let p_new = p_in[idx] * Vector::<f32, N>::new(wd_scale)
-                    - (m_new * Vector::<f32, N>::new(step_size)) / denom;
+                let u_raw = (m_new * Vector::<f32, N>::new(step_size)) / denom;
+                let p_new = apply_param_update_vec(
+                    p_in[idx],
+                    u_raw,
+                    g_raw,
+                    wd_scale,
+                    cautious_scale,
+                    cautious,
+                    cautious_wd,
+                );
 
                 m_out[idx] = m_new;
                 v_out[idx] = v_new;
@@ -2200,7 +2800,16 @@ mod cubecl_impl {
                             v_v[k] * beta2 + gk * gk * one_minus_b2
                         };
                         let dk = (vk * inv_bc2).sqrt() + eps;
-                        p_v[k] = p_v[k] * wd_scale - (mk * step_size) / dk;
+                        let uk = (mk * step_size) / dk;
+                        p_v[k] = apply_param_update_scalar(
+                            p_v[k],
+                            uk,
+                            gk,
+                            wd_scale,
+                            cautious_scale,
+                            cautious,
+                            cautious_wd,
+                        );
                         m_v[k] = mk;
                         v_v[k] = vk;
                     }
@@ -2213,7 +2822,8 @@ mod cubecl_impl {
     }
 
     #[cube(launch_unchecked)]
-    fn fused_adamw_large_ema_w38c_kernel<N: Size>(
+    #[allow(clippy::too_many_arguments)]
+    fn fused_adamw_large_ema_w44d_kernel<N: Size>(
         p_in: &Array<Vector<f32, N>>,
         grad: &Array<Vector<f32, N>>,
         m_in: &Array<Vector<f32, N>>,
@@ -2239,6 +2849,8 @@ mod cubecl_impl {
         len_vec: usize,
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
+        #[comptime] cautious: bool,
+        #[comptime] cautious_wd: bool,
     ) {
         let tid = UNIT_POS_X as usize;
         let idx = (CUBE_POS_X as usize) * 256 + tid;
@@ -2249,11 +2861,18 @@ mod cubecl_impl {
             f32::new(1.0f32)
         };
 
+        let zero_v = Vector::<f32, N>::new(0.0f32);
+        let cautious_scale = if comptime!(cautious) {
+            let len_scalars = (len_vec * comptime!(zero_v.size())) as f32;
+            load_agree_scale_from_partials(partials, num_partials, len_scalars)
+        } else {
+            f32::new(1.0f32)
+        };
+
         if idx >= len_vec {
             terminate!();
         }
 
-        let zero_v = Vector::<f32, N>::new(0.0f32);
         if comptime!(has_clip) {
             if clip_scale < 0.0f32 {
                 p_out[idx] = p_in[idx];
@@ -2276,8 +2895,16 @@ mod cubecl_impl {
                 v_in[idx] * Vector::<f32, N>::new(beta2) + g * g * omb2_v
             };
             let denom = (v_new * Vector::<f32, N>::new(inv_bc2)).sqrt() + Vector::<f32, N>::new(eps);
-            let p_new = p_in[idx] * Vector::<f32, N>::new(wd_scale)
-                - (m_new * Vector::<f32, N>::new(step_size)) / denom;
+            let u_raw = (m_new * Vector::<f32, N>::new(step_size)) / denom;
+            let p_new = apply_param_update_vec(
+                p_in[idx],
+                u_raw,
+                g,
+                wd_scale,
+                cautious_scale,
+                cautious,
+                cautious_wd,
+            );
             let e_new = ema_in[idx] * Vector::<f32, N>::new(ema_decay)
                 + p_new * Vector::<f32, N>::new(ema_one_minus);
 
@@ -2302,8 +2929,16 @@ mod cubecl_impl {
                 };
                 let denom =
                     (v_new * Vector::<f32, N>::new(inv_bc2)).sqrt() + Vector::<f32, N>::new(eps);
-                let p_new = p_in[idx] * Vector::<f32, N>::new(wd_scale)
-                    - (m_new * Vector::<f32, N>::new(step_size)) / denom;
+                let u_raw = (m_new * Vector::<f32, N>::new(step_size)) / denom;
+                let p_new = apply_param_update_vec(
+                    p_in[idx],
+                    u_raw,
+                    g_raw,
+                    wd_scale,
+                    cautious_scale,
+                    cautious,
+                    cautious_wd,
+                );
                 let e_new = ema_in[idx] * Vector::<f32, N>::new(ema_decay)
                     + p_new * Vector::<f32, N>::new(ema_one_minus);
 
@@ -2332,7 +2967,16 @@ mod cubecl_impl {
                             v_v[k] * beta2 + gk * gk * one_minus_b2
                         };
                         let dk = (vk * inv_bc2).sqrt() + eps;
-                        let pk = p_v[k] * wd_scale - (mk * step_size) / dk;
+                        let uk = (mk * step_size) / dk;
+                        let pk = apply_param_update_scalar(
+                            p_v[k],
+                            uk,
+                            gk,
+                            wd_scale,
+                            cautious_scale,
+                            cautious,
+                            cautious_wd,
+                        );
                         p_v[k] = pk;
                         m_v[k] = mk;
                         v_v[k] = vk;
@@ -2366,7 +3010,9 @@ mod cubecl_impl {
             smem[0] = smem[0] | smem[1];
         }
         sync_cube();
-        smem[0]
+        let res = smem[0];
+        sync_cube();
+        res
     }
 
     /// 256-thread portable shared-memory binary tree sum using caller-owned SMEM.
@@ -2388,10 +3034,12 @@ mod cubecl_impl {
             smem[0] = smem[0] + smem[1];
         }
         sync_cube();
-        smem[0]
+        let res = smem[0];
+        sync_cube();
+        res
     }
 
-    /// Wave 36B: Single-CTA AdamW slot body (no EMA) reusing caller-owned SMEM across grouped slots.
+    /// Wave 36B / Wave 44D: Single-CTA AdamW slot body (no EMA) reusing caller-owned SMEM across grouped slots.
     #[cfg(feature = "gpu-cuda")]
     #[cube]
     #[allow(clippy::too_many_arguments, clippy::assign_op_pattern)]
@@ -2417,6 +3065,8 @@ mod cubecl_impl {
         len_vec: usize,
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
+        #[comptime] cautious: bool,
+        #[comptime] cautious_wd: bool,
     ) {
         let tid = UNIT_POS_X as usize;
 
@@ -2450,7 +3100,83 @@ mod cubecl_impl {
         let step_v = Vector::<f32, N>::new(step_size);
         let ibc2_v = Vector::<f32, N>::new(inv_bc2);
         let eps_v = Vector::<f32, N>::new(eps);
-        let wd_v = Vector::<f32, N>::new(wd_scale);
+
+        let cautious_scale = if comptime!(cautious) {
+            let mut local_agree = 0.0f32;
+            if comptime!(has_clip) {
+                if clip_scale >= 0.0f32 {
+                    let mut i = tid;
+                    while i < len_vec {
+                        let g = grad[i] * clip_v;
+                        let m_new = if comptime!(init_mv) {
+                            g * omb1_v
+                        } else {
+                            m_in[i] * b1_v + g * omb1_v
+                        };
+                        let v_new = if comptime!(init_mv) {
+                            g * g * omb2_v
+                        } else {
+                            v_in[i] * b2_v + g * g * omb2_v
+                        };
+                        let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                        let u_raw = (m_new * step_v) / denom;
+                        local_agree += vec_count_agree(u_raw, g);
+                        i += 256;
+                    }
+                }
+            } else {
+                let mut i = tid;
+                while i < len_vec {
+                    let g_raw = grad[i];
+                    if vec_all_safe_grad(g_raw) {
+                        let m_new = if comptime!(init_mv) {
+                            g_raw * omb1_v
+                        } else {
+                            m_in[i] * b1_v + g_raw * omb1_v
+                        };
+                        let v_new = if comptime!(init_mv) {
+                            g_raw * g_raw * omb2_v
+                        } else {
+                            v_in[i] * b2_v + g_raw * g_raw * omb2_v
+                        };
+                        let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                        let u_raw = (m_new * step_v) / denom;
+                        local_agree += vec_count_agree(u_raw, g_raw);
+                    } else {
+                        let m_v = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                        let v_v = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                        let vs = comptime!(g_raw.size());
+                        #[unroll]
+                        for k in 0..vs {
+                            let gk = g_raw[k];
+                            if is_safe_grad_f32(gk) {
+                                let mk = if comptime!(init_mv) {
+                                    gk * one_minus_b1
+                                } else {
+                                    m_v[k] * beta1 + gk * one_minus_b1
+                                };
+                                let vk = if comptime!(init_mv) {
+                                    gk * gk * one_minus_b2
+                                } else {
+                                    v_v[k] * beta2 + gk * gk * one_minus_b2
+                                };
+                                let dk = (vk * inv_bc2).sqrt() + eps;
+                                let uk = (mk * step_size) / dk;
+                                if uk * gk > 0.0f32 {
+                                    local_agree += 1.0f32;
+                                }
+                            }
+                        }
+                    }
+                    i += 256;
+                }
+            }
+            let total_agree = block_sum_256_broadcast_smem(smem_f32, local_agree);
+            let len_scalars = (len_vec * comptime!(zero_v.size())) as f32;
+            safe_cautious_scale(total_agree, len_scalars)
+        } else {
+            f32::new(1.0f32)
+        };
 
         if comptime!(has_clip) {
             if clip_scale < 0.0f32 {
@@ -2476,7 +3202,16 @@ mod cubecl_impl {
                         v_in[i] * b2_v + g * g * omb2_v
                     };
                     let denom = (v_new * ibc2_v).sqrt() + eps_v;
-                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let u_raw = (m_new * step_v) / denom;
+                    let p_new = apply_param_update_vec(
+                        p_in[i],
+                        u_raw,
+                        g,
+                        wd_scale,
+                        cautious_scale,
+                        cautious,
+                        cautious_wd,
+                    );
                     m_out[i] = m_new;
                     v_out[i] = v_new;
                     p_out[i] = p_new;
@@ -2499,7 +3234,16 @@ mod cubecl_impl {
                         v_in[i] * b2_v + g_raw * g_raw * omb2_v
                     };
                     let denom = (v_new * ibc2_v).sqrt() + eps_v;
-                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let u_raw = (m_new * step_v) / denom;
+                    let p_new = apply_param_update_vec(
+                        p_in[i],
+                        u_raw,
+                        g_raw,
+                        wd_scale,
+                        cautious_scale,
+                        cautious,
+                        cautious_wd,
+                    );
                     m_out[i] = m_new;
                     v_out[i] = v_new;
                     p_out[i] = p_new;
@@ -2523,7 +3267,16 @@ mod cubecl_impl {
                                 v_v[k] * beta2 + gk * gk * one_minus_b2
                             };
                             let dk = (vk * inv_bc2).sqrt() + eps;
-                            p_v[k] = p_v[k] * wd_scale - (mk * step_size) / dk;
+                            let uk = (mk * step_size) / dk;
+                            p_v[k] = apply_param_update_scalar(
+                                p_v[k],
+                                uk,
+                                gk,
+                                wd_scale,
+                                cautious_scale,
+                                cautious,
+                                cautious_wd,
+                            );
                             m_v[k] = mk;
                             v_v[k] = vk;
                         }
@@ -2537,7 +3290,7 @@ mod cubecl_impl {
         }
     }
 
-    /// Wave 36B: Single-CTA AdamW+EMA slot body reusing caller-owned SMEM across grouped slots.
+    /// Wave 36B / Wave 44D: Single-CTA AdamW+EMA slot body reusing caller-owned SMEM across grouped slots.
     #[cfg(feature = "gpu-cuda")]
     #[cube]
     #[allow(clippy::too_many_arguments, clippy::assign_op_pattern)]
@@ -2567,6 +3320,8 @@ mod cubecl_impl {
         len_vec: usize,
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
+        #[comptime] cautious: bool,
+        #[comptime] cautious_wd: bool,
     ) {
         let tid = UNIT_POS_X as usize;
 
@@ -2600,9 +3355,85 @@ mod cubecl_impl {
         let step_v = Vector::<f32, N>::new(step_size);
         let ibc2_v = Vector::<f32, N>::new(inv_bc2);
         let eps_v = Vector::<f32, N>::new(eps);
-        let wd_v = Vector::<f32, N>::new(wd_scale);
         let ed_v = Vector::<f32, N>::new(ema_decay);
         let eom_v = Vector::<f32, N>::new(ema_one_minus);
+
+        let cautious_scale = if comptime!(cautious) {
+            let mut local_agree = 0.0f32;
+            if comptime!(has_clip) {
+                if clip_scale >= 0.0f32 {
+                    let mut i = tid;
+                    while i < len_vec {
+                        let g = grad[i] * clip_v;
+                        let m_new = if comptime!(init_mv) {
+                            g * omb1_v
+                        } else {
+                            m_in[i] * b1_v + g * omb1_v
+                        };
+                        let v_new = if comptime!(init_mv) {
+                            g * g * omb2_v
+                        } else {
+                            v_in[i] * b2_v + g * g * omb2_v
+                        };
+                        let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                        let u_raw = (m_new * step_v) / denom;
+                        local_agree += vec_count_agree(u_raw, g);
+                        i += 256;
+                    }
+                }
+            } else {
+                let mut i = tid;
+                while i < len_vec {
+                    let g_raw = grad[i];
+                    if vec_all_safe_grad(g_raw) {
+                        let m_new = if comptime!(init_mv) {
+                            g_raw * omb1_v
+                        } else {
+                            m_in[i] * b1_v + g_raw * omb1_v
+                        };
+                        let v_new = if comptime!(init_mv) {
+                            g_raw * g_raw * omb2_v
+                        } else {
+                            v_in[i] * b2_v + g_raw * g_raw * omb2_v
+                        };
+                        let denom = (v_new * ibc2_v).sqrt() + eps_v;
+                        let u_raw = (m_new * step_v) / denom;
+                        local_agree += vec_count_agree(u_raw, g_raw);
+                    } else {
+                        let m_v = if comptime!(init_mv) { zero_v } else { m_in[i] };
+                        let v_v = if comptime!(init_mv) { zero_v } else { v_in[i] };
+                        let vs = comptime!(g_raw.size());
+                        #[unroll]
+                        for k in 0..vs {
+                            let gk = g_raw[k];
+                            if is_safe_grad_f32(gk) {
+                                let mk = if comptime!(init_mv) {
+                                    gk * one_minus_b1
+                                } else {
+                                    m_v[k] * beta1 + gk * one_minus_b1
+                                };
+                                let vk = if comptime!(init_mv) {
+                                    gk * gk * one_minus_b2
+                                } else {
+                                    v_v[k] * beta2 + gk * gk * one_minus_b2
+                                };
+                                let dk = (vk * inv_bc2).sqrt() + eps;
+                                let uk = (mk * step_size) / dk;
+                                if uk * gk > 0.0f32 {
+                                    local_agree += 1.0f32;
+                                }
+                            }
+                        }
+                    }
+                    i += 256;
+                }
+            }
+            let total_agree = block_sum_256_broadcast_smem(smem_f32, local_agree);
+            let len_scalars = (len_vec * comptime!(zero_v.size())) as f32;
+            safe_cautious_scale(total_agree, len_scalars)
+        } else {
+            f32::new(1.0f32)
+        };
 
         if comptime!(has_clip) {
             if clip_scale < 0.0f32 {
@@ -2629,7 +3460,16 @@ mod cubecl_impl {
                         v_in[i] * b2_v + g * g * omb2_v
                     };
                     let denom = (v_new * ibc2_v).sqrt() + eps_v;
-                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let u_raw = (m_new * step_v) / denom;
+                    let p_new = apply_param_update_vec(
+                        p_in[i],
+                        u_raw,
+                        g,
+                        wd_scale,
+                        cautious_scale,
+                        cautious,
+                        cautious_wd,
+                    );
                     let e_new = ema_in[i] * ed_v + p_new * eom_v;
                     m_out[i] = m_new;
                     v_out[i] = v_new;
@@ -2654,7 +3494,16 @@ mod cubecl_impl {
                         v_in[i] * b2_v + g_raw * g_raw * omb2_v
                     };
                     let denom = (v_new * ibc2_v).sqrt() + eps_v;
-                    let p_new = p_in[i] * wd_v - (m_new * step_v) / denom;
+                    let u_raw = (m_new * step_v) / denom;
+                    let p_new = apply_param_update_vec(
+                        p_in[i],
+                        u_raw,
+                        g_raw,
+                        wd_scale,
+                        cautious_scale,
+                        cautious,
+                        cautious_wd,
+                    );
                     let e_new = ema_in[i] * ed_v + p_new * eom_v;
                     m_out[i] = m_new;
                     v_out[i] = v_new;
@@ -2681,7 +3530,16 @@ mod cubecl_impl {
                                 v_v[k] * beta2 + gk * gk * one_minus_b2
                             };
                             let dk = (vk * inv_bc2).sqrt() + eps;
-                            let pk = p_v[k] * wd_scale - (mk * step_size) / dk;
+                            let uk = (mk * step_size) / dk;
+                            let pk = apply_param_update_scalar(
+                                p_v[k],
+                                uk,
+                                gk,
+                                wd_scale,
+                                cautious_scale,
+                                cautious,
+                                cautious_wd,
+                            );
                             p_v[k] = pk;
                             m_v[k] = mk;
                             v_v[k] = vk;
@@ -2699,15 +3557,15 @@ mod cubecl_impl {
     }
 
     // ------------------------------------------------------------------------
-    // Kernel 1C / 1D (Wave 36B): Multi-Tensor Grouped Small-Tensor CUDA AdamW [+ EMA]
+    // Kernel 1C / 1D (Wave 36B / Wave 44D): Multi-Tensor Grouped Small-Tensor CUDA AdamW [+ EMA]
     // Launches `G` CTAs (`CubeCount::Static(G, 1, 1)`), 1 CTA (256 threads) per parameter.
-    // Distinct `*_w36b_kernel` names avoid CubeCL 0.10.0 on-disk PTX cache collisions.
+    // Distinct `*_w44d_kernel` names avoid CubeCL 0.10.0 on-disk PTX cache collisions.
     // ------------------------------------------------------------------------
 
     #[cfg(feature = "gpu-cuda")]
     #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
-    fn fused_adamw_grouped_w38c_kernel<N: Size>(
+    fn fused_adamw_grouped_w44d_kernel<N: Size>(
         p_ins: &Sequence<Array<Vector<f32, N>>>,
         grads: &Sequence<Array<Vector<f32, N>>>,
         m_ins: &Sequence<Array<Vector<f32, N>>>,
@@ -2728,6 +3586,8 @@ mod cubecl_impl {
         #[comptime] num_slots: usize,
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
+        #[comptime] cautious: bool,
+        #[comptime] cautious_wd: bool,
     ) {
         let cta = CUBE_POS_X as usize;
         let mut smem_f32 = SharedMemory::<f32>::new(256usize);
@@ -2757,6 +3617,8 @@ mod cubecl_impl {
                     *len_vecs.index(slot),
                     has_clip,
                     init_mv,
+                    cautious,
+                    cautious_wd,
                 );
                 terminate!();
             }
@@ -2766,7 +3628,7 @@ mod cubecl_impl {
     #[cfg(feature = "gpu-cuda")]
     #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
-    fn fused_adamw_grouped_ema_w38c_kernel<N: Size>(
+    fn fused_adamw_grouped_ema_w44d_kernel<N: Size>(
         p_ins: &Sequence<Array<Vector<f32, N>>>,
         grads: &Sequence<Array<Vector<f32, N>>>,
         m_ins: &Sequence<Array<Vector<f32, N>>>,
@@ -2791,6 +3653,8 @@ mod cubecl_impl {
         #[comptime] num_slots: usize,
         #[comptime] has_clip: bool,
         #[comptime] init_mv: bool,
+        #[comptime] cautious: bool,
+        #[comptime] cautious_wd: bool,
     ) {
         let cta = CUBE_POS_X as usize;
         let mut smem_f32 = SharedMemory::<f32>::new(256usize);
@@ -2824,6 +3688,8 @@ mod cubecl_impl {
                     *len_vecs.index(slot),
                     has_clip,
                     init_mv,
+                    cautious,
+                    cautious_wd,
                 );
                 terminate!();
             }
@@ -2941,7 +3807,7 @@ mod cubecl_impl {
                     let cube_count = CubeCount::Static(1, 1, 1);
                     if let (Some(ema_o), Some(eff_decay)) = (ema_out.as_ref(), s.ema_eff_decay) {
                         unsafe {
-                            fused_adamw_small_ema_w38c_kernel::launch_unchecked(
+                            fused_adamw_small_ema_w44d_kernel::launch_unchecked(
                                 &p_out.client,
                                 cube_count,
                                 cube_dim,
@@ -2969,11 +3835,13 @@ mod cubecl_impl {
                                 len_vec,
                                 has_clip,
                                 init_mv,
+                                s.cautious,
+                                s.cautious_wd,
                             );
                         }
                     } else {
                         unsafe {
-                            fused_adamw_small_w38c_kernel::launch_unchecked(
+                            fused_adamw_small_w44d_kernel::launch_unchecked(
                                 &p_out.client,
                                 cube_count,
                                 cube_dim,
@@ -2997,40 +3865,71 @@ mod cubecl_impl {
                                 len_vec,
                                 has_clip,
                                 init_mv,
+                                s.cautious,
+                                s.cautious_wd,
                             );
                         }
                     }
                 } else {
-                    let (partials_buf, num_partials) = if has_clip {
+                    let (partials_buf, num_partials) = if has_clip || s.cautious {
                         let k = len_vec.div_ceil(256).clamp(1, MAX_NORM_PARTIAL_BLOCKS);
+                        let partials_len = if s.cautious { k * 2 } else { k };
                         let partials = empty_device_contiguous_dtype(
                             p_in.client.clone(),
                             p_in.device.clone(),
-                            Shape::from([k]),
+                            Shape::from([partials_len]),
                             DType::F32,
                         );
-                        unsafe {
-                            grad_norm_sq_partials_v2_kernel::launch_unchecked(
-                                &p_out.client,
-                                CubeCount::Static(k as u32, 1, 1),
-                                cube_dim,
-                                vec_size,
-                                grad.clone().into_array_arg(),
-                                partials.clone().into_array_arg(),
-                                len_vec,
-                                k,
-                            );
+                        if has_clip {
+                            unsafe {
+                                grad_norm_sq_partials_v2_kernel::launch_unchecked(
+                                    &p_out.client,
+                                    CubeCount::Static(k as u32, 1, 1),
+                                    cube_dim,
+                                    vec_size,
+                                    grad.clone().into_array_arg(),
+                                    partials.clone().into_array_arg(),
+                                    len_vec,
+                                    k,
+                                );
+                            }
+                        }
+                        if s.cautious {
+                            unsafe {
+                                cautious_agree_partials_w44d_kernel::launch_unchecked(
+                                    &p_out.client,
+                                    CubeCount::Static(k as u32, 1, 1),
+                                    cube_dim,
+                                    vec_size,
+                                    grad.clone().into_array_arg(),
+                                    m_ref.clone().into_array_arg(),
+                                    v_ref.clone().into_array_arg(),
+                                    partials.clone().into_array_arg(),
+                                    s.beta1,
+                                    s.one_minus_b1,
+                                    s.beta2,
+                                    s.one_minus_b2,
+                                    s.step_size,
+                                    s.inv_bc2,
+                                    s.eps,
+                                    max_norm,
+                                    len_vec,
+                                    k,
+                                    has_clip,
+                                    init_mv,
+                                );
+                            }
                         }
                         (partials, k)
                     } else {
-                        // Dead-code eliminated by `comptime!(has_clip)`.
+                        // Dead-code eliminated by `comptime!(has_clip)` / `comptime!(cautious)`.
                         (p_in.clone(), 0usize)
                     };
 
                     let grid = CubeCount::Static(len_vec.div_ceil(256) as u32, 1, 1);
                     if let (Some(ema_o), Some(eff_decay)) = (ema_out.as_ref(), s.ema_eff_decay) {
                         unsafe {
-                            fused_adamw_large_ema_w38c_kernel::launch_unchecked(
+                            fused_adamw_large_ema_w44d_kernel::launch_unchecked(
                                 &p_out.client,
                                 grid,
                                 cube_dim,
@@ -3060,11 +3959,13 @@ mod cubecl_impl {
                                 len_vec,
                                 has_clip,
                                 init_mv,
+                                s.cautious,
+                                s.cautious_wd,
                             );
                         }
                     } else {
                         unsafe {
-                            fused_adamw_large_w38c_kernel::launch_unchecked(
+                            fused_adamw_large_w44d_kernel::launch_unchecked(
                                 &p_out.client,
                                 grid,
                                 cube_dim,
@@ -3090,6 +3991,8 @@ mod cubecl_impl {
                                 len_vec,
                                 has_clip,
                                 init_mv,
+                                s.cautious,
+                                s.cautious_wd,
                             );
                         }
                     }
@@ -3506,6 +4409,8 @@ mod cubecl_impl {
         wd_scale: f32,
         max_grad_norm: Option<f32>,
         ema_eff_decay: Option<f32>,
+        cautious: bool,
+        cautious_wd: bool,
     }
 
     #[cfg(feature = "gpu-cuda")]
@@ -3615,7 +4520,7 @@ mod cubecl_impl {
 
                 if let Some(eff_decay) = self.ema_eff_decay {
                     unsafe {
-                        fused_adamw_grouped_ema_w38c_kernel::launch_unchecked(
+                        fused_adamw_grouped_ema_w44d_kernel::launch_unchecked(
                             &client,
                             cube_count,
                             cube_dim,
@@ -3644,11 +4549,13 @@ mod cubecl_impl {
                             num_slots,
                             has_clip,
                             self.init_mv,
+                            self.cautious,
+                            self.cautious_wd,
                         );
                     }
                 } else {
                     unsafe {
-                        fused_adamw_grouped_w38c_kernel::launch_unchecked(
+                        fused_adamw_grouped_w44d_kernel::launch_unchecked(
                             &client,
                             cube_count,
                             cube_dim,
@@ -3673,6 +4580,8 @@ mod cubecl_impl {
                             num_slots,
                             has_clip,
                             self.init_mv,
+                            self.cautious,
+                            self.cautious_wd,
                         );
                     }
                 }
@@ -3799,6 +4708,8 @@ mod cubecl_impl {
             wd_scale: first_s.wd_scale,
             max_grad_norm: first_s.max_grad_norm,
             ema_eff_decay: first_s.ema_eff_decay,
+            cautious: first_s.cautious,
+            cautious_wd: first_s.cautious_wd,
         };
 
         let mut outs = client.register(streams, ir, op).into_iter();
@@ -3863,7 +4774,7 @@ mod tests {
         (0..n).map(|_| (rng.next_f32() * 2.0 - 1.0) * scale).collect()
     }
 
-    /// Exact CPU FP64/FP32 scalar reference for one parameter step (clip + AdamW + optional EMA).
+    /// Exact CPU FP64/FP32 scalar reference for one parameter step (clip + AdamW + optional C-AdamW/CWD + optional EMA).
     #[allow(clippy::too_many_arguments)]
     fn cpu_ref_adamw_step(
         p: &mut [f32],
@@ -3884,13 +4795,52 @@ mod tests {
         } else {
             1.0f32
         };
-        let mut ema_opt = ema;
+
+        let mut u_buf = vec![0.0f32; p.len()];
+        let mut g_buf = vec![0.0f32; p.len()];
+        let mut agree_count = 0usize;
         for i in 0..p.len() {
             let gi = g[i] * clip_scale;
             m[i] = m[i] * s.beta1 + gi * s.one_minus_b1;
             v[i] = v[i] * s.beta2 + gi * gi * s.one_minus_b2;
             let denom = (v[i] * s.inv_bc2).sqrt() + s.eps;
-            p[i] = p[i] * s.wd_scale - (m[i] * s.step_size) / denom;
+            let u = (m[i] * s.step_size) / denom;
+            u_buf[i] = u;
+            g_buf[i] = gi;
+            if s.cautious && u * gi > 0.0f32 {
+                agree_count += 1;
+            }
+        }
+        let cautious_scale = if s.cautious {
+            let frac = (agree_count as f32 / (p.len().max(1) as f32)).max(CAUTIOUS_AGREE_FLOOR);
+            1.0f32 / frac
+        } else {
+            1.0f32
+        };
+
+        let mut ema_opt = ema;
+        for i in 0..p.len() {
+            let u = u_buf[i];
+            let gi = g_buf[i];
+            let p_dec = if s.cautious_wd {
+                if u * p[i] >= 0.0f32 {
+                    p[i] * s.wd_scale
+                } else {
+                    p[i]
+                }
+            } else {
+                p[i] * s.wd_scale
+            };
+            let u_eff = if s.cautious {
+                if u * gi > 0.0f32 {
+                    u * cautious_scale
+                } else {
+                    0.0f32
+                }
+            } else {
+                u
+            };
+            p[i] = p_dec - u_eff;
             if let (Some(e), Some(ed)) = (ema_opt.as_deref_mut(), ema_eff_decay) {
                 e[i] = e[i] * ed + p[i] * (1.0 - ed);
             }
@@ -4254,6 +5204,161 @@ mod tests {
         }
     }
 
+    /// Verifies Cautious AdamW (`cautious`) and Cautious Weight Decay (`cautious_wd`) across all
+    /// 4 `(cautious, cautious_wd)` combinations, small (`<= 4096`) and large (`> 4096`) tensors,
+    /// odd/even/4-aligned lengths, clip on/off, EMA on/off, all-disagreeing gradients, zero grads,
+    /// and non-finite/overflow guards, checking exact parity against both the CPU scalar reference
+    /// AND the portable Burn fallback (`use_cubecl_fused(false)`).
+    fn verify_cautious_and_cwd_parity<B: AutodiffBackend>(device: &B::Device, tol: f32) {
+        let combos = [(false, false), (true, false), (false, true), (true, true)];
+        let lengths = [3usize, 16, 63, 4096, 4097, 5003];
+
+        for &(cautious, cautious_wd) in &combos {
+            for (li, &len) in lengths.iter().enumerate() {
+                for &clip_opt in &[Some(0.75f32), None] {
+                    for &ema_opt in &[Some(0.95f32), None] {
+                        let cfg = V4FusedAdamWConfig::new()
+                            .with_beta1(0.9)
+                            .with_beta2(0.999)
+                            .with_eps(1e-8)
+                            .with_weight_decay(0.05)
+                            .with_max_grad_norm(clip_opt)
+                            .with_ema_decay(ema_opt)
+                            .with_cautious(cautious)
+                            .with_cautious_wd(cautious_wd);
+
+                        let init_w = rand_vec(len, 44_000 + li as u64, 0.8);
+                        let make_mod = || DummyParamModule::<B> {
+                            w: Param::from_tensor(
+                                Tensor::<B, 1>::from_data(TensorData::new(init_w.clone(), [len]), device)
+                                    .require_grad(),
+                            ),
+                            frozen: Param::from_tensor(
+                                Tensor::<B, 1>::from_data(TensorData::new(vec![0.25f32; 4], [4]), device)
+                                    .require_grad(),
+                            ),
+                        };
+
+                        let mut m_fused = make_mod();
+                        let mut m_burn = make_mod();
+                        let mut o_fused = cfg.init::<B>().with_cubecl_fused(true);
+                        let mut o_burn = cfg.init::<B>().with_cubecl_fused(false);
+
+                        let mut ref_p = init_w.clone();
+                        let mut ref_m = vec![0.0f32; len];
+                        let mut ref_v = vec![0.0f32; len];
+                        let mut ref_ema = init_w.clone();
+                        let mut ema_steps = 0u64;
+
+                        // Step 1: positive push establishes strong momentum `m > 0`.
+                        // Step 2: reversed tiny negative grad (`-0.01`) so `m_new > 0` while `g < 0`
+                        //         -> 100% DISAGREEMENT (`agree_frac == 0.0` -> exercises floor!).
+                        // Step 3: mixed signs (~50% agree, ~50% disagree; exercises partial CWD too).
+                        // Step 4: all-zero gradient (no NaN/Inf).
+                        // Step 5: mixed random large gradient (triggers L2 clip when enabled).
+                        let lr = 5e-3f64;
+                        for step in 1..=5u64 {
+                            let g_vec = match step {
+                                1 => vec![1.0f32; len],
+                                2 => vec![-0.01f32; len],
+                                3 => (0..len)
+                                    .map(|i| if i % 2 == 0 { 0.4f32 } else { -0.02f32 })
+                                    .collect(),
+                                4 => vec![0.0f32; len],
+                                _ => rand_vec(len, 44_500 + li as u64, 3.0),
+                            };
+                            let gt = Tensor::<B::InnerBackend, 1>::from_data(
+                                TensorData::new(g_vec.clone(), [len]),
+                                device,
+                            );
+                            let mut gp_f = MapGradProvider::<B::InnerBackend> { map: HashMap::new() };
+                            gp_f.map.insert(m_fused.w.id, gt.clone());
+                            let mut gp_b = MapGradProvider::<B::InnerBackend> { map: HashMap::new() };
+                            gp_b.map.insert(m_burn.w.id, gt);
+
+                            m_fused = o_fused.step_with(lr, m_fused, &mut gp_f);
+                            m_burn = o_burn.step_with(lr, m_burn, &mut gp_b);
+
+                            let ema_eff = ema_opt.map(|d| {
+                                ema_steps += 1;
+                                d.min((1.0 + ema_steps as f32) / (10.0 + ema_steps as f32))
+                            });
+                            cpu_ref_adamw_step(
+                                &mut ref_p,
+                                &g_vec,
+                                &mut ref_m,
+                                &mut ref_v,
+                                ema_opt.map(|_| ref_ema.as_mut_slice()),
+                                &cfg,
+                                lr,
+                                step,
+                                ema_eff,
+                            );
+                        }
+
+                        let p_fused = m_fused.w.val().inner().into_data().to_vec::<f32>().unwrap();
+                        let p_burn = m_burn.w.val().inner().into_data().to_vec::<f32>().unwrap();
+                        assert!(p_fused.iter().all(|v| v.is_finite()));
+                        assert!(p_burn.iter().all(|v| v.is_finite()));
+
+                        let fb_err = max_abs_diff(&p_fused, &p_burn);
+                        let ref_err = max_abs_diff(&p_fused, &ref_p);
+                        assert!(
+                            fb_err < tol && ref_err < tol,
+                            "cautious={cautious} cwd={cautious_wd} len={len} clip={clip_opt:?} ema={ema_opt:?} fb_err={fb_err:.2e} ref_err={ref_err:.2e}"
+                        );
+
+                        if ema_opt.is_some() {
+                            let ef = o_fused.state_snapshot(m_fused.w.id).unwrap().ema.unwrap();
+                            let eb = o_burn.state_snapshot(m_burn.w.id).unwrap().ema.unwrap();
+                            assert!(max_abs_diff(&ef, &eb) < tol);
+                            assert!(max_abs_diff(&ef, &ref_ema) < tol);
+                        }
+
+                        // Edge case: inject NaN, +Inf, and overflow (1e20) -> fused == burn fallback & all finite!
+                        let mut g_bad = rand_vec(len, 44_999 + li as u64, 0.3);
+                        g_bad[0] = f32::NAN;
+                        if len > 1 {
+                            g_bad[1] = f32::INFINITY;
+                        }
+                        if len > 2 {
+                            g_bad[2] = 1e20f32;
+                        }
+                        let gt_bad = Tensor::<B::InnerBackend, 1>::from_data(
+                            TensorData::new(g_bad, [len]),
+                            device,
+                        );
+                        let mut gp_f = MapGradProvider::<B::InnerBackend> { map: HashMap::new() };
+                        gp_f.map.insert(m_fused.w.id, gt_bad.clone());
+                        let mut gp_b = MapGradProvider::<B::InnerBackend> { map: HashMap::new() };
+                        gp_b.map.insert(m_burn.w.id, gt_bad);
+                        m_fused = o_fused.step_with(lr, m_fused, &mut gp_f);
+                        m_burn = o_burn.step_with(lr, m_burn, &mut gp_b);
+
+                        let p_f_bad = m_fused.w.val().inner().into_data().to_vec::<f32>().unwrap();
+                        let p_b_bad = m_burn.w.val().inner().into_data().to_vec::<f32>().unwrap();
+                        assert!(p_f_bad.iter().all(|v| v.is_finite()));
+                        assert!(p_b_bad.iter().all(|v| v.is_finite()));
+                        let bad_err = max_abs_diff(&p_f_bad, &p_b_bad);
+                        assert!(
+                            bad_err < tol,
+                            "bad-grad parity cautious={cautious} cwd={cautious_wd} len={len} clip={clip_opt:?} err={bad_err:.2e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "burn-ndarray")]
+    #[test]
+    fn v4_optim_ndarray_cautious_and_cwd_parity() {
+        use burn_ndarray::NdArray;
+        type B = Autodiff<NdArray<f32>>;
+        let device = Default::default();
+        verify_cautious_and_cwd_parity::<B>(&device, 1e-5);
+    }
+
     #[cfg(feature = "burn-ndarray")]
     #[test]
     fn v4_optim_ndarray_non_finite_grad_guards() {
@@ -4358,6 +5463,17 @@ mod tests {
         type AdWgpu = Autodiff<Wgpu<f32, i32>, NoCheckpointing>;
         let device = WgpuDevice::default();
         verify_scalar_lengths_and_edge_cases::<AdWgpu>(&device, 1e-6);
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    #[ignore = "Requires real hardware WGPU adapter (Vulkan/DX12/Metal); run with --ignored --nocapture --test-threads=1"]
+    #[test]
+    fn v4_optim_wgpu_cautious_and_cwd_parity() {
+        use burn_autodiff::checkpoint::strategy::NoCheckpointing;
+        use burn_wgpu::{Wgpu, WgpuDevice};
+        type AdWgpu = Autodiff<Wgpu<f32, i32>, NoCheckpointing>;
+        let device = WgpuDevice::default();
+        verify_cautious_and_cwd_parity::<AdWgpu>(&device, 1e-5);
     }
 
     #[cfg(feature = "gpu-wgpu")]
@@ -4576,6 +5692,21 @@ mod tests {
         fn v4_optim_cuda_scalar_tails_and_edge_cases() {
             let device = CudaDevice::default();
             verify_scalar_lengths_and_edge_cases::<AdCuda>(&device, 1e-6);
+        }
+
+        #[test]
+        fn v4_optim_cuda_cautious_and_cwd_parity() {
+            let _guard = Wave36bOptimGuard::new();
+            let device = CudaDevice::default();
+
+            // 1. Single-CTA (`<= 4096`) and Large 2-stage (`> 4096`) parity vs Burn fallback & CPU ref.
+            set_wave36b_adamw_group_size(1);
+            verify_cautious_and_cwd_parity::<AdCuda>(&device, 1e-5);
+
+            // 2. Grouped G=8 parity vs Burn fallback across all 4 `(cautious, cautious_wd)` combos.
+            set_wave36b_adamw_group_size(8);
+            verify_cautious_and_cwd_parity::<AdCuda>(&device, 1e-5);
+            set_wave36b_adamw_group_size(DEFAULT_CUDA_GROUPED_SMALL_ARITY);
         }
 
         #[test]

@@ -5,18 +5,21 @@ pub mod distill;
 pub mod gating;
 pub mod infer_server;
 pub mod pipeline;
+pub mod power_ema;
 pub mod prune;
 pub mod replay;
 pub mod weights;
 
 pub use distill::{
-    CalibrationMetrics, CheckpointFormat, DEFAULT_MIN_TEACHER_RATIO, DistillConfig,
-    DistillLadderSpec, DistillTeacherTargets, ParetoFrontier, ParetoPoint,
-    compute_calibration_metrics, distill_q_mse_f32, distill_value_kl_f32, format_pareto_table,
-    masked_softmax_temp, masked_t2_kl_loss_f32, pareto_frontier, select_smallest_within_gate,
+    CalibrationMetrics, CheckpointFormat, DAPO_DEFAULT_EPS_HIGH, DAPO_DEFAULT_EPS_LOW,
+    DEFAULT_MIN_TEACHER_RATIO, DistillConfig, DistillLadderSpec, DistillTeacherTargets,
+    ParetoFrontier, ParetoPoint, compute_calibration_metrics, dapo_clipped_surrogate_loss,
+    dapo_clipped_surrogate_loss_checked, distill_q_mse_f32, distill_value_kl_f32,
+    filter_zero_variance_group, format_pareto_table, masked_softmax_temp, masked_t2_kl_loss_f32,
+    pareto_frontier, select_smallest_within_gate,
 };
 #[cfg(feature = "burn-backend")]
-pub use distill::masked_t2_kl_loss;
+pub use distill::{dapo_clipped_surrogate_loss_burn, masked_t2_kl_loss};
 
 pub use gating::{
     ChampionGate, ExperimentLedger, ExperimentRecord, IterTelemetry, TelemetryWriter,
@@ -27,9 +30,13 @@ pub use infer_server::{
 pub use pipeline::{
     BatchPrefetcher, BucketStats, CpuNetBench, DEFAULT_PREFETCH_DEPTH, DeviceTarget, DispatchKey,
     DispatchPolicyConfig, GpuTiming, LoadBalancer, OpKind, ReplayRatioConfig, RolloutBatch,
-    RolloutStats, SelfPlayConfig, bench_cpu_net, can_overlap_next_iter, collect_rollouts_parallel,
-    deterministic_iter_seed, effective_lr_cosine_with_rewarm, ingest_batch_drain,
-    keep_fast_step_hash, run_iteration_consuming, run_overlapped_iteration,
+    RolloutStats, SelfPlayConfig, WsdLrSchedule, bench_cpu_net, can_overlap_next_iter,
+    collect_rollouts_parallel, deterministic_iter_seed, effective_lr_cosine_with_rewarm,
+    ingest_batch_drain, keep_fast_step_hash, run_iteration_consuming, run_overlapped_iteration,
+};
+pub use power_ema::{
+    MAX_POWER_EMA_REL_WIDTH, PowerEmaBank, PowerEmaProfile, PowerEmaSnapshot,
+    solve_post_hoc_ema_weights, synthesize_post_hoc_ema,
 };
 pub use prune::{TaylorChannelAccumulator, TaylorPruneConfig, TaylorPruneReport};
 pub use replay::{
