@@ -1,9 +1,11 @@
-//! Universal compact 2D spatial stencil network (`DW3x3 -> optional FiLM -> SiLU -> PW1x1 + residual`)
-//! and schema-versioned `.cbin` (`CSP2` v1) binary checkpoints.
+//! Universal compact 2D spatial stencil network (`DW3x3 -> optional FiLM -> SiLU -> PW1x1`)
+//! supporting both `DirectResidual` and exact finite-volume `ConservativeFlux` (`div(F) = 0`)
+//! integrators, plus schema-versioned `.cbin` (`CSP2` v1) binary checkpoints.
 //!
 //! Always compiled under `default = []` with **zero Burn/CubeCL dependencies**, **zero `unsafe`**,
 //! **0 steady-state heap allocations**, contiguous NHWC `[B, H, W, C]` runtime layout, and
-//! optional `PointwiseW8` (`W8/u7`) quantization reusing [`QuantLinearW8`].
+//! optional `PointwiseW8` (`W8/u7`) / `PointwiseW4` (`W4Group32/u7`) quantization reusing
+//! [`QuantLinearW8`] and [`QuantLinearW4`].
 
 use std::fs::File;
 use std::io::{self, BufWriter, Cursor, Read, Write};
@@ -15,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::dense_net::{
     PackedFp32Linear, assert_vnni_backend_supported, read_finite_f32_vec, write_f32_slice,
 };
-use crate::dense_quant::{QuantLinearScratch, QuantLinearW8};
+use crate::dense_quant::{QuantLinearScratch, QuantLinearW4, QuantLinearW8};
 use crate::simd::{self, SimdTier, active_tier};
 use crate::v4_vnni::{VnniBackend, active_vnni_backend};
 
@@ -59,6 +61,7 @@ pub enum Spatial2dQuantMode {
     #[default]
     Fp32 = 0,
     PointwiseW8 = 1,
+    PointwiseW4 = 2,
 }
 
 impl Spatial2dQuantMode {
@@ -71,18 +74,58 @@ impl Spatial2dQuantMode {
         match v {
             0 => Ok(Self::Fp32),
             1 => Ok(Self::PointwiseW8),
+            2 => Ok(Self::PointwiseW4),
             _ => Err(format!("unsupported spatial2d quant_mode code {v}")),
         }
     }
 }
 
-/// Configuration for a resolution-agnostic 2D residual stencil network (`C -> C`, stride 1).
+/// State update law for a 2D spatial stencil network step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum Spatial2dStepMode {
+    /// Standard per-block residual update: `x <- x + PW1x1(SiLU(FiLM(DW3x3(x))))`.
+    #[default]
+    DirectResidual = 0,
+    /// Finite-volume conservative shared-face flux update (`div(F) = 0` interior conservation).
+    ///
+    /// Blocks `0..blocks-1` refine features with standard `C -> C` residual updates, and the
+    /// final block's pointwise 1×1 layer predicts `4 * C` directional face-flux potentials
+    /// `(fx_p, fx_m, fy_p, fy_m)` (Lax-Friedrichs / Godunov flux-splitting, zero checkerboard
+    /// null-space). Shared interior faces combine adjacent cells:
+    /// - `F_x(y, x+1/2) = 0.5 * (fx_p(y, x) - fx_m(y, x+1))`
+    /// - `F_y(y+1/2, x) = 0.5 * (fy_p(y, x) - fy_m(y+1, x))`
+    ///
+    /// With zero normal flux at outer domain walls, updating the input state `x_0` via
+    /// opposite-sign divergence keeps total per-channel mass `sum_{y,x} x[b, y, x, c]`
+    /// algebraically invariant on every step.
+    ConservativeFlux = 1,
+}
+
+impl Spatial2dStepMode {
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0 => Ok(Self::DirectResidual),
+            1 => Ok(Self::ConservativeFlux),
+            _ => Err(format!("unsupported spatial2d step_mode code {v}")),
+        }
+    }
+}
+
+/// Configuration for a resolution-agnostic 2D stencil network (`C -> C`, stride 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spatial2dConfig {
     pub channels: usize,
     pub blocks: usize,
     pub cond_dim: usize,
     pub boundary: Spatial2dBoundary,
+    #[serde(default)]
+    pub step_mode: Spatial2dStepMode,
     pub schema_hash: u64,
 }
 
@@ -91,7 +134,26 @@ impl Spatial2dConfig {
     #[inline]
     pub const fn compute_schema_hash(&self, tag: &str) -> u64 {
         let h = fnv1a_schema_hash(tag, self.channels, self.blocks, self.cond_dim);
-        (h ^ (self.boundary.to_u8() as u64)).wrapping_mul(0x0000_0100_0000_01B3)
+        let h = (h ^ (self.boundary.to_u8() as u64)).wrapping_mul(0x0000_0100_0000_01B3);
+        match self.step_mode {
+            Spatial2dStepMode::DirectResidual => h,
+            Spatial2dStepMode::ConservativeFlux => {
+                (h ^ (self.step_mode.to_u8() as u64)).wrapping_mul(0x0000_0100_0000_01B3)
+            }
+        }
+    }
+
+    /// Pointwise 1×1 output dimension for `blk_idx` (`4 * C` on the final block in
+    /// [`Spatial2dStepMode::ConservativeFlux`], otherwise `C`).
+    #[inline]
+    pub(crate) fn block_pw_out_dim(&self, blk_idx: usize) -> Result<usize, String> {
+        if self.step_mode == Spatial2dStepMode::ConservativeFlux && blk_idx + 1 == self.blocks {
+            self.channels.checked_mul(4).ok_or_else(|| {
+                "ConservativeFlux PW1x1 output dimension (4 * channels) overflow".to_string()
+            })
+        } else {
+            Ok(self.channels)
+        }
     }
 
     /// Validates dimensions and overflow safety across all supported quantization codecs.
@@ -111,8 +173,13 @@ impl Spatial2dConfig {
                 return Err(format!("{name} ({v}) exceeds u32::MAX"));
             }
         }
+        let _ = self.block_pw_out_dim(self.blocks - 1)?;
         let _ = self.checked_param_count()?;
-        for q in [Spatial2dQuantMode::Fp32, Spatial2dQuantMode::PointwiseW8] {
+        for q in [
+            Spatial2dQuantMode::Fp32,
+            Spatial2dQuantMode::PointwiseW8,
+            Spatial2dQuantMode::PointwiseW4,
+        ] {
             let _ = self.expected_payload_len(q)?;
         }
         Ok(())
@@ -134,14 +201,15 @@ impl Spatial2dConfig {
     ///
     /// Canonical flat layout:
     /// 1. Optional global FiLM linear (`cond_dim > 0`): `weight[cond_dim, blocks*2*C]`, `bias[blocks*2*C]`
-    /// 2. For each block `0..blocks`:
+    /// 2. For each block `blk_idx in 0..blocks` (with `out_c = 2*C` on the last block in
+    ///    `ConservativeFlux`, else `C`):
     ///    - `dw_w[9, C]` (cross-correlation offsets `(-1,-1)..(+1,+1)`, row-major `[ky*3+kx, c]`)
     ///    - `dw_b[C]`
-    ///    - `pw_w[C, C]` (row-major `[in_c, out_c]`)
-    ///    - `pw_b[C]`
+    ///    - `pw_w[C, out_c]` (row-major `[in_c, out_c]`)
+    ///    - `pw_b[out_c]`
     pub fn checked_param_count(&self) -> Result<usize, String> {
         let c = self.channels;
-        let film_params = if self.cond_dim > 0 {
+        let mut total = if self.cond_dim > 0 {
             let film_out = self.checked_film_out_dim()?;
             self.cond_dim
                 .checked_mul(film_out)
@@ -153,19 +221,20 @@ impl Spatial2dConfig {
         let dw_params = 10usize
             .checked_mul(c)
             .ok_or_else(|| "DW3x3 parameter count overflow".to_string())?;
-        let pw_params = c
-            .checked_mul(c)
-            .and_then(|w| w.checked_add(c))
-            .ok_or_else(|| "PW1x1 parameter count overflow".to_string())?;
-        let blk_params = dw_params
-            .checked_add(pw_params)
-            .ok_or_else(|| "block parameter count overflow".to_string())?;
-        let all_blks = blk_params
-            .checked_mul(self.blocks)
-            .ok_or_else(|| "blocks parameter count overflow".to_string())?;
-        film_params
-            .checked_add(all_blks)
-            .ok_or_else(|| "total parameter count overflow".to_string())
+        for blk_idx in 0..self.blocks {
+            let out_c = self.block_pw_out_dim(blk_idx)?;
+            let pw_params = c
+                .checked_mul(out_c)
+                .and_then(|w| w.checked_add(out_c))
+                .ok_or_else(|| "PW1x1 parameter count overflow".to_string())?;
+            let blk_params = dw_params
+                .checked_add(pw_params)
+                .ok_or_else(|| "block parameter count overflow".to_string())?;
+            total = total
+                .checked_add(blk_params)
+                .ok_or_else(|| "total parameter count overflow".to_string())?;
+        }
+        Ok(total)
     }
 
     /// Total canonical FP32 parameter count. Panics if configuration overflows `usize`.
@@ -177,7 +246,7 @@ impl Spatial2dConfig {
     /// Exact byte length of the serialized `.cbin` (`CSP2` v1) payload for `quant_mode`.
     pub fn expected_payload_len(&self, quant_mode: Spatial2dQuantMode) -> Result<u64, String> {
         let c = self.channels as u64;
-        let film_bytes = if self.cond_dim > 0 {
+        let mut total = if self.cond_dim > 0 {
             let film_out = self.checked_film_out_dim()? as u64;
             (self.cond_dim as u64)
                 .checked_mul(film_out)
@@ -191,33 +260,44 @@ impl Spatial2dConfig {
             .checked_mul(10)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| "DW3x3 payload byte length overflow".to_string())?;
-        let pw_w_bytes = match quant_mode {
-            Spatial2dQuantMode::Fp32 => c
-                .checked_mul(c)
-                .and_then(|n| n.checked_mul(4))
-                .ok_or_else(|| "PW1x1 FP32 payload byte length overflow".to_string())?,
-            Spatial2dQuantMode::PointwiseW8 => {
-                let scales = c.checked_mul(4);
-                let weights = c.checked_mul(c);
-                scales
-                    .zip(weights)
-                    .and_then(|(s, w)| s.checked_add(w))
-                    .ok_or_else(|| "PW1x1 W8 payload byte length overflow".to_string())?
-            }
-        };
-        let pw_b_bytes = c
-            .checked_mul(4)
-            .ok_or_else(|| "PW1x1 bias payload byte length overflow".to_string())?;
-        let blk_bytes = dw_bytes
-            .checked_add(pw_w_bytes)
-            .and_then(|v| v.checked_add(pw_b_bytes))
-            .ok_or_else(|| "block payload byte length overflow".to_string())?;
-        let all_blks = blk_bytes
-            .checked_mul(self.blocks as u64)
-            .ok_or_else(|| "blocks payload byte length overflow".to_string())?;
-        film_bytes
-            .checked_add(all_blks)
-            .ok_or_else(|| "total payload byte length overflow".to_string())
+        for blk_idx in 0..self.blocks {
+            let out_c = self.block_pw_out_dim(blk_idx)? as u64;
+            let pw_w_bytes = match quant_mode {
+                Spatial2dQuantMode::Fp32 => c
+                    .checked_mul(out_c)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| "PW1x1 FP32 payload byte length overflow".to_string())?,
+                Spatial2dQuantMode::PointwiseW8 => {
+                    let scales = out_c.checked_mul(4);
+                    let weights = c.checked_mul(out_c);
+                    scales
+                        .zip(weights)
+                        .and_then(|(s, w)| s.checked_add(w))
+                        .ok_or_else(|| "PW1x1 W8 payload byte length overflow".to_string())?
+                }
+                Spatial2dQuantMode::PointwiseW4 => {
+                    let n_groups = c.div_ceil(32);
+                    let packed_col = c.div_ceil(2);
+                    let scales = out_c.checked_mul(n_groups).and_then(|v| v.checked_mul(2));
+                    let nibs = out_c.checked_mul(packed_col);
+                    scales
+                        .zip(nibs)
+                        .and_then(|(s, n)| s.checked_add(n))
+                        .ok_or_else(|| "PW1x1 W4 payload byte length overflow".to_string())?
+                }
+            };
+            let pw_b_bytes = out_c
+                .checked_mul(4)
+                .ok_or_else(|| "PW1x1 bias payload byte length overflow".to_string())?;
+            let blk_bytes = dw_bytes
+                .checked_add(pw_w_bytes)
+                .and_then(|v| v.checked_add(pw_b_bytes))
+                .ok_or_else(|| "block payload byte length overflow".to_string())?;
+            total = total
+                .checked_add(blk_bytes)
+                .ok_or_else(|| "total payload byte length overflow".to_string())?;
+        }
+        Ok(total)
     }
 }
 
@@ -257,12 +337,7 @@ pub fn parse_spatial2d_cbin_header(bytes: &[u8]) -> Result<Spatial2dCbinHeader, 
             "unsupported spatial2d .cbin layout code {layout} (expected {CBIN_SPATIAL2D_LAYOUT_NHWC} NHWC)"
         ));
     }
-    if bytes[11] != 0 {
-        return Err(format!(
-            "unsupported non-zero spatial2d .cbin reserved byte: 0x{:02x}",
-            bytes[11]
-        ));
-    }
+    let step_mode = Spatial2dStepMode::from_u8(bytes[11])?;
     let flags = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
     if flags != 0 {
         return Err(format!(
@@ -290,6 +365,7 @@ pub fn parse_spatial2d_cbin_header(bytes: &[u8]) -> Result<Spatial2dCbinHeader, 
         blocks,
         cond_dim,
         boundary,
+        step_mode,
         schema_hash,
     };
     config.validate()?;
@@ -348,6 +424,7 @@ fn all_finite(xs: &[f32]) -> bool {
 enum PointwiseLinear {
     Fp32(PackedFp32Linear),
     W8(QuantLinearW8),
+    W4(QuantLinearW4),
 }
 
 impl PointwiseLinear {
@@ -355,17 +432,28 @@ impl PointwiseLinear {
         quant: Spatial2dQuantMode,
         w: &[f32],
         b: &[f32],
-        c: usize,
+        in_c: usize,
+        out_c: usize,
     ) -> Result<Self, String> {
         match quant {
-            Spatial2dQuantMode::Fp32 => Ok(Self::Fp32(PackedFp32Linear::from_row_major(w, b, c, c))),
+            Spatial2dQuantMode::Fp32 => {
+                Ok(Self::Fp32(PackedFp32Linear::from_row_major(w, b, in_c, out_c)))
+            }
             Spatial2dQuantMode::PointwiseW8 => {
-                let lin = QuantLinearW8::try_from_f32_row_major(w, Some(b), c, c)
+                let lin = QuantLinearW8::try_from_f32_row_major(w, Some(b), in_c, out_c)
                     .map_err(str::to_string)?;
                 if !lin.has_all_finite_scales() {
                     return Err("non-finite W8 scale produced during PW1x1 quantization".into());
                 }
                 Ok(Self::W8(lin))
+            }
+            Spatial2dQuantMode::PointwiseW4 => {
+                let lin = QuantLinearW4::try_from_f32_row_major(w, Some(b), in_c, out_c)
+                    .map_err(str::to_string)?;
+                if !lin.has_all_finite_scales() {
+                    return Err("non-finite W4 scale produced during PW1x1 quantization".into());
+                }
+                Ok(Self::W4(lin))
             }
         }
     }
@@ -394,6 +482,42 @@ impl PointwiseLinear {
                     l.forward_add_residual_with_backend(z, pixels, q_sc, out, backend);
                 }
             }
+            Self::W4(l) => {
+                if backend == l.backend() {
+                    l.forward_add_residual(z, pixels, q_sc, out);
+                } else {
+                    l.forward_add_residual_with_backend(z, pixels, q_sc, out, backend);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn forward_into(
+        &self,
+        tier: SimdTier,
+        backend: VnniBackend,
+        z: &[f32],
+        pixels: usize,
+        q_sc: &mut QuantLinearScratch,
+        out: &mut [f32],
+    ) {
+        match self {
+            Self::Fp32(l) => l.forward(tier, z, pixels, out),
+            Self::W8(l) => {
+                if backend == l.backend() {
+                    l.forward(z, pixels, q_sc, out);
+                } else {
+                    l.forward_with_backend(z, pixels, q_sc, out, backend);
+                }
+            }
+            Self::W4(l) => {
+                if backend == l.backend() {
+                    l.forward(z, pixels, q_sc, out);
+                } else {
+                    l.forward_with_backend(z, pixels, q_sc, out, backend);
+                }
+            }
         }
     }
 
@@ -402,6 +526,7 @@ impl PointwiseLinear {
         match self {
             Self::Fp32(l) => l.ram_bytes(),
             Self::W8(l) => l.ram_bytes(),
+            Self::W4(l) => l.ram_bytes(),
         }
     }
 
@@ -411,7 +536,7 @@ impl PointwiseLinear {
                 l.unpack_into(dst);
                 Ok(())
             }
-            Self::W8(_) => {
+            Self::W8(_) | Self::W4(_) => {
                 Err("to_fp32_weights is only supported for Spatial2dQuantMode::Fp32 models".into())
             }
         }
@@ -424,21 +549,32 @@ impl PointwiseLinear {
                 l.write_w8_weights(w)?;
                 write_f32_slice(w, l.bias().expect("spatial2d PW1x1 linear has bias"))
             }
+            Self::W4(l) => {
+                l.write_w4_group32_weights(w)?;
+                write_f32_slice(w, l.bias().expect("spatial2d PW1x1 linear has bias"))
+            }
         }
     }
 
     fn read_cbin<R: Read>(
         r: &mut R,
         quant: Spatial2dQuantMode,
-        c: usize,
+        in_c: usize,
+        out_c: usize,
     ) -> Result<Self, String> {
         match quant {
-            Spatial2dQuantMode::Fp32 => Ok(Self::Fp32(PackedFp32Linear::read_cbin(r, c, c)?)),
+            Spatial2dQuantMode::Fp32 => Ok(Self::Fp32(PackedFp32Linear::read_cbin(r, in_c, out_c)?)),
             Spatial2dQuantMode::PointwiseW8 => {
-                let lin = QuantLinearW8::read_w8(r, c, c, None)
+                let lin = QuantLinearW8::read_w8(r, in_c, out_c, None)
                     .map_err(|e| format!("failed to read PW1x1 W8 weights: {e}"))?;
-                let bias = read_finite_f32_vec(r, c)?.into_boxed_slice();
+                let bias = read_finite_f32_vec(r, out_c)?.into_boxed_slice();
                 Ok(Self::W8(lin.with_bias(bias)))
+            }
+            Spatial2dQuantMode::PointwiseW4 => {
+                let lin = QuantLinearW4::read_w4_group32(r, in_c, out_c, None)
+                    .map_err(|e| format!("failed to read PW1x1 W4 weights: {e}"))?;
+                let bias = read_finite_f32_vec(r, out_c)?.into_boxed_slice();
+                Ok(Self::W4(lin.with_bias(bias)))
             }
         }
     }
@@ -836,6 +972,318 @@ fn dw3x3_image<const HAS_FILM: bool>(
 }
 
 // ---------------------------------------------------------------------------
+// Finite-Volume Conservative Shared-Face Flux Divergence (0 unsafe, 0 alloc)
+// ---------------------------------------------------------------------------
+
+/// Computes `div_y = F_y(y+1/2, x) - F_y(y-1/2, x)` for a 16-channel chunk `g` at cell `x`,
+/// where `F_y(y+1/2, x) = 0.5 * (fy_p(y, x) - fy_m(y+1, x))`.
+#[inline(always)]
+fn flux_div_y_c16<const HAS_TOP: bool, const HAS_BOT: bool>(
+    top_f: &[[f32; 16]],
+    cur_f: &[[f32; 16]],
+    bot_f: &[[f32; 16]],
+    fy_p_idx: usize,
+    fy_m_idx: usize,
+) -> [f32; 16] {
+    match (HAS_TOP, HAS_BOT) {
+        (true, true) => {
+            let top_p = top_f[fy_p_idx];
+            let cur_p = cur_f[fy_p_idx];
+            let cur_m = cur_f[fy_m_idx];
+            let bot_m = bot_f[fy_m_idx];
+            let mut d = [0.0f32; 16];
+            for i in 0..16 {
+                let fy_top = 0.5 * (top_p[i] - cur_m[i]);
+                let fy_bot = 0.5 * (cur_p[i] - bot_m[i]);
+                d[i] = fy_bot - fy_top;
+            }
+            d
+        }
+        (false, true) => {
+            let cur_p = cur_f[fy_p_idx];
+            let bot_m = bot_f[fy_m_idx];
+            let mut d = [0.0f32; 16];
+            for i in 0..16 {
+                d[i] = 0.5 * (cur_p[i] - bot_m[i]);
+            }
+            d
+        }
+        (true, false) => {
+            let top_p = top_f[fy_p_idx];
+            let cur_m = cur_f[fy_m_idx];
+            let mut d = [0.0f32; 16];
+            for i in 0..16 {
+                d[i] = -0.5 * (top_p[i] - cur_m[i]);
+            }
+            d
+        }
+        (false, false) => [0.0f32; 16],
+    }
+}
+
+/// Vectorized branch-free row divergence for `C % 16 == 0`, carrying shared `F_x(y, x-1/2)` in
+/// registers across `x = 0..w` so every interior face uses the exact bit-identical IEEE-754 float.
+#[allow(clippy::too_many_arguments)]
+fn apply_flux_row_c16<const HAS_TOP: bool, const HAS_BOT: bool>(
+    x0_row: &[f32],
+    top_f_row: &[f32],
+    cur_f_row: &[f32],
+    bot_f_row: &[f32],
+    out_row: &mut [f32],
+    w: usize,
+    n16: usize,
+) {
+    let row_chunks = w * n16;
+    let flux_chunks = w * 4 * n16;
+    let x0_c = &x0_row.as_chunks::<16>().0[..row_chunks];
+    let out_c = &mut out_row.as_chunks_mut::<16>().0[..row_chunks];
+    let cur_f = &cur_f_row.as_chunks::<16>().0[..flux_chunks];
+    let top_f = if HAS_TOP {
+        &top_f_row.as_chunks::<16>().0[..flux_chunks]
+    } else {
+        &[][..]
+    };
+    let bot_f = if HAS_BOT {
+        &bot_f_row.as_chunks::<16>().0[..flux_chunks]
+    } else {
+        &[][..]
+    };
+
+    let stride_f = 4 * n16;
+    let fy_p_off = 2 * n16;
+    let fy_m_off = 3 * n16;
+    if w == 1 {
+        for g in 0..n16 {
+            let div_y = flux_div_y_c16::<HAS_TOP, HAS_BOT>(
+                top_f,
+                cur_f,
+                bot_f,
+                fy_p_off + g,
+                fy_m_off + g,
+            );
+            let x0 = x0_c[g];
+            let mut dst = [0.0f32; 16];
+            for i in 0..16 {
+                dst[i] = x0[i] - div_y[i];
+            }
+            out_c[g] = dst;
+        }
+        return;
+    }
+
+    for g in 0..n16 {
+        // x = 0 (left domain wall: F_x(-1/2) = 0)
+        let fx_p0 = cur_f[g];
+        let fx_m1 = cur_f[stride_f + n16 + g];
+        let mut fx_left = [0.0f32; 16];
+        for i in 0..16 {
+            fx_left[i] = 0.5 * (fx_p0[i] - fx_m1[i]);
+        }
+        let div_y0 = flux_div_y_c16::<HAS_TOP, HAS_BOT>(
+            top_f,
+            cur_f,
+            bot_f,
+            fy_p_off + g,
+            fy_m_off + g,
+        );
+        let x0_0 = x0_c[g];
+        let mut dst0 = [0.0f32; 16];
+        for i in 0..16 {
+            dst0[i] = x0_0[i] - fx_left[i] - div_y0[i];
+        }
+        out_c[g] = dst0;
+
+        // Interior x = 1..w-1 (branch-free)
+        for x in 1..(w - 1) {
+            let f_base = x * stride_f;
+            let fx_p = cur_f[f_base + g];
+            let fx_m_next = cur_f[f_base + stride_f + n16 + g];
+            let mut fx_right = [0.0f32; 16];
+            for i in 0..16 {
+                fx_right[i] = 0.5 * (fx_p[i] - fx_m_next[i]);
+            }
+            let div_y = flux_div_y_c16::<HAS_TOP, HAS_BOT>(
+                top_f,
+                cur_f,
+                bot_f,
+                f_base + fy_p_off + g,
+                f_base + fy_m_off + g,
+            );
+            let x0 = x0_c[x * n16 + g];
+            let mut dst = [0.0f32; 16];
+            for i in 0..16 {
+                dst[i] = x0[i] - (fx_right[i] - fx_left[i]) - div_y[i];
+            }
+            out_c[x * n16 + g] = dst;
+            fx_left = fx_right;
+        }
+
+        // x = w - 1 (right domain wall: F_x(W-1/2) = 0)
+        let last_x = w - 1;
+        let last_base = last_x * stride_f;
+        let div_yl = flux_div_y_c16::<HAS_TOP, HAS_BOT>(
+            top_f,
+            cur_f,
+            bot_f,
+            last_base + fy_p_off + g,
+            last_base + fy_m_off + g,
+        );
+        let x0_l = x0_c[last_x * n16 + g];
+        let mut dst_l = [0.0f32; 16];
+        for i in 0..16 {
+            dst_l[i] = x0_l[i] - (-fx_left[i]) - div_yl[i];
+        }
+        out_c[last_x * n16 + g] = dst_l;
+    }
+}
+
+/// Generic branch-free interior row divergence for arbitrary channel count `C`.
+#[allow(clippy::too_many_arguments)]
+fn apply_flux_row_generic<const HAS_TOP: bool, const HAS_BOT: bool>(
+    x0_row: &[f32],
+    top_f_row: &[f32],
+    cur_f_row: &[f32],
+    bot_f_row: &[f32],
+    out_row: &mut [f32],
+    w: usize,
+    c: usize,
+) {
+    let stride_f = 4 * c;
+    for x in 0..w {
+        let cell_off = x * c;
+        let f_off = x * stride_f;
+        let x0_cell = &x0_row[cell_off..cell_off + c];
+        let out_cell = &mut out_row[cell_off..cell_off + c];
+        let fx_p_cur = &cur_f_row[f_off..f_off + c];
+        let fx_m_cur = &cur_f_row[f_off + c..f_off + 2 * c];
+        let fy_p_cur = &cur_f_row[f_off + 2 * c..f_off + 3 * c];
+        let fy_m_cur = &cur_f_row[f_off + 3 * c..f_off + 4 * c];
+
+        let has_left = x > 0;
+        let has_right = x + 1 < w;
+        let fx_p_prev = if has_left {
+            let po = (x - 1) * stride_f;
+            &cur_f_row[po..po + c]
+        } else {
+            &[][..]
+        };
+        let fx_m_next = if has_right {
+            let no = (x + 1) * stride_f + c;
+            &cur_f_row[no..no + c]
+        } else {
+            &[][..]
+        };
+        let fy_p_top = if HAS_TOP {
+            &top_f_row[f_off + 2 * c..f_off + 3 * c]
+        } else {
+            &[][..]
+        };
+        let fy_m_bot = if HAS_BOT {
+            &bot_f_row[f_off + 3 * c..f_off + 4 * c]
+        } else {
+            &[][..]
+        };
+
+        for ch in 0..c {
+            let div_x = match (has_left, has_right) {
+                (true, true) => {
+                    let fl = 0.5 * (fx_p_prev[ch] - fx_m_cur[ch]);
+                    let fr = 0.5 * (fx_p_cur[ch] - fx_m_next[ch]);
+                    fr - fl
+                }
+                (false, true) => 0.5 * (fx_p_cur[ch] - fx_m_next[ch]),
+                (true, false) => -0.5 * (fx_p_prev[ch] - fx_m_cur[ch]),
+                (false, false) => 0.0,
+            };
+            let div_y = match (HAS_TOP, HAS_BOT) {
+                (true, true) => {
+                    let ft = 0.5 * (fy_p_top[ch] - fy_m_cur[ch]);
+                    let fb = 0.5 * (fy_p_cur[ch] - fy_m_bot[ch]);
+                    fb - ft
+                }
+                (false, true) => 0.5 * (fy_p_cur[ch] - fy_m_bot[ch]),
+                (true, false) => -0.5 * (fy_p_top[ch] - fy_m_cur[ch]),
+                (false, false) => 0.0,
+            };
+            out_cell[ch] = x0_cell[ch] - div_x - div_y;
+        }
+    }
+}
+
+/// Applies exact shared-face conservative divergence update `out = x0 - div(F)` for one `(h, w, c)` image.
+fn apply_conservative_flux_image(
+    x0: &[f32],
+    flux: &[f32],
+    out: &mut [f32],
+    h: usize,
+    w: usize,
+    c: usize,
+) {
+    if h == 1 && w == 1 {
+        out.copy_from_slice(x0);
+        return;
+    }
+    let row_c = w * c;
+    let flux_row_c = w * 4 * c;
+    let use_c16 = c.is_multiple_of(16);
+    let n16 = c / 16;
+
+    if h == 1 {
+        if use_c16 {
+            apply_flux_row_c16::<false, false>(x0, &[], flux, &[], out, w, n16);
+        } else {
+            apply_flux_row_generic::<false, false>(x0, &[], flux, &[], out, w, c);
+        }
+        return;
+    }
+
+    // Top row (y = 0, HAS_TOP = false, HAS_BOT = true)
+    {
+        let cur_f = &flux[0..flux_row_c];
+        let bot_f = &flux[flux_row_c..2 * flux_row_c];
+        let x0_r = &x0[0..row_c];
+        let out_r = &mut out[0..row_c];
+        if use_c16 {
+            apply_flux_row_c16::<false, true>(x0_r, &[], cur_f, bot_f, out_r, w, n16);
+        } else {
+            apply_flux_row_generic::<false, true>(x0_r, &[], cur_f, bot_f, out_r, w, c);
+        }
+    }
+
+    // Interior rows (y = 1..h-1, HAS_TOP = true, HAS_BOT = true)
+    for y in 1..(h - 1) {
+        let r_off = y * row_c;
+        let f_off = y * flux_row_c;
+        let top_f = &flux[f_off - flux_row_c..f_off];
+        let cur_f = &flux[f_off..f_off + flux_row_c];
+        let bot_f = &flux[f_off + flux_row_c..f_off + 2 * flux_row_c];
+        let x0_r = &x0[r_off..r_off + row_c];
+        let out_r = &mut out[r_off..r_off + row_c];
+        if use_c16 {
+            apply_flux_row_c16::<true, true>(x0_r, top_f, cur_f, bot_f, out_r, w, n16);
+        } else {
+            apply_flux_row_generic::<true, true>(x0_r, top_f, cur_f, bot_f, out_r, w, c);
+        }
+    }
+
+    // Bottom row (y = h - 1, HAS_TOP = true, HAS_BOT = false)
+    {
+        let y = h - 1;
+        let r_off = y * row_c;
+        let f_off = y * flux_row_c;
+        let top_f = &flux[f_off - flux_row_c..f_off];
+        let cur_f = &flux[f_off..f_off + flux_row_c];
+        let x0_r = &x0[r_off..r_off + row_c];
+        let out_r = &mut out[r_off..r_off + row_c];
+        if use_c16 {
+            apply_flux_row_c16::<true, false>(x0_r, top_f, cur_f, &[], out_r, w, n16);
+        } else {
+            apply_flux_row_generic::<true, false>(x0_r, top_f, cur_f, &[], out_r, w, c);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Public Zero-Alloc Scratch & CPU Runtime
 // ---------------------------------------------------------------------------
 
@@ -880,7 +1328,14 @@ impl Spatial2dScratch {
         } else {
             0
         };
-        sc.ensure_capacity(n_elems, pixels, cfg.channels, film_elems, quant_mode);
+        sc.ensure_capacity(
+            n_elems,
+            pixels,
+            cfg.channels,
+            film_elems,
+            quant_mode,
+            cfg.step_mode,
+        );
         sc
     }
 
@@ -892,17 +1347,25 @@ impl Spatial2dScratch {
         channels: usize,
         film_elems: usize,
         quant_mode: Spatial2dQuantMode,
+        step_mode: Spatial2dStepMode,
     ) {
-        let need_pw_tmp = if quant_mode == Spatial2dQuantMode::Fp32 {
-            n_elems
-        } else {
-            0
+        let need_pw_tmp = match step_mode {
+            Spatial2dStepMode::ConservativeFlux => n_elems
+                .checked_mul(4)
+                .expect("Spatial2dScratch::ensure_capacity: 4 * n_elems overflow"),
+            Spatial2dStepMode::DirectResidual => {
+                if quant_mode == Spatial2dQuantMode::Fp32 {
+                    n_elems
+                } else {
+                    0
+                }
+            }
         };
         if self.z.len() < n_elems || self.pw_tmp.len() < need_pw_tmp || self.film.len() < film_elems
         {
             self.grow_cold(n_elems, need_pw_tmp, film_elems);
         }
-        if quant_mode == Spatial2dQuantMode::PointwiseW8 {
+        if quant_mode != Spatial2dQuantMode::Fp32 {
             self.quant.ensure_capacity(pixels, channels);
         }
     }
@@ -930,7 +1393,8 @@ impl Spatial2dScratch {
     }
 }
 
-/// Zero-`unsafe`, zero-allocation CPU runtime for 2D residual stencil networks (`DW3x3 + FiLM + SiLU + PW1x1`).
+/// Zero-`unsafe`, zero-allocation CPU runtime for 2D stencil networks
+/// (`DW3x3 + FiLM + SiLU + PW1x1`, `DirectResidual` or `ConservativeFlux`).
 #[derive(Debug, Clone)]
 pub struct CpuSpatial2dNet {
     config: Spatial2dConfig,
@@ -984,12 +1448,13 @@ impl CpuSpatial2dNet {
         };
 
         let mut blocks = Vec::with_capacity(cfg.blocks);
-        for _ in 0..cfg.blocks {
+        for blk_idx in 0..cfg.blocks {
+            let out_c = cfg.block_pw_out_dim(blk_idx)?;
             let dw_w = Box::<[f32]>::from(take(9 * c));
             let dw_b = Box::<[f32]>::from(take(c));
-            let pw_w = take(c * c);
-            let pw_b = take(c);
-            let pw = PointwiseLinear::from_row_major(quant_mode, pw_w, pw_b, c)?;
+            let pw_w = take(c * out_c);
+            let pw_b = take(out_c);
+            let pw = PointwiseLinear::from_row_major(quant_mode, pw_w, pw_b, c, out_c)?;
             blocks.push(Spatial2dBlock { dw_w, dw_b, pw });
         }
         debug_assert_eq!(cursor, expected);
@@ -1022,18 +1487,19 @@ impl CpuSpatial2dNet {
         }
 
         let dw_bound = (1.0f32 / 9.0f32).sqrt();
-        let pw_bound = (6.0f32 / (2 * c) as f32).sqrt() * 0.25;
-        for _ in 0..cfg.blocks {
+        for blk_idx in 0..cfg.blocks {
+            let out_c = cfg.block_pw_out_dim(blk_idx)?;
+            let pw_bound = (6.0f32 / (c + out_c) as f32).sqrt() * 0.25;
             for _ in 0..(9 * c) {
                 flat.push((rng.next_f32() * 2.0 - 1.0) * dw_bound);
             }
             for _ in 0..c {
                 flat.push((rng.next_f32() * 2.0 - 1.0) * 0.02);
             }
-            for _ in 0..(c * c) {
+            for _ in 0..(c * out_c) {
                 flat.push((rng.next_f32() * 2.0 - 1.0) * pw_bound);
             }
-            for _ in 0..c {
+            for _ in 0..out_c {
                 flat.push((rng.next_f32() * 2.0 - 1.0) * 0.02);
             }
         }
@@ -1184,21 +1650,41 @@ impl CpuSpatial2dNet {
         let film_elems = b
             .checked_mul(film_stride)
             .ok_or_else(|| "b * film_out overflow".to_string())?;
-        scratch.ensure_capacity(n_elems, pixels, c, film_elems, self.quant_mode);
+        scratch.ensure_capacity(
+            n_elems,
+            pixels,
+            c,
+            film_elems,
+            self.quant_mode,
+            cfg.step_mode,
+        );
 
         let tier = self.fp32_tier;
         let backend = self.backend;
         let img_elems = hw * c;
+        let in_slice = &input_nhwc[..n_elems];
 
         if let (Some(film_lin), Some(cond)) = (&self.film_linear, cond_opt) {
             film_lin.forward(tier, &cond[..cond_elems], b, &mut scratch.film[..film_elems]);
         }
 
         let out_slice = &mut out_nhwc[..n_elems];
-        out_slice.copy_from_slice(&input_nhwc[..n_elems]);
+        let is_conservative = cfg.step_mode == Spatial2dStepMode::ConservativeFlux;
+        let last_idx = self.blocks.len() - 1;
+        // Skip initial input copy when a single ConservativeFlux block reads directly from input_nhwc.
+        if !(is_conservative && self.blocks.len() == 1) {
+            out_slice.copy_from_slice(in_slice);
+        }
 
         let has_film = self.film_linear.is_some();
         for (blk_idx, blk) in self.blocks.iter().enumerate() {
+            let is_flux_head = is_conservative && blk_idx == last_idx;
+            let src_state: &[f32] = if is_flux_head && self.blocks.len() == 1 {
+                in_slice
+            } else {
+                out_slice
+            };
+
             let z_slice = &mut scratch.z[..n_elems];
             if has_film {
                 let blk_film_off = blk_idx * 2 * c;
@@ -1208,7 +1694,7 @@ impl CpuSpatial2dNet {
                     let gamma = &scratch.film[f_base..f_base + c];
                     let beta = &scratch.film[f_base + c..f_base + 2 * c];
                     dw3x3_image::<true>(
-                        &out_slice[img_off..img_off + img_elems],
+                        &src_state[img_off..img_off + img_elems],
                         &mut z_slice[img_off..img_off + img_elems],
                         h,
                         w,
@@ -1224,7 +1710,7 @@ impl CpuSpatial2dNet {
                 for bi in 0..b {
                     let img_off = bi * img_elems;
                     dw3x3_image::<false>(
-                        &out_slice[img_off..img_off + img_elems],
+                        &src_state[img_off..img_off + img_elems],
                         &mut z_slice[img_off..img_off + img_elems],
                         h,
                         w,
@@ -1240,20 +1726,45 @@ impl CpuSpatial2dNet {
 
             simd::silu_inplace(tier, z_slice);
 
-            let pw_tmp = if self.quant_mode == Spatial2dQuantMode::Fp32 {
-                &mut scratch.pw_tmp[..n_elems]
+            if is_flux_head {
+                let flux_slice = &mut scratch.pw_tmp[..4 * n_elems];
+                blk.pw.forward_into(
+                    tier,
+                    backend,
+                    z_slice,
+                    pixels,
+                    &mut scratch.quant,
+                    flux_slice,
+                );
+                let flux_img_elems = 4 * img_elems;
+                for bi in 0..b {
+                    let img_off = bi * img_elems;
+                    let flux_off = bi * flux_img_elems;
+                    apply_conservative_flux_image(
+                        &in_slice[img_off..img_off + img_elems],
+                        &flux_slice[flux_off..flux_off + flux_img_elems],
+                        &mut out_slice[img_off..img_off + img_elems],
+                        h,
+                        w,
+                        c,
+                    );
+                }
             } else {
-                &mut [][..]
-            };
-            blk.pw.forward_add_residual(
-                tier,
-                backend,
-                z_slice,
-                pixels,
-                &mut scratch.quant,
-                pw_tmp,
-                out_slice,
-            );
+                let pw_tmp = if self.quant_mode == Spatial2dQuantMode::Fp32 {
+                    &mut scratch.pw_tmp[..n_elems]
+                } else {
+                    &mut [][..]
+                };
+                blk.pw.forward_add_residual(
+                    tier,
+                    backend,
+                    z_slice,
+                    pixels,
+                    &mut scratch.quant,
+                    pw_tmp,
+                    out_slice,
+                );
+            }
         }
 
         Ok(())
@@ -1276,7 +1787,7 @@ impl CpuSpatial2dNet {
         dst.push(cfg.boundary.to_u8());
         dst.push(self.quant_mode.to_u8());
         dst.push(CBIN_SPATIAL2D_LAYOUT_NHWC);
-        dst.push(0u8); // reserved_u8
+        dst.push(cfg.step_mode.to_u8());
         dst.extend_from_slice(&0u32.to_le_bytes()); // flags = 0
         dst.extend_from_slice(&(cfg.channels as u32).to_le_bytes());
         dst.extend_from_slice(&(cfg.blocks as u32).to_le_bytes());
@@ -1367,10 +1878,11 @@ impl CpuSpatial2dNet {
         };
 
         let mut blocks = Vec::with_capacity(cfg.blocks);
-        for _ in 0..cfg.blocks {
+        for blk_idx in 0..cfg.blocks {
+            let out_c = cfg.block_pw_out_dim(blk_idx)?;
             let dw_w = read_finite_f32_vec(&mut cursor, 9 * c)?.into_boxed_slice();
             let dw_b = read_finite_f32_vec(&mut cursor, c)?.into_boxed_slice();
-            let pw = PointwiseLinear::read_cbin(&mut cursor, q, c)?;
+            let pw = PointwiseLinear::read_cbin(&mut cursor, q, c, out_c)?;
             blocks.push(Spatial2dBlock { dw_w, dw_b, pw });
         }
 
