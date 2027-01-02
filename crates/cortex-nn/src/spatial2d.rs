@@ -544,7 +544,6 @@ impl PointwiseLinear {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn forward_add_residual(
         &self,
@@ -553,14 +552,10 @@ impl PointwiseLinear {
         z: &[f32],
         pixels: usize,
         q_sc: &mut QuantLinearScratch,
-        tmp: &mut [f32],
         out: &mut [f32],
     ) {
         match self {
-            Self::Fp32(l) => {
-                l.forward(tier, z, pixels, tmp);
-                simd::add_inplace(tier, out, tmp);
-            }
+            Self::Fp32(l) => l.forward_add_residual(tier, z, pixels, out),
             Self::W8(l) => {
                 if backend == l.backend() {
                     l.forward_add_residual(z, pixels, q_sc, out);
@@ -2381,12 +2376,10 @@ fn stream_residual_image<const HAS_FILM: bool>(
     blk: &Spatial2dBlock,
     tier: SimdTier,
     backend: VnniBackend,
-    quant_mode: Spatial2dQuantMode,
     boundary: Spatial2dBoundary,
     out_img: &mut [f32],
     z_buf: &mut [f32],
     halo_row: &mut [f32],
-    pw_tmp_buf: &mut [f32],
     q_sc: &mut QuantLinearScratch,
     gamma: &[f32],
     beta: &[f32],
@@ -2423,11 +2416,6 @@ fn stream_residual_image<const HAS_FILM: bool>(
             halo_row[..row_c].copy_from_slice(&out_img[save_off..save_off + row_c]);
         }
         simd::silu_inplace(tier, z_strip);
-        let pw_tmp = if quant_mode == Spatial2dQuantMode::Fp32 {
-            &mut pw_tmp_buf[..s_elems]
-        } else {
-            &mut [][..]
-        };
         let s_off = y0 * row_c;
         blk.pw.forward_add_residual(
             tier,
@@ -2435,7 +2423,6 @@ fn stream_residual_image<const HAS_FILM: bool>(
             z_strip,
             s_pixels,
             q_sc,
-            pw_tmp,
             &mut out_img[s_off..s_off + s_elems],
         );
         y0 += sh;
@@ -2554,15 +2541,7 @@ impl Spatial2dScratch {
                     .and_then(|v| v.checked_mul(4))
                     .and_then(|v| v.checked_mul(channels))
                     .expect("Spatial2dScratch::ensure_capacity: flux strip overflow"),
-                Spatial2dStepMode::DirectResidual => {
-                    if quant_mode == Spatial2dQuantMode::Fp32 {
-                        strip_pixels
-                            .checked_mul(channels)
-                            .expect("Spatial2dScratch::ensure_capacity: strip_pixels * channels overflow")
-                    } else {
-                        0
-                    }
-                }
+                Spatial2dStepMode::DirectResidual => 0,
             }
         };
         if self.z.len() < need_z
@@ -2591,13 +2570,7 @@ impl Spatial2dScratch {
             Spatial2dStepMode::ConservativeFlux => n_elems
                 .checked_mul(4)
                 .expect("Spatial2dScratch::ensure_capacity_full_frame: 4 * n_elems overflow"),
-            Spatial2dStepMode::DirectResidual => {
-                if quant_mode == Spatial2dQuantMode::Fp32 {
-                    n_elems
-                } else {
-                    0
-                }
-            }
+            Spatial2dStepMode::DirectResidual => 0,
         };
         if self.z.len() < n_elems || self.pw_tmp.len() < need_pw_tmp || self.film.len() < film_elems
         {
@@ -3045,12 +3018,10 @@ impl CpuSpatial2dNet {
                                 blk,
                                 tier,
                                 backend,
-                                self.quant_mode,
                                 cfg.boundary,
                                 &mut out_slice[img_off..img_off + img_elems],
                                 z_buf,
                                 halo_row,
-                                &mut scratch.pw_tmp,
                                 &mut scratch.quant,
                                 gamma,
                                 beta,
@@ -3063,12 +3034,10 @@ impl CpuSpatial2dNet {
                                 blk,
                                 tier,
                                 backend,
-                                self.quant_mode,
                                 cfg.boundary,
                                 &mut out_slice[img_off..img_off + img_elems],
                                 z_buf,
                                 halo_row,
-                                &mut scratch.pw_tmp,
                                 &mut scratch.quant,
                                 &[],
                                 &[],
@@ -3171,18 +3140,12 @@ impl CpuSpatial2dNet {
                             let s_elems = s_pixels * c;
                             let s_off = img_off + y0 * row_c;
                             let z_strip = &z_slice[s_off..s_off + s_elems];
-                            let pw_tmp = if self.quant_mode == Spatial2dQuantMode::Fp32 {
-                                &mut scratch.pw_tmp[..s_elems]
-                            } else {
-                                &mut [][..]
-                            };
                             blk.pw.forward_add_residual(
                                 tier,
                                 backend,
                                 z_strip,
                                 s_pixels,
                                 &mut scratch.quant,
-                                pw_tmp,
                                 &mut out_slice[s_off..s_off + s_elems],
                             );
                             y0 += sh;
@@ -3223,18 +3186,12 @@ impl CpuSpatial2dNet {
                     }
                 }
             } else {
-                let pw_tmp = if self.quant_mode == Spatial2dQuantMode::Fp32 {
-                    &mut scratch.pw_tmp[..n_elems]
-                } else {
-                    &mut [][..]
-                };
                 blk.pw.forward_add_residual(
                     tier,
                     backend,
                     z_slice,
                     pixels,
                     &mut scratch.quant,
-                    pw_tmp,
                     out_slice,
                 );
             }

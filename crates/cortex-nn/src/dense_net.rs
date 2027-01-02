@@ -654,6 +654,29 @@ impl PackedFp32Linear {
     }
 
     #[inline]
+    pub(crate) fn forward_add_residual(
+        &self,
+        tier: SimdTier,
+        x: &[f32],
+        rows: usize,
+        out: &mut [f32],
+    ) {
+        if rows == 0 {
+            return;
+        }
+        simd::gemm_packed64_add(
+            tier,
+            rows,
+            self.d_in,
+            self.d_out,
+            x,
+            self.w_packed.as_slice(),
+            &self.bias,
+            out,
+        );
+    }
+
+    #[inline]
     pub(crate) fn ram_bytes(&self) -> usize {
         (self.w_packed.as_slice().len() + self.bias.len()) * core::mem::size_of::<f32>()
     }
@@ -781,14 +804,10 @@ impl BodyLinear {
         x: &[f32],
         rows: usize,
         q_sc: &mut QuantLinearScratch,
-        tmp: &mut [f32],
         out: &mut [f32],
     ) {
         match self {
-            Self::Fp32(l) => {
-                l.forward(tier, x, rows, tmp);
-                simd::add_inplace(tier, out, tmp);
-            }
+            Self::Fp32(l) => l.forward_add_residual(tier, x, rows, out),
             Self::W8(l) => {
                 if backend == l.backend() {
                     l.forward_add_residual(x, rows, q_sc, out);
@@ -844,14 +863,10 @@ impl BodyLinear {
         x: &[f32],
         rows: usize,
         q_sc: &mut QuantLinearScratch,
-        tmp: &mut [f32],
         out: &mut [f32],
     ) {
         match self {
-            Self::Fp32(l) => {
-                l.forward(tier, x, rows, tmp);
-                simd::add_inplace(tier, out, tmp);
-            }
+            Self::Fp32(l) => l.forward_add_residual(tier, x, rows, out),
             Self::W8(l) => {
                 if backend == l.backend() {
                     l.forward_nnz_add_residual(x, rows, q_sc, out);
@@ -1734,7 +1749,6 @@ impl CpuDenseNet {
                             &sc.wide[..rwide],
                             rows,
                             &mut sc.quant,
-                            &mut sc.buf_b[..rh],
                             &mut sc.buf_a[..rh],
                         );
                     } else {
@@ -1744,7 +1758,6 @@ impl CpuDenseNet {
                             &sc.wide[..rwide],
                             rows,
                             &mut sc.quant,
-                            &mut sc.buf_b[..rh],
                             &mut sc.buf_a[..rh],
                         );
                     }
@@ -2745,7 +2758,6 @@ mod tests {
                         &sc.wide[..rwide],
                         rows,
                         &mut sc.quant,
-                        &mut sc.buf_b[..rh],
                         &mut sc.buf_a[..rh],
                     );
                 }
