@@ -169,6 +169,38 @@ fn plan_wgpu_cubek_row_chunks(
     Ok(ranges)
 }
 
+/// Plans contiguous `[start, end)` token chunks covering `0..total_rows`.
+/// Under Autodiff (`is_ad = true`), enforces `wgpu_cubek_padded_rows(end - start) <= max_rows`;
+/// on non-AD inference (`is_ad = false`), `cubek_safe_matmul_2d` does not pad M, so plain linear
+/// chunks of size `<= max_rows` are used without 128-row padding or odd-chunking.
+#[cfg(feature = "gpu-wgpu")]
+fn plan_wgpu_row_chunks(
+    total_rows: usize,
+    max_rows: usize,
+    is_ad: bool,
+) -> Result<Vec<(usize, usize)>, String> {
+    if is_ad {
+        return plan_wgpu_cubek_row_chunks(total_rows, max_rows);
+    }
+    if total_rows == 0 {
+        return Ok(Vec::new());
+    }
+    if max_rows == 0 {
+        return Err("single padded token row exceeds WGPU storage buffer binding limit".into());
+    }
+    if total_rows <= max_rows {
+        return Ok(vec![(0, total_rows)]);
+    }
+    let mut ranges = Vec::with_capacity(total_rows.div_ceil(max_rows));
+    let mut start = 0usize;
+    while start < total_rows {
+        let end = (start + max_rows).min(total_rows);
+        ranges.push((start, end));
+        start = end;
+    }
+    Ok(ranges)
+}
+
 /// Chooses a Split-K batch-group factor `g` for MoE matmuls while strictly avoiding
 /// `cubek-matmul 0.2.0` ghost K-stage OOB NaN boundaries (`K_group % 64 == 32` for BF16,
 /// `K_group % 32 == 16` for F32/TF32).
@@ -550,7 +582,8 @@ impl<B: Backend> V4MoeFfn<B> {
                     let max_rows = limit
                         .checked_div(router_row_bytes)
                         .map_or(t, |v| v as usize);
-                    plan_wgpu_cubek_row_chunks(t, max_rows).unwrap_or_else(|e| {
+                    let is_ad = crate::v4_burn::is_cubek_autodiff_backend::<B>();
+                    plan_wgpu_row_chunks(t, max_rows, is_ad).unwrap_or_else(|e| {
                         panic!(
                             "WGPU MoE unsupported router shape (t={t}, d={d}, k={k}, limit={limit} B): {e}"
                         )
@@ -983,6 +1016,8 @@ impl<B: Backend> V4MoeFfn<B> {
             let e_ff = self.expert_d_ff;
             let s_ff = self.shared_d_ff;
             if let Some(limit) = wgpu_moe_max_storage_buffer_bytes::<B>(&x_in.device()) {
+                let is_ad = crate::v4_burn::is_cubek_autodiff_backend::<B>();
+                let eff_rows = if is_ad { wgpu_cubek_padded_rows(t) } else { t };
                 // Wave 43A: Portable WGPU Sparse Grouped Expert GEMM + Fused Weighted SwiGLU
                 // (runs after CUDA rejection and before dense chunking; falls back cleanly to
                 // dense if toggled off, non-F32, or storage/grid limits cannot fit even 1 token).
@@ -1006,7 +1041,7 @@ impl<B: Backend> V4MoeFfn<B> {
                     let w_gu_stack = Tensor::stack::<3>(w_gus, 0);
                     let w_dn_stack = Tensor::stack::<3>(w_dns, 0);
 
-                    if wgpu_cubek_padded_rows(t) <= max_sparse_chunk {
+                    if eff_rows <= max_sparse_chunk {
                         let y_shared = self.shared.forward_opts(x_in.clone(), s_ff, false);
                         if let Ok(out) = crate::v4_wgpu_kernels::try_wgpu_fused_moe_sparse_routed(
                             x_in.clone(),
@@ -1020,7 +1055,7 @@ impl<B: Backend> V4MoeFfn<B> {
                             return out;
                         }
                     } else if let Ok(chunk_ranges) =
-                        plan_wgpu_cubek_row_chunks(t, max_sparse_chunk)
+                        plan_wgpu_row_chunks(t, max_sparse_chunk, is_ad)
                     {
                         let mut chunks = Vec::with_capacity(chunk_ranges.len());
                         let mut all_ok = true;
@@ -1074,10 +1109,9 @@ impl<B: Backend> V4MoeFfn<B> {
                         limit,
                     );
                 }
-                let padded_total_bytes =
-                    (wgpu_cubek_padded_rows(t) as u64).saturating_mul(row_bytes);
+                let padded_total_bytes = (eff_rows as u64).saturating_mul(row_bytes);
                 if row_bytes > 0 && padded_total_bytes > limit {
-                    let chunk_ranges = plan_wgpu_cubek_row_chunks(t, max_rows)
+                    let chunk_ranges = plan_wgpu_row_chunks(t, max_rows, is_ad)
                         .expect("max_rows >= 1 guarantees valid dense chunk plan");
                     let mut chunks = Vec::with_capacity(chunk_ranges.len());
                     for (start, end) in chunk_ranges {
@@ -1137,7 +1171,8 @@ impl<B: Backend> V4MoeFfn<B> {
         let max_rows = limit
             .checked_div(single_row_bytes)
             .map_or(t, |v| v as usize);
-        let chunk_ranges = plan_wgpu_cubek_row_chunks(t, max_rows).unwrap_or_else(|e| {
+        let is_ad = crate::v4_burn::is_cubek_autodiff_backend::<B>();
+        let chunk_ranges = plan_wgpu_row_chunks(t, max_rows, is_ad).unwrap_or_else(|e| {
             panic!(
                 "WGPU MoE unsupported shape in per-expert fallback (t={t}, d={d}, s_ff={s_ff}, e_ff={e_ff}, limit={limit} B): {e}"
             )
@@ -9420,5 +9455,12 @@ mod tests {
                 assert_eq!(cursor, total, "incomplete coverage for total={total} max={max_padded}");
             }
         }
+
+        // Non-AD inference skips 128-row padding / odd-chunking.
+        assert_eq!(plan_wgpu_row_chunks(64, 64, false).unwrap(), vec![(0, 64)]);
+        assert_eq!(
+            plan_wgpu_row_chunks(100, 64, false).unwrap(),
+            vec![(0, 64), (64, 100)]
+        );
     }
 }

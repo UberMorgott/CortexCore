@@ -345,6 +345,70 @@ fn wave46b_bitwise_parity_all_shapes_modes_precisions() {
 }
 
 #[test]
+fn wave47b_fused_dw_and_simd_tier_0ulp_parity() {
+    let mut rng = SplitMix64::new(47_200);
+    let tiers = supported_simd_tiers();
+    let heights = [5usize, 7, 17];
+    let mut checked = 0usize;
+
+    for &step_mode in &[
+        Spatial2dStepMode::DirectResidual,
+        Spatial2dStepMode::ConservativeFlux,
+    ] {
+        for &boundary in &[Spatial2dBoundary::ZeroPad, Spatial2dBoundary::ClampEdge] {
+            for &blocks in &[1usize, 2, 3] {
+                let cfg = make_cfg(16, blocks, 8, boundary, step_mode);
+                let weights = make_active_weights(
+                    &cfg,
+                    47_201 + (blocks as u64) * 19 + (step_mode.to_u8() as u64) * 97,
+                    0.2,
+                );
+                for &quant in &[
+                    Spatial2dQuantMode::Fp32,
+                    Spatial2dQuantMode::PointwiseW8,
+                    Spatial2dQuantMode::PointwiseW4,
+                ] {
+                    let base = CpuSpatial2dNet::from_fp32_weights(cfg, &weights, quant).unwrap();
+                    for &tier in &tiers {
+                        let net = base.clone().with_fp32_tier(tier);
+                        let mut sc_s = net.scratch();
+                        let mut sc_r = net.scratch();
+                        for &h in &heights {
+                            let (b, w, c) = (2usize, 8usize, 16usize);
+                            let x = gen_vec(&mut rng, b * h * w * c, 1.0);
+                            let cond = gen_vec(&mut rng, b * 8, 0.7);
+                            let mut out_s = vec![f32::NAN; x.len()];
+                            let mut out_r = vec![f32::NAN; x.len()];
+                            net.forward_into(&x, b, h, w, Some(&cond), &mut out_s, &mut sc_s)
+                                .unwrap();
+                            net.forward_into_full_frame_ref(
+                                &x,
+                                b,
+                                h,
+                                w,
+                                Some(&cond),
+                                &mut out_r,
+                                &mut sc_r,
+                            )
+                            .unwrap();
+                            assert_bit_exact(
+                                &out_s,
+                                &out_r,
+                                &format!(
+                                    "wave47b {tier:?} {step_mode:?} {boundary:?} {quant:?} blk={blocks} {h}x{w}x{c}"
+                                ),
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("[wave47b parity] verified {checked} fused-DW + SIMD-tier cases with 0-bit mismatch");
+}
+
+#[test]
 fn wave46b_ram_bytes_reduction_proof() {
     const MIB: f64 = (1024 * 1024) as f64;
     let cases = [

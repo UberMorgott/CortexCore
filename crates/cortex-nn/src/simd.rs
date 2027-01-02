@@ -302,6 +302,39 @@ pub(crate) fn gemm_packed64(
     b: &[f32],
     out: &mut [f32],
 ) {
+    gemm_packed64_dispatch::<false>(tier, n, d_in, d_out, inputs, w_packed, b, out);
+}
+
+/// Fused residual packed `[O/64, K, 64]` GEMM:
+/// `out[n, d_out] += inputs[n, d_in] @ w_packed + b[d_out]` (0-ULP bit-exact with
+/// `gemm_packed64` + `add_inplace`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn gemm_packed64_add(
+    tier: SimdTier,
+    n: usize,
+    d_in: usize,
+    d_out: usize,
+    inputs: &[f32],
+    w_packed: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
+    gemm_packed64_dispatch::<true>(tier, n, d_in, d_out, inputs, w_packed, b, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn gemm_packed64_dispatch<const ADD_RESIDUAL: bool>(
+    tier: SimdTier,
+    n: usize,
+    d_in: usize,
+    d_out: usize,
+    inputs: &[f32],
+    w_packed: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+) {
     let in_needed = n.checked_mul(d_in).expect("gemm_packed64: n * d_in overflow");
     let out_needed = n.checked_mul(d_out).expect("gemm_packed64: n * d_out overflow");
     assert!(
@@ -321,17 +354,19 @@ pub(crate) fn gemm_packed64(
     #[cfg(target_arch = "x86_64")]
     match tier {
         SimdTier::Avx512 => unsafe {
-            avx512::gemm_packed64(n, d_in, d_out, inputs, w_packed, b, out)
+            avx512::gemm_packed64_impl::<ADD_RESIDUAL>(n, d_in, d_out, inputs, w_packed, b, out)
         },
         SimdTier::Avx2 => unsafe {
-            avx2::gemm_packed64(n, d_in, d_out, inputs, w_packed, b, out)
+            avx2::gemm_packed64_impl::<ADD_RESIDUAL>(n, d_in, d_out, inputs, w_packed, b, out)
         },
-        SimdTier::Scalar => scalar::gemm_packed64(n, d_in, d_out, inputs, w_packed, b, out),
+        SimdTier::Scalar => {
+            scalar::gemm_packed64_impl::<ADD_RESIDUAL>(n, d_in, d_out, inputs, w_packed, b, out)
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = tier;
-        scalar::gemm_packed64(n, d_in, d_out, inputs, w_packed, b, out);
+        scalar::gemm_packed64_impl::<ADD_RESIDUAL>(n, d_in, d_out, inputs, w_packed, b, out);
     }
 }
 
@@ -2264,13 +2299,26 @@ pub(crate) mod avx512 {
         }
     }
 
+    #[inline(always)]
+    #[target_feature(enable = "avx512f,fma")]
+    unsafe fn store_ps_512<const ADD_RESIDUAL: bool>(dst: *mut f32, v: __m512) {
+        unsafe {
+            let out = if ADD_RESIDUAL {
+                _mm512_add_ps(_mm512_loadu_ps(dst), v)
+            } else {
+                v
+            };
+            _mm512_storeu_ps(dst, out);
+        }
+    }
+
     /// Specialized narrow-head 48-col AVX-512 microkernel (`8x48`, `4x48`, `2x48`, `1x48`).
     /// Single K-pass reusing each input broadcast across all 3 ZMM output vectors (`<= 28` ZMMs,
     /// zero spills), preserving ascending K order and bias initialization (0-ULP bit-exact).
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn gemm_packed_tail48(
+    unsafe fn gemm_packed_tail48<const ADD_RESIDUAL: bool>(
         n: usize,
         d_in: usize,
         d_out: usize,
@@ -2292,9 +2340,9 @@ pub(crate) mod avx512 {
                     c2 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(32)), c2);
                     wp = wp.add(64);
                 }
-                _mm512_storeu_ps(out_col, c0);
-                _mm512_storeu_ps(out_col.add(16), c1);
-                _mm512_storeu_ps(out_col.add(32), c2);
+                store_ps_512::<ADD_RESIDUAL>(out_col, c0);
+                store_ps_512::<ADD_RESIDUAL>(out_col.add(16), c1);
+                store_ps_512::<ADD_RESIDUAL>(out_col.add(32), c2);
                 return;
             }
             let mut row = 0usize;
@@ -2370,37 +2418,37 @@ pub(crate) mod avx512 {
                 }
 
                 let o0 = out_col.add(row * d_out);
-                _mm512_storeu_ps(o0, c00);
-                _mm512_storeu_ps(o0.add(16), c01);
-                _mm512_storeu_ps(o0.add(32), c02);
+                store_ps_512::<ADD_RESIDUAL>(o0, c00);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(16), c01);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(32), c02);
                 let o1 = o0.add(d_out);
-                _mm512_storeu_ps(o1, c10);
-                _mm512_storeu_ps(o1.add(16), c11);
-                _mm512_storeu_ps(o1.add(32), c12);
+                store_ps_512::<ADD_RESIDUAL>(o1, c10);
+                store_ps_512::<ADD_RESIDUAL>(o1.add(16), c11);
+                store_ps_512::<ADD_RESIDUAL>(o1.add(32), c12);
                 let o2 = o1.add(d_out);
-                _mm512_storeu_ps(o2, c20);
-                _mm512_storeu_ps(o2.add(16), c21);
-                _mm512_storeu_ps(o2.add(32), c22);
+                store_ps_512::<ADD_RESIDUAL>(o2, c20);
+                store_ps_512::<ADD_RESIDUAL>(o2.add(16), c21);
+                store_ps_512::<ADD_RESIDUAL>(o2.add(32), c22);
                 let o3 = o2.add(d_out);
-                _mm512_storeu_ps(o3, c30);
-                _mm512_storeu_ps(o3.add(16), c31);
-                _mm512_storeu_ps(o3.add(32), c32);
+                store_ps_512::<ADD_RESIDUAL>(o3, c30);
+                store_ps_512::<ADD_RESIDUAL>(o3.add(16), c31);
+                store_ps_512::<ADD_RESIDUAL>(o3.add(32), c32);
                 let o4 = o3.add(d_out);
-                _mm512_storeu_ps(o4, c40);
-                _mm512_storeu_ps(o4.add(16), c41);
-                _mm512_storeu_ps(o4.add(32), c42);
+                store_ps_512::<ADD_RESIDUAL>(o4, c40);
+                store_ps_512::<ADD_RESIDUAL>(o4.add(16), c41);
+                store_ps_512::<ADD_RESIDUAL>(o4.add(32), c42);
                 let o5 = o4.add(d_out);
-                _mm512_storeu_ps(o5, c50);
-                _mm512_storeu_ps(o5.add(16), c51);
-                _mm512_storeu_ps(o5.add(32), c52);
+                store_ps_512::<ADD_RESIDUAL>(o5, c50);
+                store_ps_512::<ADD_RESIDUAL>(o5.add(16), c51);
+                store_ps_512::<ADD_RESIDUAL>(o5.add(32), c52);
                 let o6 = o5.add(d_out);
-                _mm512_storeu_ps(o6, c60);
-                _mm512_storeu_ps(o6.add(16), c61);
-                _mm512_storeu_ps(o6.add(32), c62);
+                store_ps_512::<ADD_RESIDUAL>(o6, c60);
+                store_ps_512::<ADD_RESIDUAL>(o6.add(16), c61);
+                store_ps_512::<ADD_RESIDUAL>(o6.add(32), c62);
                 let o7 = o6.add(d_out);
-                _mm512_storeu_ps(o7, c70);
-                _mm512_storeu_ps(o7.add(16), c71);
-                _mm512_storeu_ps(o7.add(32), c72);
+                store_ps_512::<ADD_RESIDUAL>(o7, c70);
+                store_ps_512::<ADD_RESIDUAL>(o7.add(16), c71);
+                store_ps_512::<ADD_RESIDUAL>(o7.add(32), c72);
                 row += 8;
             }
             let b0 = _mm512_loadu_ps(bp);
@@ -2447,21 +2495,21 @@ pub(crate) mod avx512 {
                 }
 
                 let o0 = out_col.add(row * d_out);
-                _mm512_storeu_ps(o0, c00);
-                _mm512_storeu_ps(o0.add(16), c01);
-                _mm512_storeu_ps(o0.add(32), c02);
+                store_ps_512::<ADD_RESIDUAL>(o0, c00);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(16), c01);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(32), c02);
                 let o1 = o0.add(d_out);
-                _mm512_storeu_ps(o1, c10);
-                _mm512_storeu_ps(o1.add(16), c11);
-                _mm512_storeu_ps(o1.add(32), c12);
+                store_ps_512::<ADD_RESIDUAL>(o1, c10);
+                store_ps_512::<ADD_RESIDUAL>(o1.add(16), c11);
+                store_ps_512::<ADD_RESIDUAL>(o1.add(32), c12);
                 let o2 = o1.add(d_out);
-                _mm512_storeu_ps(o2, c20);
-                _mm512_storeu_ps(o2.add(16), c21);
-                _mm512_storeu_ps(o2.add(32), c22);
+                store_ps_512::<ADD_RESIDUAL>(o2, c20);
+                store_ps_512::<ADD_RESIDUAL>(o2.add(16), c21);
+                store_ps_512::<ADD_RESIDUAL>(o2.add(32), c22);
                 let o3 = o2.add(d_out);
-                _mm512_storeu_ps(o3, c30);
-                _mm512_storeu_ps(o3.add(16), c31);
-                _mm512_storeu_ps(o3.add(32), c32);
+                store_ps_512::<ADD_RESIDUAL>(o3, c30);
+                store_ps_512::<ADD_RESIDUAL>(o3.add(16), c31);
+                store_ps_512::<ADD_RESIDUAL>(o3.add(32), c32);
                 row += 4;
             }
             if row + 2 <= n {
@@ -2491,13 +2539,13 @@ pub(crate) mod avx512 {
                 }
 
                 let o0 = out_col.add(row * d_out);
-                _mm512_storeu_ps(o0, c00);
-                _mm512_storeu_ps(o0.add(16), c01);
-                _mm512_storeu_ps(o0.add(32), c02);
+                store_ps_512::<ADD_RESIDUAL>(o0, c00);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(16), c01);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(32), c02);
                 let o1 = o0.add(d_out);
-                _mm512_storeu_ps(o1, c10);
-                _mm512_storeu_ps(o1.add(16), c11);
-                _mm512_storeu_ps(o1.add(32), c12);
+                store_ps_512::<ADD_RESIDUAL>(o1, c10);
+                store_ps_512::<ADD_RESIDUAL>(o1.add(16), c11);
+                store_ps_512::<ADD_RESIDUAL>(o1.add(32), c12);
                 row += 2;
             }
             if row < n {
@@ -2512,9 +2560,9 @@ pub(crate) mod avx512 {
                     wp = wp.add(64);
                 }
                 let op = out_col.add(row * d_out);
-                _mm512_storeu_ps(op, c0);
-                _mm512_storeu_ps(op.add(16), c1);
-                _mm512_storeu_ps(op.add(32), c2);
+                store_ps_512::<ADD_RESIDUAL>(op, c0);
+                store_ps_512::<ADD_RESIDUAL>(op.add(16), c1);
+                store_ps_512::<ADD_RESIDUAL>(op.add(32), c2);
             }
         }
     }
@@ -2525,7 +2573,7 @@ pub(crate) mod avx512 {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn gemm_packed_tail32(
+    unsafe fn gemm_packed_tail32<const ADD_RESIDUAL: bool>(
         n: usize,
         d_in: usize,
         d_out: usize,
@@ -2546,8 +2594,8 @@ pub(crate) mod avx512 {
                     c1 = _mm512_fmadd_ps(xv, _mm512_loadu_ps(wp.add(16)), c1);
                     wp = wp.add(64);
                 }
-                _mm512_storeu_ps(out_col, c0);
-                _mm512_storeu_ps(out_col.add(16), c1);
+                store_ps_512::<ADD_RESIDUAL>(out_col, c0);
+                store_ps_512::<ADD_RESIDUAL>(out_col.add(16), c1);
                 return;
             }
             let mut row = 0usize;
@@ -2611,29 +2659,29 @@ pub(crate) mod avx512 {
                 }
 
                 let o0 = out_col.add(row * d_out);
-                _mm512_storeu_ps(o0, c00);
-                _mm512_storeu_ps(o0.add(16), c01);
+                store_ps_512::<ADD_RESIDUAL>(o0, c00);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(16), c01);
                 let o1 = o0.add(d_out);
-                _mm512_storeu_ps(o1, c10);
-                _mm512_storeu_ps(o1.add(16), c11);
+                store_ps_512::<ADD_RESIDUAL>(o1, c10);
+                store_ps_512::<ADD_RESIDUAL>(o1.add(16), c11);
                 let o2 = o1.add(d_out);
-                _mm512_storeu_ps(o2, c20);
-                _mm512_storeu_ps(o2.add(16), c21);
+                store_ps_512::<ADD_RESIDUAL>(o2, c20);
+                store_ps_512::<ADD_RESIDUAL>(o2.add(16), c21);
                 let o3 = o2.add(d_out);
-                _mm512_storeu_ps(o3, c30);
-                _mm512_storeu_ps(o3.add(16), c31);
+                store_ps_512::<ADD_RESIDUAL>(o3, c30);
+                store_ps_512::<ADD_RESIDUAL>(o3.add(16), c31);
                 let o4 = o3.add(d_out);
-                _mm512_storeu_ps(o4, c40);
-                _mm512_storeu_ps(o4.add(16), c41);
+                store_ps_512::<ADD_RESIDUAL>(o4, c40);
+                store_ps_512::<ADD_RESIDUAL>(o4.add(16), c41);
                 let o5 = o4.add(d_out);
-                _mm512_storeu_ps(o5, c50);
-                _mm512_storeu_ps(o5.add(16), c51);
+                store_ps_512::<ADD_RESIDUAL>(o5, c50);
+                store_ps_512::<ADD_RESIDUAL>(o5.add(16), c51);
                 let o6 = o5.add(d_out);
-                _mm512_storeu_ps(o6, c60);
-                _mm512_storeu_ps(o6.add(16), c61);
+                store_ps_512::<ADD_RESIDUAL>(o6, c60);
+                store_ps_512::<ADD_RESIDUAL>(o6.add(16), c61);
                 let o7 = o6.add(d_out);
-                _mm512_storeu_ps(o7, c70);
-                _mm512_storeu_ps(o7.add(16), c71);
+                store_ps_512::<ADD_RESIDUAL>(o7, c70);
+                store_ps_512::<ADD_RESIDUAL>(o7.add(16), c71);
                 row += 8;
             }
             if row + 4 <= n {
@@ -2672,17 +2720,17 @@ pub(crate) mod avx512 {
                 }
 
                 let o0 = out_col.add(row * d_out);
-                _mm512_storeu_ps(o0, c00);
-                _mm512_storeu_ps(o0.add(16), c01);
+                store_ps_512::<ADD_RESIDUAL>(o0, c00);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(16), c01);
                 let o1 = o0.add(d_out);
-                _mm512_storeu_ps(o1, c10);
-                _mm512_storeu_ps(o1.add(16), c11);
+                store_ps_512::<ADD_RESIDUAL>(o1, c10);
+                store_ps_512::<ADD_RESIDUAL>(o1.add(16), c11);
                 let o2 = o1.add(d_out);
-                _mm512_storeu_ps(o2, c20);
-                _mm512_storeu_ps(o2.add(16), c21);
+                store_ps_512::<ADD_RESIDUAL>(o2, c20);
+                store_ps_512::<ADD_RESIDUAL>(o2.add(16), c21);
                 let o3 = o2.add(d_out);
-                _mm512_storeu_ps(o3, c30);
-                _mm512_storeu_ps(o3.add(16), c31);
+                store_ps_512::<ADD_RESIDUAL>(o3, c30);
+                store_ps_512::<ADD_RESIDUAL>(o3.add(16), c31);
                 row += 4;
             }
             if row + 2 <= n {
@@ -2709,11 +2757,11 @@ pub(crate) mod avx512 {
                 }
 
                 let o0 = out_col.add(row * d_out);
-                _mm512_storeu_ps(o0, c00);
-                _mm512_storeu_ps(o0.add(16), c01);
+                store_ps_512::<ADD_RESIDUAL>(o0, c00);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(16), c01);
                 let o1 = o0.add(d_out);
-                _mm512_storeu_ps(o1, c10);
-                _mm512_storeu_ps(o1.add(16), c11);
+                store_ps_512::<ADD_RESIDUAL>(o1, c10);
+                store_ps_512::<ADD_RESIDUAL>(o1.add(16), c11);
                 row += 2;
             }
             if row < n {
@@ -2727,8 +2775,8 @@ pub(crate) mod avx512 {
                     wp = wp.add(64);
                 }
                 let op = out_col.add(row * d_out);
-                _mm512_storeu_ps(op, c0);
-                _mm512_storeu_ps(op.add(16), c1);
+                store_ps_512::<ADD_RESIDUAL>(op, c0);
+                store_ps_512::<ADD_RESIDUAL>(op.add(16), c1);
             }
         }
     }
@@ -2737,7 +2785,7 @@ pub(crate) mod avx512 {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     #[target_feature(enable = "avx512f,fma")]
-    unsafe fn gemm_packed_tail16(
+    unsafe fn gemm_packed_tail16<const ADD_RESIDUAL: bool>(
         n: usize,
         d_in: usize,
         d_out: usize,
@@ -2755,7 +2803,7 @@ pub(crate) mod avx512 {
                     c0 = _mm512_fmadd_ps(_mm512_set1_ps(*inputs.add(i)), _mm512_loadu_ps(wp), c0);
                     wp = wp.add(64);
                 }
-                _mm512_storeu_ps(out_col, c0);
+                store_ps_512::<ADD_RESIDUAL>(out_col, c0);
                 return;
             }
             let mut row = 0usize;
@@ -2784,21 +2832,21 @@ pub(crate) mod avx512 {
                     wp = wp.add(64);
                 }
                 let o0 = out_col.add(row * d_out);
-                _mm512_storeu_ps(o0, c0);
+                store_ps_512::<ADD_RESIDUAL>(o0, c0);
                 let o1 = o0.add(d_out);
-                _mm512_storeu_ps(o1, c1);
+                store_ps_512::<ADD_RESIDUAL>(o1, c1);
                 let o2 = o1.add(d_out);
-                _mm512_storeu_ps(o2, c2);
+                store_ps_512::<ADD_RESIDUAL>(o2, c2);
                 let o3 = o2.add(d_out);
-                _mm512_storeu_ps(o3, c3);
+                store_ps_512::<ADD_RESIDUAL>(o3, c3);
                 let o4 = o3.add(d_out);
-                _mm512_storeu_ps(o4, c4);
+                store_ps_512::<ADD_RESIDUAL>(o4, c4);
                 let o5 = o4.add(d_out);
-                _mm512_storeu_ps(o5, c5);
+                store_ps_512::<ADD_RESIDUAL>(o5, c5);
                 let o6 = o5.add(d_out);
-                _mm512_storeu_ps(o6, c6);
+                store_ps_512::<ADD_RESIDUAL>(o6, c6);
                 let o7 = o6.add(d_out);
-                _mm512_storeu_ps(o7, c7);
+                store_ps_512::<ADD_RESIDUAL>(o7, c7);
                 row += 8;
             }
             if row + 4 <= n {
@@ -2817,10 +2865,10 @@ pub(crate) mod avx512 {
                     wp = wp.add(64);
                 }
                 let o0 = out_col.add(row * d_out);
-                _mm512_storeu_ps(o0, c0);
-                _mm512_storeu_ps(o0.add(d_out), c1);
-                _mm512_storeu_ps(o0.add(2 * d_out), c2);
-                _mm512_storeu_ps(o0.add(3 * d_out), c3);
+                store_ps_512::<ADD_RESIDUAL>(o0, c0);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(d_out), c1);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(2 * d_out), c2);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(3 * d_out), c3);
                 row += 4;
             }
             if row + 2 <= n {
@@ -2835,8 +2883,8 @@ pub(crate) mod avx512 {
                     wp = wp.add(64);
                 }
                 let o0 = out_col.add(row * d_out);
-                _mm512_storeu_ps(o0, c0);
-                _mm512_storeu_ps(o0.add(d_out), c1);
+                store_ps_512::<ADD_RESIDUAL>(o0, c0);
+                store_ps_512::<ADD_RESIDUAL>(o0.add(d_out), c1);
                 row += 2;
             }
             if row < n {
@@ -2847,7 +2895,7 @@ pub(crate) mod avx512 {
                     c0 = _mm512_fmadd_ps(_mm512_set1_ps(*xp.add(i)), _mm512_loadu_ps(wp), c0);
                     wp = wp.add(64);
                 }
-                _mm512_storeu_ps(out_col.add(row * d_out), c0);
+                store_ps_512::<ADD_RESIDUAL>(out_col.add(row * d_out), c0);
             }
         }
     }
@@ -2858,7 +2906,7 @@ pub(crate) mod avx512 {
     /// specialized single-K-pass 48/32/16 narrow-head microkernels).
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,fma")]
-    pub(crate) unsafe fn gemm_packed64(
+    pub(crate) unsafe fn gemm_packed64_impl<const ADD_RESIDUAL: bool>(
         n: usize,
         d_in: usize,
         d_out: usize,
@@ -2904,14 +2952,14 @@ pub(crate) mod avx512 {
                     }
 
                     let op = op_base.add(col);
-                    _mm512_storeu_ps(op, c0);
-                    _mm512_storeu_ps(op.add(16), c1);
-                    _mm512_storeu_ps(op.add(32), c2);
-                    _mm512_storeu_ps(op.add(48), c3);
-                    _mm512_storeu_ps(op.add(64), c4);
-                    _mm512_storeu_ps(op.add(80), c5);
-                    _mm512_storeu_ps(op.add(96), c6);
-                    _mm512_storeu_ps(op.add(112), c7);
+                    store_ps_512::<ADD_RESIDUAL>(op, c0);
+                    store_ps_512::<ADD_RESIDUAL>(op.add(16), c1);
+                    store_ps_512::<ADD_RESIDUAL>(op.add(32), c2);
+                    store_ps_512::<ADD_RESIDUAL>(op.add(48), c3);
+                    store_ps_512::<ADD_RESIDUAL>(op.add(64), c4);
+                    store_ps_512::<ADD_RESIDUAL>(op.add(80), c5);
+                    store_ps_512::<ADD_RESIDUAL>(op.add(96), c6);
+                    store_ps_512::<ADD_RESIDUAL>(op.add(112), c7);
                     col += 128;
                     panel += 2;
                 }
@@ -2987,35 +3035,35 @@ pub(crate) mod avx512 {
                     }
 
                     let o0 = out.as_mut_ptr().add(row * d_out + col);
-                    _mm512_storeu_ps(o0, c00);
-                    _mm512_storeu_ps(o0.add(16), c01);
-                    _mm512_storeu_ps(o0.add(32), c02);
-                    _mm512_storeu_ps(o0.add(48), c03);
+                    store_ps_512::<ADD_RESIDUAL>(o0, c00);
+                    store_ps_512::<ADD_RESIDUAL>(o0.add(16), c01);
+                    store_ps_512::<ADD_RESIDUAL>(o0.add(32), c02);
+                    store_ps_512::<ADD_RESIDUAL>(o0.add(48), c03);
                     let o1 = o0.add(d_out);
-                    _mm512_storeu_ps(o1, c10);
-                    _mm512_storeu_ps(o1.add(16), c11);
-                    _mm512_storeu_ps(o1.add(32), c12);
-                    _mm512_storeu_ps(o1.add(48), c13);
+                    store_ps_512::<ADD_RESIDUAL>(o1, c10);
+                    store_ps_512::<ADD_RESIDUAL>(o1.add(16), c11);
+                    store_ps_512::<ADD_RESIDUAL>(o1.add(32), c12);
+                    store_ps_512::<ADD_RESIDUAL>(o1.add(48), c13);
                     let o2 = o1.add(d_out);
-                    _mm512_storeu_ps(o2, c20);
-                    _mm512_storeu_ps(o2.add(16), c21);
-                    _mm512_storeu_ps(o2.add(32), c22);
-                    _mm512_storeu_ps(o2.add(48), c23);
+                    store_ps_512::<ADD_RESIDUAL>(o2, c20);
+                    store_ps_512::<ADD_RESIDUAL>(o2.add(16), c21);
+                    store_ps_512::<ADD_RESIDUAL>(o2.add(32), c22);
+                    store_ps_512::<ADD_RESIDUAL>(o2.add(48), c23);
                     let o3 = o2.add(d_out);
-                    _mm512_storeu_ps(o3, c30);
-                    _mm512_storeu_ps(o3.add(16), c31);
-                    _mm512_storeu_ps(o3.add(32), c32);
-                    _mm512_storeu_ps(o3.add(48), c33);
+                    store_ps_512::<ADD_RESIDUAL>(o3, c30);
+                    store_ps_512::<ADD_RESIDUAL>(o3.add(16), c31);
+                    store_ps_512::<ADD_RESIDUAL>(o3.add(32), c32);
+                    store_ps_512::<ADD_RESIDUAL>(o3.add(48), c33);
                     let o4 = o3.add(d_out);
-                    _mm512_storeu_ps(o4, c40);
-                    _mm512_storeu_ps(o4.add(16), c41);
-                    _mm512_storeu_ps(o4.add(32), c42);
-                    _mm512_storeu_ps(o4.add(48), c43);
+                    store_ps_512::<ADD_RESIDUAL>(o4, c40);
+                    store_ps_512::<ADD_RESIDUAL>(o4.add(16), c41);
+                    store_ps_512::<ADD_RESIDUAL>(o4.add(32), c42);
+                    store_ps_512::<ADD_RESIDUAL>(o4.add(48), c43);
                     let o5 = o4.add(d_out);
-                    _mm512_storeu_ps(o5, c50);
-                    _mm512_storeu_ps(o5.add(16), c51);
-                    _mm512_storeu_ps(o5.add(32), c52);
-                    _mm512_storeu_ps(o5.add(48), c53);
+                    store_ps_512::<ADD_RESIDUAL>(o5, c50);
+                    store_ps_512::<ADD_RESIDUAL>(o5.add(16), c51);
+                    store_ps_512::<ADD_RESIDUAL>(o5.add(32), c52);
+                    store_ps_512::<ADD_RESIDUAL>(o5.add(48), c53);
                     row += 6;
                 }
                 let b0 = _mm512_loadu_ps(bp);
@@ -3068,25 +3116,25 @@ pub(crate) mod avx512 {
                     }
 
                     let o0 = out.as_mut_ptr().add(row * d_out + col);
-                    _mm512_storeu_ps(o0, c00);
-                    _mm512_storeu_ps(o0.add(16), c01);
-                    _mm512_storeu_ps(o0.add(32), c02);
-                    _mm512_storeu_ps(o0.add(48), c03);
+                    store_ps_512::<ADD_RESIDUAL>(o0, c00);
+                    store_ps_512::<ADD_RESIDUAL>(o0.add(16), c01);
+                    store_ps_512::<ADD_RESIDUAL>(o0.add(32), c02);
+                    store_ps_512::<ADD_RESIDUAL>(o0.add(48), c03);
                     let o1 = o0.add(d_out);
-                    _mm512_storeu_ps(o1, c10);
-                    _mm512_storeu_ps(o1.add(16), c11);
-                    _mm512_storeu_ps(o1.add(32), c12);
-                    _mm512_storeu_ps(o1.add(48), c13);
+                    store_ps_512::<ADD_RESIDUAL>(o1, c10);
+                    store_ps_512::<ADD_RESIDUAL>(o1.add(16), c11);
+                    store_ps_512::<ADD_RESIDUAL>(o1.add(32), c12);
+                    store_ps_512::<ADD_RESIDUAL>(o1.add(48), c13);
                     let o2 = o1.add(d_out);
-                    _mm512_storeu_ps(o2, c20);
-                    _mm512_storeu_ps(o2.add(16), c21);
-                    _mm512_storeu_ps(o2.add(32), c22);
-                    _mm512_storeu_ps(o2.add(48), c23);
+                    store_ps_512::<ADD_RESIDUAL>(o2, c20);
+                    store_ps_512::<ADD_RESIDUAL>(o2.add(16), c21);
+                    store_ps_512::<ADD_RESIDUAL>(o2.add(32), c22);
+                    store_ps_512::<ADD_RESIDUAL>(o2.add(48), c23);
                     let o3 = o2.add(d_out);
-                    _mm512_storeu_ps(o3, c30);
-                    _mm512_storeu_ps(o3.add(16), c31);
-                    _mm512_storeu_ps(o3.add(32), c32);
-                    _mm512_storeu_ps(o3.add(48), c33);
+                    store_ps_512::<ADD_RESIDUAL>(o3, c30);
+                    store_ps_512::<ADD_RESIDUAL>(o3.add(16), c31);
+                    store_ps_512::<ADD_RESIDUAL>(o3.add(32), c32);
+                    store_ps_512::<ADD_RESIDUAL>(o3.add(48), c33);
                     row += 4;
                 }
                 if row + 2 <= n {
@@ -3113,15 +3161,15 @@ pub(crate) mod avx512 {
                         wp = wp.add(64);
                     }
                     let o0 = out.as_mut_ptr().add(row * d_out + col);
-                    _mm512_storeu_ps(o0, c00);
-                    _mm512_storeu_ps(o0.add(16), c01);
-                    _mm512_storeu_ps(o0.add(32), c02);
-                    _mm512_storeu_ps(o0.add(48), c03);
+                    store_ps_512::<ADD_RESIDUAL>(o0, c00);
+                    store_ps_512::<ADD_RESIDUAL>(o0.add(16), c01);
+                    store_ps_512::<ADD_RESIDUAL>(o0.add(32), c02);
+                    store_ps_512::<ADD_RESIDUAL>(o0.add(48), c03);
                     let o1 = o0.add(d_out);
-                    _mm512_storeu_ps(o1, c10);
-                    _mm512_storeu_ps(o1.add(16), c11);
-                    _mm512_storeu_ps(o1.add(32), c12);
-                    _mm512_storeu_ps(o1.add(48), c13);
+                    store_ps_512::<ADD_RESIDUAL>(o1, c10);
+                    store_ps_512::<ADD_RESIDUAL>(o1.add(16), c11);
+                    store_ps_512::<ADD_RESIDUAL>(o1.add(32), c12);
+                    store_ps_512::<ADD_RESIDUAL>(o1.add(48), c13);
                     row += 2;
                 }
                 while row < n {
@@ -3137,10 +3185,10 @@ pub(crate) mod avx512 {
                         wp = wp.add(64);
                     }
                     let op = out.as_mut_ptr().add(row * d_out + col);
-                    _mm512_storeu_ps(op, c0);
-                    _mm512_storeu_ps(op.add(16), c1);
-                    _mm512_storeu_ps(op.add(32), c2);
-                    _mm512_storeu_ps(op.add(48), c3);
+                    store_ps_512::<ADD_RESIDUAL>(op, c0);
+                    store_ps_512::<ADD_RESIDUAL>(op.add(16), c1);
+                    store_ps_512::<ADD_RESIDUAL>(op.add(32), c2);
+                    store_ps_512::<ADD_RESIDUAL>(op.add(48), c3);
                     row += 1;
                 }
                 col += 64;
@@ -3154,13 +3202,37 @@ pub(crate) mod avx512 {
                 let bp = b.as_ptr().add(col);
                 let out_col = out.as_mut_ptr().add(col);
                 let sub = if rem >= 48 {
-                    gemm_packed_tail48(n, d_in, d_out, inputs.as_ptr(), panel_ptr, bp, out_col);
+                    gemm_packed_tail48::<ADD_RESIDUAL>(
+                        n,
+                        d_in,
+                        d_out,
+                        inputs.as_ptr(),
+                        panel_ptr,
+                        bp,
+                        out_col,
+                    );
                     48
                 } else if rem >= 32 {
-                    gemm_packed_tail32(n, d_in, d_out, inputs.as_ptr(), panel_ptr, bp, out_col);
+                    gemm_packed_tail32::<ADD_RESIDUAL>(
+                        n,
+                        d_in,
+                        d_out,
+                        inputs.as_ptr(),
+                        panel_ptr,
+                        bp,
+                        out_col,
+                    );
                     32
                 } else if rem >= 16 {
-                    gemm_packed_tail16(n, d_in, d_out, inputs.as_ptr(), panel_ptr, bp, out_col);
+                    gemm_packed_tail16::<ADD_RESIDUAL>(
+                        n,
+                        d_in,
+                        d_out,
+                        inputs.as_ptr(),
+                        panel_ptr,
+                        bp,
+                        out_col,
+                    );
                     16
                 } else {
                     0
@@ -3169,11 +3241,25 @@ pub(crate) mod avx512 {
                     for row in 0..n {
                         let x_row = &inputs[row * d_in..(row + 1) * d_in];
                         let o_row = &mut out[row * d_out + col..row * d_out + d_out];
-                        o_row[sub..rem].copy_from_slice(&b[col + sub..d_out]);
-                        for (i, &xi) in x_row.iter().enumerate() {
-                            let wp = &w_packed[panel_base + i * 64..];
+                        if ADD_RESIDUAL {
+                            let mut acc = [0.0f32; 64];
+                            acc[sub..rem].copy_from_slice(&b[col + sub..d_out]);
+                            for (i, &xi) in x_row.iter().enumerate() {
+                                let wp = &w_packed[panel_base + i * 64..];
+                                for j in sub..rem {
+                                    acc[j] = xi.mul_add(wp[j], acc[j]);
+                                }
+                            }
                             for j in sub..rem {
-                                o_row[j] = xi.mul_add(wp[j], o_row[j]);
+                                o_row[j] += acc[j];
+                            }
+                        } else {
+                            o_row[sub..rem].copy_from_slice(&b[col + sub..d_out]);
+                            for (i, &xi) in x_row.iter().enumerate() {
+                                let wp = &w_packed[panel_base + i * 64..];
+                                for j in sub..rem {
+                                    o_row[j] = xi.mul_add(wp[j], o_row[j]);
+                                }
                             }
                         }
                     }
@@ -6415,12 +6501,25 @@ pub(crate) mod avx2 {
         }
     }
 
+    #[inline(always)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn store_ps_256<const ADD_RESIDUAL: bool>(dst: *mut f32, v: __m256) {
+        unsafe {
+            let out = if ADD_RESIDUAL {
+                _mm256_add_ps(_mm256_loadu_ps(dst), v)
+            } else {
+                v
+            };
+            _mm256_storeu_ps(dst, out);
+        }
+    }
+
     /// 4x16 register-blocked AVX2+FMA GEMM over contiguous `[O/64, K, 64]` weight panels,
     /// with a specialized `n == 1` multi-accumulator GEMV fast path (8/6/4 YMM accumulators,
     /// zero spills, single K-pass per 64/48/32-col slice, exact ascending K FMA order).
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx2,fma")]
-    pub(crate) unsafe fn gemm_packed64(
+    pub(crate) unsafe fn gemm_packed64_impl<const ADD_RESIDUAL: bool>(
         n: usize,
         d_in: usize,
         d_out: usize,
@@ -6464,14 +6563,14 @@ pub(crate) mod avx2 {
                             c7 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(56)), c7);
                         }
                         let op = op_base.add(col);
-                        _mm256_storeu_ps(op, c0);
-                        _mm256_storeu_ps(op.add(8), c1);
-                        _mm256_storeu_ps(op.add(16), c2);
-                        _mm256_storeu_ps(op.add(24), c3);
-                        _mm256_storeu_ps(op.add(32), c4);
-                        _mm256_storeu_ps(op.add(40), c5);
-                        _mm256_storeu_ps(op.add(48), c6);
-                        _mm256_storeu_ps(op.add(56), c7);
+                        store_ps_256::<ADD_RESIDUAL>(op, c0);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(8), c1);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(16), c2);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(24), c3);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(32), c4);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(40), c5);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(48), c6);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(56), c7);
                         continue;
                     }
 
@@ -6495,12 +6594,12 @@ pub(crate) mod avx2 {
                             c5 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(40)), c5);
                         }
                         let op = op_base.add(col);
-                        _mm256_storeu_ps(op, c0);
-                        _mm256_storeu_ps(op.add(8), c1);
-                        _mm256_storeu_ps(op.add(16), c2);
-                        _mm256_storeu_ps(op.add(24), c3);
-                        _mm256_storeu_ps(op.add(32), c4);
-                        _mm256_storeu_ps(op.add(40), c5);
+                        store_ps_256::<ADD_RESIDUAL>(op, c0);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(8), c1);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(16), c2);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(24), c3);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(32), c4);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(40), c5);
                         sub = 48;
                     } else if rem >= 32 {
                         let bp = b.as_ptr().add(col);
@@ -6517,10 +6616,10 @@ pub(crate) mod avx2 {
                             c3 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(24)), c3);
                         }
                         let op = op_base.add(col);
-                        _mm256_storeu_ps(op, c0);
-                        _mm256_storeu_ps(op.add(8), c1);
-                        _mm256_storeu_ps(op.add(16), c2);
-                        _mm256_storeu_ps(op.add(24), c3);
+                        store_ps_256::<ADD_RESIDUAL>(op, c0);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(8), c1);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(16), c2);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(24), c3);
                         sub = 32;
                     }
                     if sub + 16 <= rem {
@@ -6534,8 +6633,8 @@ pub(crate) mod avx2 {
                             c1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(8)), c1);
                         }
                         let op = op_base.add(col + sub);
-                        _mm256_storeu_ps(op, c0);
-                        _mm256_storeu_ps(op.add(8), c1);
+                        store_ps_256::<ADD_RESIDUAL>(op, c0);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(8), c1);
                         sub += 16;
                     }
                     if sub + 8 <= rem {
@@ -6548,17 +6647,31 @@ pub(crate) mod avx2 {
                                 c0,
                             );
                         }
-                        _mm256_storeu_ps(op_base.add(col + sub), c0);
+                        store_ps_256::<ADD_RESIDUAL>(op_base.add(col + sub), c0);
                         sub += 8;
                     }
                     if sub < rem {
                         let x_row = &inputs[..d_in];
                         let o_row = &mut out[col..col + rem];
-                        o_row[sub..rem].copy_from_slice(&b[col + sub..col + rem]);
-                        for (i, &xi) in x_row.iter().enumerate() {
-                            let wp = &w_packed[panel_base + i * 64..];
+                        if ADD_RESIDUAL {
+                            let mut acc = [0.0f32; 64];
+                            acc[sub..rem].copy_from_slice(&b[col + sub..col + rem]);
+                            for (i, &xi) in x_row.iter().enumerate() {
+                                let wp = &w_packed[panel_base + i * 64..];
+                                for j in sub..rem {
+                                    acc[j] = xi.mul_add(wp[j], acc[j]);
+                                }
+                            }
                             for j in sub..rem {
-                                o_row[j] = xi.mul_add(wp[j], o_row[j]);
+                                o_row[j] += acc[j];
+                            }
+                        } else {
+                            o_row[sub..rem].copy_from_slice(&b[col + sub..col + rem]);
+                            for (i, &xi) in x_row.iter().enumerate() {
+                                let wp = &w_packed[panel_base + i * 64..];
+                                for j in sub..rem {
+                                    o_row[j] = xi.mul_add(wp[j], o_row[j]);
+                                }
                             }
                         }
                     }
@@ -6610,17 +6723,17 @@ pub(crate) mod avx2 {
                         }
 
                         let o0 = out.as_mut_ptr().add(row * d_out + col + sub);
-                        _mm256_storeu_ps(o0, c00);
-                        _mm256_storeu_ps(o0.add(8), c01);
+                        store_ps_256::<ADD_RESIDUAL>(o0, c00);
+                        store_ps_256::<ADD_RESIDUAL>(o0.add(8), c01);
                         let o1 = o0.add(d_out);
-                        _mm256_storeu_ps(o1, c10);
-                        _mm256_storeu_ps(o1.add(8), c11);
+                        store_ps_256::<ADD_RESIDUAL>(o1, c10);
+                        store_ps_256::<ADD_RESIDUAL>(o1.add(8), c11);
                         let o2 = o1.add(d_out);
-                        _mm256_storeu_ps(o2, c20);
-                        _mm256_storeu_ps(o2.add(8), c21);
+                        store_ps_256::<ADD_RESIDUAL>(o2, c20);
+                        store_ps_256::<ADD_RESIDUAL>(o2.add(8), c21);
                         let o3 = o2.add(d_out);
-                        _mm256_storeu_ps(o3, c30);
-                        _mm256_storeu_ps(o3.add(8), c31);
+                        store_ps_256::<ADD_RESIDUAL>(o3, c30);
+                        store_ps_256::<ADD_RESIDUAL>(o3.add(8), c31);
                         row += 4;
                     }
                     while row < n {
@@ -6633,8 +6746,8 @@ pub(crate) mod avx2 {
                             c1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp.add(8)), c1);
                         }
                         let op = out.as_mut_ptr().add(row * d_out + col + sub);
-                        _mm256_storeu_ps(op, c0);
-                        _mm256_storeu_ps(op.add(8), c1);
+                        store_ps_256::<ADD_RESIDUAL>(op, c0);
+                        store_ps_256::<ADD_RESIDUAL>(op.add(8), c1);
                         row += 1;
                     }
                     sub += 16;
@@ -6656,10 +6769,10 @@ pub(crate) mod avx2 {
                             c3 = _mm256_fmadd_ps(_mm256_set1_ps(*x3p.add(i)), w0, c3);
                         }
                         let o0 = out.as_mut_ptr().add(row * d_out + col + sub);
-                        _mm256_storeu_ps(o0, c0);
-                        _mm256_storeu_ps(o0.add(d_out), c1);
-                        _mm256_storeu_ps(o0.add(2 * d_out), c2);
-                        _mm256_storeu_ps(o0.add(3 * d_out), c3);
+                        store_ps_256::<ADD_RESIDUAL>(o0, c0);
+                        store_ps_256::<ADD_RESIDUAL>(o0.add(d_out), c1);
+                        store_ps_256::<ADD_RESIDUAL>(o0.add(2 * d_out), c2);
+                        store_ps_256::<ADD_RESIDUAL>(o0.add(3 * d_out), c3);
                         row += 4;
                     }
                     while row < n {
@@ -6672,7 +6785,10 @@ pub(crate) mod avx2 {
                                 c0,
                             );
                         }
-                        _mm256_storeu_ps(out.as_mut_ptr().add(row * d_out + col + sub), c0);
+                        store_ps_256::<ADD_RESIDUAL>(
+                            out.as_mut_ptr().add(row * d_out + col + sub),
+                            c0,
+                        );
                         row += 1;
                     }
                     sub += 8;
@@ -6681,11 +6797,25 @@ pub(crate) mod avx2 {
                     for row in 0..n {
                         let x_row = &inputs[row * d_in..(row + 1) * d_in];
                         let o_row = &mut out[row * d_out + col..row * d_out + col + rem];
-                        o_row[sub..rem].copy_from_slice(&b[col + sub..col + rem]);
-                        for (i, &xi) in x_row.iter().enumerate() {
-                            let wp = &w_packed[panel_base + i * 64..];
+                        if ADD_RESIDUAL {
+                            let mut acc = [0.0f32; 64];
+                            acc[sub..rem].copy_from_slice(&b[col + sub..col + rem]);
+                            for (i, &xi) in x_row.iter().enumerate() {
+                                let wp = &w_packed[panel_base + i * 64..];
+                                for j in sub..rem {
+                                    acc[j] = xi.mul_add(wp[j], acc[j]);
+                                }
+                            }
                             for j in sub..rem {
-                                o_row[j] = xi.mul_add(wp[j], o_row[j]);
+                                o_row[j] += acc[j];
+                            }
+                        } else {
+                            o_row[sub..rem].copy_from_slice(&b[col + sub..col + rem]);
+                            for (i, &xi) in x_row.iter().enumerate() {
+                                let wp = &w_packed[panel_base + i * 64..];
+                                for j in sub..rem {
+                                    o_row[j] = xi.mul_add(wp[j], o_row[j]);
+                                }
                             }
                         }
                     }
@@ -8541,7 +8671,7 @@ pub(crate) mod scalar {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gemm_packed64(
+    pub(crate) fn gemm_packed64_impl<const ADD_RESIDUAL: bool>(
         n: usize,
         d_in: usize,
         d_out: usize,
@@ -8559,11 +8689,26 @@ pub(crate) mod scalar {
             for row in 0..n {
                 let x_row = &inputs[row * d_in..(row + 1) * d_in];
                 let o_row = &mut out[row * d_out + col..row * d_out + col + rem];
-                o_row.copy_from_slice(&b[col..col + rem]);
-                for (i, &xi) in x_row.iter().enumerate() {
-                    let wp = &w_packed[panel_base + i * 64..panel_base + i * 64 + rem];
-                    for (o, &wij) in o_row.iter_mut().zip(wp.iter()) {
-                        *o += xi * wij;
+                if ADD_RESIDUAL {
+                    let mut acc = [0.0f32; 64];
+                    let acc = &mut acc[..rem];
+                    acc.copy_from_slice(&b[col..col + rem]);
+                    for (i, &xi) in x_row.iter().enumerate() {
+                        let wp = &w_packed[panel_base + i * 64..panel_base + i * 64 + rem];
+                        for (a, &wij) in acc.iter_mut().zip(wp.iter()) {
+                            *a += xi * wij;
+                        }
+                    }
+                    for (o, &a) in o_row.iter_mut().zip(acc.iter()) {
+                        *o += a;
+                    }
+                } else {
+                    o_row.copy_from_slice(&b[col..col + rem]);
+                    for (i, &xi) in x_row.iter().enumerate() {
+                        let wp = &w_packed[panel_base + i * 64..panel_base + i * 64 + rem];
+                        for (o, &wij) in o_row.iter_mut().zip(wp.iter()) {
+                            *o += xi * wij;
+                        }
                     }
                 }
             }
@@ -14356,7 +14501,7 @@ mod wave32b_simd_tests {
                                     b_src,
                                     &mut out_old[..m * o],
                                 );
-                                avx512::gemm_packed64(
+                                avx512::gemm_packed64_impl::<false>(
                                     m,
                                     k,
                                     o,
@@ -14426,7 +14571,7 @@ mod wave32b_simd_tests {
                 // Verify 0-ULP bit-exact parity before timing.
                 unsafe {
                     ref_old_avx512_gemm_packed64(m, k, o, &x, wp.as_slice(), &b, &mut out_a);
-                    avx512::gemm_packed64(m, k, o, &x, wp.as_slice(), &b, &mut out_b);
+                    avx512::gemm_packed64_impl::<false>(m, k, o, &x, wp.as_slice(), &b, &mut out_b);
                 }
                 for (i, (&va, &vb)) in out_a.iter().zip(&out_b).enumerate() {
                     assert_eq!(va.to_bits(), vb.to_bits(), "mismatch at {label} B={m} idx={i}");
@@ -14455,7 +14600,7 @@ mod wave32b_simd_tests {
                     let tb = Instant::now();
                     for _ in 0..iters {
                         unsafe {
-                            avx512::gemm_packed64(
+                            avx512::gemm_packed64_impl::<false>(
                                 m,
                                 k,
                                 o,
@@ -14507,7 +14652,7 @@ mod wave32b_simd_tests {
                     let wp = pack_matrix_o64(&w, k, o);
                     let mut out_avx2 = vec![f32::NAN; o];
                     unsafe {
-                        avx2::gemm_packed64(1, k, o, &x, wp.as_slice(), &b, &mut out_avx2);
+                        avx2::gemm_packed64_impl::<false>(1, k, o, &x, wp.as_slice(), &b, &mut out_avx2);
                     }
                     // Exact scalar FMA reference in identical ascending K order.
                     let mut out_ref = b.clone();
@@ -14600,6 +14745,163 @@ mod wave32b_simd_tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn wave47c_gemm_packed64_add_bit_exact_all_tiers_and_shapes() {
+        let mut rng = cortex_env::SplitMix64::new(0x47C0_0001);
+        let tiers: Vec<SimdTier> = [SimdTier::Scalar, SimdTier::Avx2, SimdTier::Avx512]
+            .into_iter()
+            .filter(|t| t.is_supported_on_host())
+            .collect();
+        let ns = [1usize, 2, 4, 6, 8, 9];
+        let ds = [7usize, 16, 17, 32, 48, 49, 64, 65, 96, 128, 192];
+
+        for &n in &ns {
+            for &d in &ds {
+                let k = if d >= 128 { 37 } else { 29 };
+                let x: Vec<f32> = (0..n * k).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+                let w: Vec<f32> = (0..k * d).map(|_| rng.next_f32() * 0.5 - 0.25).collect();
+                let b: Vec<f32> = (0..d).map(|_| rng.next_f32() * 0.4 - 0.2).collect();
+                let res: Vec<f32> = (0..n * d).map(|_| rng.next_f32() * 3.0 - 1.5).collect();
+                let wp = pack_matrix_o64(&w, k, d);
+
+                for &tier in &tiers {
+                    let mut ref_tmp = vec![0.0f32; n * d];
+                    let mut ref_out = res.clone();
+                    gemm_packed64(tier, n, k, d, &x, wp.as_slice(), &b, &mut ref_tmp);
+                    add_inplace(tier, &mut ref_out, &ref_tmp);
+
+                    let mut fused_out = res.clone();
+                    gemm_packed64_add(tier, n, k, d, &x, wp.as_slice(), &b, &mut fused_out);
+
+                    for idx in 0..n * d {
+                        assert_eq!(
+                            fused_out[idx].to_bits(),
+                            ref_out[idx].to_bits(),
+                            "gemm_packed64_add 0-ULP mismatch tier={tier:?} n={n} k={k} d={d} idx={idx}: {} vs {}",
+                            fused_out[idx],
+                            ref_out[idx]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Wave 47C interleaved A/B benchmark: gemm_packed64+add_inplace vs gemm_packed64_add"]
+    fn bench_wave47c_gemm_packed64_add_ab() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut rng = cortex_env::SplitMix64::new(0x47C0_BE4C);
+        let tiers: Vec<SimdTier> = [SimdTier::Avx512, SimdTier::Avx2]
+            .into_iter()
+            .filter(|t| t.is_supported_on_host())
+            .collect();
+        let shapes = [
+            ("V4_o_N1_192x192", 1usize, 192usize, 192usize, 8_000usize),
+            ("V4_o_N16_192x192", 16, 192, 192, 1_500),
+            ("V4_o_N32_192x192", 32, 192, 192, 800),
+            ("V4_down_N32_512x192", 32, 512, 192, 400),
+            ("V4_o_N64_192x192", 64, 192, 192, 400),
+            ("Spatial_N256_32x32", 256, 32, 32, 1_200),
+            ("Spatial_N256_64x64", 256, 64, 64, 500),
+            ("Dense_N1_256x128", 1, 256, 128, 8_000),
+            ("Dense_N64_512x256", 64, 512, 256, 200),
+        ];
+
+        println!(
+            "\n=== Wave 47C Part 1 Interleaved A/B: gemm_packed64+add_inplace vs gemm_packed64_add ==="
+        );
+        println!(
+            "{:<22} {:<8} {:>10} {:>10} {:>9}",
+            "SHAPE", "TIER", "OLD_p50_us", "NEW_p50_us", "DELTA_%"
+        );
+
+        let rounds = 21usize;
+        for &(label, n, k, d, iters) in &shapes {
+            let x: Vec<f32> = (0..n * k).map(|_| rng.next_f32() * 2.0 - 1.0).collect();
+            let w: Vec<f32> = (0..k * d).map(|_| rng.next_f32() * 0.5 - 0.25).collect();
+            let b: Vec<f32> = (0..d).map(|_| rng.next_f32() * 0.2 - 0.1).collect();
+            let res: Vec<f32> = (0..n * d).map(|_| rng.next_f32() * 1.0 - 0.5).collect();
+            let wp = pack_matrix_o64(&w, k, d);
+            let mut tmp = vec![0.0f32; n * d];
+            let mut out_old = res.clone();
+            let mut out_new = res.clone();
+
+            for &tier in &tiers {
+                let mut old_us = Vec::with_capacity(rounds);
+                let mut new_us = Vec::with_capacity(rounds);
+                // Warmup
+                for _ in 0..5 {
+                    gemm_packed64(tier, n, k, d, &x, wp.as_slice(), &b, &mut tmp);
+                    add_inplace(tier, &mut out_old, &tmp);
+                    gemm_packed64_add(tier, n, k, d, &x, wp.as_slice(), &b, &mut out_new);
+                }
+                // Interleaved A-B / B-A rounds
+                for r in 0..rounds {
+                    let run_old = |out: &mut [f32], t: &mut [f32]| -> f64 {
+                        out.copy_from_slice(&res);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_packed64(
+                                tier,
+                                n,
+                                k,
+                                d,
+                                black_box(&x),
+                                black_box(wp.as_slice()),
+                                black_box(&b),
+                                black_box(t),
+                            );
+                            add_inplace(tier, black_box(out), black_box(t));
+                        }
+                        black_box(out[0]);
+                        t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+                    };
+                    let run_new = |out: &mut [f32]| -> f64 {
+                        out.copy_from_slice(&res);
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            gemm_packed64_add(
+                                tier,
+                                n,
+                                k,
+                                d,
+                                black_box(&x),
+                                black_box(wp.as_slice()),
+                                black_box(&b),
+                                black_box(out),
+                            );
+                        }
+                        black_box(out[0]);
+                        t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+                    };
+                    if r % 2 == 0 {
+                        old_us.push(run_old(&mut out_old, &mut tmp));
+                        new_us.push(run_new(&mut out_new));
+                    } else {
+                        new_us.push(run_new(&mut out_new));
+                        old_us.push(run_old(&mut out_old, &mut tmp));
+                    }
+                }
+                old_us.sort_by(f64::total_cmp);
+                new_us.sort_by(f64::total_cmp);
+                let o50 = old_us[rounds / 2];
+                let n50 = new_us[rounds / 2];
+                let dp = (n50 - o50) / o50 * 100.0;
+                println!(
+                    "{:<22} {:<8} {:>10.3} {:>10.3} {:>+8.2}%",
+                    label,
+                    tier.name(),
+                    o50,
+                    n50,
+                    dp
+                );
             }
         }
     }

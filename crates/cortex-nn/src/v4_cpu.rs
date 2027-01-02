@@ -1889,8 +1889,8 @@ impl CpuV4Net {
                 &mut scratch.attn_ctx[..n * d],
             );
 
-            // Output projection + residual
-            simd::gemm_packed64(
+            // Output projection + fused residual
+            simd::gemm_packed64_add(
                 tier,
                 n,
                 d,
@@ -1898,9 +1898,8 @@ impl CpuV4Net {
                 &scratch.attn_ctx[..n * d],
                 layer.o_w.as_slice(),
                 zero_b,
-                &mut scratch.attn_out[..n * d],
+                h_buf,
             );
-            simd::add_inplace(tier, h_buf, &scratch.attn_out[..n * d]);
 
             // 2b. Pre-RMSNorm (+ optional Goal-FiLM) for SwiGLU FFN
             let n2_g = layer.norm2.as_slice();
@@ -1948,7 +1947,7 @@ impl CpuV4Net {
                 &scratch.gate_up[..n * 2 * d_ff],
                 &mut scratch.swiglu[..n * d_ff],
             );
-            simd::gemm_packed64(
+            simd::gemm_packed64_add(
                 tier,
                 n,
                 d_ff,
@@ -1956,9 +1955,8 @@ impl CpuV4Net {
                 &scratch.swiglu[..n * d_ff],
                 layer.down_w.as_slice(),
                 zero_b,
-                &mut scratch.ffn_out[..n * d],
+                h_buf,
             );
-            simd::add_inplace(tier, h_buf, &scratch.ffn_out[..n * d]);
         }
 
         // 3. Final RMSNorm -> H (in-place)
@@ -2352,7 +2350,7 @@ impl CpuV4Net {
                 n
             };
 
-            simd::gemm_packed64(
+            simd::gemm_packed64_add(
                 tier,
                 m_out,
                 d,
@@ -2360,9 +2358,8 @@ impl CpuV4Net {
                 &scratch.attn_ctx[..m_out * d],
                 layer.o_w.as_slice(),
                 zero_b,
-                &mut scratch.attn_out[..m_out * d],
+                &mut h_buf[..m_out * d],
             );
-            simd::add_inplace(tier, &mut h_buf[..m_out * d], &scratch.attn_out[..m_out * d]);
 
             let n2_g = layer.norm2.as_slice();
             if has_film {
@@ -2408,7 +2405,7 @@ impl CpuV4Net {
                 &scratch.gate_up[..m_out * 2 * d_ff],
                 &mut scratch.swiglu[..m_out * d_ff],
             );
-            simd::gemm_packed64(
+            simd::gemm_packed64_add(
                 tier,
                 m_out,
                 d_ff,
@@ -2416,9 +2413,8 @@ impl CpuV4Net {
                 &scratch.swiglu[..m_out * d_ff],
                 layer.down_w.as_slice(),
                 zero_b,
-                &mut scratch.ffn_out[..m_out * d],
+                &mut h_buf[..m_out * d],
             );
-            simd::add_inplace(tier, &mut h_buf[..m_out * d], &scratch.ffn_out[..m_out * d]);
         }
 
         // Final RMSNorm on token 0 -> val_fc1 -> SiLU -> val_fc2
@@ -2981,7 +2977,7 @@ impl CpuV4Net {
                 n
             };
 
-            simd::gemm_packed64(
+            simd::gemm_packed64_add(
                 tier,
                 m_out,
                 d,
@@ -2989,9 +2985,8 @@ impl CpuV4Net {
                 &scratch.attn_ctx[..m_out * d],
                 layer.o_w.as_slice(),
                 zero_b,
-                &mut scratch.attn_out[..m_out * d],
+                &mut h_buf[..m_out * d],
             );
-            simd::add_inplace(tier, &mut h_buf[..m_out * d], &scratch.attn_out[..m_out * d]);
 
             let n2_g = layer.norm2.as_slice();
             if has_film {
@@ -3037,7 +3032,7 @@ impl CpuV4Net {
                 &scratch.gate_up[..m_out * 2 * d_ff],
                 &mut scratch.swiglu[..m_out * d_ff],
             );
-            simd::gemm_packed64(
+            simd::gemm_packed64_add(
                 tier,
                 m_out,
                 d_ff,
@@ -3045,9 +3040,8 @@ impl CpuV4Net {
                 &scratch.swiglu[..m_out * d_ff],
                 layer.down_w.as_slice(),
                 zero_b,
-                &mut scratch.ffn_out[..m_out * d],
+                &mut h_buf[..m_out * d],
             );
-            simd::add_inplace(tier, &mut h_buf[..m_out * d], &scratch.ffn_out[..m_out * d]);
         }
     }
 
@@ -3420,7 +3414,7 @@ impl CpuV4Net {
             if prune_to_tok0 {
                 // Compacted final-layer o_proj + residual + norm2 + SwiGLU FFN on ONLY chunk_b rows.
                 let h0_out = &mut scratch.val_h0_batch[..chunk_b * d];
-                simd::gemm_packed64(
+                simd::gemm_packed64_add(
                     tier,
                     chunk_b,
                     d,
@@ -3428,9 +3422,8 @@ impl CpuV4Net {
                     &scratch.buf_d0[..chunk_b * d],
                     layer.o_w.as_slice(),
                     zero_b,
-                    &mut scratch.buf_d1[..chunk_b * d],
+                    h0_out,
                 );
-                simd::add_inplace(tier, h0_out, &scratch.buf_d1[..chunk_b * d]);
 
                 let n2_g = layer.norm2.as_slice();
                 if has_film {
@@ -3479,7 +3472,7 @@ impl CpuV4Net {
                     &scratch.gate_up[..chunk_b * 2 * d_ff],
                     &mut scratch.swiglu[..chunk_b * d_ff],
                 );
-                simd::gemm_packed64(
+                simd::gemm_packed64_add(
                     tier,
                     chunk_b,
                     d_ff,
@@ -3487,12 +3480,11 @@ impl CpuV4Net {
                     &scratch.swiglu[..chunk_b * d_ff],
                     layer.down_w.as_slice(),
                     zero_b,
-                    &mut scratch.buf_d1[..chunk_b * d],
+                    h0_out,
                 );
-                simd::add_inplace(tier, h0_out, &scratch.buf_d1[..chunk_b * d]);
             } else {
-                // Batched output projection + residual
-                simd::gemm_packed64(
+                // Batched output projection + fused residual
+                simd::gemm_packed64_add(
                     tier,
                     chunk_m,
                     d,
@@ -3500,9 +3492,8 @@ impl CpuV4Net {
                     &scratch.buf_d0[..chunk_m * d],
                     layer.o_w.as_slice(),
                     zero_b,
-                    &mut scratch.buf_d1[..chunk_m * d],
+                    h_buf,
                 );
-                simd::add_inplace(tier, h_buf, &scratch.buf_d1[..chunk_m * d]);
 
                 // 2b. Pre-RMSNorm (+ per-state Goal-FiLM) for SwiGLU FFN
                 let n2_g = layer.norm2.as_slice();
@@ -3556,7 +3547,7 @@ impl CpuV4Net {
                     &scratch.gate_up[..chunk_m * 2 * d_ff],
                     &mut scratch.swiglu[..chunk_m * d_ff],
                 );
-                simd::gemm_packed64(
+                simd::gemm_packed64_add(
                     tier,
                     chunk_m,
                     d_ff,
@@ -3564,9 +3555,8 @@ impl CpuV4Net {
                     &scratch.swiglu[..chunk_m * d_ff],
                     layer.down_w.as_slice(),
                     zero_b,
-                    &mut scratch.buf_d1[..chunk_m * d],
+                    h_buf,
                 );
-                simd::add_inplace(tier, h_buf, &scratch.buf_d1[..chunk_m * d]);
             }
         }
 
@@ -3714,8 +3704,8 @@ impl CpuV4Net {
             &mut scratch.pol_ctx[..n_act * d_pol],
         );
 
-        // 3. Residual O: res_a = Q_a + pol_o(ctx_a)
-        simd::gemm_packed64(
+        // 3. Fused residual O: Q_a += pol_o(ctx_a)
+        simd::gemm_packed64_add(
             tier,
             n_act,
             d_pol,
@@ -3723,12 +3713,7 @@ impl CpuV4Net {
             &scratch.pol_ctx[..n_act * d_pol],
             self.packed.pol_o.w.as_slice(),
             self.packed.pol_o.b.as_slice(),
-            &mut scratch.pol_o_out[..n_act * d_pol],
-        );
-        simd::add_inplace(
-            tier,
-            &mut scratch.pol_o_out[..n_act * d_pol],
-            &scratch.q_act[..n_act * d_pol],
+            &mut scratch.q_act[..n_act * d_pol],
         );
 
         // 4. Linear(d_pol -> d_pol) + SiLU
@@ -3737,7 +3722,7 @@ impl CpuV4Net {
             n_act,
             d_pol,
             d_pol,
-            &scratch.pol_o_out[..n_act * d_pol],
+            &scratch.q_act[..n_act * d_pol],
             self.packed.pol_fc1.w.as_slice(),
             self.packed.pol_fc1.b.as_slice(),
             &mut scratch.pol_h[..n_act * d_pol],

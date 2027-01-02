@@ -632,6 +632,7 @@ fn astra_adversarial_gate_3hop_chain_k3_vs_k1() {
         .expect("load ad");
     let mut optim = V4FusedAdamWConfig::new()
         .with_weight_decay(0.0)
+        .with_max_grad_norm(Some(1.0))
         .init::<AdCpu>();
 
     let t_ent = Tensor::<AdCpu, 3>::from_data(TensorData::new(train.entities, [b_train, n, cfg.entity_dim]), &device);
@@ -648,7 +649,7 @@ fn astra_adversarial_gate_3hop_chain_k3_vs_k1() {
     let t_oh = Tensor::<AdCpu, 2>::from_data(TensorData::new(one_hot, [b_train, a]), &device);
 
     let ds_w = recursive_deep_supervision_weights(3);
-    for _step in 0..100 {
+    for step in 0..120 {
         let outs = model.forward_recursive_passes(
             t_ent.clone(),
             t_mask.clone(),
@@ -667,7 +668,9 @@ fn astra_adversarial_gate_3hop_chain_k3_vs_k1() {
             loss = loss + ce * ds_w[idx];
         }
         let grads = loss.backward();
-        model = optim.step(1.5e-2, model, grads);
+        // Decaying LR + grad clip settles cleanly past the `ln(2)` two-sink saddle across CPUs.
+        let lr = 1.2e-2 * (1.0 - 0.8 * (step as f64 / 120.0));
+        model = optim.step(lr, model, grads);
     }
 
     // Evaluate strictly disjoint held-out batch on the SAME trained model: K=1 vs K=2 vs K=3!

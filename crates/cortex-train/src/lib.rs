@@ -19,7 +19,10 @@ pub use distill::{
     pareto_frontier, select_smallest_within_gate,
 };
 #[cfg(feature = "burn-backend")]
-pub use distill::{dapo_clipped_surrogate_loss_burn, masked_t2_kl_loss};
+pub use distill::{
+    dapo_clipped_surrogate_loss_burn, dapo_clipped_surrogate_loss_burn_unchecked,
+    masked_t2_kl_loss,
+};
 
 pub use gating::{
     ChampionGate, ExperimentLedger, ExperimentRecord, IterTelemetry, TelemetryWriter,

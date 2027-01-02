@@ -2020,3 +2020,30 @@ Synced solo RTX 5070 Ti (`sm_120`, 2 release interleaved A/B runs + separate-pro
   - **10,240-State Quality Gate**: **3/3 GPU tests PASS** (exact `240` dispatches, full finiteness checks; `Top-1 >= 98%`, `gap>=0.2 100%`, `KL ~0.0003`, `Val MAE ~0.0015–0.0017`; real-replay PTQ validation advised before switching non-QAT checkpoints).
   - **Live Optimizer Parity**: `v4_optim_wgpu_cautious_and_cwd_parity` & `v4_optim_cuda_cautious_and_cwd_parity` BOTH PASS (AMD RDNA4 peer WGPU evidence remains pending external peer run).
 
+
+---
+
+## 78. Wave 47A + 47B + 47C — Full-Repo Audit Fixes, `Spatial2d` Fused 4-Row DW3×3 + Runtime AVX-512/AVX2 SIMD, `gemm_packed64_add`, and AVX2/AVX-VNNI `n=1` `1×64` W8 GEMV (`fda38fc`, `91998ba`, `a211558`)
+
+- **Wave 47A — Precision, SIMD Soundness, WGPU MoE Chunking & Zero-Sync DAPO (`fda38fc`)**:
+  - **IEEE-754 Division over `.recip()` (`v4_burn.rs`, `dense_burn.rs`)**: Replaced `.recip()` in `V4RmsNorm::forward` and `dense_burn.rs` with true IEEE-754 division, eliminating `macerator 0.3.4` unrefined 12/14-bit `rcp` drift on `burn-ndarray` and fixing all 3 AVX2 Haswell failures (`109/109` + `188/188` PASS).
+  - **SIMD Soundness (`v4_vnni.rs`, `v4_w4_vnni.rs`)**: Tightened `has_avx512_vnni()` to require `avx2` + `fma` alongside `avx512vnni`; split `define_avx2_w4_gemm_w4u7!` along `R-C09` target-feature boundaries.
+  - **WGPU Sparse MoE (`v4_wgpu_kernels.rs`, `v4_moe_burn.rs`)**: Fixed `WgpuKernelCaps` autodiff odd-chunk handling and enabled unpadded non-AD inference.
+  - **Training & CPU Micro-Cleanups (`distill.rs`, `dense_net.rs`, `v4_moe.rs`)**: Added zero-host-sync `dapo_clipped_surrogate_loss_burn_unchecked`; switched `dense_net.rs` residual add to `simd::add_inplace` and `CpuV4MoeFfn` single-expert (`cnt == 1`) path to zero-copy.
+- **Wave 47B — `Spatial2d` Fused 4-Row DW3×3 Strip Streaming + Runtime AVX-512/AVX2 SIMD (`91998ba`)**:
+  - **Bounded Strip Scratch (`spatial2d.rs`)**: Fused 4-row DW3×3 (+ FiLM) strip streaming shrunk `scratch.z` to 4 rows + 1-row `halo_row` for `DirectResidual` and **0 halo copy** for `ConservativeFlux`.
+  - **0-ULP Runtime SIMD Dispatch**: Explicit AVX-512 / AVX2 runtime dispatch verified with `scalar_ss=0`, `vfmadd=0`, `Scalar == Avx2 == Avx512 == FullRef` (**`4,556 + 324` cases 0-bit exact parity**), and **`(0, 0)`** steady-state heap allocations.
+  - **Measured AMD Zen-5 Summary (`spatial2d.rs`, `wave46b_spatial_stream`)**:
+
+| Metric / Workload | Measured Wave 47B Result | Baseline Comparison |
+|---|---|---|
+| Latency vs W46B Portable | **`-41.0% .. -62.5%`** | Wave 46B Portable 4-row streaming |
+| Latency vs W46B Native | **`-10.3% .. -43.5%`** | Wave 46B `-C target-cpu=native` |
+| Scratch RAM (`256×256×16` `DirectResidual`) | **`0.141 MiB`** (Wave 47C FP32: **`0.078 MiB`**) | **`-97.1% .. -98.3%`** vs Full-Frame ref |
+| Scratch RAM (`256×256×16` `ConservativeFlux` W8) | **`0.672 MiB`** | **`-97.1% .. -98.3%`** vs Full-Frame ref |
+
+- **Wave 47C — `simd::gemm_packed64_add` + AVX2/AVX-VNNI `n=1` `1×64` W8 GEMV (`a211558`)**:
+  - **Fused Residual Accumulate (`simd.rs`, `v4_cpu.rs`, `spatial2d.rs`, `dense_net.rs`)**: Added 0-ULP `simd::gemm_packed64_add` (`<const ADD_RESIDUAL: bool>`) and wired it across 11 `v4_cpu.rs` sites, `dense_net.rs`, and `spatial2d.rs` FP32 `DirectResidual` (eliminating `pw_tmp` → **`0.078 MiB`** scratch). Measured **`-9.7% .. -13.05%`** on `Spatial2d` and **`-2.5% .. -3.14%`** on V4 `o_proj`.
+  - **AVX2 / AVX-VNNI `n == 1` W8 GEMV (`v4_vnni.rs`)**: Added register-blocked `1×64` / `1×32` / `1×16` W8 GEMV kernels with **`0` YMM spills** in release ASM: **`-32.5% .. -37.8%`** on Zen-5 AVX-VNNI, **`-16.3% .. -31.2%`** on Zen-5 AVX2, and **`-5.2% .. -7.0%`** on Xeon Silver 4110 AVX2.
+
+

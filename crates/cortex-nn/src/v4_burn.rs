@@ -853,13 +853,16 @@ impl<B: Backend> V4RmsNorm<B> {
         if orig_dt == DType::F32 {
             let [_, _, d] = x.dims();
             let ms = (x.clone() * x.clone()).mean_dim(2);
-            let inv_rms = (ms + self.eps).sqrt().recip();
+            // Use `ones_like() / sqrt(...)` rather than `.recip()` or `x / sqrt(...)`:
+            // `burn-ndarray` (`macerator`) lowers `.recip()` to 12/14-bit `rcp`, and `burn-autodiff`
+            // `Div::backward` still calls `float_recip` on tracked-lhs `x / s` (breaking radial grad cancellation).
+            let inv_rms = ms.ones_like() / (ms + self.eps).sqrt();
             x * inv_rms * gamma.reshape([1, 1, d])
         } else {
             let [_, _, d] = x.dims();
             let x_f32 = x.cast(FloatDType::F32);
             let ms = (x_f32.clone() * x_f32.clone()).mean_dim(2);
-            let inv_rms = (ms + self.eps).sqrt().recip();
+            let inv_rms = ms.ones_like() / (ms + self.eps).sqrt();
             let gamma_f32 = gamma.cast(FloatDType::F32).reshape([1, 1, d]);
             (x_f32 * inv_rms * gamma_f32).cast(dtype_to_float_dtype(orig_dt))
         }

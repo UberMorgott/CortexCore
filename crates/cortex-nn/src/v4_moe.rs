@@ -1284,12 +1284,18 @@ impl CpuV4MoeFfn {
             let toks = &scratch.sorted_tokens[start..end];
             let wts = &scratch.sorted_weights[start..end];
 
-            // Gather assigned tokens into contiguous `expert_in[cnt, d]`
-            let ein = &mut scratch.expert_in[..cnt * d];
-            for (i, &tok) in toks.iter().enumerate() {
-                let s = (tok as usize) * d;
-                ein[i * d..(i + 1) * d].copy_from_slice(&x[s..s + d]);
-            }
+            // Gather assigned tokens into contiguous `expert_in[cnt, d]` (zero-copy when cnt == 1)
+            let ein: &[f32] = if cnt == 1 {
+                let s = (toks[0] as usize) * d;
+                &x[s..s + d]
+            } else {
+                let buf = &mut scratch.expert_in[..cnt * d];
+                for (i, &tok) in toks.iter().enumerate() {
+                    let s = (tok as usize) * d;
+                    buf[i * d..(i + 1) * d].copy_from_slice(&x[s..s + d]);
+                }
+                buf
+            };
 
             simd::gemm_packed64(
                 tier,
