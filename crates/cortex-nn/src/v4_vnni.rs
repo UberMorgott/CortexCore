@@ -123,7 +123,7 @@ pub(crate) fn w4_raw_scale_overflows_f16(v: f32) -> bool {
     !raw.is_finite() || raw > 65_504.0 || !f16_to_f32(f32_to_f16(raw)).is_finite()
 }
 
-/// Returns `true` if the current CPU supports `avx512f + avx512bw + avx512vl + avx512vnni`.
+/// Returns `true` if the current CPU supports `avx512f + avx512bw + avx512vl + avx512vnni + avx2 + fma`.
 #[inline]
 pub fn has_avx512_vnni() -> bool {
     #[cfg(all(
@@ -131,7 +131,9 @@ pub fn has_avx512_vnni() -> bool {
         target_feature = "avx512f",
         target_feature = "avx512bw",
         target_feature = "avx512vl",
-        target_feature = "avx512vnni"
+        target_feature = "avx512vnni",
+        target_feature = "avx2",
+        target_feature = "fma"
     ))]
     {
         true
@@ -142,7 +144,9 @@ pub fn has_avx512_vnni() -> bool {
             target_feature = "avx512f",
             target_feature = "avx512bw",
             target_feature = "avx512vl",
-            target_feature = "avx512vnni"
+            target_feature = "avx512vnni",
+            target_feature = "avx2",
+            target_feature = "fma"
         ))
     ))]
     {
@@ -150,6 +154,8 @@ pub fn has_avx512_vnni() -> bool {
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("avx512vl")
             && std::arch::is_x86_feature_detected!("avx512vnni")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

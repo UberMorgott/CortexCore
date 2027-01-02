@@ -39,7 +39,8 @@ fn l2_normalize_rows<B: Backend>(x: Tensor<B, 2>) -> Tensor<B, 2> {
     // Scale by detached per-row max-abs (>= 1.0) so large vectors (e.g. 1e20) never overflow x^2.
     let scale = x.clone().detach().abs().max_dim(1).clamp_min(1.0f32);
     let x_scaled = x / scale.clone();
-    let inv_scale = scale.recip();
+    // Exact division avoids `macerator`'s 12/14-bit `.recip()` on `burn-ndarray` while keeping `1e20` overflow safety.
+    let inv_scale = scale.ones_like() / scale;
     let eps_scaled = inv_scale.clone() * inv_scale * SIMBAV2_NORM_EPS;
     let norm_scaled = ((x_scaled.clone() * x_scaled.clone()).sum_dim(1) + eps_scaled).sqrt();
     x_scaled / norm_scaled
@@ -483,7 +484,7 @@ impl<B: Backend> SimBaV2Net<B> {
             .clamp_min(1.0f32); // [1, H]
             let w_s = w_val / scale.clone();
             let a_s = a_row / scale.clone();
-            let inv_s = scale.recip();
+            let inv_s = scale.ones_like() / scale;
             let eps_s = inv_s.clone() * inv_s * SIMBAV2_NORM_EPS;
             let sq = (w_s.clone() * w_s.clone()).sum_dim(0) + (a_s.clone() * a_s.clone()) + eps_s;
             let norm = sq.sqrt(); // [1, H]
@@ -514,7 +515,7 @@ impl<B: Backend> SimBaV2Net<B> {
             .clamp_min(1.0f32); // [B, 1]
         let x_s = x / scale.clone(); // [B, D_in]
         let c_s = c_shift / scale.clone(); // [B, 1]
-        let inv_s = scale.recip();
+        let inv_s = scale.ones_like() / scale;
         let eps_s = inv_s.clone() * inv_s * SIMBAV2_NORM_EPS;
         let denom = ((x_s.clone() * x_s.clone()).sum_dim(1) + c_s.clone() * c_s.clone() + eps_s)
             .sqrt(); // [B, 1]
@@ -663,7 +664,7 @@ fn project_linear_cols_unit_sphere<B: Backend>(lin: &mut Linear<B>) {
     let req_grad = w_val.is_require_grad();
     let scale = w_val.clone().abs().max_dim(0).clamp_min(1.0f32);
     let w_s = w_val / scale.clone();
-    let inv_s = scale.recip();
+    let inv_s = scale.ones_like() / scale;
     let eps_s = inv_s.clone() * inv_s * SIMBAV2_NORM_EPS;
     let norm = ((w_s.clone() * w_s.clone()).sum_dim(0) + eps_s).sqrt();
     let normed = (w_s / norm).detach().set_require_grad(req_grad);

@@ -787,9 +787,7 @@ impl BodyLinear {
         match self {
             Self::Fp32(l) => {
                 l.forward(tier, x, rows, tmp);
-                for (dst, &delta) in out.iter_mut().zip(tmp.iter()) {
-                    *dst += delta;
-                }
+                simd::add_inplace(tier, out, tmp);
             }
             Self::W8(l) => {
                 if backend == l.backend() {
@@ -852,9 +850,7 @@ impl BodyLinear {
         match self {
             Self::Fp32(l) => {
                 l.forward(tier, x, rows, tmp);
-                for (dst, &delta) in out.iter_mut().zip(tmp.iter()) {
-                    *dst += delta;
-                }
+                simd::add_inplace(tier, out, tmp);
             }
             Self::W8(l) => {
                 if backend == l.backend() {

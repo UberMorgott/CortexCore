@@ -732,8 +732,18 @@ impl WgpuKernelCaps {
     /// Computes the maximum safe token chunk size for portable WGPU sparse MoE given this
     /// device's capability limits and an optional caller storage cap (`0` = use device cap).
     /// Returns `0` when hardware limits or static weights cannot fit even a single token.
+    #[inline]
+    fn cubek_padded_dim(n: usize) -> Option<usize> {
+        if n > 0 && (n & 1) == 0 && !n.is_multiple_of(128) {
+            n.checked_next_multiple_of(128)
+        } else {
+            Some(n)
+        }
+    }
+
+    /// Returns `(max_t_non_shared, max_t_shared_raw)` when static weight & workgroup checks pass.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn moe_sparse_max_chunk_tokens(
+    fn moe_sparse_token_limits(
         &self,
         d: usize,
         k: usize,
@@ -742,7 +752,7 @@ impl WgpuKernelCaps {
         s_ff: usize,
         is_ad: bool,
         caller_limit_bytes: u64,
-    ) -> usize {
+    ) -> Option<(usize, usize)> {
         if d == 0
             || e_ff == 0
             || s_ff == 0
@@ -753,20 +763,12 @@ impl WgpuKernelCaps {
             || top_k == 0
             || top_k > k
         {
-            return 0;
+            return None;
         }
-        let Some(two_e_ff) = e_ff.checked_mul(2) else {
-            return 0;
-        };
-        let Some(two_s_ff) = s_ff.checked_mul(2) else {
-            return 0;
-        };
-        let Some(d_pad128) = d.checked_next_multiple_of(128) else {
-            return 0;
-        };
-        let Some(s_ff_pad128) = s_ff.checked_next_multiple_of(128) else {
-            return 0;
-        };
+        let two_e_ff = e_ff.checked_mul(2)?;
+        let two_s_ff = s_ff.checked_mul(2)?;
+        let d_pad128 = Self::cubek_padded_dim(d)?;
+        let s_ff_pad128 = Self::cubek_padded_dim(s_ff)?;
 
         let n_tiles_max = two_e_ff.div_ceil(W43A_BN).max(d.div_ceil(W43A_BN));
         // Validate every distinct workgroup shape used across the sparse MoE pipeline:
@@ -780,31 +782,26 @@ impl WgpuKernelCaps {
             )
             || !self.launch_ok((64, 4, 1), (1, 1, 1), 0, 5)
         {
-            return 0;
+            return None;
         }
         if is_ad {
-            let Some(dw_gu_tiles) = d
+            let dw_gu_tiles = d
                 .div_ceil(W43A_BM)
-                .checked_mul(two_e_ff.div_ceil(W43A_BN))
-            else {
-                return 0;
-            };
-            let Some(dw_dn_tiles) = e_ff.div_ceil(W43A_BM).checked_mul(d.div_ceil(W43A_BN)) else {
-                return 0;
-            };
+                .checked_mul(two_e_ff.div_ceil(W43A_BN))?;
+            let dw_dn_tiles = e_ff.div_ceil(W43A_BM).checked_mul(d.div_ceil(W43A_BN))?;
             if !self.launch_ok(
                 (16, 16, 1),
                 (dw_gu_tiles.max(dw_dn_tiles), k, 1),
                 W43A_BWD_DW_SMEM_BYTES,
                 6,
             ) {
-                return 0;
+                return None;
             }
         }
 
         let dev_limit = self.effective_storage_limit();
         if dev_limit == 0 {
-            return 0;
+            return None;
         }
         let limit_bytes = if caller_limit_bytes > 0 {
             caller_limit_bytes.min(dev_limit)
@@ -813,56 +810,29 @@ impl WgpuKernelCaps {
         };
 
         // Static weight & fixed buffer storage checks (overflow-safe `u64`).
-        let Some(w_gu_bytes) = Self::checked_bytes_4(&[k, d, two_e_ff]) else {
-            return 0;
-        };
-        let Some(w_dn_bytes) = Self::checked_bytes_4(&[k, e_ff, d]) else {
-            return 0;
-        };
-        let Some(w_s_raw) = Self::checked_bytes_4(&[d, two_s_ff]) else {
-            return 0;
-        };
-        let Some(w_s_padded) = Self::checked_bytes_4(&[d_pad128, s_ff_pad128]) else {
-            return 0;
-        };
+        let w_gu_bytes = Self::checked_bytes_4(&[k, d, two_e_ff])?;
+        let w_dn_bytes = Self::checked_bytes_4(&[k, e_ff, d])?;
+        let w_s_raw = Self::checked_bytes_4(&[d, two_s_ff])?;
+        let w_s_padded = Self::checked_bytes_4(&[d_pad128, s_ff_pad128])?;
         if w_gu_bytes > limit_bytes
             || w_dn_bytes > limit_bytes
             || w_s_raw.max(w_s_padded) > limit_bytes
         {
-            return 0;
+            return None;
         }
 
         // Largest per-token dynamic buffer (`gu_perm`/`dgu_perm`, `h_perm`/`y_perm`, `weights`, shared).
         let per_slot_cols = if is_ad { two_e_ff.max(d) } else { e_ff.max(d) };
-        let Some(sparse_row_bytes) = Self::checked_bytes_4(&[top_k, per_slot_cols]) else {
-            return 0;
-        };
-        let Some(weights_row_bytes) = Self::checked_bytes_4(&[k]) else {
-            return 0;
-        };
-        let Some(shared_row_bytes) = Self::checked_bytes_4(&[s_ff_pad128.max(d_pad128)]) else {
-            return 0;
-        };
+        let sparse_row_bytes = Self::checked_bytes_4(&[top_k, per_slot_cols])?;
+        let weights_row_bytes = Self::checked_bytes_4(&[k])?;
+        let shared_row_bytes = Self::checked_bytes_4(&[s_ff_pad128.max(d_pad128)])?;
         let dyn_sparse_row = sparse_row_bytes.max(weights_row_bytes);
         if dyn_sparse_row == 0 || shared_row_bytes == 0 {
-            return 0;
+            return None;
         }
 
         let max_t_sparse = (limit_bytes / dyn_sparse_row).min(usize::MAX as u64) as usize;
         let max_t_shared_raw = (limit_bytes / shared_row_bytes).min(usize::MAX as u64) as usize;
-        let max_t_shared = if is_ad {
-            if max_t_shared_raw >= 128 {
-                max_t_shared_raw & !127
-            } else if max_t_shared_raw >= 1 {
-                // Odd M=1 is never padded to 128 by `cubek_k_pad_dim`.
-                1
-            } else {
-                0
-            }
-        } else {
-            max_t_shared_raw
-        };
-        let max_t_storage = max_t_sparse.min(max_t_shared);
 
         // Grid-X caps for `max_tiles`, `num_blocks`, and `unperm_grid_x`.
         let max_grid = self.max_compute_workgroups_per_dimension as usize;
@@ -892,12 +862,48 @@ impl WgpuKernelCaps {
         let max_t_blocks = ((limit_bytes / weights_row_bytes).min(usize::MAX as u64) as usize)
             .saturating_mul(W43A_SCAN_CHUNK);
 
-        max_t_storage
+        let max_t_non_shared = max_t_sparse
             .min(max_t_grid)
             .min(max_t_scan)
             .min(max_t_unperm)
             .min(max_t_tt)
-            .min(max_t_blocks)
+            .min(max_t_blocks);
+        Some((max_t_non_shared, max_t_shared_raw))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_sparse_max_chunk_tokens(
+        &self,
+        d: usize,
+        k: usize,
+        top_k: usize,
+        e_ff: usize,
+        s_ff: usize,
+        is_ad: bool,
+        caller_limit_bytes: u64,
+    ) -> usize {
+        let Some((max_t_non_shared, max_t_shared_raw)) =
+            self.moe_sparse_token_limits(d, k, top_k, e_ff, s_ff, is_ad, caller_limit_bytes)
+        else {
+            return 0;
+        };
+        let max_t_shared = if is_ad {
+            if max_t_shared_raw >= 128 {
+                max_t_shared_raw & !127
+            } else if max_t_shared_raw >= 1 {
+                // Under Autodiff, any odd M < 128 is never padded to 128 by `cubek_k_pad_dim`.
+                if (max_t_shared_raw & 1) == 1 {
+                    max_t_shared_raw
+                } else {
+                    max_t_shared_raw - 1
+                }
+            } else {
+                0
+            }
+        } else {
+            max_t_shared_raw
+        };
+        max_t_non_shared.min(max_t_shared)
     }
 
     #[inline]
@@ -913,9 +919,20 @@ impl WgpuKernelCaps {
         is_ad: bool,
         caller_limit_bytes: u64,
     ) -> bool {
-        t > 0
-            && self.moe_sparse_max_chunk_tokens(d, k, top_k, e_ff, s_ff, is_ad, caller_limit_bytes)
-                >= t
+        if t == 0 {
+            return false;
+        }
+        let Some((max_t_non_shared, max_t_shared_raw)) =
+            self.moe_sparse_token_limits(d, k, top_k, e_ff, s_ff, is_ad, caller_limit_bytes)
+        else {
+            return false;
+        };
+        let shared_rows = if is_ad {
+            Self::cubek_padded_dim(t).unwrap_or(usize::MAX)
+        } else {
+            t
+        };
+        t <= max_t_non_shared && shared_rows <= max_t_shared_raw
     }
 }
 
@@ -13151,5 +13168,48 @@ mod wave46_caps {
             ..modern
         };
         assert!(max_u64_caps.moe_sparse_max_chunk_tokens(192, 8, 2, 128, 128, true, 0) > 0);
+    }
+
+    #[test]
+    fn wave47a_moe_sparse_odd_chunking_and_ad_padding_caps() {
+        let base = profile_modern_vulkan();
+        // d=64 (d_pad128=128), s_ff=1 (odd -> unpadded by cubek_k_pad_dim), k=1, top_k=1, e_ff=16:
+        // shared_row_bytes = 128 * 4 = 512 B, sparse_row_bytes = 64 * 4 = 256 B.
+        // At limit = 64 * 512 = 32,768 B -> max_t_shared_raw = 64, max_t_sparse = 128.
+        let lim_64 = 64u64 * 512;
+        // (a) is_ad=true, max_t_shared_raw=64 -> max_odd = 63 (NOT 1!)
+        assert_eq!(
+            base.moe_sparse_max_chunk_tokens(64, 1, 1, 16, 1, true, lim_64),
+            63
+        );
+        // Odd max_t_shared_raw=63 -> exact 63.
+        assert_eq!(
+            base.moe_sparse_max_chunk_tokens(64, 1, 1, 16, 1, true, 63u64 * 512),
+            63
+        );
+        // (b) is_ad=true: even t=64 and t=62 pad to 128 > 64 (rejected -> forces odd chunking),
+        // while odd t=63 is unpadded <= 64 (accepted).
+        assert!(!base.can_moe_sparse(64, 64, 1, 1, 16, 1, true, lim_64));
+        assert!(!base.can_moe_sparse(62, 64, 1, 1, 16, 1, true, lim_64));
+        assert!(base.can_moe_sparse(63, 64, 1, 1, 16, 1, true, lim_64));
+        // (c) is_ad=false: no AD row padding, so even t=64 is accepted and max chunk is 64.
+        assert_eq!(
+            base.moe_sparse_max_chunk_tokens(64, 1, 1, 16, 1, false, lim_64),
+            64
+        );
+        assert!(base.can_moe_sparse(64, 64, 1, 1, 16, 1, false, lim_64));
+
+        // Even s_ff=64 with max_t_shared_raw=192 (limit = 192 * 512 = 98,304 B):
+        // is_ad=true rejects even t=192 (pads to 256 > 192), accepts odd t=191 and t=128;
+        // is_ad=false accepts t=192.
+        let lim_192 = 192u64 * 512;
+        assert_eq!(
+            base.moe_sparse_max_chunk_tokens(64, 1, 1, 16, 64, true, lim_192),
+            128
+        );
+        assert!(!base.can_moe_sparse(192, 64, 1, 1, 16, 64, true, lim_192));
+        assert!(base.can_moe_sparse(191, 64, 1, 1, 16, 64, true, lim_192));
+        assert!(base.can_moe_sparse(128, 64, 1, 1, 16, 64, true, lim_192));
+        assert!(base.can_moe_sparse(192, 64, 1, 1, 16, 64, false, lim_192));
     }
 }
